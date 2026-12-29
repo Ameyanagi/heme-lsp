@@ -1,35 +1,69 @@
 namespace heme
 
 priv const MAX_HEADER: u64 = 8192
+pub const MAX_MESSAGE_BYTES: u64 = jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES
 
 @derive(Copy, std.Show)
-pub enum FrameError { BadHeader, TooLarge, Truncated }
+pub enum FrameError { BadHeader, TooLarge, Truncated, UnsupportedCharset }
+
+priv fn check_content_type(value: str) fails { FrameError } {
+    let seen = false
+    let parts = value.split(";")
+    for i in 1..parts.len() {
+        let part = parts[i].trim()
+        let eq = part.find("=") ?? part.len()
+        if !std.text.eq_ignore_ascii_case(part[..eq].trim(), "charset") { continue }
+        if seen || eq == part.len() { fail .BadHeader }
+        seen = true
+        let encoding = std.text.ascii_lower_str(part[eq + 1..].trim())
+        if encoding != "utf-8" && encoding != "utf8" && encoding != "\"utf-8\"" && encoding != "\"utf8\"" {
+            fail .UnsupportedCharset
+        }
+    }
+}
 
 priv fn content_length(header: str) -> u64 fails { FrameError } {
-    let size: Option<u64> = .None
+    if !header.is_ascii() { fail .BadHeader }
+    let size: u64 = 0
+    let typed = false
     for line in header.split("\r\n") {
         let colon = line.find(":") ?? 0u64
         if colon == 0 { fail .BadHeader }
-        if std.text.eq_ignore_ascii_case(line[..colon], "Content-Length") {
-            if size.is_some() { fail .BadHeader }
-            let value = line[colon + 1..].trim()
-            if value.is_empty() { fail .BadHeader }
-            for b in value.chars() {
-                if b < 48 || b > 57 { fail .BadHeader }
+        for i in 0..colon {
+            let b = line.byte(i)
+            if !std.text.is_ascii_alnum(b) && !"!#$$%&'*+-.^_`|~".contains(line[i..i+1]) {
+                fail .BadHeader
             }
-            let n = std.num.parse_u64(value) ?? 0u64
-            if n == 0 { fail .BadHeader }
-            if n > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES { fail .TooLarge }
-            size = .Some(n)
+        }
+        for i in colon + 1..line.len() {
+            let b = line.byte(i)
+            if (b < 32 && b != '\t') || b == 127 { fail .BadHeader }
+        }
+        let value = line[colon + 1..].trim()
+        if std.text.eq_ignore_ascii_case(line[..colon], "Content-Length") {
+            if size != 0 || value.is_empty() { fail .BadHeader }
+            for i in 0..value.len() {
+                let b = value.byte(i)
+                if !std.text.is_ascii_digit(b) { fail .BadHeader }
+                size = size * 10 + (b - '0').to_u64()
+                if size > MAX_MESSAGE_BYTES { fail .TooLarge }
+            }
+            if size == 0 { fail .BadHeader }
+        } else if std.text.eq_ignore_ascii_case(line[..colon], "Content-Type") {
+            if typed { fail .BadHeader }
+            typed = true
+            check_content_type(value)?
         }
     }
-    let .Some(n) = size else { fail .BadHeader }
-    n
+    if size == 0 { fail .BadHeader }
+    size
 }
 
-/// A header may span reads. Once parsed, wait for its exact byte count.
+/// Call next until it reports None, then push more bytes. A framing error is terminal.
 pub struct Decoder {
     priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv start: u64 = 0
+    priv scan: u64 = 0
     priv remaining: u64 = 0
 }
 
@@ -40,38 +74,60 @@ pub fn Decoder.push(mut decoder: Decoder, chunk: [u8]) {
 }
 
 pub fn Decoder.next(mut decoder: Decoder) -> Option<std.bytes.Bytes> fails { FrameError } {
+    let len = decoder.buffer.len()
     if decoder.remaining == 0 {
-        let len = decoder.buffer.len()
-        let end = std.bytes.find(decoder.buffer, 0, len, "\r\n\r\n")
+        let end = std.bytes.find(decoder.buffer, decoder.scan, len, "\r\n\r\n")
         if end == len {
-            // Up to three bytes may be the start of the delimiter.
-            if len > MAX_HEADER + 3 { fail .TooLarge }
+            // Compact only when more data is needed. Moving the entire tail for
+            // every frame would make a burst of small messages quadratic.
+            let pending = len - decoder.start
+            if pending > MAX_HEADER + 3 { fail .TooLarge }
+            decoder.buffer.consume(decoder.start)
+            decoder.start = 0
+            decoder.scan = if pending > 3 { pending - 3 } else { 0 }
             return .None
         }
-        if end > MAX_HEADER { fail .TooLarge }
-        let header = decoder.buffer.to_str_range(0, end) ?? ""
+        if end - decoder.start > MAX_HEADER { fail .TooLarge }
+        let header = decoder.buffer.to_str_range(decoder.start, end) ?? ""
         decoder.remaining = content_length(header)?
-        decoder.buffer.consume(end + 4)
+        decoder.start = end + 4
     }
-    if decoder.buffer.len() < decoder.remaining { return .None }
-    let body = std.bytes.Bytes.new()
-    body.push_bytes(decoder.buffer.view_range(0, decoder.remaining))
-    decoder.buffer.consume(decoder.remaining)
+    if len - decoder.start < decoder.remaining { return .None }
+    let end = decoder.start + decoder.remaining
+    let body = std.bytes.Bytes.with_capacity(decoder.remaining)
+    body.push_bytes(decoder.buffer.view_range(decoder.start, end))
+    decoder.start = end
+    decoder.scan = end
     decoder.remaining = 0
     .Some(move body)
 }
 
 pub fn Decoder.finish(decoder: Decoder) fails { FrameError } {
-    if decoder.remaining != 0 || !decoder.buffer.is_empty() { fail .Truncated }
+    if decoder.remaining != 0 || decoder.start != decoder.buffer.len() { fail .Truncated }
 }
 
 pub fn frame(payload: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 40)
     out.push_str("Content-Length: ")
     out.push_u64(payload.len())
     out.push_str("\r\n\r\n")
     out.push_bytes(payload)
     out
+}
+
+priv fn read_frame(mut decoder: Decoder) -> Option<std.bytes.Bytes>
+    needs { std.sys.Stdio } fails { std.sys.IoError, FrameError } {
+    try {
+        decoder.next()?
+    } catch {
+        FrameError.UnsupportedCharset => {
+            let error = std.bytes.Bytes.new()
+            reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Expected UTF-8 content", mut error)
+            std.sys.Stdio.write_out_no_sigpipe(frame(error))?
+            fail .UnsupportedCharset
+        },
+        _ => ?,
+    }
 }
 
 /// Serve one editor connection. Reserve stdout for LSP traffic.
@@ -83,9 +139,9 @@ pub fn Server.serve_stdio<S: LanguageService>(mut server: Server<S>) -> u8
             decoder.finish()?
             return 1
         }
-        while decoder.next()? is .Some(body) {
+        while read_frame(mut decoder)? is .Some(body) {
             for reply in server.handle(body)? {
-                std.sys.Stdio.write_out(frame(reply))?
+                std.sys.Stdio.write_out_no_sigpipe(frame(reply))?
             }
             if server.exit_code() is .Some(code) { return code }
         }

@@ -1,0 +1,66 @@
+namespace heme
+
+// LSP narrows JSON-RPC integers to the signed 32-bit domain.
+priv fn valid_integer(value: i64) -> bool {
+    value >= -2147483648i64 && value <= 2147483647i64
+}
+
+priv fn valid_id(id: jsonrpc.Id) -> bool {
+    match id {
+        .Int(n) => valid_integer(n),
+        .Str(_) => true,
+        .Null => false,
+    }
+}
+
+priv fn reject(id: jsonrpc.Id, code: i32, message: str, mut out: std.bytes.Bytes) {
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
+}
+
+priv fn valid_initialize(raw: str) -> bool {
+    try {
+        std.json.Cursor.new(raw).field("capabilities")?.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+// This slow path runs only after the strict parser rejected a complete JSON value.
+// Some clients spell the two parameterless lifecycle calls with explicit null.
+// Normalize just that token and revalidate the entire envelope, including duplicate keys.
+priv fn compatibility_message(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad, jsonrpc.Error } {
+    let envelope = std.json.Cursor.new(body)
+    let method = envelope.get_field("method")?
+    if method.is_none() && envelope.get_field("id")?.is_some()
+        && (envelope.get_field("result")?.is_some() || envelope.get_field("error")?.is_some()) {
+        // Never answer a response, even when it has a malformed result or error.
+        return .None
+    }
+    let name = envelope.field("method")?.as_str()?
+    let params = envelope.field("params")?
+    params.as_null()?
+    let has_id = envelope.get_field("id")?.is_some()
+    if (name == "shutdown" && has_id) || (name == "exit" && !has_id) {
+        let start = std.json.skip_ws(body, params.offset())
+        let fixed = std.bytes.Bytes.with_capacity(body.len())
+        fixed.push_bytes(body[..start])
+        fixed.push_str("{}")
+        fixed.push_bytes(body[start + 4..])
+        return .Some(jsonrpc.parse_message_bytes(fixed)?)
+    }
+    fail jsonrpc.Error { kind: .InvalidMessage, message: "Invalid envelope" }
+}
+
+priv fn parse_input(body: [u8]) -> Option<jsonrpc.Message> fails { jsonrpc.Error } {
+    try {
+        .Some(jsonrpc.parse_message_bytes(body)?)
+    } catch {
+        jsonrpc.Error { kind: .InvalidMessage, .. } => try {
+            compatibility_message(body)?
+        } catch {
+            std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidMessage, message: "Invalid envelope" },
+            _ => ?,
+        },
+        _ => ?,
+    }
+}
