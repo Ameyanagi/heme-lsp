@@ -10,7 +10,7 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/session/` | Initialization, negotiated capabilities, ordered document mutations, requests and shutdown | One writer per connection. The in-memory entry point is `Server.handle`. |
 | `heme/text/` | Document snapshots, line index and checked conversion of position encodings | Pure functions over UTF-8 text. |
 | `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
-| `heme/lib.blood` | Service contract, client operations and common public types | Keep ordinary callbacks independent of the JSON codec. |
+| `heme/lib.blood` | Diagnostics, severity and the public protocol error | Keep ordinary callbacks independent of the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
 | `tests/` | Editor and package-consumer tests | Test the boundaries a package unit test cannot exercise. |
@@ -48,7 +48,7 @@ The [3.18 specification](https://microsoft.github.io/language-server-protocol/sp
 
 A snapshot retains URI, language ID, version, encoding and exact text including line endings. Byte offsets are internal. The supported editor units are UTF-8 bytes, UTF-16 code units and UTF-32 scalar values. Treat CRLF as one line break and accept lone CR and LF. Preserve a final empty line. Check scalar boundaries and clamp overlong columns at the end of a line. A gap inside CRLF maps to the preceding line end.
 
-Editors may advance a version by more than one. Ignore older versions and duplicates. Apply every change against the result of the preceding change in that notification. Commit once. A full replacement supersedes earlier changes in its batch. If the remaining changes cannot be applied, discard the old text, retain the latest version and language ID, clear diagnostics and log a warning. A completely unparseable message invalidates every incremental document because its target cannot be identified. Require a newer full replacement or close and reopen to recover. Never guess the missing text. A legitimate empty diagnostics list must reach the editor.
+Editors may advance a version by more than one. Ignore older versions and duplicates. Apply every change against the result of the preceding change in that notification. Commit once. Every edit must have a valid shape. A full replacement supersedes the coordinates of earlier edits in its batch. If the remaining changes cannot be applied, discard the old text, retain the latest version and language ID, clear diagnostics and send the editor a warning. A completely unparseable message invalidates every open document because its target cannot be identified. Require a newer full replacement or close and reopen to recover. Never guess the missing text. A legitimate empty diagnostics list must reach the editor.
 
 A line-start index makes single-line queries independent of the number of preceding lines apart from a binary search. A batch shares one staging buffer and reuses the unchanged prefix of the line index. Length-changing replacements may move the entire suffix. The worst case for distant edits is still linear in document size per edit. Measure end-to-end edits and memory before introducing a tree or shared storage. See [verification](verification.md).
 

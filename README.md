@@ -1,74 +1,93 @@
 # Heme
 
-A small framework for writing Language Server Protocol servers in Blood.
-The library lives in `heme/`. The separate `example/` package implements a
-language for project notes. It highlights each `TODO` and explains it on hover.
+[![Heme checks](https://github.com/Ameyanagi/heme-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/Ameyanagi/heme-lsp/actions/workflows/ci.yml)
 
-## Try it
+Build a Language Server Protocol server in Blood. Write a handler against a document, return a typed answer, and let Heme handle editor messages, Unicode positions, incremental edits and connection state. The library treats a programming language, a patent claim and a statute as text with a URI. Your service decides what that text means.
 
-Run these commands from the workspace root with Blood 0.0.26 and Clang 16+.
+**Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
+
+## Build your first server
+
+With Blood 0.0.26, Git and Clang 16 or newer installed, create a package and add the `heme` subdirectory from GitHub.
+
+```sh
+blood new greeting
+cd greeting
+blood pkg add https://github.com/Ameyanagi/heme-lsp.git \
+  --name heme --branch main --path heme --caps Stdio
+```
+
+Replace `main.blood` with a hover provider.
+
+```blood
+namespace greeting
+
+@derive(Copy)
+priv struct Greeting {}
+
+priv fn hover(mut _state: Greeting, ctx: heme.Context, at: heme.Position) -> heme.Answer<heme.Hover> {
+    let .Some(line) = ctx.document.line(at.line) else { return .Empty }
+    .Value(heme.Hover { text: "This line contains ${line.char_count()} Unicode scalars." })
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let handlers = heme.Handlers<Greeting> { hover: .Some(hover) }
+    let server = heme.Server.new(move Greeting {}, move handlers)
+    server.serve_stdio() ?? 1u8
+}
+```
+
+```sh
+blood check --frozen
+blood build --frozen --release greeting.main -o greeting-lsp
+```
+
+Configure your editor to launch `greeting-lsp` over standard I/O. Hovering on a line reports its Unicode scalar count. The process waits for an LSP client. Keep stdout reserved for the protocol.
+
+## Try the included VS Code example
+
+From a checkout of **this repository**, build the Notes sample, install the example client dependencies, and launch a development window.
+
+```sh
+scripts/fetch.sh
+blood build --release --frozen example.main -o notes-lsp
+npm ci --prefix editors/vscode --ignore-scripts
+code --extensionDevelopmentPath="$PWD/editors/vscode" "$PWD/example/sample.notes"
+```
+
+Hover over `TODO` on the second line. Remove the marker to clear its warning. See the [server](example/main.blood), [client](editors/vscode/extension.cjs) and [editor test](editors/vscode/test.cjs). The example activates on `.notes` files. The extension itself uses the VS Code JavaScript API.
+
+## Add providers
+
+Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each connection owns a service value of type `S`. Use owned data in that value and borrow the current document or any other open document during a callback.
+
+| Handler | What your service receives or returns |
+| --- | --- |
+| `initialized` | A workspace with client capabilities, initialization options and folders, plus a client for messages |
+| `analyze` | A committed snapshot on open or change. Publish diagnostics including an empty list after a repair |
+| `removed` | URI, removal reason, remaining workspace and client. Drop cached analysis and refresh related files |
+| `hover` | Plain text with optional Markdown and a highlight range |
+| `definition` and `references` | Locations in the current or another document. References receive the include-declaration flag |
+| `document_symbols` | Names, ranges and optional child symbols for Outline. Heme flattens the result when required |
+| `completion` | Trigger information and a completion list. A text edit can replace the exact prefix under the cursor |
+
+The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
+
+- Use `doc.offset_at(point)` for UTF-8 byte offsets and `doc.range(start, end)` for protocol ranges. For one line, `doc.line_range(line, start, end)` accepts byte columns. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
+- Use `doc.location(range)` for an owned definition or reference. Use `ctx.workspace.documents.get(uri)` to consult another open file. The framework does not read paths from editor URIs.
+- Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
+- For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
+
+Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). The standard runner processes one callback at a time. A long synchronous handler can delay later input. The current document store represents open documents only.
+
+## Verify a change
 
 ```sh
 scripts/fetch.sh
 blood check
 blood test
 blood lint
-blood build example.main -o notes-lsp
+scripts/verify.sh
 ```
 
-The executable reads LSP messages on stdin. An editor should start it as
-a child process. For the included VS Code example, install the client
-dependencies and start an Extension Development Host.
-
-```sh
-npm ci --prefix editors/vscode
-code --extensionDevelopmentPath="$PWD/editors/vscode" "$PWD/example/sample.notes"
-```
-
-Hover over `TODO` on line 2. Remove it to clear the warning. The example
-extension only activates on `.notes` files. Rebuild the executable and
-reload the development window after changing the Blood source.
-
-To run the VS Code integration test in an isolated profile, use the
-following command. On a headless Linux system, prefix the command with
-`xvfb-run -a`.
-
-```sh
-code --user-data-dir="$(mktemp -d)" --disable-extensions \
-  --extensionDevelopmentPath="$PWD/editors/vscode" \
-  --extensionTestsPath="$PWD/editors/vscode/test.cjs"
-```
-
-## Write a service
-
-Start with the [Notes example](example/main.blood). Its package declares
-`Dep { name: "heme" }` because both packages belong to this workspace.
-Register named functions in `heme.Handlers<S>` and create a server using
-`heme.Server.with_handlers(move state, move handlers)`. Only enabled query
-providers are advertised. The application owns the state and can store an
-index, configuration or other owned data in it.
-
-The server negotiates UTF-8, UTF-16 or UTF-32 positions. Use
-`doc.line(number)`, `doc.offset_at(position)` and `doc.position_at(byte)` to
-convert positions. The session applies edits in order and exposes only the
-committed document. The original `Server.new` constructor accepts a
-`LanguageService` with UTF-16 positions and full-document synchronization.
-
-Call `server.serve_stdio()?` from an entry point with standard I/O access.
-Keep stdout exclusive to the protocol. Other transports can call
-`server.handle(body)?` for each unframed message, send the returned payloads
-in order and honor `server.exit_code()`.
-
-See [architecture](docs/architecture.md) for the connection model and
-[verification](docs/verification.md) for the tests, benchmarks and release process.
-
-## Scope
-
-This synchronous Blood framework supports incremental document synchronization,
-plain-text hover, definition, references and push diagnostics. The
-[stdio transport](heme/wire/framing.blood) accepts CRLF headers up to 8 KiB
-and payloads up to 16 MiB. Invalid framing terminates the connection.
-
-Heme uses Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/jsonrpc)
-for JSON-RPC 2.0. The example runs independently of the Blood compiler and
-its built-in language server. Node.js is only needed for the VS Code client.
+See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.

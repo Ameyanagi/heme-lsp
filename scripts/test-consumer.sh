@@ -4,10 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+readme="$PWD/README.md"
 mkdir "$work/repo" "$work/app"
 blood build --release --frozen checks.main -o "$work/checks"
 if [[ $# -eq 1 ]]; then
   tar -xzf "$1" --strip-components=1 -C "$work/repo"
+  readme="$work/repo/README.md"
 else
   cp -R heme "$work/repo/"
 fi
@@ -41,3 +43,13 @@ blood check --frozen
 blood test --frozen
 blood build --release --frozen downstream.main -o mirror
 "$work/checks" mirror ./mirror
+
+# Keep the first-server walkthrough executable even before this revision has
+# been published. Replace the public Git URL with the exact source under test.
+cd "$work"
+blood new greeting
+cd greeting
+blood pkg add "file://$work/repo" --name heme --branch main --path heme --caps Stdio
+awk '/^```blood$/ { example = 1; next } /^```$/ && example { exit } example { print }' "$readme" > main.blood
+blood check --frozen
+blood build --frozen --release greeting.main -o greeting-lsp

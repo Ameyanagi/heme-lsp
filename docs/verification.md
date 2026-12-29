@@ -30,7 +30,7 @@ This is exhaustive for the declared abstraction. It does not prove arbitrary han
 
 The [overlay model](../verification/overlay_tests.blood) exercises the modular constructor through its public API. It has 19 reachable states and 190 directed transitions. The inputs include open, a valid UTF-16 edit, an edit splitting a surrogate pair, a version jump, replacement, close, hover, malformed JSON, initialized and shutdown. It checks exact text, version watermarks, stale-event suppression, recovery, and the number, type and version of outgoing notifications. A parse error and a diagnostic clear may legitimately occur in the same step.
 
-The lifecycle model uses the compatibility constructor and no open documents. The overlay model uses one URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
+The lifecycle model uses a hover-only service and no open documents. The overlay model uses one URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
 
 ## External checks
 
@@ -53,15 +53,13 @@ The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version
 
 ```sh
 scripts/verify.sh
-blood test --frozen --asan
-blood test --frozen --ubsan
-blood test --frozen --guard=underflow
+scripts/test-memory.sh
 ./heme-checks mutations
 scripts/test-editors.sh
 scripts/package.sh
 ```
 
-Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The source mutation tests use temporary copies, require the unmodified test to pass, then require one real test failure. Compiler errors, skipped tests and stale mutation sites fail the check.
+Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The memory job runs AddressSanitizer on tests and the native stdio executable, then exercises guard pages on the in-process tests. The source mutation tests use temporary copies, require the unmodified test to pass, then require one real test failure. Compiler errors, skipped tests and stale mutation sites fail the check.
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
 
