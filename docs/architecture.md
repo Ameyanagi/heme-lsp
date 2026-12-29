@@ -1,0 +1,66 @@
+# Heme architecture
+
+Heme is a Blood library for building Language Server Protocol servers. A single connection owns one service and its document overlay. Services can analyze code or prose. A parser, a filesystem layout, an embedding model and a domain vocabulary all belong to the application. A URI is an opaque identifier. Heme never opens a file just because an editor references one.
+
+## Package boundaries
+
+| Directory | Responsibility | Boundary |
+| --- | --- | --- |
+| `heme/wire/` | CRLF framing, bounded reads, JSON-RPC classification and stdio | Only the stdio adapter needs host I/O. |
+| `heme/session/` | Initialization, negotiated capabilities, ordered document mutations, requests and shutdown | One writer per connection. The in-memory entry point is `Server.handle`. |
+| `heme/text/` | Document snapshots, line index and checked conversion of position encodings | Pure functions over UTF-8 text. |
+| `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
+| `heme/lib.blood` | Service contract, client operations and common public types | Keep ordinary callbacks independent of the JSON codec. |
+| `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
+| `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
+| `tests/` | Native process, editor and package-consumer tests | Test the boundaries a package unit test cannot exercise. |
+| `benchmarks/` | Repeatable latency measurements | Keep machine-dependent timing out of deterministic assertions. |
+| `scripts/` and `.github/workflows/` | Local checks, packaging and CI | CI runs the same commands a contributor can run. |
+
+The directories inside `heme/` share the `heme` namespace. They are parts of one library. Creating a separate package is justified when it removes a host capability, a large dependency or an independently measurable compile cost from the normal path.
+
+## Connection and messages
+
+```text
+editor bytes → Decoder → complete payload → Server.handle
+                                               │
+                                  lifecycle and routing
+                                  ├─ ordered document updates
+                                  ├─ service callbacks
+                                  └─ client and response handling
+                                               │
+              stdio ← frame ← ordered unframed outputs
+```
+
+Treat a malformed body and a lost frame boundary differently. A complete payload can receive a parse error and the next frame can proceed. A bad length, oversized header or truncated body ends the transport. Process responses separately from requests. A reply to an unknown ID must never elicit another reply.
+
+| Phase | Inputs and outputs |
+| --- | --- |
+| New | Accept a valid `initialize` once. An invalid initialization can be retried. Reject other requests with `-32002`. Ignore notifications except `exit`. |
+| Waiting | Send the initialization result and wait for `initialized`. Discard application traffic. Accept shutdown. |
+| Ready | Apply changes in wire order and run enabled handlers. A missing result is a successful JSON null. A missing method is `-32601`. |
+| Stopping | After the null shutdown response reject further requests with `-32600`. Only `exit` matters. |
+| Exited | No further output. Exit status is zero only after shutdown. |
+
+The [3.18 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/) defines the wire behavior. Heme implements a subset selected by capabilities. An editor never needs to guess which optional methods have handlers.
+
+## Document contract
+
+A snapshot retains URI, language ID, version, encoding and exact text including line endings. Byte offsets are internal. The supported editor units are UTF-8 bytes, UTF-16 code units and UTF-32 scalar values. Treat CRLF as one line break and accept lone CR and LF. Preserve a final empty line. Check scalar boundaries and clamp overlong columns at the end of a line. A gap inside CRLF maps to the preceding line end.
+
+Editors may advance a version by more than one. Ignore older versions and duplicates. Apply every change against the result of the preceding change in that notification. Commit once. If an incremental batch cannot be applied, hide the old snapshot from queries and clear old diagnostics. Require a newer full replacement or close and reopen to recover. Never guess the missing text. A legitimate empty diagnostics list must reach the editor.
+
+A line-start index makes single-line queries independent of the number of preceding lines apart from a binary search. Replacing a range in contiguous storage still requires copying and indexing. Measure end-to-end edits and memory before introducing a tree or shared storage. See [verification](verification.md).
+
+## Lessons from other servers
+
+- [Tower LSP Server](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/) separates the application, client and transport. Keep the small first-server experience. Blood can express this separation with a service value and typed methods.
+- [async-lsp](https://docs.rs/async-lsp/latest/async_lsp/) and [rust-analyzer](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/architecture.md) illustrate how to keep changes ordered and let readers analyze stable revisions.
+- The [Node LSP implementation](https://github.com/microsoft/vscode-languageserver-node) and [pygls](https://pygls.readthedocs.io/) are useful references for position handling and registration-driven capabilities.
+- Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/jsonrpc) and [verify](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) packages supply a codec and a separate way to explore finite models. Only the codec belongs to the runtime dependency graph.
+
+## Scheduling boundary
+
+The default runner is synchronous. A long handler blocks later messages. Keep that limitation explicit. An asynchronous host needs bounded pending calls, unique internal generations to handle reused wire IDs, cancellation and shutdown processing independent of worker admission, and one terminal response per accepted call. Reverse calls to the editor require their own ID space. A queued answer from a worker must never satisfy a new call that reused the same wire ID.
+
+Before introducing a concurrent stdio runner, test cancellation before start and during work, stale completions after close and reopen, slow readers, abrupt disconnects, saturated queues and handlers that ask the editor for information. Bound bytes as well as job counts. A worker slot stays occupied until computation actually ends, even if its response has been cancelled. Do not advertise preemptive cancellation from a synchronous callback.

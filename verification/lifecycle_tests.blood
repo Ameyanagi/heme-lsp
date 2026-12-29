@@ -1,0 +1,161 @@
+namespace conformance
+
+// This package imports only the public Heme API. Derive the phase by observing
+// the wire on a disposable copy, never by reading the server's internal enum.
+@derive(Copy, Eq, std.Hash)
+priv enum Phase { New, Waiting, Ready, Stopping, Success, Failure, Unrecognized }
+
+@derive(Copy, Eq, std.Hash)
+priv enum Output { Silent, Initialized, Null, Error { code: i64 }, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct State {
+    phase: Phase
+    output: Output = .Silent
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Event {
+    Initialize, BadInitialize, Initialized, Hover, Extension, Cancel, Shutdown, Exit, Reply, BrokenJson
+}
+
+@derive(Copy)
+priv struct Lifecycle {}
+
+impl verify.Named<Event> for Lifecycle {
+    fn action_name(_m: Self, event: Event) -> str { "$event" }
+}
+
+impl verify.Model<State, Event> for Lifecycle {
+    fn init(_m: Self, mut out: Vec<State>) { out.push(State { phase: .New }) }
+
+    fn actions(_m: Self, _s: State, mut out: Vec<Event>) {
+        for event in [Event.Initialize, Event.BadInitialize, Event.Initialized, Event.Hover,
+            Event.Extension, Event.Cancel, Event.Shutdown, Event.Exit, Event.Reply, Event.BrokenJson] {
+            out.push(event)
+        }
+    }
+
+    fn step(_m: Self, s: State, event: Event) -> Option<State> {
+        let phase = s.phase
+        // Notifications, responses and malformed payloads are distinct from requests.
+        if phase is .Success || phase is .Failure { return .Some(State { phase }) }
+        if event is .Exit {
+            return .Some(State { phase: if phase is .Stopping { .Success } else { .Failure } })
+        }
+        if event is .Initialized {
+            return .Some(State { phase: if phase is .Waiting { .Ready } else { phase } })
+        }
+        if event is .Reply || event is .Cancel { return .Some(State { phase }) }
+        if event is .BrokenJson { return .Some(State { phase, output: .Error(-32700) }) }
+        if phase is .New {
+            return .Some(match event {
+                .Initialize => State { phase: .Waiting, output: .Initialized },
+                .BadInitialize => State { phase, output: .Error(-32602) },
+                _ => State { phase, output: .Error(-32002) },
+            })
+        }
+        if phase is .Stopping || event is .Initialize || event is .BadInitialize {
+            return .Some(State { phase, output: .Error(-32600) })
+        }
+        if event is .Shutdown { return .Some(State { phase: .Stopping, output: .Null }) }
+        if phase is .Waiting { return .Some(State { phase, output: .Error(-32002) }) }
+        .Some(State { phase, output: if event is .Hover { .Null } else { .Error(-32601) } })
+    }
+}
+
+priv fn payload(event: Event) -> str {
+    match event {
+        .Initialize => r#"{"jsonrpc":"2.0","id":"7","method":"initialize","params":{"capabilities":{}}}"#,
+        .BadInitialize => r#"{"jsonrpc":"2.0","id":"7","method":"initialize","params":{}}"#,
+        .Initialized => r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        .Hover => r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:x"},"position":{"line":0,"character":0}}}"#,
+        .Extension => r#"{"jsonrpc":"2.0","id":7,"method":"test/unregistered"}"#,
+        .Cancel => r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":7}}"#,
+        .Shutdown => r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#,
+        .Exit => r#"{"jsonrpc":"2.0","method":"exit"}"#,
+        .Reply => r#"{"jsonrpc":"2.0","id":7,"result":null}"#,
+        .BrokenJson => "{",
+    }
+}
+
+@derive(Copy)
+priv struct Empty {}
+
+impl heme.LanguageService for Empty {
+    fn analyze(mut _s: Self, _doc: heme.Document, mut _client: heme.Client) {}
+    fn hover(mut _s: Self, _doc: heme.Document, _pos: heme.Position) -> Option<str> { .None }
+}
+
+priv fn classify(messages: Vec<std.bytes.Bytes>, event: Event) -> Output fails { std.json.Bad } {
+    if messages.is_empty() { return .Silent }
+    if messages.len() != 1 { return .Unexpected }
+    let msg = std.json.Cursor.new(messages[0])
+    if msg.field("jsonrpc")?.as_str()? != "2.0" || msg.get_field("method")?.is_some() { return .Unexpected }
+    let id = msg.field("id")?
+    if event is .BrokenJson { id.as_null()? }
+    else if event is .Initialize || event is .BadInitialize {
+        if id.as_str()? != "7" { return .Unexpected }
+    } else if id.as_i64()? != 7 { return .Unexpected }
+    if msg.get_field("error")? is .Some(error) {
+        if msg.get_field("result")?.is_some() || error.field("message")?.as_str()?.is_empty() { return .Unexpected }
+        return .Error(error.field("code")?.as_i64()?)
+    }
+    let result = msg.field("result")?
+    if result.kind()? is .Null { return .Null }
+    if result.field("capabilities")?.kind()? is .Object { return .Initialized }
+    .Unexpected
+}
+
+priv fn exchange(mut server: heme.Server<Empty>, event: Event) -> Output {
+    let .Ok(messages) = try server.handle(payload(event)) else { return .Unexpected }
+    classify(messages, event) ?? Output.Unexpected
+}
+
+priv fn observe_phase(server: heme.Server<Empty>) -> Phase {
+    if server.exit_code() is .Some(code) {
+        return match code { 0 => .Success, 1 => .Failure, _ => .Unrecognized }
+    }
+    let probe = server.clone()
+    let result = exchange(mut probe, .Extension)
+    if result == .Error(-32601) { return .Ready }
+    if result == .Error(-32600) { return .Stopping }
+    if result == .Error(-32002) {
+        let retry = exchange(mut probe, .BadInitialize)
+        if retry == .Error(-32602) { return .New }
+        if retry == .Error(-32600) { return .Waiting }
+    }
+    .Unrecognized
+}
+
+priv struct Connection {
+    server: heme.Server<Empty>
+    last: Output = .Silent
+    drop_shutdown: bool = false
+}
+
+impl verify.Sut<State, Event> for Connection {
+    fn reset(mut c: Self) {
+        c.server = heme.Server.new(move Empty {})
+        c.last = .Silent
+    }
+    fn apply(mut c: Self, event: Event) fails { verify.Refused } {
+        c.last = exchange(mut c.server, event)
+        if c.last is .Unexpected { fail verify.Refused {} }
+        if c.drop_shutdown && event is .Shutdown && c.last is .Null { c.last = .Silent }
+    }
+    fn observe(c: Self) -> State { State { phase: observe_phase(c.server), output: c.last } }
+}
+
+test "all reachable lifecycle transitions conform over the public API" {
+    let spec = verify.spec<Lifecycle, State, Event>(Lifecycle {})
+    let space = spec.explore(.{ name: "lifecycle", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 20
+    assert space.generated_edges() == 10 * space.states_len()
+    let connection = Connection { server: heme.Server.new(move Empty {}) }
+    spec.conform(space, mut connection, .{ name: "lifecycle" })
+    // Negative control. A lost shutdown result must produce a counterexample.
+    let mutant = Connection { server: heme.Server.new(move Empty {}), drop_shutdown: true }
+    assert spec.try_conform(space, mut mutant, .{ name: "lost shutdown response" }) is .Violated
+}

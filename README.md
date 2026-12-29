@@ -55,7 +55,7 @@ Create a type for your language and implement [LanguageService](heme/lib.blood).
   `server.serve_stdio()?` from an entry point with standard I/O access.
   Keep stdout exclusive to the protocol.
 
-The [server](heme/server.blood) owns the service and the open documents.
+The [server](heme/session/server.blood) owns the service and the open documents.
 It ignores stale versions, clears diagnostics on close, and handles the
 initialize, initialized, shutdown and exit sequence. With another transport,
 call `server.handle(body)?` once per unframed JSON-RPC message. Send the
@@ -66,7 +66,7 @@ returned payloads in order and honor `server.exit_code()`.
 This is a synchronous prototype. It supports full-document synchronization,
 plain-text hover and push diagnostics. Incremental edits, completion, rename,
 request cancellation and middleware are outside this version. The
-[stdio transport](heme/transport.blood) accepts CRLF headers up to 8 KiB
+[stdio transport](heme/wire/framing.blood) accepts CRLF headers up to 8 KiB
 and payloads up to 16 MiB. Invalid framing terminates the connection.
 
 Heme uses Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/jsonrpc)
