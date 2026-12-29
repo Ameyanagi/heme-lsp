@@ -25,3 +25,23 @@ There are six abstract connection phases including both exit statuses. The model
 The model has 20 reachable combinations of phase and last output, with 200 directed transitions. Check the exact counts and require an exhausted graph. Every step checks the number of outputs, ID type and value, JSON-RPC version, error or result shape, error code and observed connection phase. A negative control deliberately drops a successful shutdown result. It must produce a counterexample. A bounded or inconclusive result cannot pass as exhaustive.
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
+
+## Incremental document model
+
+The [overlay model](../verification/overlay_tests.blood) exercises the modular constructor through its public API. It has 19 reachable states and 190 directed transitions. The inputs include open, a valid UTF-16 edit, an edit splitting a surrogate pair, a version jump, replacement, close, hover, malformed JSON, initialized and shutdown. It checks exact text, version watermarks, stale-event suppression, recovery, and the number, type and version of outgoing notifications. A parse error and a diagnostic clear may legitimately occur in the same step.
+
+The lifecycle model uses the compatibility constructor and no open documents. The overlay model uses one URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
+
+## External checks
+
+```sh
+blood build --release example.main -o notes-lsp
+python3 -m unittest discover -s tests/stdio
+python3 tests/stdio/edits.py ./notes-lsp
+scripts/test-consumer.sh
+python3 benchmarks/stdio.py ./notes-lsp
+```
+
+The independent Python peer sends seeded changes over actual pipes. It starts with Python string indices, derives protocol positions by encoding prefixes, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay an edit trace with the reported seed and step count. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
+
+The benchmark times one pre-encoded request at a time through the complete response, including Python response parsing. It checks the answers, drops ten warm-ups and reports p50, p95, p99 and maximum latency in milliseconds. It uses one marker at the end of mixed Japanese and ASCII text. Pass multiple executables for a paired comparison. The batch scenario replaces equal-width characters on successive lines in a 1 MiB document. It favors locality and cannot predict the cost of long-distance insertions or analysis in another service.

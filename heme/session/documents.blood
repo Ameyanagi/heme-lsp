@@ -1,16 +1,22 @@
 namespace heme
 
+// Retain just enough to accept a later full change. No stale text or line table.
+priv struct Missing {
+    language_id: str
+    version: i64
+    encoding: Encoding
+}
+
 /// An editor's open-document overlay. A missed edit invalidates subsequent
 /// ranges until the client provides a fresh full snapshot.
 pub struct Documents {
     priv open: Map<str, Document> = Map.new<str, Document>()
-    priv invalid: Map<str, i64> = Map.new<str, i64>()
+    priv invalid: Map<str, Missing> = Map.new<str, Missing>()
 }
 
 pub fn Documents.new() -> Documents { Documents {} }
 
 pub fn Documents.get(store: Documents, uri: str) -> Option<view Document> from { store } {
-    if store.invalid.contains(uri) { return .None }
     store.open.get_view(uri)
 }
 
@@ -18,21 +24,28 @@ pub fn Documents.needs_refresh(store: Documents, uri: str) -> bool {
     store.invalid.contains(uri)
 }
 
+/// Number of readable snapshots. Invalidated documents are excluded.
 pub fn Documents.len(store: Documents) -> u64 { store.open.len() }
 
+/// Latest observed version, including the watermark retained for invalid text.
+pub fn Documents.version(store: Documents, uri: str) -> Option<i64> {
+    if store.invalid.get_view(uri) is .Some(lost) { return .Some(lost.version) }
+    let doc = store.open.get_view(uri)?
+    .Some(doc.version)
+}
+
+/// Borrow the identifiers of all readable documents, without copying the text.
+pub fn Documents.uris(store: Documents) -> [str] from { store } { store.open.keys_view() }
+
 priv fn Documents.accepts(store: Documents, uri: str, version: i64) -> bool {
+    if store.invalid.get_view(uri) is .Some(lost) { return version > lost.version }
     let .Some(doc) = store.open.get_view(uri) else { return false }
-    valid_integer(version) && version > doc.version && version > (store.invalid.lookup(uri) ?? doc.version)
+    version > doc.version
 }
 
 priv fn Documents.put(mut store: Documents, move doc: Document) {
     let _ = store.invalid.remove(doc.uri)
     store.open.insert(doc.uri.clone(), move doc)
-}
-
-priv fn Documents.close(mut store: Documents, uri: str) -> Option<Document> {
-    let _ = store.invalid.remove(uri)
-    store.open.remove(uri)
 }
 
 @derive(Copy)
@@ -53,8 +66,14 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: s
                 if !edit.range.is_unchanged() { return .Ignored }
             }
         }
-        let .Some(doc) = store.open.get_view(uri) else { return .Ignored }
-        if stage_changes(doc, version, move changes, store.needs_refresh(uri)) is .Some(next) {
+        let result = if store.invalid.get_view(uri) is .Some(lost) {
+            let empty = Document.new(uri.clone(), lost.language_id.clone(), lost.version, "", lost.encoding)
+            stage_changes(empty, version, move changes, true)
+        } else {
+            let .Some(doc) = store.open.get_view(uri) else { return .Ignored }
+            stage_changes(doc, version, move changes, false)
+        }
+        if result is .Some(next) {
             store.put(move next)
             return .Applied
         }
@@ -65,13 +84,16 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: s
 // A lost change makes future relative edits ambiguous. Preserve the highest
 // version seen, but notify the service and editor only on a state transition.
 priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i64>, mut client: Client) -> bool {
-    let .Some(doc) = server.documents.open.get_view(uri) else { return false }
-    let previous = server.documents.invalid.lookup(uri)
-    let mark = previous ?? doc.version
-    let next = version ?? mark
-    if next < mark { return false }
-    server.documents.invalid.insert(uri.clone(), move next)
-    if previous.is_some() { return false }
+    if !server.incremental { return false }
+    if server.documents.invalid.index_of_str_opt(uri) is .Some(i) {
+        server.documents.invalid.with_value_mut(i, |mut lost| {
+            if version is .Some(next) && next > lost.version { lost.version = next }
+        })
+        return false
+    }
+    let .Some(doc) = server.documents.open.remove(uri) else { return false }
+    let lost = Missing { version: version ?? doc.version, language_id: move doc.language_id, encoding: doc.encoding }
+    server.documents.invalid.insert(uri.clone(), move lost)
     report_invalidation(mut client, uri, version, server.handlers.analyze.is_some())
     if server.handlers.invalidated is .Some(handler) { handler(mut server.service, uri) }
     true
@@ -97,10 +119,10 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     let item = params.field("textDocument")?
     let uri = item.field("uri")?.as_str()?
     if note.method == "textDocument/didClose" {
-        if server.documents.close(uri) is .Some(doc) {
+        if server.documents.open.remove(uri) is .Some(doc) {
             if server.handlers.analyze.is_some() { client.publish_diagnostics(doc, move []) }
-            if server.handlers.close is .Some(close) { close(mut server.service, doc) }
-        }
+        } else if server.documents.invalid.remove(uri).is_none() { return }
+        if server.handlers.close is .Some(close) { close(mut server.service, uri, mut client) }
         return
     }
     let number = try { item.field("version")?.as_i64()? }
@@ -113,7 +135,7 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     }
     let .Ok(version) = number else { return }
     if note.method == "textDocument/didOpen" {
-        if server.documents.open.contains(uri) { return }
+        if server.documents.open.contains(uri) || server.documents.needs_refresh(uri) { return }
         let language_id = item.field("languageId")?.as_str()?
         let text = item.field("text")?.as_str()?
         server.documents.put(Document.new(uri.clone(), move language_id, version, move text, server.encoding))

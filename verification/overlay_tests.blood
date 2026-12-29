@@ -1,0 +1,191 @@
+namespace conformance
+
+// A second abstraction covers open documents and interleavings with startup
+// and shutdown. The server sees JSON, the model sees a small transition table.
+@derive(Copy, Eq, std.Hash)
+priv enum Image {
+    Closed, Original, Edited, Prefixed, PrefixedEdit, Full, Invalid1, Invalid2, Invalid3, Unexpected
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct Overlay { phase: Phase, image: Image = .Closed }
+
+@derive(Copy, Eq, Show)
+priv enum Operation { Ready, Open, Edit2, Bad2, Prefix3, Full3, Close, Read, Corrupt, Shutdown }
+
+@derive(Copy)
+priv struct Editor {}
+
+priv fn hidden(image: Image) -> bool {
+    image is .Invalid1 || image is .Invalid2 || image is .Invalid3
+}
+
+priv fn advance(image: Image, op: Operation) -> Image {
+    if op is .Close { return .Closed }
+    if image is .Closed { return if op is .Open { .Original } else { .Closed } }
+    match op {
+        .Edit2 => match image {
+            .Original => .Edited, .Invalid1 => .Invalid2, _ => image,
+        },
+        .Bad2 => match image {
+            .Original | .Invalid1 => .Invalid2, _ => image,
+        },
+        .Prefix3 => match image {
+            .Original => .Prefixed, .Edited => .PrefixedEdit,
+            .Invalid1 | .Invalid2 => .Invalid3, _ => image,
+        },
+        .Full3 => match image {
+            .Original | .Edited | .Invalid1 | .Invalid2 => .Full, _ => image,
+        },
+        .Corrupt => match image {
+            .Original => .Invalid1, .Edited => .Invalid2,
+            .Prefixed | .PrefixedEdit | .Full => .Invalid3, _ => image,
+        },
+        _ => image,
+    }
+}
+
+impl verify.Named<Operation> for Editor {
+    fn action_name(_m: Self, op: Operation) -> str { "$op" }
+}
+
+impl verify.Model<Overlay, Operation> for Editor {
+    fn init(_m: Self, mut out: Vec<Overlay>) { out.push(Overlay { phase: .Waiting }) }
+    fn actions(_m: Self, _s: Overlay, mut out: Vec<Operation>) {
+        for op in [Operation.Ready, Operation.Open, Operation.Edit2, Operation.Bad2, Operation.Prefix3,
+            Operation.Full3, Operation.Close, Operation.Read, Operation.Corrupt, Operation.Shutdown] {
+            out.push(op)
+        }
+    }
+    fn step(_m: Self, s: Overlay, op: Operation) -> Option<Overlay> {
+        if op is .Shutdown { return .Some(Overlay { phase: .Stopping, image: s.image }) }
+        if s.phase is .Waiting && op is .Ready { return .Some(Overlay { phase: .Ready }) }
+        if !(s.phase is .Ready) { return .Some(s) }
+        .Some(Overlay { phase: .Ready, image: advance(s.image, op) })
+    }
+}
+
+priv fn edit_message(version: i64, patch: str) -> str {
+    let body = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:x","version":V},"contentChanges":[P]}}"#
+    body.replace(":V", ":$version").replace("[P]", "[$patch]")
+}
+
+priv fn input(op: Operation) -> str {
+    match op {
+        .Ready => payload(.Initialized),
+        .Open => r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:x","languageId":"x","text":"a🔬b","version":1}}}"#,
+        .Edit2 => edit_message(2, r#"{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"text":"X"}"#),
+        .Bad2 => edit_message(2, r#"{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"text":"X"}"#),
+        .Prefix3 => edit_message(3, r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"!"}"#),
+        .Full3 => edit_message(3, r#"{"text":"full"}"#),
+        .Close => r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:x"}}}"#,
+        .Read => payload(.Hover),
+        .Corrupt => payload(.BrokenJson),
+        .Shutdown => payload(.Shutdown),
+    }
+}
+
+priv fn observe_image(docs: heme.Documents) -> Image {
+    let uri = "untitled:x"
+    if docs.needs_refresh(uri) {
+        if docs.len() != 0 || docs.get(uri).is_some() { return .Unexpected }
+        return match docs.version(uri) ?? 0 {
+            1 => .Invalid1, 2 => .Invalid2, 3 => .Invalid3, _ => .Unexpected,
+        }
+    }
+    let .Some(doc) = docs.get(uri) else {
+        return if docs.len() == 0 && docs.version(uri).is_none() { .Closed } else { .Unexpected }
+    }
+    if docs.len() != 1 || doc.uri() != uri || doc.language_id() != "x" { return .Unexpected }
+    match doc.version() {
+        1 => if doc.text() == "a🔬b" { .Original } else { .Unexpected },
+        2 => if doc.text() == "aXb" { .Edited } else { .Unexpected },
+        3 => match doc.text() {
+            "!a🔬b" => .Prefixed, "!aXb" => .PrefixedEdit, "full" => .Full, _ => .Unexpected,
+        },
+        _ => .Unexpected,
+    }
+}
+
+priv fn check_outputs(s: Overlay, op: Operation, messages: Vec<std.bytes.Bytes>) -> bool fails { std.json.Bad } {
+    if op is .Shutdown {
+        let expected = if s.phase is .Stopping { Output.Error(-32600) } else { Output.Null }
+        return classify(messages, .Shutdown)? == expected
+    }
+    if op is .Read {
+        let expected = match s.phase {
+            .Waiting => Output.Error(-32002),
+            .Stopping => Output.Error(-32600),
+            _ => if hidden(s.image) { Output.Error(-32801) } else { Output.Null },
+        }
+        return classify(messages, .Hover)? == expected
+    }
+    let at: u64 = 0
+    if op is .Corrupt {
+        if messages.is_empty() { return false }
+        if classify([messages[0].clone()], .BrokenJson)? != .Error(-32700) { return false }
+        at = 1
+    }
+    if !(s.phase is .Ready) { return messages.len() == at }
+    let next = advance(s.image, op)
+    if next == s.image || (hidden(s.image) && (hidden(next) || next is .Closed)) {
+        return messages.len() == at
+    }
+    if messages.len() <= at { return false }
+    let note = std.json.Cursor.new(messages[at])
+    if note.field("method")?.as_str()? != "textDocument/publishDiagnostics" || note.get_field("id")?.is_some() {
+        return false
+    }
+    let params = note.field("params")?
+    if params.field("uri")?.as_str()? != "untitled:x" || !params.field("diagnostics")?.decode<Vec<str>>()?.is_empty() {
+        return false
+    }
+    if op is .Corrupt {
+        if params.get_field("version")?.is_some() { return false }
+    } else {
+        let emitted = if next is .Closed { s.image } else { next }
+        let version: i64 = match emitted { .Original => 1, .Edited | .Invalid2 => 2, _ => 3 }
+        if params.field("version")?.as_i64()? != version { return false }
+    }
+    if !hidden(next) { return messages.len() == at + 1 }
+    if messages.len() != at + 2 { return false }
+    let warning = std.json.Cursor.new(messages[at + 1])
+    warning.field("method")?.as_str()? == "window/logMessage" && warning.get_field("id")?.is_none()
+}
+
+priv fn publish(mut _state: Empty, doc: heme.Document, mut client: heme.Client) {
+    client.publish_diagnostics(doc, move [])
+}
+
+priv fn no_hover(mut _state: Empty, _doc: heme.Document, _pos: heme.Position) -> Option<str> { .None }
+
+priv fn connected() -> heme.Server<Empty> {
+    let handlers = heme.Handlers<Empty> { analyze: .Some(publish), hover: .Some(no_hover) }
+    let server = heme.Server.with_handlers(move Empty {}, move handlers)
+    let _ = exchange(mut server, .Initialize)
+    server
+}
+
+priv struct OpenSession { server: heme.Server<Empty> }
+
+impl verify.Sut<Overlay, Operation> for OpenSession {
+    fn reset(mut s: Self) { s.server = connected() }
+    fn observe(s: Self) -> Overlay {
+        Overlay { phase: observe_phase(s.server), image: observe_image(s.server.documents()) }
+    }
+    fn apply(mut s: Self, op: Operation) fails { verify.Refused } {
+        let before = s.observe()
+        let .Ok(messages) = try s.server.handle(input(op)) else { fail verify.Refused {} }
+        if !(check_outputs(before, op, messages) ?? false) { fail verify.Refused {} }
+    }
+}
+
+test "ordered incremental overlays, invalidation and recovery conform at every reachable edge" {
+    let spec = verify.spec<Editor, Overlay, Operation>(Editor {})
+    let space = spec.explore(.{ name: "overlay", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 19
+    assert space.generated_edges() == 190
+    let connection = OpenSession { server: connected() }
+    spec.conform(space, mut connection, .{ name: "overlay" })
+}
