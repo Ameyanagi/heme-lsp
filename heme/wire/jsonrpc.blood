@@ -17,42 +17,62 @@ priv fn reject(id: jsonrpc.Id, code: i32, message: str, mut out: std.bytes.Bytes
     jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
 }
 
-// This slow path runs only after the strict parser rejected a complete JSON value.
-// Some clients spell the two parameterless lifecycle calls with explicit null.
-// Normalize just that token and revalidate the entire envelope, including duplicate keys.
-priv fn compatibility_message(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad, jsonrpc.Error } {
+// A complete JSON value may still be a rejected JSON-RPC envelope. Accept
+// explicit null as an empty parameter object. Reparse the entire envelope so
+// escaped keys, duplicate keys and every other JSON-RPC constraint still apply.
+priv fn normalize_null(body: [u8]) -> jsonrpc.Message fails { std.json.Bad, jsonrpc.Error } {
     let envelope = std.json.Cursor.new(body)
-    let method = envelope.get_field("method")?
-    if method.is_none() && envelope.get_field("id")?.is_some()
-        && (envelope.get_field("result")?.is_some() || envelope.get_field("error")?.is_some()) {
-        // Never answer a response, even when it has a malformed result or error.
-        return .None
-    }
-    let name = envelope.field("method")?.as_str()?
+    let _ = envelope.field("method")?.as_str()?
     let params = envelope.field("params")?
     params.as_null()?
-    let has_id = envelope.get_field("id")?.is_some()
-    if (name == "shutdown" && has_id) || (name == "exit" && !has_id) {
-        let start = std.json.skip_ws(body, params.offset())
-        let fixed = std.bytes.Bytes.with_capacity(body.len())
-        fixed.push_bytes(body[..start])
-        fixed.push_str("{}")
-        fixed.push_bytes(body[start + 4..])
-        return .Some(jsonrpc.parse_message_bytes(fixed)?)
-    }
-    fail jsonrpc.Error { kind: .InvalidMessage, message: "Invalid envelope" }
+    let start = std.json.skip_ws(body, params.offset())
+    let fixed = std.bytes.Bytes.with_capacity(body.len())
+    fixed.push_bytes(body[..start])
+    fixed.push_str("{}")
+    fixed.push_bytes(body[start + 4..])
+    jsonrpc.parse_message_bytes(fixed)?
 }
 
-priv fn parse_input(body: [u8]) -> Option<jsonrpc.Message> fails { jsonrpc.Error } {
+priv fn parse_input(body: [u8]) -> jsonrpc.Message fails { jsonrpc.Error } {
     try {
-        .Some(jsonrpc.parse_message_bytes(body)?)
+        jsonrpc.parse_message_bytes(body)?
     } catch {
         jsonrpc.Error { kind: .InvalidMessage, .. } => try {
-            compatibility_message(body)?
+            normalize_null(body)?
         } catch {
             std.json.Bad { .. } => fail jsonrpc.Error { kind: .InvalidMessage, message: "Invalid envelope" },
             _ => ?,
         },
         _ => ?,
     }
+}
+
+priv enum InvalidInput {
+    Request { id: jsonrpc.Id }
+    Notification { method: str }
+    Response
+}
+
+// Inspect only failed envelopes. A unique request id lets the caller finish
+// its pending operation. Never send a reply to a notification or a response.
+priv fn classify_invalid(body: [u8]) -> InvalidInput fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(body)
+    let id = jsonrpc.Id.Null
+    let ids: u64 = 0
+    let method: Option<str> = .None
+    let has_response = false
+    while cursor.next_field()? is .Some(member) {
+        if member.key_eq("id") {
+            ids += 1
+            id = jsonrpc.parse_id_bytes(member.value.raw()?) ?? jsonrpc.Id.Null
+        } else if member.key_eq("method") {
+            method = .Some(member.value.as_str()?)
+        } else if member.key_eq("result") || member.key_eq("error") {
+            has_response = true
+        }
+    }
+    if method.is_none() && ids > 0 && has_response { return .Response }
+    if ids == 0 && method is .Some(name) { return .Notification(name) }
+    if ids != 1 || !valid_id(id) { return .Request(.Null) }
+    .Request(id)
 }

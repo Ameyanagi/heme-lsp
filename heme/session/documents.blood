@@ -44,6 +44,12 @@ priv fn Documents.close(mut store: Documents, uri: str) -> Option<Document> {
     store.open.remove(uri)
 }
 
+priv fn edit_offset(doc: Document, pos: Position) -> Option<u64> {
+    // Some clients express end-of-file as column zero on the next line.
+    if pos.line == doc.line_count() && pos.character == 0 { return .Some(doc.text.len()) }
+    doc.offset_at(pos)
+}
+
 /// Replace a range using coordinates from this exact snapshot. Never split a
 /// scalar or silently reverse a range. The original snapshot stays available.
 pub fn Document.replace(doc: Document, range: Range, replacement: str, version: i64) -> Option<Document> {
@@ -51,8 +57,8 @@ pub fn Document.replace(doc: Document, range: Range, replacement: str, version: 
         (range.start.line == range.end.line && range.start.character > range.end.character) {
         return .None
     }
-    let start = doc.offset_at(range.start)?
-    let end = doc.offset_at(range.end)?
+    let start = edit_offset(doc, range.start)?
+    let end = edit_offset(doc, range.end)?
     if start > end { return .None }
     let length = doc.text.len() - (end - start) + replacement.len()
     if length > MAX_MESSAGE_BYTES { return .None }
@@ -67,8 +73,16 @@ pub fn Document.replace(doc: Document, range: Range, replacement: str, version: 
 // Later changes are relative to the result of earlier ones. Only expose the
 // final value to the service, even if an intermediate edit is invalid.
 priv fn stage_changes(doc: Document, version: i64, move changes: Vec<Change>, needs_full: bool) -> Option<Document> {
+    // A full snapshot supersedes every earlier range in the same batch.
+    let begin: u64 = 0
+    for i in 0..changes.len() {
+        if changes[i].range.is_unchanged() && changes[i].range_length.is_none() { begin = i }
+    }
     let staged: Option<Document> = .None
+    let index: u64 = 0
     for change in move changes {
+        index += 1
+        if index <= begin { continue }
         match change.range {
             .Unchanged => {
                 if change.range_length.is_some() || change.text.len() > MAX_MESSAGE_BYTES { return .None }
@@ -113,8 +127,35 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: s
             return .Applied
         }
     }
-    store.invalid.insert(uri.clone(), move version)
     .Invalid
+}
+
+// A lost change makes future relative edits ambiguous. Preserve the highest
+// version seen, but notify the service and editor only on a state transition.
+priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i64>, mut client: Client) -> bool {
+    let .Some(doc) = server.documents.open.get_view(uri) else { return false }
+    let previous = server.documents.invalid.lookup(uri)
+    let mark = previous ?? doc.version
+    let next = version ?? mark
+    if next < mark { return false }
+    server.documents.invalid.insert(uri.clone(), move next)
+    if previous.is_some() { return false }
+    report_invalidation(mut client, uri, version, server.handlers.analyze.is_some())
+    if server.handlers.invalidated is .Some(handler) { handler(mut server.service, uri) }
+    true
+}
+
+priv fn warn_refresh(mut client: Client) {
+    client.log_message(.Warning, "Document synchronization lost. Reopen the affected document or send a full text change.")
+}
+
+priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Client) {
+    if !(server.phase is .Ready) || !server.incremental { return }
+    let changed = false
+    for uri in server.documents.open.keys() {
+        if invalidate(mut server, uri, .None, mut client) { changed = true }
+    }
+    if changed { warn_refresh(mut client) }
 }
 
 priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
@@ -130,8 +171,15 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         }
         return
     }
-    let version = item.field("version")?.as_i64()?
-    if !valid_integer(version) { return }
+    let number = try { item.field("version")?.as_i64()? }
+    let valid = if number is .Ok(n) { valid_integer(n) } else { false }
+    if !valid {
+        if note.method == "textDocument/didChange" && invalidate(mut server, uri, .None, mut client) {
+            warn_refresh(mut client)
+        }
+        return
+    }
+    let .Ok(version) = number else { return }
     if note.method == "textDocument/didOpen" {
         if server.documents.open.contains(uri) { return }
         let language_id = item.field("languageId")?.as_str()?
@@ -141,8 +189,8 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         match server.documents.change(uri, version, params, server.incremental) {
             .Applied => (),
             .Invalid => {
-                if server.handlers.analyze.is_some() {
-                    client.publications.push(Publication { uri, version, diagnostics: [] })
+                if invalidate(mut server, uri, .Some(version), mut client) {
+                    warn_refresh(mut client)
                 }
                 return
             },
