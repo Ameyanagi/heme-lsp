@@ -52,6 +52,14 @@ Editors may advance a version by more than one. Ignore older versions and duplic
 
 A line-start index makes single-line queries independent of the number of preceding lines apart from a binary search. A batch shares one staging buffer and reuses the unchanged prefix of the line index. Length-changing replacements may move the entire suffix. The worst case for distant edits is still linear in document size per edit. Measure end-to-end edits and memory before introducing a tree or shared storage. See [verification](verification.md).
 
+### Incremental analysis
+
+An accepted edit batch replaces one map entry. The new snapshot is visible to the whole workspace before `analyze` runs. Only that callback borrows the old value as `ctx.previous`. An invalidation drops the snapshot, so the next successful full replacement starts with no previous text. A version-only empty batch updates the version without invoking analysis.
+
+Providers can choose to compare the two texts using `doc.changes_since(old)`. Equal text yields `None`. Otherwise replace old lines `[start, previous_end)` with new lines `[start, end)`. For example, inserting a line at index 2 leaves `previous_end` at 2 and moves `end` to 3. The comparison includes line terminators, preserves equal prefix and suffix lines and costs at most one linear scan with constant extra space. The framework does no diff work unless the provider asks for it.
+
+Changing one line can affect later lexical state, references elsewhere or diagnostics in another file. Each analyzer decides how far it needs to propagate a change. When caching byte ranges, account for shifts in the unchanged suffix. For ordered ranges on long lines, `doc.positions()` retains the last byte coordinate and only counts units in the intervening text.
+
 ## Lessons from other servers
 
 - [Tower LSP Server](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/) separates the application, client and transport. Keep the small first-server experience. Blood can express this separation with a service value and typed methods.

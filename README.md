@@ -73,7 +73,9 @@ Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each 
 
 The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
 
-- Use `doc.offset_at(point)` for UTF-8 byte offsets and `doc.range(start, end)` for protocol ranges. For one line, `doc.line_range(line, start, end)` accepts byte columns. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
+- Use `ctx.offset_at(point)` or `ctx.line_prefix(point)` to reuse the editor caret's byte offset. Outside a callback the same operations are available on `Document`. A token's `range.contains(point)` excludes its end. For navigation just after a name, try `range.touches(point)` if no token contains the point.
+- Convert byte offsets with `doc.range(start, end)`. For a single line, `doc.line_range(line, start, end)` accepts byte columns. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
+- During analysis, `ctx.previous` borrows the last readable snapshot when one exists. Use `ctx.document.changes_since(old)` for the affected lines. Rebuild from the current snapshot on open or after a lost change.
 - Use `doc.location(range)` for an owned definition or reference. Use `ctx.workspace.documents.get(uri)` to consult another open file. The framework does not read paths from editor URIs.
 - Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
 - For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
