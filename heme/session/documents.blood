@@ -83,19 +83,31 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: s
 
 // A lost change makes future relative edits ambiguous. Preserve the highest
 // version seen, but notify the service and editor only on a state transition.
-priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i64>, mut client: Client) -> bool {
-    if !server.incremental { return false }
-    if server.documents.invalid.index_of_str_opt(uri) is .Some(i) {
-        server.documents.invalid.with_value_mut(i, |mut lost| {
+priv fn Documents.discard(mut store: Documents, uri: str, version: Option<i64>) -> bool {
+    if store.invalid.index_of_str_opt(uri) is .Some(i) {
+        store.invalid.with_value_mut(i, |mut lost| {
             if version is .Some(next) && next > lost.version { lost.version = next }
         })
         return false
     }
-    let .Some(doc) = server.documents.open.remove(uri) else { return false }
+    let .Some(doc) = store.open.remove(uri) else { return false }
     let lost = Missing { version: version ?? doc.version, language_id: move doc.language_id, encoding: doc.encoding }
-    server.documents.invalid.insert(uri.clone(), move lost)
+    store.invalid.insert(uri.clone(), move lost)
+    true
+}
+
+priv fn removed<S: std.Storable>(mut server: Server<S>, uri: str, reason: Removal, mut client: Client) {
+    if server.handlers.removed is .Some(handler) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        handler(mut server.service, workspace, uri, reason, mut client)
+    }
+}
+
+priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i64>, mut client: Client) -> bool {
+    if !server.incremental || !server.documents.discard(uri, version) { return false }
     report_invalidation(mut client, uri, version, server.handlers.analyze.is_some())
     if server.handlers.invalidated is .Some(handler) { handler(mut server.service, uri) }
+    removed(mut server, uri, .Invalidated, mut client)
     true
 }
 
@@ -105,11 +117,17 @@ priv fn warn_refresh(mut client: Client) {
 
 priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Client) {
     if !(server.phase is .Ready) || !server.incremental { return }
-    let changed = false
-    for uri in server.documents.open.keys() {
-        if invalidate(mut server, uri, .None, mut client) { changed = true }
+    let uris = server.documents.open.keys()
+    if uris.is_empty() { return }
+    // Clear every affected snapshot and service index before a callback can
+    // publish diagnostics about any remaining document.
+    for uri in uris {
+        let _ = server.documents.discard(uri, .None)
+        report_invalidation(mut client, uri, .None, server.handlers.analyze.is_some())
+        if server.handlers.invalidated is .Some(handler) { handler(mut server.service, uri) }
     }
-    if changed { warn_refresh(mut client) }
+    for uri in uris { removed(mut server, uri, .Invalidated, mut client) }
+    warn_refresh(mut client)
 }
 
 priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
@@ -123,6 +141,7 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
             if server.handlers.analyze.is_some() { client.publish_diagnostics(doc, move []) }
         } else if server.documents.invalid.remove(uri).is_none() { return }
         if server.handlers.close is .Some(close) { close(mut server.service, uri, mut client) }
+        removed(mut server, uri, .Closed, mut client)
         return
     }
     let number = try { item.field("version")?.as_i64()? }

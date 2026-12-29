@@ -1,0 +1,185 @@
+namespace heme
+
+/// A name in the editor's outline. The selection belongs inside the full range.
+@derive(std.Json)
+pub struct DocumentSymbol {
+    pub name: str
+    pub kind: SymbolKind
+    pub range: Range
+    @std.Json(rename: "selectionRange") pub selection_range: Range
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None
+    @std.Json(omit_empty: true) pub children: Vec<DocumentSymbol> = []
+}
+
+@derive(std.Json)
+priv struct FlatSymbol {
+    name: str
+    kind: SymbolKind
+    location: Location
+    @std.Json(rename: "containerName", omit_empty: true) container: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct TextEdit {
+    pub range: Range
+    @std.Json(rename: "newText") pub new_text: str
+}
+
+/// A plain-text suggestion. Use text_edit to specify the exact prefix or word
+/// to replace, including in scripts where editor word boundaries are ambiguous.
+@derive(std.Json)
+pub struct CompletionItem {
+    pub label: str
+    pub kind: CompletionKind = .Text
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None
+    @std.Json(omit_empty: true) pub documentation: Option<str> = .None
+    @std.Json(rename: "filterText", omit_empty: true) pub filter_text: Option<str> = .None
+    @std.Json(rename: "sortText", omit_empty: true) pub sort_text: Option<str> = .None
+    @std.Json(rename: "insertText", omit_empty: true) pub insert_text: Option<str> = .None
+    @std.Json(rename: "textEdit", omit_empty: true) pub text_edit: Option<TextEdit> = .None
+}
+
+@derive(std.Json)
+pub struct CompletionList {
+    pub items: Vec<CompletionItem>
+    @std.Json(rename: "isIncomplete") pub is_incomplete: bool = false
+}
+
+pub enum CompletionTrigger { Invoked, Character { value: str }, Incomplete }
+
+@derive(std.Json)
+priv struct CompletionOptions {
+    @std.Json(rename: "triggerCharacters", omit_empty: true) triggers: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct Presentation {
+    hierarchical: bool = false
+    extended_symbols: bool = false
+    extended_items: bool = false
+}
+
+priv fn presentation(raw: str) -> Presentation fails { std.json.Bad } {
+    let result = Presentation {}
+    let caps = std.json.Cursor.new(raw).field("capabilities")?
+    let .Some(text) = caps.opt_field("textDocument")? else { return result }
+    if text.opt_field("documentSymbol")? is .Some(options) {
+        if options.opt_field("hierarchicalDocumentSymbolSupport")? is .Some(flag) {
+            result.hierarchical = flag.as_bool() ?? false
+        }
+        if options.opt_field("symbolKind")? is .Some(kinds) {
+            result.extended_symbols = kinds.opt_field("valueSet")?.is_some()
+        }
+    }
+    if text.opt_field("completion")? is .Some(options) {
+        if options.opt_field("completionItemKind")? is .Some(kinds) {
+            result.extended_items = kinds.opt_field("valueSet")?.is_some()
+        }
+    }
+    result
+}
+
+priv fn completion_trigger(params: std.json.Cursor) -> Option<CompletionTrigger> fails { std.json.Bad } {
+    let .Some(context) = params.opt_field("context")? else { return .Some(.Invoked) }
+    let kind = context.field("triggerKind")?.as_u64()?
+    if kind == 2 {
+        let c = context.field("triggerCharacter")?.as_str()?
+        if c.char_count() != 1 { return .None }
+        return .Some(.Character(c))
+    }
+    if context.opt_field("triggerCharacter")?.is_some() { return .None }
+    match kind {
+        1 => .Some(.Invoked),
+        3 => .Some(.Incomplete),
+        _ => .None,
+    }
+}
+
+priv fn legacy_symbol(kind: SymbolKind) -> SymbolKind {
+    match kind {
+        .Object | .Struct => .Class,
+        .Key => .Property,
+        .Null | .EnumMember => .Constant,
+        .Event | .Operator => .Function,
+        .TypeParameter => .Variable,
+        _ => kind,
+    }
+}
+
+priv fn legacy_item(kind: CompletionKind) -> CompletionKind {
+    match kind {
+        .Folder => .File,
+        .EnumMember | .Constant => .Value,
+        .Struct => .Class,
+        .Event | .Operator => .Function,
+        .TypeParameter => .Variable,
+        _ => kind,
+    }
+}
+
+priv fn flatten(symbols: Vec<DocumentSymbol>, uri: str, container: str, mut out: Vec<FlatSymbol>) {
+    for symbol in symbols {
+        out.push(FlatSymbol {
+            name: symbol.name.clone(), kind: symbol.kind
+            location: Location { uri: uri.clone(), range: symbol.selection_range }
+            container: if container.is_empty() { .None } else { .Some(container.clone()) }
+        })
+        flatten(symbol.children, uri, symbol.name, mut out)
+    }
+}
+
+priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, extended: bool, depth: u64) -> bool {
+    if symbols.is_empty() { return true }
+    if depth >= 64 { return false }
+    for i in 0..symbols.len() {
+        let span = symbols[i].range
+        let selected = symbols[i].selection_range
+        if symbols[i].name.trim().is_empty() || !span.contains_range(selected) { return false }
+        if !extended { symbols[i].kind = legacy_symbol(symbols[i].kind) }
+        if !adapt_symbols(mut symbols[i].children, extended, depth + 1) { return false }
+    }
+    true
+}
+
+priv fn encode_symbols(id: jsonrpc.Id, mut answer: Answer<Vec<DocumentSymbol>>, uri: str, prefs: Presentation,
+    mut out: std.bytes.Bytes) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Value(symbols) => {
+            if !adapt_symbols(mut symbols, prefs.extended_symbols, 0) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid document symbols", mut out)
+            } else if prefs.hierarchical {
+                jsonrpc.encode_result_into(id, symbols, mut out)
+            } else {
+                let flat: Vec<FlatSymbol> = []
+                flatten(symbols, uri, "", mut flat)
+                jsonrpc.encode_result_into(id, flat, mut out)
+            }
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+    }
+}
+
+priv fn encode_completion(id: jsonrpc.Id, mut answer: Answer<CompletionList>, point: Position, prefs: Presentation,
+    mut out: std.bytes.Bytes) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Value(list) => {
+            for i in 0..list.items.len() {
+                if !prefs.extended_items { list.items[i].kind = legacy_item(list.items[i].kind) }
+                if list.items[i].text_edit is .Some(edit) {
+                    if edit.range.start.line != edit.range.end.line || !edit.range.contains_range(Range { start: point, end: point }) {
+                        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid completion edit", mut out)
+                        return
+                    }
+                }
+            }
+            jsonrpc.encode_result_into(id, list, mut out)
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+    }
+}
