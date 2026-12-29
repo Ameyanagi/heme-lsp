@@ -1,0 +1,102 @@
+namespace heme
+
+/// Missing range means full replacement. An explicit null range is invalid.
+@derive(std.Json)
+priv struct Change {
+    text: str
+    range: std.FieldPatch<Range> = .Unchanged
+    @std.Json(rename: "rangeLength") range_length: Option<u64> = .None
+}
+
+// Keep a single, private, contiguous buffer for an entire transaction. Retain
+// line starts only through the last known unchanged line. Never expose partial
+// results to a service or use UTF-16 units as byte indices.
+priv struct Staged {
+    data: std.bytes.Bytes
+    starts: Vec<u64> = [0]
+    encoding: Encoding
+}
+
+priv fn Staged.offset(mut edit: Staged, pos: Position) -> Option<u64> {
+    if !pos.valid() { return .None }
+    index_through(edit.data, mut edit.starts, pos.line)
+    if pos.line >= edit.starts.len() {
+        // Accept a common spelling of EOF, column zero on the next line.
+        if pos.line == edit.starts.len() && pos.character == 0 { return .Some(edit.data.len()) }
+        return .None
+    }
+    let at = edit.starts[pos.line]
+    let end = std.bytes.find_byte2(edit.data, at, edit.data.len(), '\r', '\n')
+    .Some(at + column_bytes(edit.data.view_range(at, end), pos.character, edit.encoding)?)
+}
+
+priv fn Staged.apply(mut edit: Staged, range: Range, text: str) -> Option<()> {
+    if range.start.line > range.end.line ||
+        (range.start.line == range.end.line && range.start.character > range.end.character) {
+        return .None
+    }
+    let start = edit.offset(range.start)?
+    let end = edit.offset(range.end)?
+    if start > end { return .None }
+    let old = edit.data.len()
+    let size = old - (end - start) + text.len()
+    if size > MAX_MESSAGE_BYTES { return .None }
+    if size > old { edit.data.resize(size, 0) }
+    if size != old { edit.data.copy_within(start + text.len(), end, old - end) }
+    if size < old { edit.data.truncate(size) }
+    edit.data.copy_from_str(start, text, 0, text.len())
+    // Adjacent CR and LF may merge across either side of the replacement.
+    // Rescan from the preceding line's start when another edit needs it.
+    let first = std.num.min(range.start.line, edit.starts.len() - 1)
+    edit.starts.truncate(std.num.max(1u64, first))
+    .Some(())
+}
+
+priv fn Staged.new(text: str, encoding: Encoding) -> Staged {
+    let data = std.bytes.Bytes.with_capacity(text.len())
+    data.push_str(text)
+    Staged { data, encoding }
+}
+
+priv fn finish_edit(move edit: Staged, doc: Document, version: i64) -> Option<Document> {
+    let .Ok(text) = try std.bytes.Bytes.into_str(move edit.data) else { return .None }
+    index_through(text, mut edit.starts, std.u64.MAX)
+    .Some(Document {
+        uri: doc.uri.clone(), language_id: doc.language_id.clone(), version,
+        text, encoding: doc.encoding, starts: edit.starts
+    })
+}
+
+/// Return a fresh snapshot without modifying the old text.
+pub fn Document.replace(doc: Document, range: Range, replacement: str, version: i64) -> Option<Document> {
+    let edit = Staged.new(doc.text, doc.encoding)
+    edit.apply(range, replacement)?
+    finish_edit(move edit, doc, version)
+}
+
+// A full snapshot supersedes every earlier range in this notification.
+priv fn stage_changes(doc: Document, version: i64, move changes: Vec<Change>, needs_full: bool) -> Option<Document> {
+    let begin: u64 = 0
+    for i in 0..changes.len() {
+        if changes[i].range.is_unchanged() && changes[i].range_length.is_none() { begin = i }
+    }
+    if begin >= changes.len() { return .None }
+    let full = changes[begin].range.is_unchanged() && changes[begin].range_length.is_none()
+    if needs_full && !full { return .None }
+    if full && begin + 1 == changes.len() {
+        let .Ok(last) = try changes.pop() else { return .None }
+        if last.text.len() > MAX_MESSAGE_BYTES { return .None }
+        return .Some(Document.new(doc.uri.clone(), doc.language_id.clone(), version, move last.text, doc.encoding))
+    }
+    let edit = if full {
+        Staged.new(changes[begin].text, doc.encoding)
+    } else {
+        Staged.new(doc.text, doc.encoding)
+    }
+    let first = if full { begin + 1 } else { begin }
+    for i in first..changes.len() {
+        let .Set(range) = changes[i].range else { return .None }
+        edit.apply(range, changes[i].text)?
+    }
+    finish_edit(move edit, doc, version)
+}
