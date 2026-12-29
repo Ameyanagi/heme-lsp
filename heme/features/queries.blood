@@ -1,0 +1,95 @@
+namespace heme
+
+// Resolve a method once. Dispatch is exhaustive over the registered function
+// signatures. Unknown methods never enter the parameter parser.
+@derive(Copy)
+priv enum Query<S> {
+    Hover { run: fn(mut S, Context, Position) -> Answer<Hover> }
+    Definition { run: fn(mut S, Context, Position) -> Answer<Vec<Location>> }
+    References { run: fn(mut S, Context, Position, bool) -> Answer<Vec<Location>> }
+}
+
+priv fn resolve_query<S>(handlers: Handlers<S>, method: str) -> Option<Query<S>> {
+    match method {
+        "textDocument/hover" => .Some(.Hover(handlers.hover?)),
+        "textDocument/definition" => .Some(.Definition(handlers.definition?)),
+        "textDocument/references" => .Some(.References(handlers.references?)),
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+priv struct Markup { kind: str, value: str }
+
+@derive(std.Json)
+priv struct HoverResult {
+    contents: Markup
+    @std.Json(omit_empty: true) range: Option<Range> = .None
+}
+
+priv fn encode_answer<T: std.Json>(id: jsonrpc.Id, answer: Answer<T>, mut out: std.bytes.Bytes) {
+    match answer {
+        .Value(value) => jsonrpc.encode_result_into(id, value, mut out),
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+    }
+}
+
+priv fn encode_hover(id: jsonrpc.Id, answer: Answer<Hover>, markdown: bool, mut out: std.bytes.Bytes) {
+    match answer {
+        .Value(hover) => {
+            let contents = if markdown && hover.markdown is .Some(value) {
+                Markup { kind: "markdown", value: value.clone() }
+            } else {
+                Markup { kind: "plaintext", value: hover.text.clone() }
+            }
+            jsonrpc.encode_result_into(id, HoverResult { contents, range: hover.range }, mut out)
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+    }
+}
+
+priv fn query_document<S: std.Storable>(mut server: Server<S>, query: Query<S>, req: jsonrpc.Request,
+    mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    let uri = params.field("textDocument")?.field("uri")?.as_str()?
+    let pos = params.field("position")?.decode<Position>()?
+    let include = if query is .References {
+        params.field("context")?.field("includeDeclaration")?.as_bool()?
+    } else { false }
+    if !pos.valid() {
+        reject(req.id, INVALID_PARAMS, "Invalid position", mut out)
+        return
+    }
+    if server.documents.needs_refresh(uri) {
+        reject(req.id, CONTENT_MODIFIED, "Document needs a full update", mut out)
+        return
+    }
+    let .Some(doc) = server.documents.get(uri) else {
+        jsonrpc.encode_result_null_into(req.id, mut out)
+        return
+    }
+    let .Some(offset) = doc.offset_at(pos) else {
+        reject(req.id, INVALID_PARAMS, "Invalid position", mut out)
+        return
+    }
+    let point = doc.position_at(offset) ?? pos
+    let workspace = workspace_view(server.documents, server.settings, server.encoding)
+    let context = Context { document: doc, workspace }
+    match query {
+        .Hover(run) => {
+            let answer = run(mut server.service, context, point)
+            encode_hover(req.id, answer, server.markdown, mut out)
+        },
+        .Definition(run) => {
+            let answer = run(mut server.service, context, point)
+            encode_answer(req.id, answer, mut out)
+        },
+        .References(run) => {
+            let answer = run(mut server.service, context, point, include)
+            encode_answer(req.id, answer, mut out)
+        },
+    }
+}

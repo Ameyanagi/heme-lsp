@@ -1,0 +1,76 @@
+namespace heme
+
+@derive(std.Json)
+priv struct Options { mode: str }
+
+@derive(Copy, std.Json)
+priv struct ClientSupport { experimental: bool = false }
+
+priv fn record_settings(mut index: Index, view: Workspace, mut client: Client) {
+    if (try view.settings.options<Options>()) is .Ok(result) && result is .Some(options) {
+        index.visited.push(move options.mode)
+    }
+    if view.settings.folders is .Some(folders) {
+        for folder in folders { index.visited.push(folder.uri.clone()) }
+    }
+    if (try view.settings.capabilities<ClientSupport>()) is .Ok(features) && features.experimental {
+        client.log_message(.Info, "Ready")
+    }
+}
+
+priv fn cross_file(mut _index: Index, ctx: Context, point: Position) -> Answer<Hover> {
+    let docs = ctx.workspace.documents
+    let .Some(second) = docs.get("untitled:b") else {
+        return .Error { code: REQUEST_FAILED, message: "Missing cross-reference" }
+    }
+    if point.character > 0 { return .Empty }
+    let target = second.text().to_owned()
+    let span = Range { start: point, end: Position { line: 0, character: 1 } }
+    .Value(Hover { text: target.clone(), markdown: .Some("**$target**"), range: .Some(span) })
+}
+
+priv const WORKSPACE_INIT: str = r#"{
+  "jsonrpc":"2.0","id":1,"method":"initialize",
+  "params":{
+    "capabilities":{"experimental":true,"textDocument":{"hover":{"contentFormat":["markdown","plaintext"]}}},
+    "workspaceFolders":[{"name":"first","uri":"virtual:first"},{"name":"second","uri":"untitled:second"}],
+    "rootUri":null,"initializationOptions":{"mode":"strict","unrelated":true}
+  }
+}"#
+
+test "workspace settings, cross-document lookups and negotiated hover formats" {
+    let handlers = Handlers<Index> { initialized: .Some(record_settings), hover: .Some(cross_file) }
+    let s = Server.with_handlers(move Index {}, move handlers)
+    assert s.handle(WORKSPACE_INIT)?.len() == 1
+    assert s.service.visited.is_empty()
+    let notifications = s.handle(READY)?
+    assert notifications.len() == 1
+    assert std.json.Cursor.new(notifications[0]).field("method")?.as_str()? == "window/logMessage"
+    assert s.service.visited == ["strict", "virtual:first", "untitled:second"]
+    assert s.handle(READY)?.is_empty()
+    assert s.handle(OPEN)?.is_empty()
+    assert error_code(s.handle(HOVER)?)? == -32803
+    assert s.handle(OPEN.replace("file:///a", "untitled:b").replace("hello", "linked"))?.is_empty()
+    let reply = s.handle(HOVER)?
+    let result = std.json.Cursor.new(reply[0]).field("result")?
+    assert result.field("contents")?.field("kind")?.as_str()? == "markdown"
+    assert result.field("contents")?.field("value")?.as_str()? == "**linked**"
+    assert result.field("range")?.field("end")?.field("character")?.as_i64()? == 1
+    assert s.documents().uris().len() == 2
+    let _ = s.handle(change(3, r#"[{"range":null,"text":"gone"}]"#).replace("file:///a", "untitled:b"))?
+    assert error_code(s.handle(HOVER)?)? == -32803
+}
+
+test "plaintext fallback and null optional capabilities" {
+    let s = Server.with_handlers(move Index {}, move Handlers<Index> { hover: .Some(cross_file) })
+    let init = INIT.replace(r#""capabilities":{}"#, r#""capabilities":{"general":{"positionEncodings":null}}"#)
+    let reply = s.handle(init)?
+    assert reply[0].to_str()?.contains("utf-16")
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:b"))?
+    let found = s.handle(HOVER)?
+    let contents = std.json.Cursor.new(found[0]).field("result")?.field("contents")?
+    assert contents.field("kind")?.as_str()? == "plaintext"
+    assert contents.field("value")?.as_str()? == "hello"
+}

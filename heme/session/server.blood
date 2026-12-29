@@ -10,13 +10,20 @@ pub struct Server<S> {
     priv documents: Documents = Documents.new()
     priv incremental: bool = false
     priv encoding: Encoding = .Utf16
+    priv markdown: bool = false
+    priv settings: Settings = Settings {}
 }
 
 /// Preserve the original full-sync, UTF-16 LanguageService contract.
 pub fn Server.new<S: LanguageService + std.Storable>(move service: S) -> Server<S> {
     let handlers = Handlers<S> {
-        analyze: .Some({ mut s, doc, mut client => s.analyze(doc, mut client) })
-        hover: .Some({ mut s, doc, pos => s.hover(doc, pos) })
+        analyze: .Some({ mut s, ctx, mut client => s.analyze(ctx.document, mut client) })
+        hover: .Some({ mut s, ctx, pos =>
+            match s.hover(ctx.document, pos) {
+                .Some(text) => Answer.Value(Hover { text }),
+                .None => Answer.Empty,
+            }
+        })
     }
     Server { service, handlers }
 }
@@ -46,6 +53,12 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
             reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Expected initialize capabilities", mut out)
             return
         }
+        let .Ok(settings) = try std.json.Cursor.new(raw).decode<Settings>() else {
+            reject(req.id, INVALID_PARAMS, "Invalid workspace settings", mut out)
+            return
+        }
+        server.settings = settings
+        server.markdown = supports_markdown(raw) ?? false
         server.encoding = encoding
         let result = initialization(server.handlers, server.incremental, encoding)
         jsonrpc.encode_result_into(req.id, result, mut out)
@@ -59,9 +72,9 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         jsonrpc.encode_result_null_into(req.id, mut out)
     } else if server.phase is .Initializing {
         reject(req.id, -32002, "Waiting for initialized", mut out)
-    } else if accepts_query(server.handlers, req.method) {
+    } else if resolve_query(server.handlers, req.method) is .Some(query) {
         try {
-            query_document(mut server, req, mut out)?
+            query_document(mut server, query, req, mut out)?
         } catch {
             std.json.Bad { .. } => reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid query parameters", mut out),
         }
@@ -76,6 +89,10 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         server.phase = .Exited(code)
     } else if note.method == "initialized" && server.phase is .Initializing {
         server.phase = .Ready
+        if server.handlers.initialized is .Some(callback) {
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            callback(mut server.service, workspace, mut client)
+        }
     } else if server.phase is .Ready {
         match note.method {
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
