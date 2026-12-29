@@ -1,0 +1,155 @@
+namespace heme
+
+/// Missing range means full replacement. Explicit null is invalid and must never
+/// turn a partial update into a destructive replacement.
+@derive(std.Json)
+priv struct Change {
+    text: str
+    range: std.FieldPatch<Range> = .Unchanged
+    @std.Json(rename: "rangeLength") range_length: Option<u64> = .None
+}
+
+/// An editor's open-document overlay. A missed edit invalidates subsequent
+/// ranges until the client provides a fresh full snapshot.
+pub struct Documents {
+    priv open: Map<str, Document> = Map.new<str, Document>()
+    priv invalid: Map<str, i64> = Map.new<str, i64>()
+}
+
+pub fn Documents.new() -> Documents { Documents {} }
+
+pub fn Documents.get(store: Documents, uri: str) -> Option<view Document> from { store } {
+    if store.invalid.contains(uri) { return .None }
+    store.open.get_view(uri)
+}
+
+pub fn Documents.needs_refresh(store: Documents, uri: str) -> bool {
+    store.invalid.contains(uri)
+}
+
+pub fn Documents.len(store: Documents) -> u64 { store.open.len() }
+
+priv fn Documents.accepts(store: Documents, uri: str, version: i64) -> bool {
+    let .Some(doc) = store.open.get_view(uri) else { return false }
+    valid_integer(version) && version > doc.version && version > (store.invalid.lookup(uri) ?? doc.version)
+}
+
+priv fn Documents.put(mut store: Documents, move doc: Document) {
+    let _ = store.invalid.remove(doc.uri)
+    store.open.insert(doc.uri.clone(), move doc)
+}
+
+priv fn Documents.close(mut store: Documents, uri: str) -> Option<Document> {
+    let _ = store.invalid.remove(uri)
+    store.open.remove(uri)
+}
+
+/// Replace a range using coordinates from this exact snapshot. Never split a
+/// scalar or silently reverse a range. The original snapshot stays available.
+pub fn Document.replace(doc: Document, range: Range, replacement: str, version: i64) -> Option<Document> {
+    if range.start.line > range.end.line ||
+        (range.start.line == range.end.line && range.start.character > range.end.character) {
+        return .None
+    }
+    let start = doc.offset_at(range.start)?
+    let end = doc.offset_at(range.end)?
+    if start > end { return .None }
+    let length = doc.text.len() - (end - start) + replacement.len()
+    if length > MAX_MESSAGE_BYTES { return .None }
+    let next = std.bytes.Bytes.with_capacity(length)
+    next.push_str(doc.text[..start])
+    next.push_str(replacement)
+    next.push_str(doc.text[end..])
+    let .Ok(text) = try std.bytes.Bytes.into_str(move next) else { return .None }
+    .Some(Document.new(doc.uri.clone(), doc.language_id.clone(), version, move text, doc.encoding))
+}
+
+// Later changes are relative to the result of earlier ones. Only expose the
+// final value to the service, even if an intermediate edit is invalid.
+priv fn stage_changes(doc: Document, version: i64, move changes: Vec<Change>, needs_full: bool) -> Option<Document> {
+    let staged: Option<Document> = .None
+    for change in move changes {
+        match change.range {
+            .Unchanged => {
+                if change.range_length.is_some() || change.text.len() > MAX_MESSAGE_BYTES { return .None }
+                staged = .Some(Document.new(doc.uri.clone(), doc.language_id.clone(), version, move change.text, doc.encoding))
+            },
+            .Set(range) => {
+                let next = if staged is .Some(current) {
+                    current.replace(range, change.text, version)?
+                } else {
+                    if needs_full { return .None }
+                    doc.replace(range, change.text, version)?
+                }
+                staged = .Some(move next)
+            },
+            .Clear => return .None,
+        }
+    }
+    staged
+}
+
+@derive(Copy)
+priv enum Update { Applied, Unchanged, Invalid, Ignored }
+
+priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: std.json.Cursor, incremental: bool) -> Update {
+    if !store.accepts(uri, version) { return .Ignored }
+    let edits = try { params.field("contentChanges")?.decode<Vec<Change>>()? }
+    if edits is .Ok(changes) {
+        if changes.is_empty() && !store.needs_refresh(uri) {
+            if store.open.index_of_str_opt(uri) is .Some(i) {
+                store.open.with_value_mut(i, |mut doc| { doc.version = version })
+            }
+            return .Unchanged
+        }
+        if !incremental {
+            for edit in changes {
+                if !edit.range.is_unchanged() { return .Ignored }
+            }
+        }
+        let .Some(doc) = store.open.get_view(uri) else { return .Ignored }
+        if stage_changes(doc, version, move changes, store.needs_refresh(uri)) is .Some(next) {
+            store.put(move next)
+            return .Applied
+        }
+    }
+    store.invalid.insert(uri.clone(), move version)
+    .Invalid
+}
+
+priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
+    fails { std.json.Bad } {
+    let raw = note.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    let item = params.field("textDocument")?
+    let uri = item.field("uri")?.as_str()?
+    if note.method == "textDocument/didClose" {
+        if server.documents.close(uri) is .Some(doc) {
+            if server.handlers.analyze.is_some() { client.publish_diagnostics(doc, move []) }
+            if server.handlers.close is .Some(close) { close(mut server.service, doc) }
+        }
+        return
+    }
+    let version = item.field("version")?.as_i64()?
+    if !valid_integer(version) { return }
+    if note.method == "textDocument/didOpen" {
+        if server.documents.open.contains(uri) { return }
+        let language_id = item.field("languageId")?.as_str()?
+        let text = item.field("text")?.as_str()?
+        server.documents.put(Document.new(uri.clone(), move language_id, version, move text, server.encoding))
+    } else {
+        match server.documents.change(uri, version, params, server.incremental) {
+            .Applied => (),
+            .Invalid => {
+                if server.handlers.analyze.is_some() {
+                    client.publications.push(Publication { uri, version, diagnostics: [] })
+                }
+                return
+            },
+            .Unchanged | .Ignored => return,
+        }
+    }
+    if server.documents.get(uri) is .Some(doc) {
+        if server.handlers.analyze is .Some(analyze) { analyze(mut server.service, doc, mut client) }
+    }
+}

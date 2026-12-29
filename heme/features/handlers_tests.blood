@@ -1,0 +1,97 @@
+namespace heme
+
+// The service retains owned data between calls. No Copy bound or global state.
+priv struct Index {
+    visited: Vec<str> = []
+    closed: Vec<str> = []
+}
+
+priv fn analyze_index(mut index: Index, doc: Document, mut client: Client) {
+    index.visited.push(doc.text.clone())
+    client.publish_diagnostics(doc, move [])
+}
+
+priv fn forget_index(mut index: Index, doc: Document) { index.closed.push(doc.uri.clone()) }
+
+priv fn find_definition(mut _index: Index, doc: Document, point: Position) -> Option<Location> {
+    if point.character == 0 { return .None }
+    .Some(Location { uri: doc.uri.clone(), range: Range { start: Position { line: 0, character: 0 }, end: point } })
+}
+
+priv fn find_references(mut _index: Index, doc: Document, point: Position, include_declaration: bool) -> Vec<Location> {
+    if !include_declaration { return [] }
+    [Location { uri: doc.uri.clone(), range: Range { start: point, end: point } }]
+}
+
+priv fn index_server() -> Server<Index> {
+    let handlers = Handlers<Index> {
+        analyze: .Some(analyze_index)
+        close: .Some(forget_index)
+        definition: .Some(find_definition)
+        references: .Some(find_references)
+    }
+    Server.with_handlers(move Index {}, move handlers)
+}
+
+priv fn negotiated(offers: str) -> str {
+    INIT.replace(r#""capabilities":{}"#, r#""capabilities":{"future":true,"general":{"positionEncodings":OFFERS}}"#.replace("OFFERS", offers))
+}
+
+test "registered features drive both capabilities and dispatch" {
+    let s = index_server()
+    let init = s.handle(negotiated(r#"["future","utf-32","utf-8"]"#))?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert caps.field("positionEncoding")?.as_str()? == "utf-32"
+    assert caps.field("textDocumentSync")?.field("change")?.as_i64()? == 2
+    assert caps.field("definitionProvider")?.as_bool()?
+    assert caps.field("referencesProvider")?.as_bool()?
+    assert caps.get_field("hoverProvider")?.is_none()
+    let _ = s.handle(READY)?
+    assert s.handle(OPEN.replace("hello", "a🔬"))?.len() == 1
+    assert error_code(s.handle(HOVER)?)? == -32601
+    let definition = HOVER.replace("hover", "definition")
+    let answer = s.handle(definition)?
+    std.json.Cursor.new(answer[0]).field("result")?.as_null()?
+    let found = s.handle(definition.replace(r#""character":0"#, r#""character":999"#))?
+    let loc = std.json.Cursor.new(found[0]).field("result")?.decode<Location>()?
+    assert loc.uri == "file:///a"
+    assert loc.range.end.character == 2
+    let refs = HOVER.replace("hover", "references")
+    assert error_code(s.handle(refs)?)? == -32602
+    let with_context = refs.replace(r#""position":"#, r#""context":{"includeDeclaration":true},"position":"#)
+    let listed = s.handle(with_context)?
+    assert std.json.Cursor.new(listed[0]).field("result")?.decode<Vec<Location>>()?.len() == 1
+    let empty = s.handle(with_context.replace("true", "false"))?
+    assert std.json.Cursor.new(empty[0]).field("result")?.decode<Vec<Location>>()?.is_empty()
+}
+
+test "no registered providers, legacy negotiation and unknown future encodings" {
+    let s = Server.with_handlers(move Index {}, move Handlers<Index> {})
+    let init = s.handle(negotiated(r#"["future"]"#))?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert caps.field("positionEncoding")?.as_str()? == "utf-16"
+    assert caps.get_field("definitionProvider")?.is_none()
+    assert caps.get_field("hoverProvider")?.is_none()
+    let _ = s.handle(READY)?
+    assert s.handle(OPEN)?.is_empty()
+    assert s.documents().len() == 1
+    assert error_code(s.handle(HOVER)?)? == -32601
+    let legacy = Server.new(move Echo {})
+    let original = legacy.handle(negotiated(r#"["utf-8","utf-16"]"#))?
+    let old = std.json.Cursor.new(original[0]).field("result")?.field("capabilities")?
+    assert old.field("positionEncoding")?.as_str()? == "utf-16"
+    assert old.field("textDocumentSync")?.field("change")?.as_i64()? == 1
+    assert old.field("hoverProvider")?.as_bool()?
+}
+
+test "malformed offers are retryable and invalid query positions never reach a service" {
+    let s = index_server()
+    assert error_code(s.handle(negotiated("42"))?)? == -32602
+    let _ = s.handle(negotiated(r#"["utf-8"]"#))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "🔬"))?
+    let query = HOVER.replace("hover", "definition")
+    assert error_code(s.handle(query.replace(r#""character":0"#, r#""character":1"#))?)? == -32602
+    assert error_code(s.handle(query.replace(r#""line":0"#, r#""line":7"#))?)? == -32602
+    assert error_code(s.handle(query.replace(r#""line":0"#, r#""line":2147483648"#))?)? == -32602
+}

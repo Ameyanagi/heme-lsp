@@ -1,0 +1,91 @@
+namespace heme
+
+priv const CLOSE: str = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#
+
+priv fn open_index() -> Server<Index> fails { jsonrpc.Error } {
+    let s = index_server()
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+priv fn change(version: i64, changes: str) -> str {
+    let template = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":VERSION},"contentChanges":CHANGES}}"#
+    template.replace("VERSION", "$version").replace("CHANGES", changes)
+}
+
+test "a batch uses intermediate coordinates, emits once and preserves each URI" {
+    let s = open_index()?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:b"))?
+    assert s.documents().len() == 2
+    let edits = r#"[
+        {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":4}},"text":"\r\n🔬"},
+        {"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":3}},"rangeLength":1,"text":"!"},
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":"猫"}
+    ]"#
+    let output = s.handle(change(10, edits))?
+    assert output.len() == 1
+    assert std.json.Cursor.new(output[0]).field("params")?.field("version")?.as_i64()? == 10
+    let doc = s.documents().get("file:///a").get()?
+    assert doc.text == "猫\r\n🔬!" && doc.version == 10
+    assert s.documents().get("untitled:b").get()?.text == "hello"
+    assert s.service.visited.len() == 3
+    assert s.service.visited[2] == "猫\r\n🔬!"
+    assert s.handle(change(10, edits))?.is_empty()
+    assert s.handle(change(9, r#"[{"text":"stale"}]"#))?.is_empty()
+    assert s.handle(OPEN)?.is_empty()
+    assert s.service.visited.len() == 3
+}
+
+test "a failed edit hides the entire snapshot until a newer full replacement" {
+    let s = open_index()?
+    let bad = r#"[
+        {"text":"🔬abc"},
+        {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"text":"split"}
+    ]"#
+    let invalidated = s.handle(change(2, bad))?
+    assert invalidated.len() == 1
+    assert invalidated[0].to_str()?.contains(r#""diagnostics":[]"#)
+    assert s.documents().needs_refresh("file:///a")
+    assert s.documents().get("file:///a").is_none()
+    assert s.service.visited.len() == 1
+    assert error_code(s.handle(HOVER.replace("hover", "definition"))?)? == -32801
+    let partial = r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":"z"}]"#
+    let _ = s.handle(change(6, partial))?
+    assert s.documents().needs_refresh("file:///a")
+    assert s.handle(change(5, r#"[{"text":"stale"}]"#))?.is_empty()
+    let _ = s.handle(change(7, r#"[{"text":"ABC"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"text":"X"}]"#))?
+    assert s.documents().get("file:///a").get()?.text == "AXC"
+    assert s.service.visited.len() == 2
+}
+
+test "ill-shaped changes and null ranges never become full replacements" {
+    for edits in [r#"[{"text":"x","range":null}]"#, r#"[{"text":"x","rangeLength":1}]"#,
+        r#"[{"text":"x","range":{}}]"#, r#"[{"text":null}]"#, r#"[{"range":false}]"#, "null", "{}"] {
+        let s = open_index()?
+        let _ = s.handle(change(2, edits))?
+        assert s.documents().needs_refresh("file:///a")
+        assert s.service.visited.len() == 1
+        let _ = s.handle(CLOSE)?
+        assert s.documents().len() == 0
+        assert !s.documents().needs_refresh("file:///a")
+    }
+}
+
+test "empty batches advance the version, close is idempotent and reopen can reset the version" {
+    let s = open_index()?
+    assert s.handle(change(20, "[]"))?.is_empty()
+    assert s.documents().get("file:///a").get()?.version == 20
+    assert s.handle(change(19, r#"[{"text":"late"}]"#))?.is_empty()
+    assert s.service.visited.len() == 1
+    let cleared = s.handle(CLOSE)?
+    assert cleared.len() == 1
+    assert s.handle(CLOSE)?.is_empty()
+    assert s.service.closed.len() == 1
+    assert s.service.closed[0] == "file:///a"
+    assert s.handle(change(21, r#"[{"text":"late"}]"#))?.is_empty()
+    let _ = s.handle(OPEN.replace("hello", "again"))?
+    let doc = s.documents().get("file:///a").get()?
+    assert doc.version == 1 && doc.text == "again"
+}

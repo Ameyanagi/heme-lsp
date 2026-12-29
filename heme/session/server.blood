@@ -5,58 +5,50 @@ priv enum Phase { New, Initializing, Ready, Shutdown, Exited { code: u8 } }
 
 pub struct Server<S> {
     priv service: S
+    priv handlers: Handlers<S>
     priv phase: Phase = .New
-    priv documents: Map<str, Document> = Map.new<str, Document>()
+    priv documents: Documents = Documents.new()
+    priv incremental: bool = false
+    priv encoding: Encoding = .Utf16
 }
 
-pub fn Server.new<S: LanguageService>(move service: S) -> Server<S> {
-    Server { service }
+/// Preserve the original full-sync, UTF-16 LanguageService contract.
+pub fn Server.new<S: LanguageService + std.Storable>(move service: S) -> Server<S> {
+    let handlers = Handlers<S> {
+        analyze: .Some({ mut s, doc, mut client => s.analyze(doc, mut client) })
+        hover: .Some({ mut s, doc, pos => s.hover(doc, pos) })
+    }
+    Server { service, handlers }
 }
 
-pub fn Server.exit_code<S>(server: Server<S>) -> Option<u8> {
+/// Create an incremental server. The editor and server negotiate the position encoding.
+pub fn Server.with_handlers<S: std.Storable>(move service: S, move handlers: Handlers<S>) -> Server<S> {
+    Server { service, handlers, incremental: true }
+}
+
+pub fn Server.documents<S: std.Storable>(server: Server<S>) -> view Documents from { server } {
+    server.documents
+}
+
+pub fn Server.exit_code<S: std.Storable>(server: Server<S>) -> Option<u8> {
     match server.phase {
         .Exited(code) => .Some(code),
         _ => .None,
     }
 }
 
-@derive(std.Json)
-priv struct Markup { kind: str, value: str }
-
-@derive(std.Json)
-priv struct Hover { contents: Markup }
-
-priv fn Server.hover<S: LanguageService>(mut server: Server<S>, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    fails { std.json.Bad } {
-    let raw = req.params ?? ""
-    let params = std.json.Cursor.new(raw)
-    let uri = params.field("textDocument")?.field("uri")?.as_str()?
-    let pos = params.field("position")?.decode<Position>()?
-    if pos.line > 2147483647 || pos.character > 2147483647 {
-        reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid position", mut out)
-        return
-    }
-    if server.documents.get_view(uri) is .Some(doc) {
-        if server.service.hover(doc, pos) is .Some(value) {
-            jsonrpc.encode_result_into(req.id, Hover { contents: Markup { kind: "plaintext", value } }, mut out)
-            return
-        }
-    }
-    jsonrpc.encode_result_null_into(req.id, mut out)
-}
-
-priv fn Server.request<S: LanguageService>(mut server: Server<S>, req: jsonrpc.Request, mut out: std.bytes.Bytes)
-    fails { jsonrpc.Error } {
+priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request, mut out: std.bytes.Bytes) {
     if !valid_id(req.id) {
         reject(.Null, jsonrpc.ERR_INVALID_REQUEST, "Expected a signed 32-bit integer or string id", mut out)
     } else if server.phase is .New && req.method == "initialize" {
         let raw = req.params ?? ""
-        if !valid_initialize(raw) {
-            reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Expected initialize parameters", mut out)
+        let .Ok(encoding) = try select_encoding(raw, server.incremental) else {
+            reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Expected initialize capabilities", mut out)
             return
         }
-        let result = r#"{"capabilities":{"textDocumentSync":{"openClose":true,"change":1},"hoverProvider":true}}"#
-        jsonrpc.encode_result_raw_into(req.id, result, mut out)?
+        server.encoding = encoding
+        let result = initialization(server.handlers, server.incremental, encoding)
+        jsonrpc.encode_result_into(req.id, result, mut out)
         server.phase = .Initializing
     } else if server.phase is .New {
         reject(req.id, -32002, "Server not initialized", mut out)
@@ -67,53 +59,18 @@ priv fn Server.request<S: LanguageService>(mut server: Server<S>, req: jsonrpc.R
         jsonrpc.encode_result_null_into(req.id, mut out)
     } else if server.phase is .Initializing {
         reject(req.id, -32002, "Waiting for initialized", mut out)
-    } else if req.method == "textDocument/hover" {
+    } else if accepts_query(server.handlers, req.method) {
         try {
-            server.hover(req, mut out)?
+            query_document(mut server, req, mut out)?
         } catch {
-            std.json.Bad { .. } => reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid hover parameters", mut out),
+            std.json.Bad { .. } => reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Invalid query parameters", mut out),
         }
     } else {
         reject(req.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found", mut out)
     }
 }
 
-@derive(std.Json)
-priv struct Change { text: str, range: Option<Range> = .None }
-
-priv fn Server.sync<S: LanguageService>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
-    fails { std.json.Bad } {
-    let raw = note.params ?? ""
-    let params = std.json.Cursor.new(raw)
-    let item = params.field("textDocument")?
-    let uri = item.field("uri")?.as_str()?
-    if note.method == "textDocument/didClose" {
-        if server.documents.remove(uri) is .Some(doc) {
-            client.publish_diagnostics(doc, move [])
-        }
-        return
-    }
-    let version = item.field("version")?.as_i64()?
-    if !valid_integer(version) { return }
-    let text = if note.method == "textDocument/didOpen" {
-        if server.documents.contains(uri) { return }
-        item.field("text")?.as_str()?
-    } else {
-        let .Some(old) = server.documents.get_view(uri) else { return }
-        if version <= old.version { return }
-        let changes = params.field("contentChanges")?.decode<Vec<Change>>()?
-        for change in changes {
-            if change.range.is_some() { return }
-        }
-        let .Ok(last) = try changes.pop() else { return }
-        last.text
-    }
-    let doc = Document { uri: uri.clone(), version, text }
-    server.service.analyze(doc, mut client)
-    server.documents.insert(move uri, move doc)
-}
-
-priv fn Server.notify<S: LanguageService>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
+priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
     if note.method == "exit" {
         let code: u8 = if server.phase is .Shutdown { 0 } else { 1 }
         server.phase = .Exited(code)
@@ -123,7 +80,7 @@ priv fn Server.notify<S: LanguageService>(mut server: Server<S>, note: jsonrpc.N
         match note.method {
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
                 // Invalid notifications have no reply. Parse before mutating the document.
-                try { server.sync(note, mut client)? } catch { std.json.Bad { .. } => return }
+                try { sync_document(mut server, note, mut client)? } catch { std.json.Bad { .. } => return }
             },
             _ => (),
         }
@@ -131,7 +88,7 @@ priv fn Server.notify<S: LanguageService>(mut server: Server<S>, note: jsonrpc.N
 }
 
 /// Dispatch a single unframed JSON-RPC payload, returning unframed messages in send order.
-pub fn Server.handle<S: LanguageService>(mut server: Server<S>, body: [u8]) -> Vec<std.bytes.Bytes>
+pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<std.bytes.Bytes> from {}
     fails { jsonrpc.Error } {
     if server.phase is .Exited { return [] }
     let out = std.bytes.Bytes.new()
@@ -150,7 +107,7 @@ pub fn Server.handle<S: LanguageService>(mut server: Server<S>, body: [u8]) -> V
     let .Some(incoming) = message else { return [] }
     match incoming {
         .Request(req) => {
-            server.request(req, mut out)?
+            server.request(req, mut out)
             [move out]
         },
         .Notification(note) => {
