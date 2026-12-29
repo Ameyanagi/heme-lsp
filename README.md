@@ -91,3 +91,7 @@ scripts/verify.sh
 ```
 
 See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.
+
+## License
+
+You may use the original code under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option. The SPDX expression is `MIT OR Apache-2.0`. Third-party components retain their own licenses. See [third-party notices](THIRD-PARTY-NOTICES.md).
