@@ -37,10 +37,57 @@ priv fn normalize_null(body: [u8]) -> jsonrpc.Message fails { std.json.Bad, json
     jsonrpc.parse_message_bytes(fixed)?
 }
 
+// JavaScript permits unpaired UTF-16 units in editor text. The JSON-RPC
+// package rejects them throughout an envelope, while std.json replaces each
+// lone unit with U+FFFD. Recover only text fields on the cold error path.
+// Re-parse the rest unchanged so IDs, URIs, keys and escapes remain strict.
+priv fn append_editor_text(raw: [u8], field: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+    let start = field.offset()
+    let end = start + field.raw()?.len()
+    let text = field.as_str()?
+    out.push_bytes(raw[..start])
+    out.push_str(std.json.encode(text))
+    out.push_bytes(raw[end..])
+}
+
+priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad } {
+    if body.len() > MAX_MESSAGE_BYTES { return .None }
+    let root = std.json.Cursor.new(body)
+    let method = root.field("method")?.as_str()?
+    if method != "textDocument/didOpen" && method != "textDocument/didChange" { return .None }
+    if root.get_field("id")?.is_some() { return .None }
+    let params = root.field("params")?
+    let fixed = std.bytes.Bytes.with_capacity(body.len())
+    if method == "textDocument/didOpen" {
+        let text = params.field("textDocument")?.field("text")?
+        append_editor_text(body, text, mut fixed)?
+    } else {
+        let changes = params.field("contentChanges")?
+        let start = changes.offset()
+        let end = start + changes.raw()?.len()
+        fixed.push_bytes(body[..start])
+        fixed.push_byte('[')
+        let first = true
+        while changes.next_elem()? is .Some(item) {
+            if !first { fixed.push_byte(',') }
+            first = false
+            append_editor_text(item.raw()?, item.field("text")?, mut fixed)?
+        }
+        fixed.push_byte(']')
+        fixed.push_bytes(body[end..])
+    }
+    if (try jsonrpc.parse_message_bytes(fixed)) is .Ok(restored) { return .Some(restored) }
+    .None
+}
+
 priv fn parse_input(body: [u8]) -> jsonrpc.Message fails { jsonrpc.Error } {
     try {
         jsonrpc.parse_message_bytes(body)?
     } catch {
+        jsonrpc.Error { kind: .ParseError, .. } => {
+            if (try recover_text(body)) is .Ok(candidate) && candidate is .Some(message) { return message }
+            fail jsonrpc.Error { kind: .ParseError, message: "Parse error" }
+        },
         jsonrpc.Error { kind: .InvalidMessage, .. } => try {
             normalize_null(body)?
         } catch {

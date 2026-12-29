@@ -23,6 +23,21 @@ exports.run = async function () {
   const hovers = await vscode.commands.executeCommand('vscode.executeHoverProvider', doc.uri, warning.range.start)
   assert.ok(hovers.some(hover => hover.contents.some(item => item.value.includes('unfinished') && item.value.includes('TODO'))))
   try {
+    // Programmatic editor edits can produce lone UTF-16 code units. Exercise
+    // the real language client, including edits after the invalid unit.
+    const start = warning.range.start
+    // VS Code expands a deletion ending just after a high surrogate to
+    // include the following code unit. Add a space so it cannot eat the T.
+    const insertion = '\ud83d '
+    const shifted = start.translate(0, insertion.length)
+    assert.ok(await editor.edit(edit => edit.insert(start, insertion)))
+    assert.equal(doc.getText(new vscode.Range(start, shifted)), insertion)
+    await waitFor(() => diagnostics().some(d => d.range.start.isEqual(shifted)), 'Lost diagnostic after unpaired surrogate')
+    const after = await vscode.commands.executeCommand('vscode.executeHoverProvider', doc.uri, shifted)
+    assert.ok(after.some(h => h.contents.some(item => item.value.includes('TODO'))))
+    assert.ok(await editor.edit(edit => edit.delete(new vscode.Range(start, shifted))))
+    assert.equal(doc.getText(warning.range), 'TODO')
+    await waitFor(() => diagnostics().some(d => d.range.isEqual(warning.range)), 'Did not recover UTF-16 range')
     assert.ok(await editor.edit(edit => edit.delete(warning.range)))
     await waitFor(() => diagnostics().length === 0, 'Expected diagnostics to clear on edit')
   } finally {
