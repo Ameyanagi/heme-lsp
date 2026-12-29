@@ -41,35 +41,34 @@ code --user-data-dir="$(mktemp -d)" --disable-extensions \
 
 ## Write a service
 
-Start with [the example](example/main.blood). Its package declares
+Start with the [Notes example](example/main.blood). Its package declares
 `Dep { name: "heme" }` because both packages belong to this workspace.
-Create a type for your language and implement [LanguageService](heme/lib.blood).
+Register named functions in `heme.Handlers<S>` and create a server using
+`heme.Server.with_handlers(move state, move handlers)`. Only enabled query
+providers are advertised. The application owns the state and can store an
+index, configuration or other owned data in it.
 
-- `analyze` receives the newest document on open and change. Call
-  `client.publish_diagnostics(doc, move diagnostics)` to replace the previous
-  warnings and errors. An empty vector clears them.
-- `hover` receives the current document and a zero-based position. Return
-  `.Some(text)` for a plain-text tooltip or `.None` for no tooltip. Use
-  `heme.utf16_len(prefix)` to convert a line prefix to a UTF-16 column.
-- Construct a server with `heme.Server.new(move MyService {})`. Call
-  `server.serve_stdio()?` from an entry point with standard I/O access.
-  Keep stdout exclusive to the protocol.
+The server negotiates UTF-8, UTF-16 or UTF-32 positions. Use
+`doc.line(number)`, `doc.offset_at(position)` and `doc.position_at(byte)` to
+convert positions. The session applies edits in order and exposes only the
+committed document. The original `Server.new` constructor accepts a
+`LanguageService` with UTF-16 positions and full-document synchronization.
 
-The [server](heme/session/server.blood) owns the service and the open documents.
-It ignores stale versions, clears diagnostics on close, and handles the
-initialize, initialized, shutdown and exit sequence. With another transport,
-call `server.handle(body)?` once per unframed JSON-RPC message. Send the
-returned payloads in order and honor `server.exit_code()`.
+Call `server.serve_stdio()?` from an entry point with standard I/O access.
+Keep stdout exclusive to the protocol. Other transports can call
+`server.handle(body)?` for each unframed message, send the returned payloads
+in order and honor `server.exit_code()`.
+
+See [architecture](docs/architecture.md) for the connection model and
+[verification](docs/verification.md) for the tests, benchmarks and release process.
 
 ## Scope
 
-This is a synchronous prototype. It supports full-document synchronization,
-plain-text hover and push diagnostics. Incremental edits, completion, rename,
-request cancellation and middleware are outside this version. The
+This synchronous Blood framework supports incremental document synchronization,
+plain-text hover, definition, references and push diagnostics. The
 [stdio transport](heme/wire/framing.blood) accepts CRLF headers up to 8 KiB
 and payloads up to 16 MiB. Invalid framing terminates the connection.
 
 Heme uses Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/jsonrpc)
-for JSON-RPC 2.0. The example server runs independently of the Blood compiler
-and its built-in language server. Node.js is only needed to develop the
-VS Code client.
+for JSON-RPC 2.0. The example runs independently of the Blood compiler and
+its built-in language server. Node.js is only needed for the VS Code client.

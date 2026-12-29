@@ -45,3 +45,21 @@ python3 benchmarks/stdio.py ./notes-lsp
 The independent Python peer sends seeded changes over actual pipes. It starts with Python string indices, derives protocol positions by encoding prefixes, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay an edit trace with the reported seed and step count. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
 The benchmark times one pre-encoded request at a time through the complete response, including Python response parsing. It checks the answers, drops ten warm-ups and reports p50, p95, p99 and maximum latency in milliseconds. It uses one marker at the end of mixed Japanese and ASCII text. Pass multiple executables for a paired comparison. The batch scenario replaces equal-width characters on successive lines in a 1 MiB document. It favors locality and cannot predict the cost of long-distance insertions or analysis in another service.
+
+## CI and releases
+
+The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version tags and manual dispatch. All validation jobs have read-only repository permissions. Run the same checks locally on Linux with Python 3.10+, Clang, Node.js, npm, Neovim 0.11+, VS Code and Xvfb available.
+
+```sh
+scripts/verify.sh
+blood test --frozen --asan
+blood test --frozen --ubsan
+blood test --frozen --guard=underflow
+python3 tests/mutations.py
+scripts/test-editors.sh
+scripts/package.sh
+```
+
+Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The source mutation tests use temporary copies, require the unmodified test to pass, then require one real test failure. Compiler errors, skipped tests and stale mutation sites fail the check.
+
+Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.

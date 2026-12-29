@@ -1,0 +1,124 @@
+name: Heme
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: heme-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  verify:
+    name: Protocol, models and downstream API
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          cache: 'false'
+      - run: shellcheck scripts/*.sh
+      - run: scripts/verify.sh
+      - run: python3 tests/mutations.py
+      - name: Collect latency samples
+        run: timeout 90s python3 benchmarks/stdio.py ./notes-lsp > latency.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: latency
+          path: latency.json
+          if-no-files-found: error
+
+  memory:
+    name: Native memory and undefined behavior
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_NO_VERDICT_CACHE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          cache: 'false'
+      - run: blood pkg fetch --frozen
+      - run: blood test --frozen --asan
+      - run: blood test --frozen --ubsan
+      - run: blood test --frozen --guard=underflow
+
+  editors:
+    name: Neovim and VS Code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          cache: 'false'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: blood pkg fetch --frozen
+      - run: blood build --frozen --release example.main -o notes-lsp
+      - run: scripts/ci-editors.sh
+      - run: scripts/test-editors.sh
+
+  package:
+    name: Verified source archive
+    needs: [verify, memory, editors]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+        with:
+          cache: 'false'
+      - name: Build and smoke-test the exact archive
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            scripts/package.sh "$GITHUB_REF_NAME"
+          else
+            scripts/package.sh
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: heme-source
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Release an existing version tag
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: heme-source
+          path: dist
+      - name: Verify the checksum and attach the tested archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          archive="heme-lsp-${GITHUB_REF_NAME#v}.tar.gz"
+          sha256sum --check "$archive.sha256"
+          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
