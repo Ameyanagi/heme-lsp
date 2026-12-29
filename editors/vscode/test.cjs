@@ -1,5 +1,4 @@
 const assert = require('node:assert/strict')
-const path = require('node:path')
 const vscode = require('vscode')
 
 async function waitFor(check, message) {
@@ -11,10 +10,15 @@ async function waitFor(check, message) {
 }
 
 exports.run = async function () {
-  const doc = await vscode.workspace.openTextDocument(path.resolve(__dirname, '../../example/sample.notes'))
+  const extension = vscode.extensions.getExtension('heme-local.heme-notes')
+  assert.ok(extension)
+  const text = await vscode.workspace.openTextDocument({ content: 'TODO', language: 'plaintext' })
+  await vscode.window.showTextDocument(text)
+  assert.equal(extension.isActive, false, 'Notes must stay inactive on plaintext')
+  const doc = await vscode.workspace.openTextDocument(process.env.HEME_TEST_NOTES)
   assert.equal(doc.languageId, 'heme-notes')
   const editor = await vscode.window.showTextDocument(doc)
-  await vscode.extensions.getExtension('heme-local.heme-notes').activate()
+  await waitFor(() => extension.isActive, 'Expected automatic activation on a .notes file')
   const diagnostics = () => vscode.languages.getDiagnostics(doc.uri)
   await waitFor(() => diagnostics().length === 1, 'Expected a TODO diagnostic')
   const warning = diagnostics()[0]

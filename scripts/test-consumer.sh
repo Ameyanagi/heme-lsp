@@ -16,7 +16,7 @@ git -C "$work/repo" add heme
 git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m "Packaged Heme"
 revision=$(git -C "$work/repo" rev-parse HEAD)
 version=$(awk -F '"' '/toolchain:/ {print $2}' workspace.blood)
-cp tests/consumer/main.blood "$work/app/"
+cp tests/consumer/*.blood "$work/app/"
 cd "$work/app"
 cat >package.blood <<BLOOD
 Package {
@@ -38,5 +38,6 @@ if grep -q 'name: "verify"' package.lock; then
   exit 1
 fi
 blood check --frozen
+blood test --frozen
 blood build --release --frozen downstream.main -o mirror
 "$work/checks" mirror ./mirror

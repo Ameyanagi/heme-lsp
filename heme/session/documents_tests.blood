@@ -2,7 +2,7 @@ namespace heme
 
 priv const CLOSE: str = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#
 
-priv fn open_index() -> Server<Index> fails { jsonrpc.Error } {
+priv fn open_index() -> Server<Index> fails { ProtocolError } {
     let s = index_server()
     let _ = s.handle(INIT)?
     let _ = s.handle(READY)?
@@ -98,7 +98,10 @@ test "rejected versions invalidate only the affected overlay until full recovery
     assert s.documents().needs_refresh("file:///a")
     assert s.documents().get("virtual:b").get()?.text == "hello"
     assert alert.len() == 2
-    assert std.json.Cursor.new(alert[1]).field("method")?.as_str()? == "window/logMessage"
+    let warning = std.json.Cursor.new(alert[1])
+    assert warning.field("method")?.as_str()? == "window/showMessage"
+    assert warning.field("params")?.field("type")?.as_i64()? == 2
+    assert warning.field("params")?.field("message")?.as_str()?.contains("file:///a")
     let partial = r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"x"}]"#
     assert s.handle(change(8, partial))?.is_empty()
     let mixed = r#"[{"range":{"start":{"line":99,"character":0},"end":{"line":99,"character":0}},"text":"x"},{"text":"recovered"}]"#
@@ -153,12 +156,12 @@ test "closing an invalid document never republishes an old version or exposes hi
     assert s.handle(OPEN)?.len() == 1
 }
 
-test "the legacy full-sync contract ignores malformed updates until the next full change" {
+test "lost updates suppress stale answers until the next full change" {
     let s = ready_server()?
     let _ = s.handle(OPEN)?
-    assert s.handle(change(2147483648, r#"[{"text":"x"}]"#))?.is_empty()
+    assert s.handle(change(2147483648, r#"[{"text":"x"}]"#))?.len() == 2
     assert s.handle(change(2, r#"[{"text":"x","rangeLength":1}]"#))?.is_empty()
-    assert s.handle(HOVER)?[0].to_str()?.contains("hello")
+    assert error_code(s.handle(HOVER)?)? == CONTENT_MODIFIED.to_i64()
     assert s.handle(change(3, r#"[{"text":"restored"}]"#))?.len() == 1
     assert s.handle(HOVER)?[0].to_str()?.contains("restored")
 }
@@ -174,7 +177,7 @@ priv fn refresh_peers(mut index: Index, workspace: Workspace, uri: str, reason: 
 }
 
 test "a removal callback can republish to remaining peers after close or invalidation" {
-    let s = Server.with_handlers(move Index {}, move Handlers<Index> { removed: .Some(refresh_peers) })
+    let s = Server.new(move Index {}, move Handlers<Index> { removed: .Some(refresh_peers) })
     let _ = s.handle(INIT)?
     let _ = s.handle(READY)?
     let _ = s.handle(OPEN)?
@@ -193,7 +196,7 @@ test "a removal callback can republish to remaining peers after close or invalid
 }
 
 test "a failed envelope drops all snapshots before asking a service to refresh peers" {
-    let s = Server.with_handlers(move Index {}, move Handlers<Index> { removed: .Some(refresh_peers) })
+    let s = Server.new(move Index {}, move Handlers<Index> { removed: .Some(refresh_peers) })
     let _ = s.handle(INIT)?
     let _ = s.handle(READY)?
     let _ = s.handle(OPEN)?
@@ -201,4 +204,41 @@ test "a failed envelope drops all snapshots before asking a service to refresh p
     assert s.handle("{")?.len() == 2
     assert s.service.closed.len() == 2
     for observed in s.service.closed { assert observed.ends_with(" 0") }
+}
+
+test "malformed rangeLength can neither replace text nor restore a missing snapshot" {
+    for edits in [
+        r#"[{"text":"lost","rangeLength":null}]"#,
+        r#"[{"text":"bad","rangeLength":null,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]"#,
+        r#"[{"text":"bad","rangeLength":2147483648,"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]"#,
+        r#"[{"text":"bad","rangeLength":1},{"text":"full"}]"#,
+        r#"[{"text":"bad","range":null},{"text":"full"}]"#
+    ] {
+        let s = open_index()?
+        let _ = s.handle(change(2, edits))?
+        assert s.documents().needs_refresh("file:///a")
+        assert s.documents().get("file:///a").is_none()
+        assert s.handle(change(3, edits))?.is_empty()
+        assert s.documents().needs_refresh("file:///a")
+        let _ = s.handle(change(4, r#"[{"text":"valid"}]"#))?
+        assert s.documents().get("file:///a").get()?.text == "valid"
+    }
+}
+
+test "either order of a duplicate method can indicate a lost change" {
+    for members in [
+        r#""method":"textDocument/didChange","method":"window/other""#,
+        r#""method":"window/other","m\u0065thod":"textDocument/didChange""#,
+        r#""method":"textDocument/didChange","method":43"#
+    ] {
+        let s = open_index()?
+        let _ = s.handle(OPEN.replace("file:///a", "untitled:peer"))?
+        let raw = change(2, r#"[{"text":"uncommitted"}]"#).replace(r#""method":"textDocument/didChange""#, members)
+        let out = s.handle(raw)?
+        assert out.len() == 2
+        for message in out { assert std.json.Cursor.new(message).get_field("id")?.is_none() }
+        assert s.documents().needs_refresh("file:///a")
+        assert s.documents().version("file:///a") == .Some(2)
+        assert s.documents().get("untitled:peer").get()?.text == "hello"
+    }
 }

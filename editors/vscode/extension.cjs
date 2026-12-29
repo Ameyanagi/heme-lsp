@@ -7,7 +7,7 @@ exports.activate = async function () {
   const command = path.resolve(__dirname, '../../notes-lsp')
   client = new LanguageClient(
     'heme-notes', 'Heme Notes',
-    { command, transport: TransportKind.stdio },
+    { command, transport: TransportKind.stdio, options: { cwd: path.dirname(command) } },
     { documentSelector: [{ language: 'heme-notes', scheme: 'file' }] }
   )
   await client.start()

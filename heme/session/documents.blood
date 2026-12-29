@@ -3,7 +3,7 @@ namespace heme
 // Retain just enough to accept a later full change. No stale text or line table.
 priv struct Missing {
     language_id: str
-    version: i64
+    version: i32
     encoding: Encoding
 }
 
@@ -28,7 +28,7 @@ pub fn Documents.needs_refresh(store: Documents, uri: str) -> bool {
 pub fn Documents.len(store: Documents) -> u64 { store.open.len() }
 
 /// Latest observed version, including the watermark retained for invalid text.
-pub fn Documents.version(store: Documents, uri: str) -> Option<i64> {
+pub fn Documents.version(store: Documents, uri: str) -> Option<i32> {
     if store.invalid.get_view(uri) is .Some(lost) { return .Some(lost.version) }
     let doc = store.open.get_view(uri)?
     .Some(doc.version)
@@ -37,7 +37,7 @@ pub fn Documents.version(store: Documents, uri: str) -> Option<i64> {
 /// Borrow the identifiers of all readable documents, without copying the text.
 pub fn Documents.uris(store: Documents) -> [str] from { store } { store.open.keys_view() }
 
-priv fn Documents.accepts(store: Documents, uri: str, version: i64) -> bool {
+priv fn Documents.accepts(store: Documents, uri: str, version: i32) -> bool {
     if store.invalid.get_view(uri) is .Some(lost) { return version > lost.version }
     let .Some(doc) = store.open.get_view(uri) else { return false }
     version > doc.version
@@ -51,7 +51,7 @@ priv fn Documents.put(mut store: Documents, move doc: Document) {
 @derive(Copy)
 priv enum Update { Applied, Unchanged, Invalid, Ignored }
 
-priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: std.json.Cursor, incremental: bool) -> Update {
+priv fn Documents.change(mut store: Documents, uri: str, version: i32, params: std.json.Cursor) -> Update {
     if !store.accepts(uri, version) { return .Ignored }
     let edits = try { params.field("contentChanges")?.decode<Vec<Change>>()? }
     if edits is .Ok(changes) {
@@ -60,11 +60,6 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: s
                 store.open.with_value_mut(i, |mut doc| { doc.version = version })
             }
             return .Unchanged
-        }
-        if !incremental {
-            for edit in changes {
-                if !edit.range.is_unchanged() { return .Ignored }
-            }
         }
         let result = if store.invalid.get_view(uri) is .Some(lost) {
             let empty = Document.new(uri.clone(), lost.language_id.clone(), lost.version, "", lost.encoding)
@@ -83,7 +78,7 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i64, params: s
 
 // A lost change makes future relative edits ambiguous. Preserve the highest
 // version seen, but notify the service and editor only on a state transition.
-priv fn Documents.discard(mut store: Documents, uri: str, version: Option<i64>) -> bool {
+priv fn Documents.discard(mut store: Documents, uri: str, version: Option<i32>) -> bool {
     if store.invalid.index_of_str_opt(uri) is .Some(i) {
         store.invalid.with_value_mut(i, |mut lost| {
             if version is .Some(next) && next > lost.version { lost.version = next }
@@ -103,31 +98,37 @@ priv fn removed<S: std.Storable>(mut server: Server<S>, uri: str, reason: Remova
     }
 }
 
-priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i64>, mut client: Client) -> bool {
-    if !server.incremental || !server.documents.discard(uri, version) { return false }
+priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i32>, mut client: Client) -> bool {
+    if !server.documents.discard(uri, version) { return false }
     report_invalidation(mut client, uri, version, server.handlers.analyze.is_some())
-    if server.handlers.invalidated is .Some(handler) { handler(mut server.service, uri) }
     removed(mut server, uri, .Invalidated, mut client)
     true
 }
 
-priv fn warn_refresh(mut client: Client) {
-    client.log_message(.Warning, "Document synchronization lost. Reopen the affected document or send a full text change.")
+priv fn warn_refresh(mut client: Client, uri: str) {
+    // Avoid showing data URIs, credentials, fragments or query parameters.
+    let local = uri.starts_with("file:///") || uri.starts_with("untitled:")
+    let safe = uri.len() <= 240 && !uri.contains("?") && !uri.contains("#") &&
+        !uri.contains("\r") && !uri.contains("\n")
+    let name = if local && safe { uri.clone() } else { "the affected document" }
+    client.show_message(.Warning, "Document synchronization lost. Save your changes and reopen $name.")
 }
 
 priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Client) {
-    if !(server.phase is .Ready) || !server.incremental { return }
+    if !(server.phase is .Ready) { return }
     let uris = server.documents.open.keys()
     if uris.is_empty() { return }
-    // Clear every affected snapshot and service index before a callback can
-    // publish diagnostics about any remaining document.
+    // Clear every affected snapshot before asking the service to refresh peers.
     for uri in uris {
         let _ = server.documents.discard(uri, .None)
         report_invalidation(mut client, uri, .None, server.handlers.analyze.is_some())
-        if server.handlers.invalidated is .Some(handler) { handler(mut server.service, uri) }
     }
     for uri in uris { removed(mut server, uri, .Invalidated, mut client) }
-    warn_refresh(mut client)
+    if uris.len() == 1 {
+        warn_refresh(mut client, uris[0])
+    } else {
+        client.show_message(.Warning, "Document synchronization lost. Save your changes and reopen the affected documents.")
+    }
 }
 
 priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
@@ -140,30 +141,26 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         if server.documents.open.remove(uri) is .Some(doc) {
             if server.handlers.analyze.is_some() { client.publish_diagnostics(doc, move []) }
         } else if server.documents.invalid.remove(uri).is_none() { return }
-        if server.handlers.close is .Some(close) { close(mut server.service, uri, mut client) }
         removed(mut server, uri, .Closed, mut client)
         return
     }
-    let number = try { item.field("version")?.as_i64()? }
-    let valid = if number is .Ok(n) { valid_integer(n) } else { false }
-    if !valid {
+    let .Ok(version) = try { item.field("version")?.decode<i32>()? } else {
         if note.method == "textDocument/didChange" && invalidate(mut server, uri, .None, mut client) {
-            warn_refresh(mut client)
+            warn_refresh(mut client, uri)
         }
         return
     }
-    let .Ok(version) = number else { return }
     if note.method == "textDocument/didOpen" {
         if server.documents.open.contains(uri) || server.documents.needs_refresh(uri) { return }
         let language_id = item.field("languageId")?.as_str()?
         let text = item.field("text")?.as_str()?
         server.documents.put(Document.new(uri.clone(), move language_id, version, move text, server.encoding))
     } else {
-        match server.documents.change(uri, version, params, server.incremental) {
+        match server.documents.change(uri, version, params) {
             .Applied => (),
             .Invalid => {
                 if invalidate(mut server, uri, .Some(version), mut client) {
-                    warn_refresh(mut client)
+                    warn_refresh(mut client, uri)
                 }
                 return
             },
@@ -176,4 +173,14 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
             analyze(mut server.service, Context { document: doc, workspace }, mut client)
         }
     }
+}
+
+priv fn invalidate_rejected<S: std.Storable>(mut server: Server<S>, body: [u8], mut client: Client) {
+    if !(server.phase is .Ready) { return }
+    if (try change_target(body)) is .Ok(result) && result is .Some(target) {
+        if target.version is .Some(n) && !server.documents.accepts(target.uri, n) { return }
+        if invalidate(mut server, target.uri, target.version, mut client) { warn_refresh(mut client, target.uri) }
+        return
+    }
+    invalidate_all(mut server, mut client)
 }
