@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_NO_VERDICT_CACHE=1
-blood pkg fetch --frozen
+scripts/fetch.sh
 blood check --frozen
 blood lint --frozen
 blood test --frozen

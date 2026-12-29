@@ -3,7 +3,7 @@
 Run from the workspace root with the compiler pinned by `workspace.blood`.
 
 ```sh
-blood pkg fetch --frozen
+scripts/fetch.sh
 blood check
 blood lint
 blood test

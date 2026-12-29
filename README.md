@@ -9,7 +9,7 @@ language for project notes. It highlights each `TODO` and explains it on hover.
 Run these commands from the workspace root with Blood 0.0.26 and Clang 16+.
 
 ```sh
-blood pkg fetch --frozen
+scripts/fetch.sh
 blood check
 blood test
 blood lint
