@@ -1,0 +1,96 @@
+namespace heme
+
+@derive(Copy)
+priv struct Echo {}
+
+impl LanguageService for Echo {
+    fn analyze(mut _s: Self, doc: Document, mut client: Client) {
+        client.publish_diagnostics(doc, move [])
+    }
+
+    fn hover(mut _s: Self, doc: Document, _pos: Position) -> Option<str> {
+        .Some(doc.text.clone())
+    }
+}
+
+priv const INIT: str = r#"{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"capabilities":{}}}"#
+priv const READY: str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+priv const STOP: str = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#
+priv const EXIT: str = r#"{"jsonrpc":"2.0","method":"exit"}"#
+priv const OPEN: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","version":1,"text":"hello","languageId":"test"}}}"#
+priv const HOVER: str = r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0}}}"#
+
+priv fn ready_server() -> Server<Echo> fails { jsonrpc.Error } {
+    let server = Server.new(move Echo {})
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    server
+}
+
+priv fn error_code(replies: Vec<std.bytes.Bytes>) -> i64 fails { std.json.Bad } {
+    std.json.Cursor.new(replies[0]).field("error")?.field("code")?.as_i64()?
+}
+
+test "initialization order, id type and lifecycle" {
+    let s = Server.new(move Echo {})
+    assert error_code(s.handle(HOVER)?)? == -32002
+    assert s.handle(OPEN)?.is_empty()
+    let init = s.handle(INIT)?
+    assert std.json.Cursor.new(init[0]).field("id")?.as_str()? == "1"
+    assert error_code(s.handle(INIT)?)? == -32600
+    assert s.handle(READY)?.is_empty()
+    assert s.handle(HOVER)?[0].to_str()?.contains(r#""result":null"#)
+    assert s.handle(STOP)?[0].to_str()?.contains(r#""result":null"#)
+    assert error_code(s.handle(HOVER)?)? == -32600
+    assert s.handle(EXIT)?.is_empty()
+    assert (s.exit_code() ?? 1) == 0
+}
+
+test "exit without shutdown is unsuccessful" {
+    let s = Server.new(move Echo {})
+    assert s.handle(EXIT)?.is_empty()
+    assert (s.exit_code() ?? 0) == 1
+}
+
+test "invalid messages and unknown methods" {
+    let s = ready_server()?
+    assert error_code(s.handle("{")?)? == -32700
+    assert error_code(s.handle("{}")?)? == -32600
+    assert error_code(s.handle(r#"{"jsonrpc":"2.0","method":"missing","id":4}"#)?)? == -32601
+    assert error_code(s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/hover","id":5}"#)?)? == -32602
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"missing"}"#)?.is_empty()
+}
+
+test "full-text changes are versioned and isolated by URI" {
+    let s = ready_server()?
+    let opened = s.handle(OPEN)?
+    assert std.json.Cursor.new(opened[0]).field("method")?.as_str()? == "textDocument/publishDiagnostics"
+    let _ = s.handle(OPEN.replace("file:///a", "file:///b"))?
+    let update = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":3},"contentChanges":[{"text":"こんにちは🔬"}]}}"#
+    assert s.handle(update)?.len() == 1
+    assert s.handle(update.replace("3", "2").replace("こんにちは🔬", "stale"))?.is_empty()
+    let partial = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":4},"contentChanges":[{"text":"bad","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]}}"#
+    assert s.handle(partial)?.is_empty()
+    assert s.handle(HOVER)?[0].to_str()?.contains("こんにちは🔬")
+    assert s.handle(HOVER.replace("file:///a", "file:///b"))?[0].to_str()?.contains("hello")
+    let closed = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#)?
+    assert closed[0].to_str()?.contains(r#""diagnostics":[]"#)
+    assert s.handle(HOVER)?[0].to_str()?.contains(r#""result":null"#)
+}
+
+test "stdio exchanges frames and returns the exit status" {
+    provide { std.sys.Stdio.Capture } {
+        for body in [INIT, READY, STOP, EXIT] {
+            std.sys.Stdio.Capture.feed(frame(body))
+        }
+        let s = Server.new(move Echo {})
+        assert s.serve_stdio()? == 0
+        let d = Decoder.new()
+        d.push(std.sys.Stdio.Capture.stdout_bytes())
+        let first = d.next()? ?? std.bytes.Bytes.new()
+        let second = d.next()? ?? std.bytes.Bytes.new()
+        assert first.to_str()?.contains("hoverProvider")
+        assert second.to_str()?.contains(r#""id":2"#)
+        d.finish()?
+    }
+}

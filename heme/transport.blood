@@ -1,0 +1,93 @@
+namespace heme
+
+priv const MAX_HEADER: u64 = 8192
+
+@derive(Copy, std.Show)
+pub enum FrameError { BadHeader, TooLarge, Truncated }
+
+priv fn content_length(header: str) -> u64 fails { FrameError } {
+    let size: Option<u64> = .None
+    for line in header.split("\r\n") {
+        let colon = line.find(":") ?? 0u64
+        if colon == 0 { fail .BadHeader }
+        if std.text.eq_ignore_ascii_case(line[..colon], "Content-Length") {
+            if size.is_some() { fail .BadHeader }
+            let value = line[colon + 1..].trim()
+            if value.is_empty() { fail .BadHeader }
+            for b in value.chars() {
+                if b < 48 || b > 57 { fail .BadHeader }
+            }
+            let n = std.num.parse_u64(value) ?? 0u64
+            if n == 0 { fail .BadHeader }
+            if n > jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES { fail .TooLarge }
+            size = .Some(n)
+        }
+    }
+    let .Some(n) = size else { fail .BadHeader }
+    n
+}
+
+/// A header may span reads. Once parsed, wait for its exact byte count.
+pub struct Decoder {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv remaining: u64 = 0
+}
+
+pub fn Decoder.new() -> Decoder { Decoder {} }
+
+pub fn Decoder.push(mut decoder: Decoder, chunk: [u8]) {
+    decoder.buffer.push_bytes(chunk)
+}
+
+pub fn Decoder.next(mut decoder: Decoder) -> Option<std.bytes.Bytes> fails { FrameError } {
+    if decoder.remaining == 0 {
+        let len = decoder.buffer.len()
+        let end = std.bytes.find(decoder.buffer, 0, len, "\r\n\r\n")
+        if end == len {
+            // Up to three bytes may be the start of the delimiter.
+            if len > MAX_HEADER + 3 { fail .TooLarge }
+            return .None
+        }
+        if end > MAX_HEADER { fail .TooLarge }
+        let header = decoder.buffer.to_str_range(0, end) ?? ""
+        decoder.remaining = content_length(header)?
+        decoder.buffer.consume(end + 4)
+    }
+    if decoder.buffer.len() < decoder.remaining { return .None }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(decoder.buffer.view_range(0, decoder.remaining))
+    decoder.buffer.consume(decoder.remaining)
+    decoder.remaining = 0
+    .Some(move body)
+}
+
+pub fn Decoder.finish(decoder: Decoder) fails { FrameError } {
+    if decoder.remaining != 0 || !decoder.buffer.is_empty() { fail .Truncated }
+}
+
+pub fn frame(payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Content-Length: ")
+    out.push_u64(payload.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(payload)
+    out
+}
+
+/// Serve one editor connection. Reserve stdout for LSP traffic.
+pub fn Server.serve_stdio<S: LanguageService>(mut server: Server<S>) -> u8
+    needs { std.sys.Stdio } fails { std.sys.IoError, FrameError, jsonrpc.Error } {
+    let decoder = Decoder.new()
+    loop {
+        if std.sys.Stdio.read_in(mut decoder.buffer)? == 0 {
+            decoder.finish()?
+            return 1
+        }
+        while decoder.next()? is .Some(body) {
+            for reply in server.handle(body)? {
+                std.sys.Stdio.write_out(frame(reply))?
+            }
+            if server.exit_code() is .Some(code) { return code }
+        }
+    }
+}
