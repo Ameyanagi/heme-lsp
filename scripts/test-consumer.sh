@@ -2,10 +2,10 @@
 # Exercise Blood's Git dependency resolver on a clean package outside this workspace.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-root=$PWD
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/repo" "$work/app"
+blood build --release --frozen checks.main -o "$work/checks"
 if [[ $# -eq 1 ]]; then
   tar -xzf "$1" --strip-components=1 -C "$work/repo"
 else
@@ -39,4 +39,4 @@ if grep -q 'name: "verify"' package.lock; then
 fi
 blood check --frozen
 blood build --release --frozen downstream.main -o mirror
-python3 "$root/tests/stdio/edits.py" --mirror ./mirror
+"$work/checks" mirror ./mirror

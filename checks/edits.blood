@@ -1,0 +1,155 @@
+namespace checks
+
+@derive(std.Json)
+priv struct Item {
+    uri: str
+    version: u64
+    @std.Json(rename: "languageId") language: str = "notes"
+    text: str
+}
+
+@derive(std.Json)
+priv struct Update {
+    uri: str
+    version: u64
+}
+
+priv fn open_document(mut wire: std.bytes.Bytes, uri: str, text: str) {
+    let item = Item { uri: uri.clone(), version: 1, text: text.clone() }
+    let body = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":ITEM}}"#
+    append(mut wire, body.replace("ITEM", std.json.encode(item)))
+}
+
+priv fn change(mut wire: std.bytes.Bytes, uri: str, version: u64, patches: Vec<Patch>) {
+    let item = Update { uri: uri.clone(), version }
+    let body = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":ITEM,"contentChanges":PATCHES}}"#
+    append(mut wire, body.replace("ITEM", std.json.encode(item)).replace("PATCHES", std.json.encode(patches)))
+}
+
+priv fn hover(mut wire: std.bytes.Bytes, uri: str, point: Point, id: u64) {
+    let body = r#"{"jsonrpc":"2.0","method":"textDocument/hover","id":ID,"params":{"textDocument":{"uri":URI},"position":POINT}}"#
+    append(mut wire, body.replace("ID", "$id").replace("POINT", std.json.encode(point)).replace("URI", std.json.encode(uri)))
+}
+
+@derive(Copy, std.Json)
+priv struct Warning { range: Span }
+
+priv struct Expected {
+    uri: str
+    version: u64
+    text: str
+    spans: Vec<Span>
+}
+
+priv fn observe(mut wire: std.bytes.Bytes, mut expected: Vec<Expected>, uri: str, version: u64,
+    text: Vec<std.text.Char>, encoding: str) {
+    let spans = markers(text, encoding)
+    let point = if spans.is_empty() {
+        Point { line: 0, character: 0 }
+    } else {
+        spans[spans.len() - 1].start
+    }
+    hover(mut wire, uri, point, expected.len())
+    expected.push(Expected { uri: uri.clone(), version, text: render(text), spans })
+}
+
+priv fn check_init(msg: str, encoding: str) fails { Failure, std.json.Bad } {
+    let root = std.json.Cursor.new(msg)
+    expect(root.field("id")?.as_str()? == "init", "Unexpected initialization response")?
+    let caps = root.field("result")?.field("capabilities")?
+    expect(caps.field("positionEncoding")?.as_str()? == encoding, "Unexpected encoding")?
+    expect(caps.field("textDocumentSync")?.field("change")?.as_u64()? == 2, "Expected incremental sync")?
+    expect(caps.field("hoverProvider")?.as_bool()?, "Expected hover support")?
+}
+
+priv fn check_diagnostics(msg: str, want: Expected) fails { Failure, std.json.Bad } {
+    let root = std.json.Cursor.new(msg)
+    expect(root.field("method")?.as_str()? == "textDocument/publishDiagnostics" && root.get_field("id")?.is_none(),
+           "Expected a diagnostic notification")?
+    let params = root.field("params")?
+    expect(params.field("uri")?.as_str()? == want.uri, "Wrong document")?
+    expect(params.field("version")?.as_u64()? == want.version, "Stale diagnostic version")?
+    let warnings = params.field("diagnostics")?.decode<Vec<Warning>>()?
+    expect(warnings.len() == want.spans.len(), "Wrong marker count")?
+    for i in 0..warnings.len() {
+        expect(warnings[i].range == want.spans[i], "Incorrect marker span at index $i")?
+    }
+}
+
+priv fn check_hover(msg: str, want: Expected, id: u64, mirror: bool) fails { Failure, std.json.Bad } {
+    let root = std.json.Cursor.new(msg)
+    expect(root.field("id")?.as_u64()? == id, "Misrouted hover response")?
+    let result = root.field("result")?
+    if mirror {
+        expect(result.field("contents")?.field("value")?.as_str()? == want.text, "Text differs from scalar model")?
+    } else if want.spans.is_empty() {
+        result.as_null()?
+    } else {
+        expect(result.field("contents")?.field("value")?.as_str()? == "TODO marks an unfinished task.", "Wrong hover")?
+    }
+}
+
+priv fn trace(binary: str, encoding: str, seed: u64, count: u64, mirror: bool) -> u64
+    needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let rng = std.rand.seeded(seed)
+    let initial = "測定 🔬 TODO\r\n\nαé\rTODO"
+    let uris = ["untitled:実験#1", "virtual://review/scope%20two"]
+    let texts = [scalars(initial), scalars(initial)]
+    let versions = [1u64, 1u64]
+    let expected: Vec<Expected> = []
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, encoding)
+    for i in 0..2 {
+        open_document(mut wire, uris[i], initial)
+        observe(mut wire, mut expected, uris[i], 1, texts[i], encoding)
+    }
+    let edits: u64 = 0
+    for step in 0..count {
+        let n = rng.below(2)
+        let uri = uris[n]
+        versions[n] += 1 + rng.below(5)
+        let patches = random_batch(mut texts[n], mut rng, encoding)
+        edits += patches.len()
+        change(mut wire, uri, versions[n], patches)
+        if step % 7 == 0 {
+            change(mut wire, uri, versions[n] - 1, [Patch { text: "stale TODO" }])
+        }
+        observe(mut wire, mut expected, uri, versions[n], texts[n], encoding)
+    }
+    finish(mut wire)
+    let actual = output(binary, wire, 0, false)?
+    let per_step: u64 = if mirror { 1 } else { 2 }
+    expect(actual.len() == expected.len() * per_step + 2, "Incorrect response count")?
+    check_init(actual[0], encoding)?
+    for i in 0..expected.len() {
+        let at = 1 + per_step * i
+        try {
+            if !mirror { check_diagnostics(actual[at], expected[i])? }
+            check_hover(actual[at + per_step - 1], expected[i], i, mirror)?
+        } catch {
+            Failure { message } => fail Failure { message: "Observation $i failed. $message" },
+            std.json.Bad { .. } => fail Failure { message: "Observation $i had unexpected JSON" },
+        }
+    }
+    check_stop(actual[actual.len() - 1])?
+    edits
+}
+
+priv fn edits(binary: str, mirror: bool, first: u64, seeds: u64, steps: u64)
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.json.Bad } {
+    expect(seeds > 0 && steps > 0 && first <= std.u64.MAX - seeds, "Invalid seed or step count")?
+    for encoding in ["utf-8", "utf-16", "utf-32"] {
+        let total: u64 = 0
+        for seed in first..(first + seeds) {
+            try {
+                total += trace(binary, encoding, seed, steps, mirror)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("Replay $encoding with seed $seed and $steps steps")
+                    fail err
+                },
+            }
+        }
+        std.sys.Stdio.eprintln("$encoding passed ${steps * seeds} batches, $total edits")
+    }
+}

@@ -1,0 +1,102 @@
+namespace checks
+
+// Run each source-level mutation in a scratch workspace. Require one real
+// failing test. Compiler errors, skips and empty selections cannot satisfy it.
+priv struct Mutation {
+    name: str
+    file: str
+    original: str
+    replacement: str
+    test_name: str
+}
+
+@derive(Copy, std.Json)
+priv struct Counts {
+    executed: u64
+    picked: u64
+    failed: u64
+    passed: u64
+    refused: u64
+    skipped: u64
+}
+
+priv fn copy_sources(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir(destination)?
+    for entry in std.sys.Fs.list(source)? {
+        if entry.hidden { continue }
+        let src = "$source/${entry.name}"
+        let dst = "$destination/${entry.name}"
+        if entry.kind is .Dir {
+            copy_sources(src, dst)?
+        } else if entry.kind is .File && entry.name.ends_with(".blood") {
+            let _ = std.sys.Fs.copy_file(src, dst)?
+        }
+    }
+}
+
+priv fn run_test(dir: str, m: Mutation, mutant: bool) needs { std.sys.Process }
+    fails { Failure, std.sys.IoError } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = dir.clone()
+    cmd.args = ["test", "--json", "--frozen", "-k", m.test_name.clone()]
+    cmd.timeout_ns = 120_000_000_000
+    let report = std.sys.Process.run_status(cmd)?
+    let .Ok(counts) = try std.json.Cursor.new(report.stdout).decode<Counts>() else {
+        fail Failure { message: "No valid test report for ${m.name}. ${report.stderr}" }
+    }
+    let failures: u64 = if mutant { 1 } else { 0 }
+    let status: u8 = if mutant { 1 } else { 0 }
+    expect(report.status == .Code(status) && counts.failed == failures &&
+           counts.passed == 1 - failures && counts.picked == 1 &&
+           counts.executed == 1 && counts.refused == 0 && counts.skipped == 0,
+           "Unexpected result for ${m.name} (mutated = $mutant). ${report.stdout}")?
+}
+
+priv fn mutations() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let scratch = std.r#test.TempDir.with_prefix("heme-check-")?
+    defer scratch.close_quiet()
+    let dir = scratch.path()
+    for pkg in ["heme", "example", "checks", "verification"] {
+        copy_sources(pkg, "$dir/$pkg")?
+    }
+    for name in ["workspace.blood", "package.lock"] {
+        let _ = std.sys.Fs.copy_file(name, "$dir/$name")?
+    }
+    let cases = [
+        Mutation {
+            name: "incorrect initialization error", file: "heme/session/server.blood"
+            original: r#"-32002, "Server not initialized""#
+            replacement: r#"-32601, "Server not initialized""#
+            test_name: "all reachable lifecycle transitions"
+        },
+        Mutation {
+            name: "missed shutdown transition", file: "heme/session/server.blood"
+            original: "server.phase = .Shutdown"
+            replacement: "server.phase = .Ready"
+            test_name: "all reachable lifecycle transitions"
+        },
+        Mutation {
+            name: "lost refresh watermark", file: "heme/session/documents.blood"
+            original: "next > lost.version"
+            replacement: "next < lost.version"
+            test_name: "ordered incremental overlays"
+        },
+        Mutation {
+            name: "retained consumed frames", file: "heme/wire/framing.blood"
+            original: "if decoder.start > 0 {"
+            replacement: "if decoder.start > decoder.buffer.len() {"
+            test_name: "steady pipeline ending mid-body"
+        },
+    ]
+    for m in cases {
+        let file = "$dir/${m.file}"
+        let original = std.sys.Fs.read_text(file)?
+        expect(original.count(m.original) == 1, "Review the mutation site for ${m.name}")?
+        run_test(dir, m, false)?
+        std.sys.Fs.write_atomic(file, original.replace(m.original, m.replacement))?
+        run_test(dir, m, true)?
+        std.sys.Fs.write_atomic(file, original)?
+        std.sys.Stdio.eprintln("Detected ${m.name}")
+    }
+}

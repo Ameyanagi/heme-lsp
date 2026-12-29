@@ -13,8 +13,8 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/lib.blood` | Service contract, client operations and common public types | Keep ordinary callbacks independent of the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
-| `tests/` | Native process, editor and package-consumer tests | Test the boundaries a package unit test cannot exercise. |
-| `benchmarks/` | Repeatable latency measurements | Keep machine-dependent timing out of deterministic assertions. |
+| `tests/` | Editor and package-consumer tests | Test the boundaries a package unit test cannot exercise. |
+| `checks/` | Independent native protocol peer, Unicode model, source mutation checks and latency measurements | Keep machine-dependent timing out of deterministic assertions. |
 | `scripts/` and `.github/workflows/` | Local checks, packaging and CI | CI runs the same commands a contributor can run. |
 
 The directories inside `heme/` share the `heme` namespace. They are parts of one library. Creating a separate package is justified when it removes a host capability, a large dependency or an independently measurable compile cost from the normal path.

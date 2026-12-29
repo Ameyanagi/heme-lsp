@@ -1,0 +1,111 @@
+namespace checks
+
+priv fn protocol(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    finish(mut wire)
+    let replies = output(binary, wire, 0, true)?
+    expect(replies.len() == 2, "Expected initialize and shutdown responses")?
+    check_stop(replies[1])?
+    bad_frames(binary)?
+    recover(binary)?
+    early_exit(binary)?
+    burst(binary)?
+    broken_output(binary)?
+}
+
+priv fn bad_frames(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    for header in ["Content-Length: 1\r\ncontent-length: 2", "Content-Length: 16777217",
+                   "Bad Header: x", "x".repeat(8193)] {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(header)
+        bytes.push_str("\r\n\r\n")
+        start(mut bytes, "utf-16")
+        expect(output(binary, bytes, 1, false)?.is_empty(), "Read past an invalid header")?
+    }
+    expect(output(binary, "Content-Length: 100\r\n\r\n{}", 1, false)?.is_empty(), "Truncated frame accepted")?
+    let unsupported = std.bytes.Bytes.new()
+    unsupported.push_str("Content-Type: application/vscode-jsonrpc; charset=latin1\r\n")
+    initialize(mut unsupported, "utf-16")
+    let replies = output(binary, unsupported, 1, false)?
+    expect(replies.len() == 1 && code(replies[0])? == -32700, "Expected one encoding error")?
+    std.json.Cursor.new(replies[0]).field("id")?.as_null()?
+}
+
+priv fn recover(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    append(mut wire, "{")
+    append(mut wire, [255u8])
+    append(mut wire, "[]")
+    append(mut wire, r#"{"jsonrpc":"2.0","id":7,"result":null,"error":{}}"#)
+    append(mut wire, r#"{"jsonrpc":"2.0","id":7,"result":null}"#)
+    append(mut wire, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"late"}}"#)
+    append(mut wire, r#"{"jsonrpc":"2.0","method":"$/unknown","id":0}"#)
+    append(mut wire, r#"{"jsonrpc":"2.0","method":"x/unknown","id":"0"}"#)
+    finish(mut wire)
+    let replies = output(binary, wire, 0, false)?
+    expect(replies.len() == 7, "Missing or unsolicited response to malformed traffic")?
+    for i in 1..4 { std.json.Cursor.new(replies[i]).field("id")?.as_null()? }
+    expect(code(replies[1])? == -32700 && code(replies[2])? == -32700, "Parse error expected")?
+    expect(code(replies[3])? == -32600, "Invalid request expected")?
+    expect(code(replies[4])? == -32601 && code(replies[5])? == -32601, "Method not found expected")?
+    expect(std.json.Cursor.new(replies[4]).field("id")?.as_i64()? == 0, "Wrong numeric id")?
+    expect(std.json.Cursor.new(replies[5]).field("id")?.as_str()? == "0", "Wrong string id")?
+    check_stop(replies[6])?
+}
+
+priv fn early_exit(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    expect(output(binary, wire, 1, false)?.is_empty(), "Unexpected output at EOF")?
+    append(mut wire, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+    expect(output(binary, wire, 1, true)?.is_empty(), "Unexpected output on early exit")?
+    wire.clear()
+    start(mut wire, "utf-8")
+    append(mut wire, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)
+    let replies = output(binary, wire, 1, false)?
+    expect(replies.len() == 2, "Lost shutdown response at EOF")?
+    check_stop(replies[1])?
+}
+
+priv fn burst(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    for i in 0..4096 {
+        append(mut wire, r#"{"jsonrpc":"2.0","method":"x/missing","id":ID}"#.replace("ID", "$i"))
+    }
+    finish(mut wire)
+    let replies = output(binary, wire, 0, false)?
+    expect(replies.len() == 4098, "Incomplete response burst")?
+    for i in 0..4096 {
+        let reply = replies[i + 1]
+        expect(std.json.Cursor.new(reply).field("id")?.as_u64()? == i, "Burst reply out of order")?
+        expect(code(reply)? == -32601, "Wrong code in burst")?
+    }
+    check_stop(replies[4097])?
+}
+
+// Blood's process API owns both streams until close. Use a second, blocked
+// child's stdout as a real pipe, then release its only reader before the
+// server receives any input. No FFI or signal-handler changes are required.
+priv fn broken_pipe_server(binary: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let pipe = spawn(binary)?
+    defer pipe.abort()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .File { path: "/proc/${pipe.pid()}/fd/1", append: true }
+    let cmd = std.sys.command(binary)
+    cmd.timeout_ns = 5_000_000_000
+    std.sys.spawn_io(cmd, options)?
+}
+
+priv fn broken_output(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    if std.os.linux() {
+        let wire = std.bytes.Bytes.new()
+        initialize(mut wire, "utf-8")
+        let child = broken_pipe_server(binary)?
+        try { child.write_all(wire)? } catch { err => { child.abort(); fail err } }
+        let reply = child.close()?
+        expect(reply.status == .Code(1) && !reply.stderr.is_empty(), "Expected a handled write failure")?
+    }
+}

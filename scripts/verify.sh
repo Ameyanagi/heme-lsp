@@ -9,8 +9,10 @@ blood lint --frozen
 blood test --frozen
 blood test --frozen --engine vm --skip-tag native
 blood test --frozen --release
-blood test --frozen --release --seeds 256 -k 'every representable byte boundary'
+blood test --frozen --release --seeds 256 --tag property
+blood test --frozen --engine vm --tag property --fuzz 256
 blood build --frozen --release example.main -o notes-lsp
-python3 -m unittest discover -s tests/stdio -v
-python3 tests/stdio/edits.py ./notes-lsp
+blood build --frozen --release checks.main -o heme-checks
+./heme-checks protocol ./notes-lsp
+./heme-checks edits ./notes-lsp
 scripts/test-consumer.sh

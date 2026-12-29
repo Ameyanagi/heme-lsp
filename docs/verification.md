@@ -36,26 +36,27 @@ The lifecycle model uses the compatibility constructor and no open documents. Th
 
 ```sh
 blood build --release example.main -o notes-lsp
-python3 -m unittest discover -s tests/stdio
-python3 tests/stdio/edits.py ./notes-lsp
+blood build --release checks.main -o heme-checks
+./heme-checks protocol ./notes-lsp
+./heme-checks edits ./notes-lsp
 scripts/test-consumer.sh
-python3 benchmarks/stdio.py ./notes-lsp
+./heme-checks bench ./notes-lsp
 ```
 
-The independent Python peer sends seeded changes over actual pipes. It starts with Python string indices, derives protocol positions by encoding prefixes, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay an edit trace with the reported seed and step count. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
+The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
-The benchmark times one pre-encoded request at a time through the complete response, including Python response parsing. It checks the answers, drops ten warm-ups and reports p50, p95, p99 and maximum latency in milliseconds. It uses one marker at the end of mixed Japanese and ASCII text. Pass multiple executables for a paired comparison. The batch scenario replaces equal-width characters on successive lines in a 1 MiB document. It favors locality and cannot predict the cost of long-distance insertions or analysis in another service.
+The [benchmark](../checks/benchmark.blood) times one pre-encoded request at a time through the complete response, before JSON response validation. It checks the answers, drops ten warm-ups and reports p50, p95, p99 and maximum latency in milliseconds. It uses one marker at the end of mixed Japanese and ASCII text. Run it once per executable for a paired comparison. Each result is a JSON array with nanosecond timings. A final numeric argument sets the batch size (default 1,000). The batch scenario replaces equal-width characters on successive lines in a 1 MiB document. It favors locality and cannot predict the cost of long-distance insertions or analysis in another service.
 
 ## CI and releases
 
-The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version tags and manual dispatch. All validation jobs have read-only repository permissions. Run the same checks locally on Linux with Python 3.10+, Clang, Node.js, npm, Neovim 0.11+, VS Code and Xvfb available.
+The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version tags and manual dispatch. All validation jobs have read-only repository permissions. Run the same checks locally on Linux with Clang, Node.js, npm, Neovim 0.11+, VS Code and Xvfb available.
 
 ```sh
 scripts/verify.sh
 blood test --frozen --asan
 blood test --frozen --ubsan
 blood test --frozen --guard=underflow
-python3 tests/mutations.py
+./heme-checks mutations
 scripts/test-editors.sh
 scripts/package.sh
 ```
@@ -63,3 +64,24 @@ scripts/package.sh
 Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The source mutation tests use temporary copies, require the unmodified test to pass, then require one real test failure. Compiler errors, skipped tests and stale mutation sites fail the check.
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
+
+## Choosing a Blood test
+
+Use the [Blood 0.0.26 testing guide](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/testing.md) and [verify reference](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) for the pinned compiler. Run `blood guide testing` locally.
+
+| Risk | First test | Follow-up |
+| --- | --- | --- |
+| Wrong result for a known request | A small test beside the source using `assert` with exact values and `?` for unexpected failures | Keep a minimal reproduction in that file. |
+| Many possible Unicode boundaries or packet splits | A tagged `(seed: u64, mut t: std.Tape)` test | Fuzz on the VM, replay the printed token and add the smallest failure as a fixed test. |
+| Lifecycle or document ordering bug | A transition in a separate `verify.Model` and a check of the public implementation | Require graph exhaustion and check that a planted defect fails. |
+| Files, clocks or byte streams | Supply deterministic effects with `provide` when possible | Also test real OS pipes with timeouts, exit codes and an external executable. |
+| Ownership, native compilation or unsafe host behavior | Native release run and address sanitizer | Add guard checks. Blood's UBSan switch covers C and Objective-C host code. |
+
+```sh
+blood test -k 'steady pipeline'
+blood test --engine vm --tag property --fuzz 256
+blood test --release --tag property --seeds 256
+blood test --failed
+```
+
+`--seeds` selects seeded tests. Always run ordinary `blood test` separately. A fuzz or property run samples inputs. A model assertion concerns its declared finite states. Neither result guarantees correctness on every possible input. A failed or incomplete run stays visible in CI.

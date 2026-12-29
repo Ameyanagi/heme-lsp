@@ -1,0 +1,132 @@
+namespace checks
+
+// One outstanding request, ten warm-ups, and pre-encoded input. Timings include
+// pipe I/O through the complete response frame. Validate results outside timing.
+@derive(std.Json)
+priv struct Sample {
+    kind: str
+    bytes: u64
+    edits: u64
+    n: u64
+    p50_ns: u64
+    p95_ns: u64
+    p99_ns: u64
+    max_ns: u64
+}
+
+priv struct Timed { elapsed: u64, body: str }
+
+priv fn exchange(mut child: std.sys.IoChild, request: [u8]) -> Timed
+    fails { Failure, std.sys.IoError, std.Malformed } {
+    let response = std.bytes.Bytes.new()
+    let begin = std.perf.now_ns()
+    child.write_all(request)?
+    let start: u64 = 0
+    let size: u64 = 0
+    loop {
+        if child.read_stdout_within(mut response, 5_000_000_000)? == 0 {
+            fail Failure { message: "EOF during benchmark" }
+        }
+        if start == 0 {
+            let split = std.bytes.find(response, 0, response.len(), "\r\n\r\n")
+            if split == response.len() { continue }
+            size = read_length(response.to_str_range(0, split)?)?
+            start = split + 4
+        }
+        if response.len() >= start + size { break }
+    }
+    let elapsed = std.perf.now_ns() - begin
+    expect(response.len() == start + size, "Unexpected extra response")?
+    Timed { elapsed, body: response.to_str_range(start, start + size)? }
+}
+
+priv fn validate_publication(body: str, version: u64) fails { std.json.Bad, Failure } {
+    let msg = std.json.Cursor.new(body)
+    let params = msg.field("params")?
+    expect(msg.field("method")?.as_str()? == "textDocument/publishDiagnostics", "Expected diagnostics")?
+    expect(params.field("version")?.as_u64()? == version, "Unexpected benchmark version")?
+    expect(params.field("diagnostics")?.decode<Vec<Warning>>()?.len() == 1, "Lost marker during benchmark")?
+}
+
+priv const BENCH_URI: str = "untitled:bench"
+priv const BENCH_LINE: str = "第一条 🔬 A sample section with ordinary prose and stable line breaks.\n"
+
+priv fn run_samples(mut child: std.sys.IoChild, kib: u64, batch: u64, mut rows: Vec<Sample>)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    let init = exchange(mut child, wire)?
+    let caps = std.json.Cursor.new(init.body).field("result")?.field("capabilities")?
+    let incremental = caps.field("textDocumentSync")?.field("change")?.as_i64()? == 2
+    let lines = kib * 1024 / BENCH_LINE.len()
+    let original = BENCH_LINE.repeat(lines)
+    original.push("測定 🔬 TODO")
+    let version: u64 = 1
+    wire.clear()
+    open_document(mut wire, BENCH_URI, original)
+    validate_publication(exchange(mut child, wire)?.body, version)?
+    for kind in ["hover", "full", "ranged", "batch"] {
+        if kind == "ranged" && !incremental { continue }
+        if kind == "batch" && (!incremental || kib != 1024 || batch == 0) { continue }
+        let latency: Vec<u64> = []
+        let n: u64 = match kind { "hover" => 150, "batch" => 20, _ => 100 }
+        let count: u64 = match kind { "hover" => 0, "batch" => batch, _ => 1 }
+        for i in 0..(n + 10) {
+            wire.clear()
+            if kind == "hover" {
+                hover(mut wire, BENCH_URI, Point { line: lines, character: 7 }, i)
+            } else {
+                version += 1
+                let alt = if version % 2 == 0 { "B" } else { "A" }
+                let patches: Vec<Patch> = []
+                if kind == "full" {
+                    let text = "第一条 🔬 $alt"
+                    text.push(original["第一条 🔬 A".len()..])
+                    patches.push(Patch { text })
+                } else {
+                    for row in 0..count {
+                        let start = Point { line: row % lines, character: 7 }
+                        let end = Point { line: row % lines, character: 8 }
+                        patches.push(Patch { text: alt.clone(), range: .Some(Span { start, end }) })
+                    }
+                }
+                change(mut wire, BENCH_URI, version, patches)
+            }
+            let reply = exchange(mut child, wire)?
+            if kind == "hover" {
+                let root = std.json.Cursor.new(reply.body)
+                expect(root.field("id")?.as_u64()? == i && root.field("result")?.kind()? is .Object,
+                       "Missing benchmark hover")?
+            } else {
+                validate_publication(reply.body, version)?
+            }
+            if i >= 10 { latency.push(reply.elapsed) }
+        }
+        latency.sort()
+        rows.push(Sample {
+            kind: kind.clone(), bytes: original.len(), edits: count, n
+            p50_ns: (latency[n / 2 - 1] + latency[n / 2]) / 2
+            p95_ns: latency[(n * 95 + 99) / 100 - 1]
+            p99_ns: latency[(n * 99 + 99) / 100 - 1]
+            max_ns: latency[n - 1]
+        })
+    }
+    wire.clear()
+    finish(mut wire)
+    check_stop(exchange(mut child, wire)?.body)?
+}
+
+priv fn benchmark(binary: str, batch: u64)
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let rows: Vec<Sample> = []
+    for kib in [1u64, 128u64, 1024u64] {
+        let child = spawn(binary)?
+        try { run_samples(mut child, kib, batch, mut rows)? } catch {
+            err => { child.abort(); fail err },
+        }
+        let result = child.close()?
+        expect(result.status == .Code(0) && result.stdout.is_empty(), "Unexpected benchmark shutdown")?
+    }
+    std.sys.Stdio.write_out(std.json.encode(rows))?
+    std.sys.Stdio.write_out("\n")?
+}

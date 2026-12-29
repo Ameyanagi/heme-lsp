@@ -1,0 +1,90 @@
+namespace checks
+
+// Independent peer. This package has no dependency on Heme or jsonrpc.
+priv fn append(mut packets: std.bytes.Bytes, body: [u8]) {
+    packets.push_str("Content-Length: ")
+    packets.push_u64(body.len())
+    packets.push_str("\r\n\r\n")
+    packets.push_bytes(body)
+}
+
+priv fn initialize(mut packets: std.bytes.Bytes, encoding: str) {
+    let template = r#"{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"processId":null,"rootUri":null,"capabilities":{"general":{"positionEncodings":["ENC"]}}}}"#
+    append(mut packets, template.replace("ENC", encoding))
+}
+
+priv fn start(mut packets: std.bytes.Bytes, encoding: str) {
+    initialize(mut packets, encoding)
+    append(mut packets, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+}
+
+priv fn finish(mut packets: std.bytes.Bytes) {
+    append(mut packets, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown","params":null}"#)
+    append(mut packets, r#"{"jsonrpc":"2.0","method":"exit","params":null}"#)
+}
+
+priv fn read_length(header: str) -> u64 fails { Failure } {
+    let prefix = "Content-Length: "
+    if !header.starts_with(prefix) { fail Failure { message: "Unexpected stdout or frame header" } }
+    let length = std.text.parse_u64(header[prefix.len()..]) ?? 0
+    if length == 0 || length > 16777216 { fail Failure { message: "Invalid output length" } }
+    length
+}
+
+priv fn split_frames(text: str) -> Vec<str> fails { Failure } {
+    let messages: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let .Ok(end) = try text.find_from("\r\n\r\n", at) else { fail Failure { message: "Incomplete header" } }
+        let len = read_length(text[at..end])?
+        at = end + 4
+        if len > text.len() - at || !text.is_char_boundary(at + len) {
+            fail Failure { message: "Truncated or misaligned output" }
+        }
+        messages.push(text[at..at + len].clone())
+        at += len
+    }
+    messages
+}
+
+priv fn spawn(binary: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(binary)
+    cmd.timeout_ns = 30_000_000_000
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+priv fn output(binary: str, bytes: [u8], expected: u8, keep_open: bool) -> Vec<str>
+    needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let child = spawn(binary)?
+    let result = try {
+        child.write_all(bytes)?
+        if !keep_open { child.close_stdin() }
+        let status = child.wait_within(10_000_000_000)?
+        expect(status.is_some(), "Timed out waiting for exit")?
+        true
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+    let answer = child.close()?
+    expect(result && !answer.timed_out && answer.status == .Code(expected),
+           "Expected exit $expected, got ${answer.status} ${answer.stderr}")?
+    if expected == 0 { expect(answer.stderr.is_empty(), "Unexpected stderr: ${answer.stderr}")? }
+    let messages = split_frames(answer.stdout)?
+    for msg in messages {
+        expect(std.json.Cursor.new(msg).field("jsonrpc")?.as_str()? == "2.0", "Missing jsonrpc 2.0")?
+    }
+    messages
+}
+
+priv fn code(msg: str) -> i64 fails { std.json.Bad } {
+    std.json.Cursor.new(msg).field("error")?.field("code")?.as_i64()?
+}
+
+priv fn check_stop(msg: str) fails { Failure, std.json.Bad } {
+    let reply = std.json.Cursor.new(msg)
+    expect(reply.field("id")?.as_str()? == "stop", "Unexpected shutdown id")?
+    reply.field("result")?.as_null()?
+}

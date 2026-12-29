@@ -1,3 +1,10 @@
-This is a Blood package (`package.blood` + `.blood` files).
-Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
-Run `blood check` and `blood test` after edits (both auto-sync disk).
+# Working on Heme
+
+The workspace pins Blood in `workspace.blood`. Use `blood guide` for language rules, `blood guide testing` for the test runner, `blood guide std` for library signatures and `blood show --sig NAME` for a specific API.
+
+- Run `scripts/fetch.sh` once on a cold package cache. Iterate with `blood test -k 'part of the test name'`. After edits run `blood check`, `blood test` and `blood lint`.
+- Start with a failing sibling `*_tests.blood` example for a bug. For a protocol change cover both an enabled handler and an unregistered method, valid and invalid inputs, exact response IDs, notification silence and the advertised capability.
+- Keep ordinary provider code free of JSON and stdio. Keep each connection's mutable state in its session. Preserve every input edit in order.
+- Use `verification/` to model observable state transitions. Update the model bounds and a regression test when extending a transition. Keep the native peer in `checks/` independent of Heme and jsonrpc so it can detect a shared mistake.
+- Use Blood for framework code, tests, verification and benchmarks. The editor-specific entry points remain in the languages their hosts require. No application-specific syntax belongs in `heme/`.
+- Run `scripts/verify.sh` before submitting a change. See [the verification guide](docs/verification.md) for mutations, memory checks, editor tests, clean consumers and reproducible benchmark commands.
