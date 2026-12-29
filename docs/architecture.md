@@ -10,7 +10,7 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/session/` | Initialization, negotiated capabilities, ordered document mutations, requests and shutdown | One writer per connection. The in-memory entry point is `Server.handle`. |
 | `heme/text/` | Document snapshots, line index and checked conversion of position encodings | Pure functions over UTF-8 text. |
 | `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
-| `heme/lib.blood` | Diagnostics, severity and the public protocol error | Keep ordinary callbacks independent of the JSON codec. |
+| `heme/lib.blood` | Public protocol error | Hosts can handle encoding failures without importing the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
 | `tests/` | Editor and package-consumer tests | Test the boundaries a package unit test cannot exercise. |
@@ -43,6 +43,8 @@ Treat a malformed body and a lost frame boundary differently. A complete payload
 | Exited | No further output. Exit status is zero only after shutdown. |
 
 The [3.18 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/) defines the wire behavior. Heme implements a subset selected by capabilities. An editor never needs to guess which optional methods have handlers.
+
+The connection keeps the editor's initialization metadata, including its preferred locale. `Handlers.server_info` supplies an optional service name and version. During negotiation, Heme records the editor's supported completion and symbol kinds. Extended kinds outside the offered set fall back to a related kind from the initial protocol. Diagnostic tags, related locations and documentation links are filtered independently for each connection. Publish messages that make sense on their own since a client can omit all three features.
 
 ## Document contract
 

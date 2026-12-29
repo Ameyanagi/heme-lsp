@@ -1,0 +1,99 @@
+namespace heme
+
+priv fn publish_linked(mut _s: Echo, ctx: Context, mut client: Client) {
+    let doc = ctx.document
+    let .Some(first) = doc.range(0, 1) else { return }
+    let .Some(range) = doc.range(1, 2) else { return }
+    let note = RelatedInformation { location: doc.location(first), message: "First declaration" }
+    let diagnostic = Diagnostic {
+        range, message: "Duplicate declaration", severity: .Warning
+        code: .Some("duplicate")
+        code_description: .Some(CodeDescription { href: "https://example.org/lsp/duplicate" })
+        related_information: [move note]
+        tags: [.Unnecessary, .Deprecated]
+    }
+    client.publish_diagnostics(doc, move [move diagnostic])
+}
+
+priv fn linked_init(support: str) -> str {
+    let caps = r#"{"textDocument":{"publishDiagnostics":SUPPORT}}"#
+    INIT.replace("{}", caps.replace("SUPPORT", support))
+}
+
+priv fn linked_server() -> Server<Echo> {
+    Server.new(move Echo {}, move Handlers<Echo> { analyze: .Some(publish_linked) })
+}
+
+test "diagnostics use related locations, code links and the supported subset of tags" {
+    let s = linked_server()
+    let options = r#"{"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[2,27]}}"#
+    let _ = s.handle(linked_init(options))?
+    let _ = s.handle(READY)?
+    let output = s.handle(OPEN)?
+    assert output.len() == 1
+    let params = std.json.Cursor.new(output[0]).field("params")?
+    assert params.field("version")?.as_i64()? == 1
+    let d = params.field("diagnostics")?.index(0)?
+    assert d.field("tags")?.decode<Vec<u64>>()? == [2u64]
+    assert d.field("codeDescription")?.field("href")?.as_str()? == "https://example.org/lsp/duplicate"
+    let related = d.field("relatedInformation")?.index(0)?
+    assert related.field("message")?.as_str()? == "First declaration"
+    assert related.field("location")?.field("uri")?.as_str()? == "file:///a"
+    let diagnostic = d.decode<Diagnostic>()?
+    assert diagnostic.related_information[0].location.range.end == pos(0, 1)
+    assert diagnostic.tags == [DiagnosticTag.Deprecated]
+    assert diagnostic.severity == .Warning
+    let clear = s.handle(CLOSE)?
+    assert std.json.Cursor.new(clear[0]).field("params")?.field("diagnostics")?.decode<Vec<Diagnostic>>()?.is_empty()
+}
+
+test "basic diagnostics stay useful without optional client capabilities" {
+    for options in ["{}", "null", r#"{"tagSupport":{"valueSet":[]},"relatedInformation":false}"#,
+        r#"{"tagSupport":{"valueSet":"invalid"},"relatedInformation":"invalid"}"#] {
+        let s = linked_server()
+        let _ = s.handle(linked_init(options))?
+        let _ = s.handle(READY)?
+        let output = s.handle(OPEN)?
+        let d = std.json.Cursor.new(output[0]).field("params")?.field("diagnostics")?.index(0)?
+        assert d.get_field("tags")?.is_none()
+        assert d.get_field("codeDescription")?.is_none()
+        assert d.get_field("relatedInformation")?.is_none()
+        let decoded = d.decode<Diagnostic>()?
+        assert decoded.code == .Some("duplicate")
+        assert decoded.message == "Duplicate declaration"
+        assert decoded.related_information.is_empty() && decoded.tags.is_empty()
+    }
+}
+
+test "a service can publish and clear findings on a non-open URI without inventing a version" {
+    let client = Client {}
+    let range = Range { start: pos(2, 0), end: pos(2, 4) }
+    client.publish_unversioned("virtual:test", move [Diagnostic { range, message: "Example" }])
+    client.publish_unversioned("virtual:test", move [])
+    let messages = finish_client(move client)?
+    assert messages.len() == 2
+    for i in 0..messages.len() {
+        let params = std.json.Cursor.new(messages[i]).field("params")?
+        assert params.field("uri")?.as_str()? == "virtual:test"
+        assert params.get_field("version")?.is_none()
+        assert params.field("diagnostics")?.decode<Vec<Diagnostic>>()?.len() == 1 - i
+    }
+}
+
+test "client identity and locale are available to providers and server identity is optional" {
+    let identity = ServerInfo { name: "Example", version: .Some("0.4") }
+    let s = Server.new(move Echo {}, move Handlers<Echo> { server_info: .Some(move identity) })
+    let request = INIT.replace(r#""capabilities":{}"#,
+        r#""capabilities":{},"clientInfo":{"name":"Editor","version":"1.2"},"locale":"ja-JP","processId":123"#)
+    let output = s.handle(request)?
+    let info = std.json.Cursor.new(output[0]).field("result")?.field("serverInfo")?
+    assert info.field("name")?.as_str()? == "Example" && info.field("version")?.as_str()? == "0.4"
+    let settings = s.workspace().settings
+    assert settings.locale == .Some("ja-JP") && settings.process_id == .Some(123)
+    assert settings.client_info is .Some(c) && c.name == "Editor" && c.version == .Some("1.2")
+    let fallback = echo_server()
+    let plain = fallback.handle(INIT)?
+    assert std.json.Cursor.new(plain[0]).field("result")?.get_field("serverInfo")?.is_none()
+    assert fallback.workspace().settings.locale.is_none()
+    assert fallback.workspace().settings.client_info.is_none()
+}

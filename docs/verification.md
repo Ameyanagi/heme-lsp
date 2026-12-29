@@ -13,7 +13,7 @@ blood test --release
 
 ## Layers and evidence
 
-1. Sibling `*_tests.blood` files exercise each package boundary and include small regression examples. A seeded `std.Tape` test should retain a deterministic example for any defect found during shrinking.
+1. Sibling `*_tests.blood` files exercise each package boundary and include small regression examples. Seeded `std.Tape` tests check frame fragmentation, Unicode coordinate conversions and reconstruction from changed lines. Retain a deterministic example for any defect found during shrinking.
 2. The [lifecycle model](../verification/lifecycle_tests.blood) lives in a separate package. It drives only the public API and probes a disposable copy of the server. Blood's `verify` package explores the finite model and replays every reachable edge on a fresh implementation.
 3. Native integration tests exercise process exit, framing, invalid payload recovery, Unicode edit traces and real editor behavior. A clean consumer must type-check, build and run outside the original workspace.
 4. Release measurements report quantiles and input sizes. Correctness checks remain deterministic. Changes to algorithms should include matched measurements and an account of any regressions.

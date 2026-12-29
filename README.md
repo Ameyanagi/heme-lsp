@@ -77,6 +77,8 @@ The return type `Answer<T>` separates a value, an empty result and an applicatio
 - Convert byte offsets with `doc.range(start, end)`. For a single line, `doc.line_range(line, start, end)` accepts byte columns. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
 - During analysis, `ctx.previous` borrows the last readable snapshot when one exists. Use `ctx.document.changes_since(old)` for the affected lines. Rebuild from the current snapshot on open or after a lost change.
 - Use `doc.location(range)` for an owned definition or reference. Use `ctx.workspace.documents.get(uri)` to consult another open file. The framework does not read paths from editor URIs.
+- Set `Handlers.server_info` to a `ServerInfo` with a name and optional version. Read `ctx.workspace.settings.client_info` and `locale` for editor metadata.
+- Add `RelatedInformation` to a [diagnostic](heme/features/diagnostics.blood) to link to another location. Heme only sends tags, related locations and documentation links the client supports. For application-managed files outside the open overlay, use `client.publish_unversioned(uri, move diagnostics)`.
 - Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
 - For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
 
