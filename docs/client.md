@@ -88,6 +88,10 @@ Use `log_message` for a log entry and `show_message` for a popup. Both accept `.
 
 `publish_diagnostics` includes the document version. `client.support().diagnostic_versions` tells you whether the editor reports interpreting this field. Keep checking for stale work on the server, especially when the editor ignores versions. Use `publish_unversioned` for a URI managed outside the open document store.
 
+### Diagnostic codes
+
+Use `code: .Some(.Text("E001"))` for a string or `code: .Some(.Integer(7))` for a signed 32-bit integer. Omit the field for an uncoded finding. Publishing, pulling, attaching findings to actions and calling `diagnostic.reported()` preserve the distinction between `7` and `"7"`. An editor can also return a code from another service. Check the source and document before applying a fix.
+
 ### Markdown diagnostic messages
 
 Always write a complete plain `message`. Set the optional `markdown` as well when formatting helps:
