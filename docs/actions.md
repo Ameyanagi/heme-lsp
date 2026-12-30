@@ -33,7 +33,6 @@ Use the [executable service test](../example/main_tests.blood) as a template. Op
 
 Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with eager, versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). The editor must advertise `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. Missing support leaves other providers available. Use `heme.CodeAction.disabled("Fix spelling", "Read-only draft")` when the operation is unavailable. Supporting editors get an explanation and an empty edit. Other editors get no disabled choice. Commands, lazy resolution, edits to closed files and file creation, deletion or renaming are outside this API.
 
-
 ## Editor integration
 
 With Neovim 0.11, the built-in workspace edit helper accepts `documentChanges` but some builds omit this capability from the handshake. Pass the following capabilities when starting the client, as in the [tested setup](../tests/editors/neovim.lua).
@@ -44,4 +43,6 @@ capabilities.workspace.workspaceEdit.documentChanges = true
 vim.lsp.start({ name = 'notes', cmd = { '/path/to/notes-lsp' }, capabilities = capabilities })
 ```
 
-When writing an editor adapter, remember which buffers and versions were open when requesting actions. Discard a late response if a target closes, changes, or the request is cancelled. The [Notes middleware](../editors/vscode/extension.cjs) checks its one target. An editor applying a change to several documents needs to check every target first.
+When writing an editor adapter, remember which buffers and versions were open when requesting actions. Discard a late response if a target closes, changes, or the request is cancelled. The [Notes middleware](../editors/vscode/extension.cjs) supports saved and untitled documents. It drops the whole response if the source changes, closes, switches language or the request is cancelled. It also checks every other target of each edit against the open documents at request time. A stale companion discards just the choices that would edit it.
+
+These checks run when the provider returns. VS Code's language client converts the response to a plain `WorkspaceEdit`. An adapter that holds a menu or preview open must recheck every target immediately before applying the edit. Never reuse cached edits after a close and reopen, even when the URI and version match.

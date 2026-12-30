@@ -4,18 +4,49 @@ const { clientOptions } = require('./extension.cjs')
 
 async function testLateActions() {
   const provide = clientOptions.middleware.provideCodeActions
-  for (const outcome of ['current', 'changed', 'closed', 'cancelled']) {
-    const document = { version: 4, isClosed: false }
+  for (const outcome of ['current', 'changed', 'closed', 'cancelled', 'mode']) {
+    const document = { uri: vscode.Uri.parse('untitled:test'), languageId: 'heme-notes', version: 4, isClosed: false }
     const token = { isCancellationRequested: false }
     let release
     const response = new Promise(resolve => { release = resolve })
     const request = provide(document, {}, {}, token, () => response)
     if (outcome === 'changed') document.version++
     if (outcome === 'closed') document.isClosed = true
+    if (outcome === 'mode') document.languageId = 'plaintext'
     if (outcome === 'cancelled') token.isCancellationRequested = true
     release([{ title: 'Only current actions survive' }])
     assert.equal((await request).length, outcome === 'current' ? 1 : 0, outcome)
   }
+}
+
+async function testUnsaved(source) {
+  const peer = await vscode.workspace.openTextDocument({ content: '日本語 🔬 TODO', language: 'heme-notes' })
+  const editor = await vscode.window.showTextDocument(peer)
+  const warnings = () => vscode.languages.getDiagnostics(peer.uri)
+  await waitFor(() => warnings().length === 1, 'Unsaved notes should work before the first save')
+  const { range } = warnings()[0]
+  assert.equal(peer.getText(range), 'TODO')
+  const fixes = await vscode.commands.executeCommand('vscode.executeCodeActionProvider', peer.uri, range, 'quickfix')
+  const fix = fixes.find(item => item.title === 'Mark task as done')
+  assert.equal(fix.edit.get(peer.uri)[0].newText, 'DONE')
+  // Simulate a delayed cross-file answer with real VS Code document objects.
+  // Rechecking the original document alone would let the stale peer edit in.
+  const provide = clientOptions.middleware.provideCodeActions
+  const ask = async change => {
+    const patch = new vscode.WorkspaceEdit()
+    patch.insert(peer.uri, new vscode.Position(0, 0), 'prefix')
+    const actions = [{ title: 'other tab', edit: patch }, { title: 'this tab' }]
+    return provide(source, {}, {}, { isCancellationRequested: false }, async () => {
+      await change()
+      return actions
+    })
+  }
+  assert.equal((await ask(async () => {})).length, 2)
+  const edited = await ask(() => editor.edit(builder => builder.insert(new vscode.Position(0, 0), 'x')))
+  assert.deepEqual(edited.map(a => a.title), ['this tab'])
+  const switched = await ask(() => vscode.languages.setTextDocumentLanguage(peer, 'plaintext'))
+  assert.deepEqual(switched.map(a => a.title), ['this tab'])
+  await waitFor(() => !warnings().length, 'Changing language must clear the previous warning')
 }
 
 async function waitFor(check, message) {
@@ -87,5 +118,6 @@ exports.run = async function () {
   } finally {
     await vscode.commands.executeCommand('workbench.action.files.revert')
   }
-  console.log('Heme Notes passed VS Code hover, UTF-16 diagnostics, Quick Fix, undo and edit tests')
+  await testUnsaved(doc)
+  console.log('Heme Notes passed VS Code hover, UTF-16 diagnostics, Quick Fix, undo, unsaved buffers and late peer edits')
 }
