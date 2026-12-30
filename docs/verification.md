@@ -42,9 +42,9 @@ This is exhaustive for the declared abstraction. It does not prove arbitrary han
 
 ## Incremental document model
 
-The [overlay model](../verification/overlay_tests.blood) exercises the modular constructor through its public API. It has 19 reachable states and 228 directed transitions. The inputs include open, a valid UTF-16 edit, an edit splitting a surrogate pair, a malformed batch alongside an unpaired UTF-16 unit, an unrelated trace notification with a lone unit, a version jump, replacement, close, hover, malformed JSON, initialized and shutdown. It checks exact text, version watermarks, stale-event suppression, recovery, and the number, type and version of outgoing notifications. A parse error and a diagnostic clear may legitimately occur in the same step.
+The [overlay model](../verification/overlay_tests.blood) exercises the modular constructor through its public API. It has 19 reachable states and 304 directed transitions. The inputs include open, a valid UTF-16 edit, an edit splitting a surrogate pair, a malformed batch alongside an unpaired UTF-16 unit, an unrelated trace notification with a lone unit, a foreign language open, damaged open metadata, close notifications with and without readable identities, a version jump, replacement, close, hover, malformed JSON, initialized and shutdown. It checks exact text, version watermarks, stale-event suppression, recovery, and the number, type and version of outgoing notifications. A parse error and a diagnostic clear may legitimately occur in the same step.
 
-The lifecycle model uses a hover-only service and no open documents. The overlay model uses one URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
+The lifecycle model uses a hover-only service and no open documents. The overlay model uses one tracked URI, a second excluded URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
 
 ## External checks
 

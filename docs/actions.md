@@ -25,10 +25,23 @@ The default advertised kind is `quickfix`. To implement other kinds, list the fa
 
 Use an exact range from `doc.range` or `doc.line_range`. Each range uses the negotiated position encoding. Keep all coordinates relative to the original document. Multiple inserts at the same point retain their original order. Put a replacement at that point after any inserts. See the [edit contract](architecture.md#provider-edits) for ordering and limits.
 
-Read `request.diagnostics` as optional hints. Other extensions can supply a numeric or string code, an earlier range or unrelated data. Use `d.data<T>()` with a type that implements `std.Json`, and handle absent or invalid data. A malformed individual hint is skipped. When testing, convert your own `Diagnostic` with `reported()`.
+Read `request.diagnostics` as optional hints. Other extensions can supply a numeric or string code, an earlier range or unrelated data. Use `d.data<T>()` with a type that implements `std.Json`, and handle absent or invalid data. A malformed individual hint is skipped. Null data means no attachment. Null `only` or `triggerKind` fields get the same defaults as absent values. When testing, convert your own `Diagnostic` with `reported()`.
 
 ## Check the workflow
 
 Use the [executable service test](../example/main_tests.blood) as a template. Open text that includes an emoji and two identical markers. Request actions at the second one with a diagnostic hint for the first one. Check the replacement, call `editor.apply_action(actions[0])?` and inspect both the document and the remaining warning. Also test a changed or reopened document between selecting and applying the fix.
 
-Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with eager, versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). The editor must advertise `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. Missing support leaves other providers available. Disabled choices are omitted for editors without `disabledSupport`. Commands, lazy resolution, edits to closed files and file creation, deletion or renaming are outside this API.
+Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with eager, versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). The editor must advertise `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. Missing support leaves other providers available. Use `heme.CodeAction.disabled("Fix spelling", "Read-only draft")` when the operation is unavailable. Supporting editors get an explanation and an empty edit. Other editors get no disabled choice. Commands, lazy resolution, edits to closed files and file creation, deletion or renaming are outside this API.
+
+
+## Editor integration
+
+With Neovim 0.11, the built-in workspace edit helper accepts `documentChanges` but some builds omit this capability from the handshake. Pass the following capabilities when starting the client, as in the [tested setup](../tests/editors/neovim.lua).
+
+```lua
+local capabilities = vim.lsp.protocol.make_client_capabilities()
+capabilities.workspace.workspaceEdit.documentChanges = true
+vim.lsp.start({ name = 'notes', cmd = { '/path/to/notes-lsp' }, capabilities = capabilities })
+```
+
+When writing an editor adapter, remember which buffers and versions were open when requesting actions. Discard a late response if a target closes, changes, or the request is cancelled. The [Notes middleware](../editors/vscode/extension.cjs) checks its one target. An editor applying a change to several documents needs to check every target first.

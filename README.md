@@ -99,6 +99,7 @@ Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each 
 
 The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
 
+- Set `Handlers.language_ids` to the exact modes the server handles, for example `["uslaw"]`. An empty list accepts all modes. An excluded document stays outside the workspace even if a client sends it. Match the editor's language ID so unsaved documents work without a filename.
 - Use `ctx.offset_at(point)` or `ctx.line_prefix(point)` to reuse the editor caret's byte offset. Outside a callback the same operations are available on `Document`. A token's `range.contains(point)` excludes its end. For navigation just after a name, try `range.touches(point)` if no token contains the point.
 - Convert byte offsets with `doc.range(start, end)`. For a single line, `doc.line_range(line, start, end)` accepts byte columns. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
 - During analysis, `ctx.previous` borrows the last readable snapshot when one exists. Use `ctx.document.changes_since(old)` for the affected lines. Rebuild from the current snapshot on open or after a lost change.

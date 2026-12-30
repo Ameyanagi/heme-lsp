@@ -11,15 +11,18 @@ async function provideCodeActions(document, range, context, token, next) {
   return document.isClosed || token.isCancellationRequested || document.version !== version ? [] : actions
 }
 
+const clientOptions = {
+  documentSelector: [{ language: 'heme-notes', scheme: 'file' }],
+  middleware: { provideCodeActions }
+}
+
+exports.clientOptions = clientOptions
 exports.activate = async function () {
   const command = path.resolve(__dirname, '../../notes-lsp')
   client = new LanguageClient(
     'heme-notes', 'Heme Notes',
     { command, transport: TransportKind.stdio, options: { cwd: path.dirname(command) } },
-    {
-      documentSelector: [{ language: 'heme-notes', scheme: 'file' }],
-      middleware: { provideCodeActions }
-    }
+    clientOptions
   )
   await client.start()
 }

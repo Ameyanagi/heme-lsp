@@ -37,7 +37,7 @@ Treat a malformed body and a lost frame boundary differently. A complete payload
 
 The dispatch limit is 16 MiB of encoded JSON, including escaping. The standalone decoder rejects anything larger. The stdio runner drains bodies up to 256 MiB when it has a valid frame length. It retains at most 64 KiB of envelope data, replacing long string values with a non-string marker. This summary is used only to route a rejection. It is never delivered to a provider. A skipped open or change with an identifiable target requires a smaller, newer full snapshot or a close and reopen. An unidentifiable lost edit invalidates the overlay conservatively. A declared body above 256 MiB ends the stream.
 
-Some editors split UTF-16 text before JSON encoding. Heme tolerates lone units in document text and code-action diagnostic messages by replacing each with U+FFFD. IDs, method names, keys and URIs stay strict. For a complete but rejected change with a unique target, Heme invalidates only that snapshot. An unrelated rejected request with a readable ID receives an error without changing the overlay.
+Some editors split UTF-16 text before JSON encoding. Heme tolerates lone units in document text and code-action diagnostic messages by replacing each with U+FFFD. IDs, method names, keys and URIs stay strict. An unusable diagnostic hint is dropped individually. A rejected open cannot displace an existing buffer. A close with an unreadable URI leaves the buffers alone. A close with readable method and URI can still release its buffer when an auxiliary string is damaged. For a complete but rejected change with a unique target, Heme invalidates only that snapshot. An unrelated rejected request with a readable ID receives an error without changing the overlay.
 
 | Phase | Inputs and outputs |
 | --- | --- |
@@ -52,6 +52,8 @@ The [3.18 specification](https://microsoft.github.io/language-server-protocol/sp
 The connection keeps the editor's initialization metadata, including its preferred locale. `Handlers.server_info` supplies an optional service name and version. During negotiation, Heme records the editor's supported completion and symbol kinds. Extended kinds outside the offered set fall back to a related kind from the initial protocol. Diagnostic tags, related locations, diagnostic data and documentation links are filtered independently for each connection. Check `client.diagnostic_support()` before constructing expensive fields. Treat diagnostic data returned by clients as untrusted. Publish messages that make sense without optional fields.
 
 ## Document contract
+
+When `Handlers.language_ids` is nonempty, only a matching `didOpen` creates a snapshot or a recovery watermark. Excluded documents cannot trigger analysis, become edit targets or produce a diagnostic clear on close. The editor supplies the language ID for both saved and unsaved text. It should send a close followed by a new open on a mode change.
 
 A snapshot retains URI, language ID, version, encoding and exact text including line endings. Byte offsets are internal. The supported editor units are UTF-8 bytes, UTF-16 code units and UTF-32 scalar values. Treat CRLF as one line break and accept lone CR and LF. Preserve a final empty line. Check scalar boundaries and clamp overlong columns at the end of a line. A gap inside CRLF maps to the preceding line end.
 

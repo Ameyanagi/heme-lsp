@@ -1,5 +1,22 @@
 const assert = require('node:assert/strict')
 const vscode = require('vscode')
+const { clientOptions } = require('./extension.cjs')
+
+async function testLateActions() {
+  const provide = clientOptions.middleware.provideCodeActions
+  for (const outcome of ['current', 'changed', 'closed', 'cancelled']) {
+    const document = { version: 4, isClosed: false }
+    const token = { isCancellationRequested: false }
+    let release
+    const response = new Promise(resolve => { release = resolve })
+    const request = provide(document, {}, {}, token, () => response)
+    if (outcome === 'changed') document.version++
+    if (outcome === 'closed') document.isClosed = true
+    if (outcome === 'cancelled') token.isCancellationRequested = true
+    release([{ title: 'Only current actions survive' }])
+    assert.equal((await request).length, outcome === 'current' ? 1 : 0, outcome)
+  }
+}
 
 async function waitFor(check, message) {
   for (let i = 0; i < 100; i++) {
@@ -10,6 +27,7 @@ async function waitFor(check, message) {
 }
 
 exports.run = async function () {
+  await testLateActions()
   const extension = vscode.extensions.getExtension('heme-local.heme-notes')
   assert.ok(extension)
   const text = await vscode.workspace.openTextDocument({ content: 'TODO', language: 'plaintext' })
