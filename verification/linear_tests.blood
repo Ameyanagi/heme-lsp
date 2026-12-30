@@ -1,0 +1,500 @@
+namespace conformance
+
+// Real threads drive one Execution, each in the role its API assigns. The
+// recorded calls must fit some sequential order of the reference queue below.
+// Nothing here imports the queue's own bookkeeping or its private steps.
+
+@derive(Copy, Eq, Hash)
+priv struct RaceJob { serial: u64, id: u64 }
+
+@derive(Copy, Eq, Hash)
+priv enum RaceReply { Answered { job: RaceJob }, Cancelled { id: u64 } }
+
+// The service thread makes one long run call. Its callback brackets the steps
+// an editor can tell apart, so Begin, Finish, Publish and Stop come from there.
+// Each next_output call first frees the previous batch, then takes a new one.
+@derive(Eq)
+priv enum RaceOp {
+    Offer { job: RaceJob, admitted: bool }
+    Cancel { id: u64, admitted: bool }
+    End
+    Load { load: heme.ExecutionLoad }
+    Begin { serial: u64 }
+    Poll { cancelled: bool }
+    Finish
+    Publish
+    Stop
+    Release
+    Take { replies: Vec<RaceReply> }
+    Drained
+}
+
+@derive(Eq, Hash)
+priv struct RaceState {
+    queue: Vec<RaceJob> = []
+    // The request whose reply nobody has claimed yet.
+    owed: Option<RaceJob> = .None
+    busy: bool = false
+    flagged: bool = false
+    // A completed answer on its way to the output queue.
+    answer: Option<RaceJob> = .None
+    output: Vec<RaceReply> = []
+    writing: u64 = 0
+    ended: bool = false
+    closed: bool = false
+}
+
+@derive(Copy)
+priv struct RaceModel { messages: u64, output: u64, request_bytes: u64 }
+
+priv fn race_output_full(m: RaceModel, s: RaceState) -> bool { s.output.len() + s.writing >= m.output }
+
+// Every outstanding request with the id is answered, the running one first.
+priv fn race_cancel(m: RaceModel, mut s: RaceState, id: u64) -> bool {
+    let running = s.owed is .Some(job) && job.id == id
+    let waiting = [job for job in s.queue if job.id == id].len()
+    if !running && waiting == 0 { return true }
+    if race_output_full(m, s) { return false }
+    if running {
+        s.owed = .None
+        s.flagged = true
+        s.output.push(.Cancelled(id))
+    }
+    for _ in 0..waiting { s.output.push(.Cancelled(id)) }
+    s.queue = [job for job in s.queue if job.id != id]
+    true
+}
+
+impl verify.Model<RaceState, RaceOp> for RaceModel {
+    fn init(_m: Self, mut out: Vec<RaceState>) { out.push(RaceState {}) }
+
+    // Histories supply the calls. This model is never explored by itself.
+    fn actions(_m: Self, _s: RaceState, mut _out: Vec<RaceOp>) {}
+
+    fn step(m: Self, before: RaceState, op: RaceOp) -> Option<RaceState> {
+        let s = before.clone()
+        let allowed = match op {
+            .Offer { job, admitted } => {
+                let room = s.queue.len() < m.messages
+                if room { s.queue.push(job) }
+                !s.ended && admitted == room
+            },
+            .Cancel { id, admitted } => !s.ended && race_cancel(m, mut s, id) == admitted,
+            .End => {
+                s.ended = true
+                true
+            },
+            .Load(load) => load.queued == s.queue.len() && load.running == s.busy &&
+                load.queued_bytes == s.queue.len() * m.request_bytes &&
+                load.output_messages == s.output.len() + s.writing,
+            .Begin(serial) => {
+                if s.busy || s.answer.is_some() || s.queue.is_empty() || s.queue[0].serial != serial { return .None }
+                s.owed = .Some(s.queue[0])
+                s.queue = [s.queue[i] for i in 1..s.queue.len()]
+                s.busy = true
+                s.flagged = false
+                true
+            },
+            .Poll(cancelled) => s.busy && s.flagged == cancelled,
+            .Finish => {
+                if !s.busy { return .None }
+                s.answer = s.owed
+                s.owed = .None
+                s.busy = false
+                true
+            },
+            // Without an answer to deliver, a cancellation already replied.
+            .Publish => {
+                if s.busy { return .None }
+                if s.answer is .Some(job) {
+                    if race_output_full(m, s) { return .None }
+                    s.output.push(.Answered(job))
+                }
+                s.answer = .None
+                true
+            },
+            .Stop => {
+                s.closed = true
+                s.ended && s.queue.is_empty() && !s.busy && s.answer.is_none()
+            },
+            .Release => {
+                s.writing = 0
+                true
+            },
+            .Take(replies) => {
+                if s.writing != 0 || s.output.is_empty() || s.output != replies { return .None }
+                s.writing = replies.len()
+                s.output = []
+                true
+            },
+            .Drained => s.closed && s.output.is_empty() && s.writing == 0,
+        }
+        if allowed { .Some(move s) } else { .None }
+    }
+}
+
+priv fn race_reply_name(reply: RaceReply) -> str {
+    match reply { .Answered(job) => "answer ${job.serial}", .Cancelled(id) => "cancelled id $id" }
+}
+
+impl verify.Named<RaceOp> for RaceModel {
+    fn action_name(_m: Self, op: RaceOp) -> str {
+        match op {
+            .Offer { job, admitted } => "offer(${job.serial}, id ${job.id})->$admitted",
+            .Cancel { id, admitted } => "cancel(id $id)->$admitted",
+            .End => "end_input",
+            .Load(load) => "load->${load.queued} queued, running ${load.running}, ${load.output_messages} out",
+            .Begin(serial) => "begin(${serial})",
+            .Poll(cancelled) => "is_cancelled->$cancelled",
+            .Finish => "finish",
+            .Publish => "publish",
+            .Stop => "stop",
+            .Release => "release",
+            .Take(replies) => "take->${[race_reply_name(reply) for reply in replies]}",
+            .Drained => "take->none",
+        }
+    }
+}
+
+// One process-wide counter orders the stamps. The fences make a call that
+// returned before another began visible to it, even though the counter itself
+// is relaxed. No lock is held across a call, so real overlap is preserved.
+priv fn race_tick() -> u64 {
+    std.sync.fence(.SeqCst)
+    let now = std.sync.next_unique_id()
+    std.sync.fence(.SeqCst)
+    now
+}
+
+// The service cannot borrow harness state, so it keeps its stamps itself and
+// returns them to the test over a custom request after the race.
+@derive(Copy, std.Json)
+priv struct RaceMark { serial: u64, entered: u64, first: u64, saw: bool, second: u64, still: bool }
+
+priv struct RaceService { marks: Vec<RaceMark> = [] }
+
+priv const RACE_TEXT: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:r","languageId":"x","version":1,"text":"0123456789\n0123456789"}}}"#
+
+// The column names the request. Line 1 asks the callback to hold until cancelled.
+priv fn race_request(job: RaceJob, hold: bool = false) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:r"},"position":{"line":LINE,"character":COLUMN}}}"#
+        .replace("ID", "${job.id}").replace("LINE", if hold { "1" } else { "0" }).replace("COLUMN", "${job.serial}")
+}
+
+priv fn race_hover(mut service: RaceService, ctx: heme.Context, at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    let entered = race_tick()
+    while at.line == 1 && !ctx.is_cancelled() {}
+    let saw = ctx.is_cancelled()
+    let first = race_tick()
+    let still = ctx.is_cancelled()
+    let second = race_tick()
+    service.marks.push(RaceMark { serial: at.character, entered, first, saw, second, still })
+    .Value(heme.Hover { text: "${at.character}" })
+}
+
+priv fn race_marks(mut service: RaceService, _w: heme.Workspace, _p: heme.CustomParams, mut _c: heme.Client)
+    -> heme.CustomReply { heme.CustomReply.value(service.marks) }
+
+priv fn race_server() -> heme.Server<RaceService> fails { heme.CustomRouteError, heme.ProtocolError } {
+    let handlers = heme.Handlers<RaceService> { hover: .Some(race_hover) }
+    handlers.custom_request("test/marks", race_marks)?
+    let server = heme.Server.new(move RaceService {}, move handlers)
+    let _ = server.handle(payload(.Initialize))?
+    let _ = server.handle(payload(.Initialized))?
+    let _ = server.handle(RACE_TEXT)?
+    server
+}
+
+priv const RACE_INPUT: u16 = 1
+priv const RACE_SERVICE: u16 = 2
+priv const RACE_OUTPUT: u16 = 3
+priv const RACE_WATCHER: u16 = 4
+
+priv fn race_call(client: u16, invoked: u64, returned: u64, move op: RaceOp) -> verify.Call<RaceOp> {
+    verify.Call.completed<RaceOp>(client, invoked, returned, 0, move op)
+}
+
+@derive(Copy, Eq)
+priv enum RaceInput { Request { job: RaceJob, hold: bool }, Cancel { id: u64 }, AwaitRunning, Load }
+
+priv fn race_load(execution: heme.Execution, client: u16) -> verify.Call<RaceOp> {
+    let invoked = race_tick()
+    let load = execution.load()
+    race_call(client, invoked, race_tick(), .Load(load))
+}
+
+// A refused message is recorded and given up, so every history is finite.
+priv fn race_feed(execution: heme.Execution, script: Vec<RaceInput>, gate: std.sync.Barrier) -> Vec<verify.Call<RaceOp>> {
+    let calls: Vec<verify.Call<RaceOp>> = []
+    let _ = gate.wait()
+    for input in script {
+        match input {
+            // These loads only wait for a condition and are left out.
+            .AwaitRunning => while !execution.load().running {},
+            .Load => calls.push(race_load(execution, RACE_INPUT)),
+            .Request { job, hold } => {
+                let message = heme.Incoming.new(std.bytes.Bytes.from_vec(std.bytes.of_str(race_request(job, hold))))
+                let invoked = race_tick()
+                let admitted = execution.offer(move message).is_none()
+                calls.push(race_call(RACE_INPUT, invoked, race_tick(), .Offer { job, admitted }))
+            },
+            .Cancel(id) => {
+                let text = r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$id")
+                let message = heme.Incoming.new(std.bytes.Bytes.from_vec(std.bytes.of_str(text)))
+                let invoked = race_tick()
+                let admitted = execution.offer(move message).is_none()
+                calls.push(race_call(RACE_INPUT, invoked, race_tick(), .Cancel { id, admitted }))
+            },
+        }
+    }
+    let invoked = race_tick()
+    execution.end_input()
+    calls.push(race_call(RACE_INPUT, invoked, race_tick(), .End))
+    calls
+}
+
+priv fn race_watch(execution: heme.Execution, count: u64, gate: std.sync.Barrier) -> Vec<verify.Call<RaceOp>> {
+    let _ = gate.wait()
+    [race_load(execution, RACE_WATCHER) for _ in 0..count]
+}
+
+priv struct RaceBatch { invoked: u64, returned: u64, messages: Vec<std.bytes.Bytes> }
+
+// The first call is invoked before the gate opens. It cannot return until a
+// reply exists, so it overlaps every offer up to that reply.
+priv fn race_collect(execution: heme.Execution, gate: std.sync.Barrier) -> Vec<RaceBatch> {
+    let batches: Vec<RaceBatch> = []
+    let invoked = race_tick()
+    let _ = gate.wait()
+    loop {
+        let messages = execution.next_output() ?? []
+        let returned = race_tick()
+        let finished = messages.is_empty()
+        batches.push(RaceBatch { invoked, returned, messages: move messages })
+        if finished { return batches }
+        invoked = race_tick()
+    }
+}
+
+priv fn race_decode(raw: std.bytes.Bytes) -> RaceReply fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let id = root.field("id")?.as_u64()?
+    if root.get_field("error")? is .Some(error) {
+        // Any other error has no place in the model and fails the check.
+        return .Cancelled(if error.field("code")?.as_i64()? == -32800 { id } else { 99 })
+    }
+    let text = root.field("result")?.field("contents")?.field("value")?.as_str()?
+    .Answered(RaceJob { serial: std.json.Cursor.new(text).as_u64()?, id })
+}
+
+priv fn race_history(base: heme.Server<RaceService>, script: Vec<RaceInput>, limits: heme.ExecutionLimits, loads: u64)
+    -> Vec<verify.Call<RaceOp>> needs { std.tasks.Tasks, std.test.Asserts } fails { heme.ProtocolError, std.json.Bad } {
+    let server = base.clone()
+    let execution = heme.Execution.new(limits)
+    defer heme.Execution.close(move execution)
+    let gate = std.sync.Barrier.new(4)
+    let started = race_tick()
+    let (calls, watched, batches) = scope {
+        let output = fork { race_collect(execution, gate) }
+        let watcher = fork { race_watch(execution, loads, gate) }
+        let input = fork { race_feed(execution, script, gate) }
+        let _ = gate.wait()
+        let code = execution.run(mut server) ?? 9u8
+        assert code == 1
+        (input.join_ok(), watcher.join_ok(), output.join_ok())
+    }
+    let stopped = race_tick()
+    calls.append_move(move watched)
+
+    let answer = server.handle(r#"{"jsonrpc":"2.0","id":9,"method":"test/marks"}"#)?
+    let marks = std.json.Cursor.new(answer[0]).field("result")?.decode<Vec<RaceMark>>()?
+    let free = started
+    let finishing = false
+    for mark in marks {
+        // Everything run did since the previous callback fits this interval.
+        if finishing {
+            calls.push(race_call(RACE_SERVICE, free, mark.entered, .Finish))
+            calls.push(race_call(RACE_SERVICE, free, mark.entered, .Publish))
+        }
+        calls.push(race_call(RACE_SERVICE, free, mark.entered, .Begin(mark.serial)))
+        calls.push(race_call(RACE_SERVICE, mark.entered, mark.first, .Poll(mark.saw)))
+        calls.push(race_call(RACE_SERVICE, mark.first, mark.second, .Poll(mark.still)))
+        free = mark.second
+        finishing = true
+    }
+    if finishing {
+        calls.push(race_call(RACE_SERVICE, free, stopped, .Finish))
+        calls.push(race_call(RACE_SERVICE, free, stopped, .Publish))
+    }
+    calls.push(race_call(RACE_SERVICE, free, stopped, .Stop))
+
+    for batch in batches {
+        calls.push(race_call(RACE_OUTPUT, batch.invoked, batch.returned, .Release))
+        let replies = [race_decode(raw)? for raw in batch.messages]
+        calls.push(race_call(RACE_OUTPUT, batch.invoked, batch.returned,
+            if replies.is_empty() { .Drained } else { .Take(move replies) }))
+    }
+    calls
+}
+
+priv fn race_proof(calls: Vec<verify.Call<RaceOp>>, limits: heme.ExecutionLimits, name: str)
+    -> verify.Proof<verify.Call<RaceOp>> {
+    let model = RaceModel {
+        messages: limits.messages, output: limits.output_messages
+        request_bytes: race_request(RaceJob { serial: 1, id: 1 }).len()
+    }
+    verify.spec<RaceModel, RaceState, RaceOp>(model)
+        .try_linearizable(calls.clone(), .{ name: name.clone(), max_configs: 200000, shrink_replays: 32 })
+}
+
+priv fn race_assert_proved(calls: Vec<verify.Call<RaceOp>>, limits: heme.ExecutionLimits, name: str)
+    needs { std.test.Asserts } {
+    let proof = race_proof(calls, limits, name)
+    proof.assert_proved()
+    // All recorded calls took part in one search over one shared queue.
+    assert proof is .Proved { stats: .Linear { calls: checked, keys, .. } } && checked == calls.len() && keys == 1
+}
+
+priv fn race_rejects(calls: Vec<verify.Call<RaceOp>>, limits: heme.ExecutionLimits, fault: str) -> verify.BreakVerdict {
+    verify.breaks(fault, race_proof(calls, limits, fault), .{ kind: .Some(.Linearizability) })
+}
+
+// Change what one call reported and leave its interval alone.
+priv fn race_with(calls: Vec<verify.Call<RaceOp>>, from: RaceOp, to: RaceOp) -> Vec<verify.Call<RaceOp>>
+    needs { std.test.Asserts } {
+    let changed = calls.clone()
+    let i = changed.len()
+    while i > 0 {
+        i -= 1
+        if changed[i].op == from {
+            changed[i].op = to.clone()
+            return changed
+        }
+    }
+    assert false
+    changed
+}
+
+priv fn race_replies(calls: Vec<verify.Call<RaceOp>>) -> Vec<RaceReply> {
+    let all: Vec<RaceReply> = []
+    for call in calls { if call.op is .Take(replies) { for reply in replies { all.push(reply) } } }
+    all
+}
+
+// Rewrite the reply stream while keeping the batch boundaries. A changed
+// length lands in the last batch.
+priv fn race_with_replies(calls: Vec<verify.Call<RaceOp>>, replies: Vec<RaceReply>) -> Vec<verify.Call<RaceOp>> {
+    let changed = calls.clone()
+    let total = race_replies(calls).len()
+    let at: u64 = 0
+    for i in 0..changed.len() {
+        let size = if changed[i].op is .Take(batch) { batch.len() } else { continue }
+        let end = if at + size == total { replies.len() } else { at + size }
+        changed[i].op = .Take([replies[k] for k in at..end])
+        at += size
+    }
+    changed
+}
+
+priv fn race_overlap(a: verify.Call<RaceOp>, b: verify.Call<RaceOp>) -> bool {
+    a.client != b.client && a.invoke_t < (b.return_t ?? 0) && b.invoke_t < (a.return_t ?? 0)
+}
+
+@tag("model", "native", "threads")
+@timeout(ms: 60000)
+test "concurrent offers, cancellations, loads and replies linearize for every four message script" {
+    provide { std.tasks.PoolTasks } {
+        let base = race_server()?
+        let rejected: u64 = 0
+        for limits in [heme.ExecutionLimits { messages: 2, output_messages: 1 },
+            heme.ExecutionLimits { messages: 1, output_messages: 2 }] {
+            for code in 0..256u64 {
+                // Two bits per message: request or cancel, then which of two ids.
+                let script: Vec<RaceInput> = []
+                let rest = code
+                for serial in 1..5u64 {
+                    let id = 1 + rest % 2
+                    script.push(if rest % 4 < 2 { .Request { job: RaceJob { serial, id }, hold: false } } else { .Cancel(id) })
+                    rest /= 4
+                }
+                let calls = race_history(base, script, limits, 16)?
+                let name = "script $code, ${limits.messages} in, ${limits.output_messages} out"
+                race_assert_proved(calls, limits, name)
+
+                let replies = race_replies(calls)
+                let requests = [input for input in script if input is .Request { .. }].len()
+                // The first request always finds room, so a reply must exist.
+                assert replies.is_empty() == (requests == 0)
+                if replies.is_empty() { continue }
+                let waited = false
+                for call in calls {
+                    if call.op is .Take(_) {
+                        for other in calls { if other.op is .Offer { .. } && race_overlap(call, other) { waited = true } }
+                    }
+                }
+                assert waited
+                // The same real history with its last reply sent twice.
+                replies.push(replies[replies.len() - 1])
+                race_rejects(race_with_replies(calls, replies), limits, "$name, repeated reply").assert_caught()
+                rejected += 1
+            }
+        }
+        // All scripts except the sixteen per limit that only cancel.
+        assert rejected == 480
+    }
+}
+
+@tag("model", "native", "threads")
+@timeout(ms: 20000)
+test "a running cancellation with a reused id linearizes and altered returns do not" {
+    provide { std.tasks.PoolTasks } {
+        let limits = heme.ExecutionLimits { messages: 2, output_messages: 4 }
+        let first = RaceJob { serial: 1, id: 1 }
+        let other = RaceJob { serial: 2, id: 2 }
+        let twin = RaceJob { serial: 3, id: 1 }
+        let extra = RaceJob { serial: 4, id: 2 }
+        let again = RaceJob { serial: 5, id: 1 }
+        // The first callback returns only after its cancellation. That fixes
+        // each result below without fixing how the threads interleave.
+        let calls = race_history(race_server()?, [
+            .Request { job: first, hold: true }, .AwaitRunning,
+            .Request { job: other, hold: false }, .Request { job: twin, hold: false },
+            .Request { job: extra, hold: false }, .Load, .Cancel(1), .Request { job: again, hold: false }
+        ], limits, 4)?
+        race_assert_proved(calls, limits, "running cancellation")
+        let replies = race_replies(calls)
+        assert replies == [.Cancelled(1), .Cancelled(1), .Answered(other), .Answered(again)]
+        let full = heme.ExecutionLoad {
+            queued: 2, queued_bytes: 2 * race_request(first).len(), running: true, output_messages: 0, output_bytes: 0
+        }
+
+        verify.assert_all_break([
+            race_rejects(race_with(calls, .Offer { job: extra, admitted: false }, .Offer { job: extra, admitted: true }),
+                limits, "full queue admits"),
+            race_rejects(race_with(calls, .Cancel { id: 1, admitted: true }, .Cancel { id: 1, admitted: false }),
+                limits, "cancellation refused with room"),
+            race_rejects(race_with(calls, .Load(full), .Load(heme.ExecutionLoad {
+                queued: 1, queued_bytes: race_request(first).len(), running: true, output_messages: 0, output_bytes: 0
+            })), limits, "load misses a request"),
+            // The callback saw its flag set, then a later poll lost it. Only
+            // the last true poll in the history belongs to the held callback.
+            race_rejects(race_with(calls, .Poll(true), .Poll(false)), limits, "flag cleared during callback"),
+            race_rejects(race_with_replies(calls, [replies[0], replies[1], replies[3], replies[2]]), limits, "answers swapped"),
+            race_rejects(race_with_replies(calls, [replies[0], replies[2], replies[3]]), limits, "cancelled twin unanswered"),
+            race_rejects(race_with_replies(calls, [replies[0], .Answered(twin), replies[2], replies[3]]), limits,
+                "queued twin answered"),
+        ])
+    }
+}
+
+@tag("model", "native")
+test "a stale load is rejected only once the offer has returned" {
+    let limits = heme.ExecutionLimits { messages: 2, output_messages: 1 }
+    let empty = heme.ExecutionLoad { queued: 0, queued_bytes: 0, running: false, output_messages: 0, output_bytes: 0 }
+    let offer: RaceOp = .Offer { job: RaceJob { serial: 1, id: 1 }, admitted: true }
+    race_assert_proved([race_call(RACE_INPUT, 1, 4, offer.clone()), race_call(RACE_WATCHER, 2, 3, .Load(empty))],
+        limits, "overlapping load")
+    race_rejects([race_call(RACE_INPUT, 1, 2, offer.clone()), race_call(RACE_WATCHER, 3, 4, .Load(empty))],
+        limits, "stale load").assert_caught()
+}
