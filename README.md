@@ -59,13 +59,17 @@ test "hover counts Unicode scalars after a change" {
     let server = heme.Server.new(move Greeting {}, hover: .Some(hover))
     let client = heme.TestClient.new(move server)?
     let uri = "untitled:sample"
-    client.open(uri, "greeting", "Hello")?
-    client.replace(uri, "水🔬")?
-    let result = client.hover(uri, .{ line: 0, character: 1 })?.get()?
+    let at = client.open_at(uri, "greeting", "水🔬|unit")?
+    let word = client.find(uri, "unit")?
+    assert word.start == at
+    client.change(uri, move [heme.TextEdit { range: word, new_text: "" }])?
+    let result = client.hover(uri, at)?.get()?
     assert result.contents.value == "This line contains 2 Unicode scalars."
     client.shutdown()?
 }
 ```
+
+The test editor removes `|` before opening the document. It converts the caret and the matching word to the negotiated position encoding. Use `marker: "🔎"` as a fourth argument to `open_at` if the text already contains a pipe. `find` expects one literal match. To select the second occurrence, use `client.find_nth(uri, "unit", 1)?`.
 
 Use `client.change` for sequential ranged edits. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
 
