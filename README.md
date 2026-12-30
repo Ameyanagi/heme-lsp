@@ -224,6 +224,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |
 | Handle saves, commands, workspace symbols and file events | `project` | [Workspace providers](docs/project.md) |
 | Request file change notifications | `client.register_watched_files`, `project.did_change_watched_files` | [Watched files](docs/watched-files.md) |
+| Turn providers on and off during a session | `dynamic_providers`, `client.register_provider`, `client.unregister_provider` | [Dynamic registration](docs/dynamic-registration.md) |
 | Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
 | Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |

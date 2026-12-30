@@ -43,13 +43,20 @@ pub struct UnregistrationParams {
 priv fn check_registration(client: Client, mut ids: Set<str>, id: str, method: str) fails { ClientError } {
     if id.is_empty() || method.is_empty() || !ids.insert(id.clone()) { fail .InvalidParams }
     require_client_support(client, client.supports_registration(method))?
+    // A follow-up method cannot independently install or remove its family.
+    let primary = registration_method(method)
+    if primary != method && client.providers.contains(primary) { fail .InvalidParams }
 }
 
 pub fn Client.register_capability(mut client: Client, move registrations: Vec<Registration>) -> i64 fails { ClientError } {
     if registrations.is_empty() { fail .InvalidParams }
     let ids = Set.new<str>()
-    for item in registrations {
+    let changes: Vec<(str, ProviderBinding)> = []
+    let names = PendingNames {}
+    for i in 0..registrations.len() {
+        let item = registrations[i]
         check_registration(client, mut ids, item.id, item.method)?
+        if client.registrations.contains(item.id) { fail .InvalidParams }
         if !item.options.is_empty() && (try jsonrpc.validate_json_value_bytes(item.options)).is_err() { fail .InvalidParams }
         if item.method == WATCHED_FILES_METHOD && !item.options.is_empty() && has_json_member(item.options, "watchers") {
             validate_watched_files_options(client, item.id, item.options)?
@@ -57,14 +64,36 @@ pub fn Client.register_capability(mut client: Client, move registrations: Vec<Re
         if item.method.starts_with("textDocument/") && !item.options.is_empty() {
             validate_document_selector(client, item.options)?
         }
+        if client.providers.get_view(item.method) is .Some(offer) {
+            let options = registration_options(offer, item.options)?
+            let reserved = registration_names(offer, options, mut names)?
+            changes.push((item.id.clone(), ProviderBinding { provider: offer.provider, names: move reserved }))
+            registrations[i].options = move options
+        }
     }
-    client.send_request("client/registerCapability", RegistrationParams { registrations })?
+    let pending = [key.clone() for (key, _) in changes]
+    let call = queue_request(mut client, "client/registerCapability", RegistrationParams { registrations }, move pending)?
+    for (id, binding) in move changes { reserve_registration(mut client, move id, move binding) }
+    call
 }
 
 pub fn Client.unregister_capability(mut client: Client, move unregistrations: Vec<Unregistration>)
     -> i64 fails { ClientError } {
     if unregistrations.is_empty() { fail .InvalidParams }
     let ids = Set.new<str>()
-    for item in unregistrations { check_registration(client, mut ids, item.id, item.method)? }
-    client.send_request("client/unregisterCapability", UnregistrationParams { unregistrations })?
+    let pending: Vec<str> = []
+    let retiring: Vec<u64> = []
+    for item in unregistrations {
+        check_registration(client, mut ids, item.id, item.method)?
+        if client.registrations.get_view(item.id) is .Some(binding) {
+            if binding.provider.method() != item.method || !(binding.state is .Active) { fail .InvalidParams }
+            let .Some(i) = client.registrations.index_of_str_opt(item.id) else { fail .InvalidParams }
+            retiring.push(i)
+            pending.push(item.id.clone())
+        } else if client.providers.contains(item.method) { fail .InvalidParams }
+    }
+    let params = UnregistrationParams { unregistrations }
+    let call = queue_request(mut client, "client/unregisterCapability", params, move pending)?
+    for i in retiring { client.registrations.with_value_mut(i, |mut binding| { binding.state = .Removing }) }
+    call
 }

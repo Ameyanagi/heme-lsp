@@ -98,7 +98,9 @@ The before callbacks require `workspace.workspaceEdit.documentChanges`. Heme che
 
 ## Dispatch a command
 
-Register both `commands` and `execute_command`. Heme advertises the deduplicated list of valid identifiers under [`executeCommandProvider.commands`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_executeCommand). It rejects unlisted names before calling the provider. It never invokes a shell or an operating-system command.
+By default, register both `commands` and `execute_command`. Heme advertises the deduplicated list of valid identifiers under [`executeCommandProvider.commands`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_executeCommand). It rejects unlisted names before calling the provider. It never invokes a shell or an operating-system command.
+
+If commands depend on the workspace, select `dynamic_providers: [.ExecuteCommand]` and use [`client.register_commands`](dynamic-registration.md#choose-what-to-register). Editors without dynamic support receive the original list. Leave it empty if no commands are available at startup.
 
 The provider receives `mut S`, `Workspace`, `ExecuteCommandParams` and `mut Client`. Inspect `params.command`, check `params.argument_count()` and decode individual arguments with `params.argument<T>(index)`. An absent index returns `.None`. A mismatched value fails decoding. Use `argument<Option<T>>` for an argument that may explicitly be null. Validate all arguments before changing state. Return `.Value(JsonValue.new(result))`, `.Empty` or `.Error { code: INVALID_PARAMS, message: "..." }` as appropriate.
 

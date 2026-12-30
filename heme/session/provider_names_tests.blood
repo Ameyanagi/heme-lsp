@@ -1,0 +1,119 @@
+namespace heme
+
+priv const NAMED_CAPS: str = r#"{"workspace":{"executeCommand":{"dynamicRegistration":true},
+    "textDocumentContent":{"dynamicRegistration":true}}}"#
+priv const NEW_COMMAND: str = r#"{"jsonrpc":"2.0","method":"workspace/executeCommand","id":"run","params":{"command":"project.clean"}}"#
+priv const NEW_SCHEME: str = r#"{"jsonrpc":"2.0","method":"workspace/textDocumentContent","id":0,"params":{"uri":"generated:/source"}}"#
+
+priv fn discovered_commands(fallback: bool) -> Handlers<Switches> {
+    let project = ProjectHandlers<Switches> {
+        commands: if fallback { ["fallback"] } else { [] }
+        execute_command: .Some({ mut state, _ws, params, mut _c =>
+            state.visits += 1
+            Answer.Value(JsonValue.new(params.command))
+        })
+        text_document_content: .Some(TextDocumentContentProvider {
+            schemes: if fallback { ["static"] } else { [] }
+            run: { mut state, _ws, params, mut _c =>
+                state.visits += 1
+                Answer.Value(TextDocumentContentResult { text: params.uri.clone() })
+            }
+        })
+    }
+    Handlers<Switches> {
+        project
+        dynamic_providers: [.ExecuteCommand, .TextDocumentContent]
+        work_done_progress: [.ExecuteCommand]
+    }
+}
+
+test "dynamic providers accept only acknowledged command IDs and content schemes" {
+    for fallback in [false, true] {
+        let server = Server.checked(move Switches {}, discovered_commands(fallback))?
+        let init = server.handle(INIT.replace("{}", NAMED_CAPS))?
+        let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("executeCommandProvider")?.is_none() && caps.get_field("workspace")?.is_none()
+        assert server.handle(READY)?.is_empty()
+        assert error_code(server.handle(NEW_COMMAND)?)? == -32601
+        assert error_code(server.handle(NEW_SCHEME)?)? == -32601
+        if !fallback {
+            assert (try server.client.register_provider("x", .ExecuteCommand)) is .Err(.InvalidParams)
+            assert (try server.client.register_provider("x", .TextDocumentContent)) is .Err(.InvalidParams)
+        }
+        assert server.client.register_commands("clean", move ["project.clean", "project.reset"])? == 1
+        assert server.client.register_content_schemes("docs", move ["generated"])? == 2
+        let calls = drain_client(mut server.client)?
+        assert calls.len() == 2
+        let regs = std.json.Cursor.new(calls[0]).field("params")?.field("registrations")?
+        let opts = regs.index(0)?.field("registerOptions")?
+        assert opts.field("commands")?.decode<Vec<str>>()? == ["project.clean", "project.reset"]
+        assert opts.field("workDoneProgress")?.as_bool()? && opts.get_field("documentSelector")?.is_none()
+        assert server.handle(r#"{"jsonrpc":"2.0","id":2,"result":null}"#)?.is_empty()
+        assert error_code(server.handle(NEW_COMMAND)?)? == -32601
+        assert error_code(server.handle(NEW_SCHEME.replace("generated", "static"))?)? == -32602
+        let doc = server.handle(NEW_SCHEME)?
+        let read = std.json.Cursor.new(doc[0])
+        assert read.field("id")?.as_i64()? == 0 && read.field("result")?.field("text")?.as_str()? == "generated:/source"
+        assert server.handle(ALLOW_FIRST)?.is_empty()
+        assert error_code(server.handle(NEW_COMMAND.replace("project.clean", "fallback"))?)? == -32602
+        let result = server.handle(NEW_COMMAND)?
+        let ran = std.json.Cursor.new(result[0])
+        assert ran.field("id")?.as_str()? == "run" && ran.field("result")?.as_str()? == "project.clean"
+        assert server.client.register_commands("tools", move ["project.build"])? == 3
+        assert server.client.unregister_provider("clean")? == 4
+        let _ = drain_client(mut server.client)?
+        assert server.handle(r#"{"jsonrpc":"2.0","id":3,"result":null}"#)?.is_empty()
+        assert server.handle(r#"{"jsonrpc":"2.0","id":4,"result":null}"#)?.is_empty()
+        assert error_code(server.handle(NEW_COMMAND)?)? == -32602
+        let _ = server.handle(NEW_COMMAND.replace("project.clean", "project.build"))?
+        assert server.service.visits == 3
+    }
+}
+
+test "dynamic providers with no static names stay disabled on a static editor" {
+    let server = Server.checked(move Switches {}, discovered_commands(false))?
+    let init = server.handle(VDOC_INIT_STATIC)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert caps.get_field("executeCommandProvider")?.is_none() && caps.get_field("workspace")?.is_none()
+    assert server.handle(READY)?.is_empty()
+    assert (try server.client.register_commands("clean", move ["project.clean"])) is .Err(.Unsupported)
+    assert error_code(server.handle(NEW_COMMAND)?)? == -32601
+    assert error_code(server.handle(NEW_SCHEME)?)? == -32601
+    let regular = Server.checked(move Switches {}, discovered_commands(true))?
+    let _ = regular.handle(VDOC_INIT_STATIC)?
+    let _ = regular.handle(READY)?
+    let _ = regular.handle(NEW_SCHEME.replace("generated", "static"))?
+    let _ = regular.handle(NEW_COMMAND.replace("project.clean", "fallback"))?
+    assert regular.service.visits == 2
+}
+
+test "dynamic providers reject duplicate names atomically and release reservations on failure" {
+    let server = Server.checked(move Switches {}, discovered_commands(true))?
+    let _ = server.handle(INIT.replace("{}", NAMED_CAPS))?
+    let _ = server.handle(READY)?
+    let one = Registration.new("one", "workspace/executeCommand")
+    one.set_options(ExecuteCommandOptions { commands: ["tool", "tool.run"] })
+    let two = Registration.new("two", "workspace/executeCommand")
+    two.set_options(ExecuteCommandOptions { commands: ["tool.run"] })
+    assert (try server.client.register_capability(move [one.clone(), two.clone()])) is .Err(.InvalidParams)
+    assert (try server.client.register_commands("tool", move [])) is .Err(.InvalidParams)
+    assert (try server.client.register_commands("tool", move ["tool", "tool"])) is .Err(.InvalidParams)
+    assert (try server.client.register_commands("tool", move [" tool"])) is .Err(.InvalidParams)
+    assert (try server.client.register_content_schemes("docs", move ["a:"])) is .Err(.InvalidParams)
+    assert server.client.messages.is_empty() && server.pending_client_requests() == 0
+    assert server.client.register_capability(move [one.clone()])? == 1
+    assert (try server.client.register_capability(move [two.clone()])) is .Err(.InvalidParams)
+    assert server.client.register_content_schemes("docs", move ["tool"])? == 2
+    assert server.client.cancel_request(1)?
+    assert server.client.register_capability(move [move two])? == 3
+    let _ = drain_client(mut server.client)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"busy"}}"#)?
+    assert server.client.register_capability(move [move one])? == 4
+    let _ = drain_client(mut server.client)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":4,"result":null}"#)?
+    assert server.client.unregister_provider("one")? == 5
+    assert (try server.client.register_commands("new", move ["tool"])) is .Err(.InvalidParams)
+    let _ = drain_client(mut server.client)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":5,"result":null}"#)?
+    assert server.client.register_commands("new", move ["tool"])? == 6
+}

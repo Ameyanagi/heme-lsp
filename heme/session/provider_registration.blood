@@ -1,0 +1,102 @@
+namespace heme
+
+@derive(Copy)
+priv enum BindingState { Installing, Active, Removing }
+
+priv struct ProviderBinding {
+    provider: DynamicProvider
+    state: BindingState = .Installing
+    names: Vec<str> = []
+}
+
+/// Whether a managed provider registration is in effect. It remains
+/// active while waiting for the editor to accept its removal.
+pub fn Client.registration_active(client: Client, id: str) -> bool {
+    let .Some(binding) = client.registrations.get_view(id) else { return false }
+    !(binding.state is .Installing)
+}
+
+/// Install a negotiated provider with the options Heme would have advertised
+/// statically. For a text provider, None selects the editor's default scope.
+pub fn Client.register_provider(mut client: Client, id: str, provider: DynamicProvider,
+    move selector: Option<Vec<DocumentFilter>> = .None) -> i64 fails { ClientError } {
+    require_client_support(client, client.uses_dynamic_registration(provider))?
+    let item = Registration.new(id, provider.method())
+    if selector.is_some() {
+        if !item.method.starts_with("textDocument/") { fail .InvalidParams }
+        item.set_options(TextDocumentRegistrationOptions { document_selector: move selector })
+    }
+    client.register_capability(move [move item])?
+}
+
+/// Request removal using the same registration ID, without repeating the method.
+pub fn Client.unregister_provider(mut client: Client, id: str) -> i64 fails { ClientError } {
+    if !(client.phase is .Ready) { fail .NotReady }
+    let .Some(binding) = client.registrations.get_view(id) else { fail .InvalidParams }
+    let item = Unregistration { id: id.clone(), method: binding.provider.method().to_owned() }
+    client.unregister_capability(move [move item])?
+}
+
+// Only the registration's scope can vary. Keep negotiated resolvers,
+// triggers and progress options intact.
+priv fn registration_override(options: str, key: str) -> str fails { ClientError } {
+    let fields = std.json.Cursor.new(options)
+    let .Ok(.Some(member)) = try fields.next_field() else { fail .InvalidParams }
+    if !member.key_eq(key) { fail .InvalidParams }
+    let value: Option<str> = try { member.value.raw()?.to_str()? }
+    let .Some(text) = move value else { fail .InvalidParams }
+    if !((try fields.next_field()) is .Ok(.None)) { fail .InvalidParams }
+    move text
+}
+
+priv fn override_option(defaults: str, key: str, value: str) -> str fails { std.json.Bad, std.Malformed } {
+    let fields = std.json.Cursor.new(defaults)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    put_json_member(mut out, key, value)
+    while fields.next_field()? is .Some(entry) {
+        if !entry.key_eq(key) { put_json_member(mut out, entry.key_raw, entry.value.raw()?) }
+    }
+    out.push_str("}")
+    out.into_str()?
+}
+
+priv fn registration_options(offer: ProviderOffer, supplied: str) -> str fails { ClientError } {
+    let key = match offer.provider {
+        .ExecuteCommand => "commands",
+        .TextDocumentContent => "schemes",
+        _ => if offer.provider.method().starts_with("textDocument/") { "documentSelector" } else { "" },
+    }
+    if supplied.is_empty() && key != "documentSelector" { return offer.options.clone() }
+    if key.is_empty() { fail .InvalidParams }
+    let value = if supplied.is_empty() { "null" } else { registration_override(supplied, key)? }
+    let encoded: Option<str> = try override_option(offer.options, key, value)
+    let .Some(result) = move encoded else { fail .InvalidParams }
+    move result
+}
+
+// Each acknowledged batch commits together before Handlers.response can
+// observe it. Refusals, timeouts, malformed replies and local cancellation
+// roll back the same provisional changes. Unrelated calls own no IDs.
+priv fn settle_registrations(mut client: Client, ids: [str], success: bool) {
+    for id in ids {
+        let .Some(binding) = client.registrations.remove(id) else { continue }
+        let installing = binding.state is .Installing
+        let active = if installing { success } else { !success }
+        if client.providers.index_of_str_opt(binding.provider.method()) is .Some(i) {
+            client.providers.with_value_mut(i, |mut offer| {
+                if success {
+                    if installing { offer.active += 1 } else { offer.active -= 1 }
+                }
+                for name in binding.names {
+                    if !active { let _ = offer.names.remove(name) }
+                    else if installing { offer.names.insert(name.clone(), true) }
+                }
+            })
+        }
+        if active {
+            binding.state = .Active
+            client.registrations.insert(id.clone(), move binding)
+        }
+    }
+}

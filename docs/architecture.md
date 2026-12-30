@@ -55,6 +55,8 @@ Some editors split UTF-16 text before JSON encoding. Heme tolerates lone units i
 
 The [3.18 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/) defines the wire behavior. Heme implements a subset selected by capabilities. An editor never needs to guess which optional methods have handlers.
 
+For each [dynamic provider](dynamic-registration.md) the editor accepts, the session moves the negotiated options out of the static capability tree. A pending client request owns the IDs involved in its batch. A null reply commits the batch before the response callback. Failure restores the old registrations. Both serial dispatch and worker admission consult the same per-connection state.
+
 The connection keeps the editor's initialization metadata, including its preferred locale. `Handlers.server_info` supplies an optional service name and version. During negotiation, Heme records the editor's supported completion and symbol kinds. Extended kinds outside the offered set fall back to a related kind from the initial protocol. Diagnostic tags, related locations, diagnostic data, Markdown messages and documentation links are filtered independently for each connection. Check `client.diagnostic_support()` before constructing expensive fields. Treat diagnostic data returned by clients as untrusted. Publish messages that make sense without optional fields.
 
 ## Document contract

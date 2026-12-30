@@ -8,6 +8,8 @@ No callback grants filesystem, network or external server access. Virtual docume
 
 Declare the URI schemes your server handles and supply a typed provider inline. Its `run` function receives `mut S`, `Workspace`, `TextDocumentContentParams` and `mut Client`. Register it with `Server.new(move State {}, project: .{ ... })`.
 
+To discover schemes after initialization, select `dynamic_providers: [.TextDocumentContent]` and use [`client.register_content_schemes`](dynamic-registration.md#choose-what-to-register). Editors with dynamic registration use the acknowledged schemes as their allowlist. Other editors use the static behavior below.
+
 ```blood
 namespace virtual_demo
 

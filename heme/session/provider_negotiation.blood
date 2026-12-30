@@ -1,0 +1,85 @@
+namespace heme
+
+// The same negotiated options are used in either mode. Only fields in the
+// finished capability object can become registrations, including work-done,
+// trigger characters, resolvers and editor-specific downgrades.
+priv struct ProviderOffer {
+    provider: DynamicProvider
+    options: str
+    active: u64 = 0
+    // A name is reserved while registration is pending and usable only
+    // after acknowledgement. This keeps command and scheme lookups indexed.
+    names: Map<str, bool> = Map.new<str, bool>()
+}
+
+priv fn capability_group(group: ProviderGroup, member: std.json.Field) -> Option<ProviderGroup> {
+    if group is .Server {
+        if member.key_eq("workspace") { return .Some(.Workspace) }
+        if member.key_eq("textDocumentSync") { return .Some(.Sync) }
+    }
+    if group is .Workspace {
+        if member.key_eq("fileOperations") { return .Some(.Files) }
+        if member.key_eq("workspaceFolders") { return .Some(.Folders) }
+    }
+    .None
+}
+
+priv fn negotiated_provider(client: Client, requested: [DynamicProvider], group: ProviderGroup,
+    member: std.json.Field) -> Option<DynamicProvider> {
+    for provider in requested {
+        let spec = provider_spec(provider)
+        if spec.group == group && member.key_eq(spec.key) && client.supports_registration(spec.method) {
+            return .Some(provider)
+        }
+    }
+    .None
+}
+
+priv fn static_capabilities(mut client: Client, requested: [DynamicProvider], group: ProviderGroup,
+    capabilities: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    let source = capabilities
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    while source.next_field()? is .Some(member) {
+        if capability_group(group, member) is .Some(child) {
+            let value = static_capabilities(mut client, requested, child, member.value)?
+            if value != "{}" { put_json_member(mut out, member.key_raw, value) }
+            continue
+        }
+        let raw = member.value.raw()?
+        if negotiated_provider(client, requested, group, member) is .Some(provider) {
+            let options = if member.value.kind()? is .Object { raw.to_str()? } else { "{}" }
+            client.providers.insert(provider.method().to_owned(), ProviderOffer { provider, options })
+            if group is .Folders { put_json_member(mut out, member.key_raw, "false") }
+            continue
+        }
+        put_json_member(mut out, member.key_raw, raw)
+    }
+    out.push_str("}")
+    out.into_str()?
+}
+
+priv fn negotiated_capabilities(mut client: Client, capabilities: ServerCapabilities,
+    work_done: Vec<WorkDoneProvider>, dynamic: [DynamicProvider]) -> str fails { std.json.Bad, std.Malformed } {
+    let encoded = std.json.encode(capabilities)
+    if !work_done.is_empty() { encoded = advertise_work_done(encoded, work_done)? }
+    if dynamic.is_empty() { return move encoded }
+    static_capabilities(mut client, dynamic, .Server, std.json.Cursor.new(encoded))?
+}
+
+/// True after negotiation if the provider needs a dynamic registration
+/// instead of the static capability. Check in initialized or later.
+pub fn Client.uses_dynamic_registration(client: Client, provider: DynamicProvider) -> bool {
+    client.providers.contains(provider.method())
+}
+
+priv fn provider_enabled(client: Client, method: str) -> bool {
+    if client.providers.is_empty() { return true }
+    let .Some(offer) = client.providers.get_view(registration_method(method)) else { return true }
+    offer.active != 0
+}
+
+priv fn provider_accepts_name(client: Client, provider: DynamicProvider, defaults: Vec<str>, name: str) -> bool {
+    let .Some(offer) = client.providers.get_view(provider.method()) else { return defaults.contains(name) }
+    offer.names.lookup(name) ?? false
+}

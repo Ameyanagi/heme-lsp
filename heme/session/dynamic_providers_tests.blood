@@ -1,0 +1,220 @@
+namespace heme
+
+priv struct Switches {
+    visits: u64 = 0
+    hooks: u64 = 0
+    active_at_reply: Vec<bool> = []
+}
+
+priv fn switched_hover(mut s: Switches, ctx: Context, _at: Position, mut _client: Client) -> Answer<Hover> {
+    s.visits += 1
+    .Value(Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn switched_handlers() -> Handlers<Switches> {
+    Handlers<Switches> {
+        hover: .Some(switched_hover)
+        dynamic_providers: [.Hover]
+        work_done_progress: [.Hover]
+        requests: RequestHooks { before: .Some({ mut s, _ws, _info =>
+            s.hooks += 1
+            .Ok(())
+        }) }
+        response: .Some({ mut s, _ws, _reply, mut client =>
+            s.active_at_reply.push(client.registration_active("mode"))
+        })
+    }
+}
+
+priv const CAN_HOVER: str = r#"{"textDocument":{"hover":{"dynamicRegistration":true}}}"#
+priv const ALLOW_FIRST: str = r#"{"jsonrpc":"2.0","id":1,"result":null}"#
+
+test "dynamic providers advertise only once and follow editor acknowledgements" {
+    let server = Server.checked(move Switches {}, switched_handlers())?
+    let init = server.handle(INIT.replace("{}", CAN_HOVER))?
+    let result = std.json.Cursor.new(init[0])
+    assert result.field("id")?.as_str()? == "1"
+    let caps = result.field("result")?.field("capabilities")?
+    assert caps.get_field("hoverProvider")?.is_none()
+    assert caps.field("textDocumentSync")?.field("openClose")?.as_bool()?
+    assert server.handle(READY)?.is_empty() && server.handle(OPEN)?.is_empty()
+    assert server.client.uses_dynamic_registration(.Hover)
+    let bad = HOVER.replace(r#""position":{"#, r#""x":{"#)
+    for request in [HOVER, bad.clone()] {
+        let disabled = server.handle(request)?
+        assert disabled.len() == 1 && error_code(disabled)? == -32601
+        assert std.json.Cursor.new(disabled[0]).field("id")?.as_i64()? == 3
+    }
+    let scope: Vec<DocumentFilter> = [DocumentFilter { language: .Some("test") }]
+    assert server.client.register_provider("mode", .Hover, move .Some(move scope))? == 1
+    let calls = drain_client(mut server.client)?
+    let call = std.json.Cursor.new(calls[0])
+    assert calls.len() == 1 && call.field("method")?.as_str()? == "client/registerCapability"
+    assert call.field("id")?.as_i64()? == 1
+    let item = call.field("params")?.field("registrations")?.index(0)?
+    assert item.field("id")?.as_str()? == "mode" && item.field("method")?.as_str()? == "textDocument/hover"
+    let options = item.field("registerOptions")?
+    assert options.field("workDoneProgress")?.as_bool()?
+    assert options.field("documentSelector")?.index(0)?.field("language")?.as_str()? == "test"
+    assert !server.client.registration_active("mode")
+    assert error_code(server.handle(HOVER)?)? == -32601 && server.service.hooks == 0
+    assert (try server.client.register_provider("mode", .Hover)) is .Err(.InvalidParams)
+    assert (try server.client.unregister_provider("mode")) is .Err(.InvalidParams)
+    assert server.handle(ALLOW_FIRST)?.is_empty()
+    assert server.client.registration_active("mode") && server.service.active_at_reply == [true]
+    assert error_code(server.handle(bad)?)? == -32602
+    let good = server.handle(HOVER)?
+    let reply = std.json.Cursor.new(good[0])
+    assert good.len() == 1 && reply.field("id")?.as_i64()? == 3
+    assert reply.field("result")?.field("contents")?.field("value")?.as_str()? == "hello"
+    assert server.service.hooks == 2 && server.service.visits == 1
+    assert server.client.unregister_provider("mode")? == 2
+    let retired = drain_client(mut server.client)?
+    let retire = std.json.Cursor.new(retired[0])
+    assert retire.field("id")?.as_i64()? == 2 && retire.field("method")?.as_str()? == "client/unregisterCapability"
+    let key = retire.field("params")?.field("unregisterations")?.index(0)?
+    assert key.field("method")?.as_str()? == "textDocument/hover" && key.field("id")?.as_str()? == "mode"
+    assert (try server.client.unregister_provider("mode")) is .Err(.InvalidParams)
+    let _ = server.handle(HOVER)?
+    assert server.service.visits == 2
+    assert server.handle(r#"{"jsonrpc":"2.0","id":2,"result":null}"#)?.is_empty()
+    assert server.service.active_at_reply == [true, false]
+    assert error_code(server.handle(HOVER)?)? == -32601 && server.service.visits == 2 && server.service.hooks == 3
+}
+
+test "dynamic providers preserve a static fallback for editors without explicit opt in" {
+    for hover in ["{}", r#"{"dynamicRegistration":false}"#, r#"{"dynamicRegistration":1}"#,
+        r#"{"dynamicRegistration":true,"dynamicRegistration":true}"#] {
+        let server = Server.new(move Switches {}, switched_handlers())
+        let init = server.handle(INIT.replace("{}", r#"{"textDocument":{"hover":OPTIONS}}"#.replace("OPTIONS", hover)))?
+        let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+        assert caps.field("hoverProvider")?.field("workDoneProgress")?.as_bool()?
+        assert server.handle(READY)?.is_empty() && server.handle(OPEN)?.is_empty()
+        assert !server.client.uses_dynamic_registration(.Hover)
+        assert (try server.client.register_provider("mode", .Hover)) is .Err(.Unsupported)
+        let good = server.handle(HOVER)?
+        assert good.len() == 1 && std.json.Cursor.new(good[0]).get_field("result")?.is_some()
+        assert server.service.visits == 1
+    }
+}
+
+test "dynamic providers validate parent handlers and duplicate selections" {
+    let h = Handlers<Switches> { dynamic_providers: [.Hover] }
+    let .Err(missing) = try h.validate() else { std.test.fail_msg("missing provider"); return }
+    assert missing.field == "dynamic_providers[0]" && missing.message.contains("textDocument/hover")
+    h.validate_with_reads(text_reads())?
+    h.hover = .Some(switched_hover)
+    h.dynamic_providers.push(.Hover)
+    let .Err(repeated) = try h.validate() else { std.test.fail_msg("duplicate provider"); return }
+    assert repeated.field == "dynamic_providers[1]" && repeated.message.contains("duplicate")
+    let unchecked = Server.new(move Switches {}, dynamic_providers: [.Hover])
+    let _ = unchecked.handle(INIT.replace("{}", CAN_HOVER))?
+    let _ = unchecked.handle(READY)?
+    assert !unchecked.client.uses_dynamic_registration(.Hover)
+    assert (try unchecked.client.register_provider("x", .Hover)) is .Err(.Unsupported)
+}
+
+test "dynamic providers reserve nothing when a batch is rejected or the outbound queue is full" {
+    let server = negotiated_hover()?
+    let item = Registration.new("mode", "textDocument/hover")
+    let other = Registration.new("other", "textDocument/hover")
+    let broken = Registration.new("broken", "textDocument/hover")
+    broken.options = r#"{"documentSelector":null,"workDoneProgress":false}"#
+    assert (try server.client.register_capability(move [item.clone(), move broken])) is .Err(.InvalidParams)
+    assert server.pending_client_requests() == 0 && server.client.messages.is_empty()
+    for _ in 0..MAX_CLIENT_MESSAGES { server.client.log_message(.Info, "busy") }
+    assert (try server.client.register_provider("mode", .Hover)) is .Err(.QueueFull)
+    let _ = drain_client(mut server.client)?
+    assert server.client.register_capability(move [item.clone(), other.clone()])? == 1
+    let _ = drain_client(mut server.client)?
+    let _ = server.handle(ALLOW_FIRST)?
+    let wrong = Unregistration { method: "textDocument/hover", id: "unknown" }
+    assert (try server.client.unregister_capability(move [item.unregistration(), move wrong])) is .Err(.InvalidParams)
+    for _ in 0..MAX_CLIENT_MESSAGES { server.client.log_message(.Info, "busy") }
+    assert (try server.client.unregister_provider("mode")) is .Err(.QueueFull)
+    let _ = drain_client(mut server.client)?
+    assert server.client.unregister_capability(move [other.unregistration(), item.unregistration()])? == 2
+    let _ = drain_client(mut server.client)?
+    assert server.client.registration_active("mode") && server.client.registration_active("other")
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":2,"result":null}"#)?
+    assert !server.client.registration_active("mode") && !server.client.registration_active("other")
+    assert error_code(server.handle(HOVER)?)? == -32601
+}
+
+priv fn negotiated_hover() -> Server<Switches> fails { ProtocolError } {
+    let server = Server.new(move Switches {}, switched_handlers())
+    let _ = server.handle(INIT.replace("{}", CAN_HOVER))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server
+}
+
+test "dynamic providers reserve their ids against watcher requests and guard secondary methods" {
+    let caps = r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}},"textDocument":{"colorProvider":{"dynamicRegistration":true}}}"#
+    let handlers = Handlers<Switches> {
+        assists: .{
+            document_colors: .Some({ mut _s, _ctx, mut _client => Answer.Empty })
+            color_presentations: .Some({ mut _s, _ctx, _range, _color, mut _client => Answer.Empty })
+        }
+        dynamic_providers: [.DocumentColors]
+    }
+    let server = Server.checked(move Switches {}, move handlers)?
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    assert server.client.uses_dynamic_registration(.DocumentColors)
+    assert server.client.register_provider("colors", .DocumentColors)? == 1
+    let _ = drain_client(mut server.client)?
+    for pending in [true, false] {
+        if !pending { let _ = server.handle(ALLOW_FIRST)? }
+        let watchers: Vec<FileSystemWatcher> = [FileSystemWatcher.glob("**/*.blood")]
+        assert (try server.client.register_watched_files("colors", move watchers)) is .Err(.InvalidParams)
+        assert (try server.client.unregister_watched_files("colors")) is .Err(.InvalidParams)
+        let alias = Registration.new("alias", "textDocument/colorPresentation")
+        assert (try server.client.unregister_capability(move [alias.unregistration()])) is .Err(.InvalidParams)
+        assert (try server.client.register_capability(move [move alias])) is .Err(.InvalidParams)
+        assert server.client.messages.is_empty() && server.client.registration_active("colors") == !pending
+    }
+    assert server.client.unregister_provider("colors")? == 2
+}
+
+test "dynamic providers roll back refused malformed cancelled and expired transitions" {
+    for operation in ["refused", "malformed", "non-null", "cancel", "expire"] {
+        for removing in [false, true] {
+            let server = negotiated_hover()?
+            if removing {
+                let _ = server.client.register_provider("mode", .Hover)?
+                let _ = drain_client(mut server.client)?
+                let _ = server.handle(ALLOW_FIRST)?
+            }
+            let id = if removing { server.client.unregister_provider("mode")? } else { server.client.register_provider("mode", .Hover)? }
+            let _ = drain_client(mut server.client)?
+            match operation {
+                "cancel" => {
+                    assert server.client.cancel_request(id)?
+                    let _ = drain_client(mut server.client)?
+                },
+                "expire" => {
+                    let client = take_client(mut server)
+                    time_out_call(mut server, id, mut client, .None)
+                    let _ = flush_client(mut server, move client)?
+                },
+                _ => {
+                    let message = match operation {
+                        "refused" => r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}"#,
+                        "non-null" => ALLOW_FIRST.replace("null", "true"),
+                        _ => ALLOW_FIRST.replace(r#""result":null"#, r#""error":true"#),
+                    }
+                    let _ = server.handle(message.replace(":1,", ":$id,"))?
+                },
+            }
+            assert server.pending_client_requests() == 0 && server.client.registration_active("mode") == removing
+            let responses = server.service.active_at_reply.len()
+            assert server.handle(ALLOW_FIRST.replace(":1,", ":$id,"))?.is_empty()
+            assert responses == server.service.active_at_reply.len()
+            let _ = server.handle(HOVER)?
+            assert server.service.visits == if removing { 1u64 } else { 0u64 }
+            let retry = if removing { server.client.unregister_provider("mode")? } else { server.client.register_provider("mode", .Hover)? }
+            assert retry == id + 1
+        }
+    }
+}

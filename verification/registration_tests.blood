@@ -1,0 +1,216 @@
+namespace conformance
+
+// Two independently registered IDs feed the same provider. Every transition
+// probes the service over the public editor API, including a real hover.
+@derive(Copy, Eq, std.Hash)
+priv enum Binding { Absent, Installing, Live, Removing }
+
+@derive(Copy, Eq, std.Hash)
+priv struct Bindings {
+    first: Binding = .Absent
+    second: Binding = .Absent
+    closed: bool = false
+    unexpected: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum BindOp { Install, Remove, Accept, Refuse, NonNull, Cancel, Late, Shutdown }
+
+@derive(Copy, Eq, Show)
+priv struct BindAction { op: BindOp, slot: u64 = 0 }
+
+@derive(Copy)
+priv struct BindModel {}
+
+priv fn binding_step(state: Binding, op: BindOp) -> Binding {
+    match op {
+        .Install => if state is .Absent { .Installing } else { state },
+        .Remove => if state is .Live { .Removing } else { state },
+        .Accept => match state {
+            .Installing => .Live, .Removing => .Absent, _ => state,
+        },
+        .Cancel | .Refuse | .NonNull => match state {
+            .Installing => .Absent, .Removing => .Live, _ => state,
+        },
+        .Shutdown | .Late => state,
+    }
+}
+
+impl verify.Named<BindAction> for BindModel {
+    fn action_name(_m: Self, action: BindAction) -> str { "${action.op} ${action.slot}" }
+}
+
+impl verify.Model<Bindings, BindAction> for BindModel {
+    fn init(_m: Self, mut out: Vec<Bindings>) { out.push(Bindings {}) }
+
+    fn actions(_m: Self, state: Bindings, mut out: Vec<BindAction>) {
+        out.push(BindAction { op: .Shutdown })
+        if state.closed { return }
+        for slot in 0..2 {
+            for op in [BindOp.Install, .Remove, .Accept, .Refuse, .NonNull, .Cancel, .Late] {
+                out.push(BindAction { slot, op })
+            }
+        }
+    }
+
+    fn step(_m: Self, state: Bindings, action: BindAction) -> Option<Bindings> {
+        if action.op is .Shutdown { return .Some(Bindings { closed: true }) }
+        let next = state
+        if action.slot == 0 { next.first = binding_step(state.first, action.op) }
+        else { next.second = binding_step(state.second, action.op) }
+        .Some(next)
+    }
+}
+
+@derive(std.Json)
+priv struct BindSignal { op: str, slot: u64 }
+
+@derive(Copy)
+priv struct BindLog {
+    current: [i64; 2] = [0; 2]
+    older: [i64; 2] = [0; 2]
+    active: [bool; 2] = [false; 2]
+    pending: [bool; 2] = [false; 2]
+}
+
+priv fn bind_id(slot: u64) -> str { if slot == 0 { "one" } else { "two" } }
+
+priv fn bind_signal(mut log: BindLog, _ws: heme.Workspace, params: heme.CustomParams, mut client: heme.Client) {
+    let .Ok(signal) = try params.decode<BindSignal>() else { return }
+    let slot = signal.slot
+    if slot >= 2 { return }
+    let id = bind_id(slot)
+    let call: Option<i64> = match signal.op {
+        "install" => try client.register_provider(id, .Hover),
+        "remove" => try client.unregister_provider(id),
+        "cancel" => {
+            let _ = try client.cancel_request(log.current[slot])
+            .None
+        },
+        _ => .None,
+    }
+    if call is .Some(sent) {
+        log.older[slot] = log.current[slot]
+        log.current[slot] = sent
+    }
+    for i in 0..2 {
+        log.active[i] = client.registration_active(bind_id(i))
+        log.pending[i] = client.is_pending(log.current[i])
+    }
+}
+
+priv fn bind_client() -> heme.TestClient<BindLog> fails { heme.CustomRouteError, heme.TestError } {
+    let handlers = heme.Handlers<BindLog> {
+        dynamic_providers: [.Hover]
+        hover: .Some({ mut _s, ctx, _at, mut _client => heme.Answer.Value(heme.Hover { text: ctx.document.text().to_owned() }) })
+    }
+    handlers.custom_notification("test/bind", bind_signal)?
+    let editor = heme.TestClient.with_options(heme.Server.new(move BindLog {}, move handlers),
+        capabilities_json: .Some(r#"{"textDocument":{"hover":{"dynamicRegistration":true}}}"#))?
+    editor.open("untitled:bind", "x", "text")?
+    editor
+}
+
+priv fn observed_binding(log: BindLog, slot: u64) -> Binding {
+    if log.active[slot] { return if log.pending[slot] { .Removing } else { .Live } }
+    if log.pending[slot] { .Installing } else { .Absent }
+}
+
+priv fn probe_bindings(editor: heme.TestClient<BindLog>) -> Bindings {
+    let bad = Bindings { unexpected: true }
+    if editor.exit_code().is_some() {
+        return Bindings { closed: true, unexpected: editor.exit_code() != .Some(0) || editor.pending_client_requests() != 0 }
+    }
+    let probe = editor.clone()
+    if (try probe.notify("test/bind", BindSignal { op: "probe", slot: 0 })).is_err() { return bad }
+    let state = probe.state()
+    let count = (if state.pending[0] { 1u64 } else { 0u64 }) + (if state.pending[1] { 1u64 } else { 0u64 })
+    if count != probe.pending_client_requests() || !probe.messages().is_empty() { return bad }
+    let enabled = state.active[0] || state.active[1]
+    let now = Bindings { first: observed_binding(state, 0), second: observed_binding(state, 1) }
+    match try probe.hover("untitled:bind", heme.Position { line: 0, character: 0 }) {
+        .Ok(.Some(_)) if enabled => now,
+        .Err(.Rejected { code: -32601, .. }) if !enabled => now,
+        _ => bad,
+    }
+}
+
+priv fn apply_binding(mut editor: heme.TestClient<BindLog>, action: BindAction) -> bool fails { heme.TestError } {
+    if editor.exit_code().is_some() { return action.op is .Shutdown }
+    let slot = action.slot
+    let current = editor.state().current[slot]
+    let prior = editor.state().older[slot]
+    let before = editor.pending_client_requests()
+    match action.op {
+        .Install => editor.notify("test/bind", BindSignal { op: "install", slot })?,
+        .Remove => editor.notify("test/bind", BindSignal { op: "remove", slot })?,
+        .Cancel => editor.notify("test/bind", BindSignal { op: "cancel", slot })?,
+        .Accept => editor.respond_null(current)?,
+        .Refuse => editor.respond_error(current, -32603, "refused")?,
+        .NonNull => editor.respond(current, true)?,
+        .Late => editor.respond_null(prior)?,
+        .Shutdown => editor.shutdown()?,
+    }
+    let messages = editor.messages()
+    if action.op is .Cancel && editor.pending_client_requests() < before {
+        return messages.len() == 1 && messages[0].method == "$$/cancelRequest" && messages[0].id.is_none()
+    }
+    if editor.pending_client_requests() <= before { return messages.is_empty() }
+    if messages.len() != 1 || messages[0].id != .Some(editor.state().current[slot]) { return false }
+    let id = bind_id(slot)
+    if action.op is .Install && messages[0].method == "client/registerCapability" {
+        let params = messages[0].params<heme.RegistrationParams>()?
+        let list = params.registrations
+        return list.len() == 1 && list[0].method == "textDocument/hover" && list[0].id == id
+    }
+    if action.op is .Remove && messages[0].method == "client/unregisterCapability" {
+        let params = messages[0].params<heme.UnregistrationParams>()?
+        let list = params.unregistrations
+        return list.len() == 1 && list[0].method == "textDocument/hover" && list[0].id == id
+    }
+    false
+}
+
+priv struct BindConnection {
+    initial: heme.TestClient<BindLog>
+    editor: heme.TestClient<BindLog>
+    accept_refusal: bool = false
+}
+
+impl verify.Sut<Bindings, BindAction> for BindConnection {
+    fn reset(mut c: Self) { c.editor = c.initial.clone() }
+    fn observe(c: Self) -> Bindings { probe_bindings(c.editor) }
+    fn apply(mut c: Self, action: BindAction) fails { verify.Refused } {
+        let input = action
+        if c.accept_refusal && action.op is .Refuse { input.op = .Accept }
+        if !(apply_binding(mut c.editor, input) ?? false) { fail verify.Refused {} }
+    }
+}
+
+priv fn registration_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.TestError } {
+    let client = bind_client()?
+    assert client.capabilities().hover.is_none()
+    let spec = verify.spec<BindModel, Bindings, BindAction>(BindModel {})
+    let space = spec.explore(.{ name: "dynamic registration", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 17 && space.generated_edges() == 241
+    let c = BindConnection { initial: client.clone(), editor: move client }
+    let result = heme_verify.replay_graph("dynamic registration", spec, space, mut c, [
+        ("acknowledged install", { s, a, t => s.first is .Installing && a.op is .Accept && t.first is .Live }),
+        ("rejected install", { s, a, t => s.first is .Installing && a.op is .Refuse && t.first is .Absent }),
+        ("cancelled removal", { s, a, t => s.first is .Removing && a.op is .Cancel && t.first is .Live }),
+        ("non-null removal reply", { s, a, t => s.second is .Removing && a.op is .NonNull && t.second is .Live }),
+        ("one registration remains", { s, a, t => s.first is .Removing && a.op is .Accept && t.first is .Absent && t.second is .Live }),
+        ("last registration retires", { s, a, t => s.first is .Removing && a.op is .Accept && t.first is .Absent && t.second is .Absent }),
+        ("late install reply during removal", { s, a, t => s.first is .Removing && a.slot == 0 && a.op is .Late && t == s }),
+        ("shutdown with two calls", { s, a, t => s.first is .Removing && s.second is .Installing && a.op is .Shutdown && t.closed }),
+    ])
+    c.accept_refusal = true
+    assert spec.try_conform(space, mut c, .{ name: "accepting a refused registration" }) is .Violated
+    result
+}
+
+@tag("model")
+test "dynamic registration follows both editor replies independently across cancellation and shutdown" {
+    let _ = registration_coverage()?
+}

@@ -74,6 +74,10 @@ must cover every case in its own matrix. `checked_on_each_input` counts
 these required goals across the report. A repeated observation never
 covers a skipped case.
 
+The [dynamic provider matrix](../verification/registration_options_tests.blood) toggles editor support for each of 42 provider families. On all 84 inputs it compares the entire initialization capability object, the registration method and the exact option payload or absence of a request. A portable test compares the options of all 42 providers in one batch.
+
+The [registration model](../verification/registration_tests.blood) checks two independent registration IDs through installation, removal, cancellation, late replies and shutdown. Its 17 states and 241 transitions include cases where only one ID remains active. A negative control treats a refusal as an acceptance and must produce a counterexample.
+
 ```sh
 jq '.matrices[] | select(.name == "Completion promises") | .goals[] | select(.each)' dist/capability-coverage.json
 ```

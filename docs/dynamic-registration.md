@@ -1,0 +1,136 @@
+# Change the available providers during a session
+
+Use `Handlers.dynamic_providers` when an index, a plug-in or a workspace
+setting controls when a feature is available. Heme keeps the handler in
+your server and negotiates how to advertise it with each editor.
+
+- By default Heme advertises the handler during `initialize`.
+- Select a provider and Heme holds back its static capability if the
+  editor supports dynamic registration for that method. Call
+  `client.uses_dynamic_registration(.Hover)` in `initialized` or later
+  to check the outcome.
+- On editors without that support the same handler keeps its static
+  capability. Decide what it should return before your index is ready.
+
+## Turn hover on and off
+
+Add this test beside the [README hover server](../README.md#build-your-first-server).
+The example installs hover at startup and removes it on a custom notification.
+The same calls work in a configuration handler.
+
+```blood
+namespace greeting
+
+priv fn start_hover(mut _s: Greeting, _ws: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_registration(.Hover) { return }
+    let scope: Vec<heme.DocumentFilter> = [heme.DocumentFilter { language: .Some("greeting") }]
+    if (try client.register_provider("greeting.hover", .Hover, move .Some(move scope))).is_err() {
+        client.log_message(.Warning, "Could not request hover registration")
+    }
+}
+
+priv fn stop_hover(mut _s: Greeting, _ws: heme.Workspace, _p: heme.CustomParams, mut client: heme.Client) {
+    if client.registration_active("greeting.hover") {
+        let _ = try client.unregister_provider("greeting.hover")
+    }
+}
+
+test "hover follows the editor's acknowledgement" {
+    let handlers = heme.Handlers<Greeting> {
+        hover: .Some(hover)
+        dynamic_providers: [.Hover]
+        initialized: .Some(start_hover)
+    }
+    handlers.custom_notification("greeting/stopHover", stop_hover)?
+    let uri = "untitled:hello"
+    let fallback = heme.TestClient.new(move heme.Server.checked(move Greeting {}, handlers.clone())?)?
+    assert fallback.capabilities().hover == .Some(true) && fallback.messages().is_empty()
+    fallback.shutdown()?
+
+    let server = heme.Server.checked(move Greeting {}, move handlers)?
+    let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+    assert editor.capabilities().hover.is_none()
+    let install = editor.messages()[0]
+    assert install.method == "client/registerCapability"
+    let id = install.id.get()?
+    let item = install.params<heme.RegistrationParams>()?.registrations[0]
+    assert item.id == "greeting.hover" && item.method == "textDocument/hover"
+    let options = item.options<heme.TextDocumentRegistrationOptions>()?.get()?
+    assert options.document_selector.get()?[0].language == .Some("greeting")
+    let at = editor.open_at(uri, "greeting", "|Hello")?
+    assert (try editor.hover(uri, at)) is .Err(.Rejected { code: -32601, .. })
+    editor.respond_null(id)?
+    assert editor.hover(uri, at)?.get()?.contents.value == "The Unicode scalar count is 5."
+    editor.notify("greeting/stopHover", at)?
+    let removal = editor.messages()[0].id.get()?
+    assert editor.hover(uri, at)?.is_some()
+    editor.respond_null(removal)?
+    assert (try editor.hover(uri, at)) is .Err(.Rejected { code: -32601, .. })
+    editor.shutdown()?
+}
+```
+
+## Track the two IDs
+
+The string `"greeting.hover"` names the registration. Pick a distinct
+name per registration on the connection. The returned integer identifies
+the JSON-RPC call. Use it to match `Handlers.response` or set a
+[reply deadline](client.md). A successful send means the request was queued.
+
+| State of that registration | `registration_active(id)` | Can this registration serve requests? |
+| --- | --- | --- |
+| Installation queued | `false` | No |
+| Editor replied `null` to installation | `true` | Yes |
+| Removal queued | `true` | Yes |
+| Editor replied `null` to removal | `false` | No |
+
+Heme updates the registration before calling `Handlers.response`. An error,
+malformed or non-null result, timeout or local cancellation restores the
+previous state. A late reply has no effect. When an editor might already
+have acted on a cancelled call, coordinate retries with that editor.
+Closing a connection drops all its registrations.
+
+While no registration for a negotiated family is active, requests get
+`MethodNotFound` before parsing or entering request hooks. Notifications
+are ignored. A read already admitted to a worker can finish on its snapshot.
+Each registration covers the whole family, including resolvers, hierarchy
+calls, token variants and other dependent requests.
+
+## Choose what to register
+
+`client.register_provider(id, provider)` uses the negotiated options, including
+triggers, progress, legend and resolve flags. For text methods the default
+`documentSelector` is `null`, which lets the editor choose its usual scope.
+Pass a list of `DocumentFilter` values to select a language, scheme, pattern
+or notebook. The editor matches the selectors. Heme gates the provider as
+a whole and still enforces its own `language_ids`. Do any additional access
+checks in your application.
+
+| What changes | How to request it |
+| --- | --- |
+| A text or workspace feature, save event, file operation or workspace folder subscription | Pick a [`DynamicProvider`](../heme/features/dynamic_providers.blood) and use `register_provider`. |
+| Commands discovered at runtime | Pick `.ExecuteCommand` and call `register_commands(id, move commands)`. |
+| Virtual document schemes discovered at runtime | Pick `.TextDocumentContent` and call `register_content_schemes(id, move schemes)`. |
+| Files to watch | Use [`register_watched_files`](watched-files.md) and handle the editor's notifications. |
+
+For commands and content, `register_provider` uses the declared names.
+The specialized helpers supply a different set per registration. Names
+must be valid, nonempty and distinct across pending and active
+registrations of that kind. Only acknowledged names are available.
+With an empty static fallback, editors without dynamic support get no
+commands or schemes. Document ownership, notebook synchronization and
+incremental changes stay connection-wide.
+
+## Submit several changes together
+
+Build items with `Registration.new(id, provider.method())` and pass the
+vector to `client.register_capability`. For managed methods you can omit
+the options or supply just the selector, commands or schemes. Heme fills
+in the remaining options. Keep `item.unregistration()` for a later
+`client.unregister_capability` batch. Each batch is checked before
+queueing and its managed changes take effect together on a null result.
+
+For methods outside `dynamic_providers`, the generic helpers leave
+tracking to your application. A raw `send_request` also bypasses this
+tracking. Keep their IDs distinct from managed IDs and avoid advertising
+the same method twice for the same selector.
