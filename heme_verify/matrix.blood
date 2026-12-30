@@ -6,7 +6,12 @@ namespace heme_verify
 pub struct MatrixGoal {
     pub name: str
     pub kind: str
+    /// Total observations, including repeated calls within one case.
     pub hits: u64
+    /// Number of distinct cases containing at least one observation.
+    pub inputs: u64
+    /// The check must run on every input.
+    pub each: bool
 }
 
 @derive(std.Json, Eq)
@@ -16,24 +21,56 @@ pub struct MatrixCoverage {
     pub goals: Vec<MatrixGoal>
 }
 
+priv struct MatrixSite {
+    name: str
+    each: bool
+    inputs: u64 = 0
+    last: u64 = 0
+}
+
 /// Declare each condition before exercising the server and count one case
 /// after the last assertion for that input. A case may hit several conditions.
 pub struct Matrix {
     priv tracker: verify.ReachTracker
-    priv labels: Vec<str> = []
+    priv sites: Vec<MatrixSite> = []
+    priv index: Map<str, u64> = Map.new<str, u64>()
     priv cases: u64 = 0
 }
 
 pub fn Matrix.new() -> Matrix { Matrix { tracker: verify.ReachTracker.new() } }
 
-pub fn Matrix.expect(mut m: Matrix, kind: verify.ReachKind, name: str) {
+priv fn add_site(mut m: Matrix, kind: verify.ReachKind, name: str, each: bool) {
     m.tracker.expect(kind, name)
-    m.labels.push(name.clone())
+    m.index.insert(name.clone(), m.sites.len())
+    m.sites.push(MatrixSite { name: name.clone(), each })
 }
 
-pub fn Matrix.reachable(mut m: Matrix, name: str) { m.tracker.reachable(name) }
+/// Register a reachable branch or a rule that must hold whenever checked.
+pub fn Matrix.expect(mut m: Matrix, kind: verify.ReachKind, name: str) {
+    add_site(mut m, kind, name, false)
+}
+
+/// Register a rule that must hold and be checked on every input.
+pub fn Matrix.expect_each(mut m: Matrix, name: str) { add_site(mut m, .Always, name, true) }
+
+// Identify the current input by its one-based ordinal. A loop over items
+// inside a case can contribute many hits, but only one input per goal.
+priv fn record_input(mut m: Matrix, name: str) {
+    let .Some(i) = m.index.lookup(name) else { return }
+    let ordinal = m.cases + 1
+    if m.sites[i].last != ordinal {
+        m.sites[i].last = ordinal
+        m.sites[i].inputs += 1
+    }
+}
+
+pub fn Matrix.reachable(mut m: Matrix, name: str) {
+    record_input(mut m, name)
+    m.tracker.reachable(name)
+}
 
 pub fn Matrix.always(mut m: Matrix, name: str, condition: bool) -> bool {
+    record_input(mut m, name)
     m.tracker.always(name, condition)
 }
 
@@ -41,12 +78,26 @@ pub fn Matrix.sites_len(m: Matrix) -> u64 { m.tracker.sites_len() }
 
 pub fn Matrix.case_checked(mut m: Matrix) { m.cases += 1 }
 
+priv fn input_problem(m: Matrix) -> Option<str> from {} {
+    for site in m.sites {
+        if site.last > m.cases {
+            return .Some("${site.name} was observed after the last checked case")
+        }
+        if site.each && site.inputs != m.cases {
+            return .Some("${site.name} was checked on ${site.inputs} of ${m.cases} inputs")
+        }
+    }
+    .None
+}
+
 pub fn Matrix.finish(m: Matrix, name: str, expected: u64) -> MatrixCoverage from {} needs { std.test.Asserts } {
+    if input_problem(m) is .Some(reason) { std.test.fail_msg("$name failed. $reason.") }
     m.tracker.assert_all()
     assert !name.trim_view().is_empty() && expected > 0 && m.cases == expected
-    assert !m.labels.is_empty() && m.sites_len() == m.labels.len()
+    assert !m.sites.is_empty() && m.sites_len() == m.sites.len()
     let goals: Vec<MatrixGoal> = []
-    for label in m.labels {
+    for measured in m.sites {
+        let label = measured.name
         let .Some(site) = m.tracker.site(label) else {
             std.test.fail_msg("Missing matrix check $label")
             continue
@@ -56,7 +107,8 @@ pub fn Matrix.finish(m: Matrix, name: str, expected: u64) -> MatrixCoverage from
         if site.kind is .Always { assert site.true_hits == site.hits }
         for other in goals { assert other.name != label }
         let kind = if site.kind is .Always { "always" } else { "reachable" }
-        goals.push(MatrixGoal { name: label.clone(), kind, hits: site.hits })
+        goals.push(MatrixGoal { name: label.clone(), kind, hits: site.hits,
+            inputs: measured.inputs, each: measured.each })
     }
     MatrixCoverage { name: name.clone(), cases: m.cases, goals }
 }

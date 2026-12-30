@@ -62,7 +62,19 @@ The editor capability table records inputs checked against Heme's public API. Fo
 jq '.matrices[] | select(.name == "Deferred edits and commands") | .goals' dist/capability-coverage.json
 ```
 
-Declare expected conditions with [`heme_verify.Matrix`](../heme_verify/matrix.blood) before enumerating inputs. Use `.Reachable` for a path the test must exercise and `.Always` for a condition that must hold every time it is observed. Count an input with `case_checked()` after all its assertions, including on paths where Heme refuses a request. Pass the expected number of cases to `finish`. A missing case, unobserved condition or failed invariant fails the test. Add the matrix to the reporter and review the new totals.
+Declare expected conditions with [`heme_verify.Matrix`](../heme_verify/matrix.blood) before enumerating inputs. Use `.Reachable` for a path the test must exercise and `.Always` for a condition that must hold every time it is observed. Count an input with `case_checked()` after all its assertions, including on paths where Heme refuses a request. Pass the expected number of cases to `finish`. Use `expect_each(name)` for an invariant that must be checked on every input. A missing case, unobserved condition or failed invariant fails the test. Add the matrix to the reporter and review the new totals.
+
+The capability report uses schema version 2. For each goal, `inputs` counts
+cases in which the goal was observed. `hits` counts all observations. For
+example, the completion tests check three items in every menu, so the
+early values check has 720 hits on 240 inputs. A goal with `each: true`
+must cover every case in its own matrix. `checked_on_each_input` counts
+these required goals across the report. A repeated observation never
+covers a skipped case.
+
+```sh
+jq '.matrices[] | select(.name == "Completion promises") | .goals[] | select(.each)' dist/capability-coverage.json
+```
 
 The **Completion promises** matrix checks all 15 nonempty subsets of
 detail, documentation, imports and commands against the 16 subsets an

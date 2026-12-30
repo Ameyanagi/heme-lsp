@@ -67,7 +67,7 @@ report_models() {
             echo '## Editor capability checks'
             echo
             printf '%s\n\n' "$matrix_table"
-            echo 'A case is a checked input to a capability test. A single case may cover several conditions. The model-coverage artifact includes the checks in capability-coverage.json.'
+            echo 'The last column counts rules checked on every input in that row. The capability report gives each rule both an input count and a hit count. Several hits can come from one input.'
             echo
             echo '### Protocol coverage'
             echo

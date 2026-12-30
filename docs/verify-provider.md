@@ -26,7 +26,7 @@ namespace greeting
 test "the hover agrees in all three position encodings" {
     let matrix = heme_verify.Matrix.new()
     matrix.expect(.Reachable, "UTF-8 cursor at byte seven")
-    matrix.expect(.Always, "same hover")
+    matrix.expect_each("same hover")
     for encoding in [heme.Encoding.Utf8, .Utf16, .Utf32] {
         let server = heme.Server.new(move Greeting {}, hover: .Some(hover))
         let editor = heme.TestClient.with_options(move server, move heme.TestOptions { encoding })?
@@ -40,19 +40,24 @@ test "the hover agrees in all three position encodings" {
     }
     let report = matrix.finish("Hover", 3)
     assert report.goals[0].hits == 1
-    assert report.goals[1].hits == 3
+    assert report.goals[1].each && report.goals[1].inputs == 3
 }
 ```
 
-Declare the requirements before running any cases. Each `.Always` condition
-has to hold on every observation. Call it in every iteration to check the
-whole matrix. Each `.Reachable` condition needs at least one observation.
-Finish with the number of cases you intended to run. Omitting an editor,
-removing the only witness or reporting a false condition fails the test.
+Declare each requirement before the first case.
 
-Read `report.cases` or each goal's `name`, `kind` and `hits`. Use
-`std.json.encode(report)` to keep those measurements as JSON. These are
-counts for this specific set of inputs.
+| Declaration | What Blood requires at `finish` |
+| --- | --- |
+| `matrix.expect_each("same hover")` | `matrix.always` checks this rule at least once in every case, and all observations pass |
+| `matrix.expect(.Always, "valid command")` | The condition is checked at least once and holds whenever checked. Use this for a feature only some inputs provide |
+| `matrix.expect(.Reachable, "UTF-8 cursor")` | At least one case calls `matrix.reachable` for this label |
+
+Call `case_checked()` after the assertions for each input. Pass the intended
+number of inputs to `finish`. The result records each goal's `hits` and
+`inputs`. Checking three items from the same menu gives three hits on one
+input. It cannot satisfy `expect_each` for a menu you skipped. Repeating
+an identical fixture as a new case still counts as a separate input.
+Use `std.json.encode(report)` to keep the measurements as JSON.
 
 ## Check edits over time
 
