@@ -1,0 +1,111 @@
+namespace heme
+
+// A valid length gives the next frame boundary. Drain a large body without
+// allocating it. Retain just enough structure to route a rejection, never to
+// dispatch a partially recovered request or edit. If the structure itself is
+// too large, fall back to the same invalidation as an unknown lost message.
+priv const MAX_DRAIN: u64 = 268435456
+priv const SUMMARY_LIMIT: u64 = 65536
+priv const SUMMARY_STRING: u64 = 4096
+priv const SIZE_WARNING: str = "Heme skipped a message larger than 16 MiB. Reduce the document size and reopen it."
+
+priv struct EnvelopeSummary {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    quoted: bool = false
+    start: u64 = 0
+    escaped: bool = false
+    omitted: bool = false
+    lost: bool = false
+}
+
+// Replacing a long string with a non-string means that a long key, URI,
+// method or request ID cannot be mistaken for another string. Retain escaped
+// quote state between reads, including a backslash at the end of a chunk.
+priv fn summarize(mut summary: EnvelopeSummary, chunk: [u8]) {
+    if summary.lost { return }
+    for b in chunk {
+        if summary.bytes.len() >= SUMMARY_LIMIT {
+            summary.lost = true
+            summary.bytes.clear()
+            return
+        }
+        if !summary.quoted {
+            if b == '"' {
+                summary.quoted = true
+                summary.start = summary.bytes.len()
+                summary.omitted = false
+            }
+            summary.bytes.push_byte(b)
+            continue
+        }
+        if !summary.omitted {
+            if summary.bytes.len() - summary.start > SUMMARY_STRING {
+                summary.bytes.truncate(summary.start)
+                summary.bytes.push_str("false")
+                summary.omitted = true
+            } else {
+                summary.bytes.push_byte(b)
+            }
+        }
+        if summary.escaped {
+            summary.escaped = false
+        } else if b == '\\' {
+            summary.escaped = true
+        } else if b == '"' {
+            summary.quoted = false
+        }
+    }
+}
+
+priv fn oversized_update<S: std.Storable>(mut server: Server<S>, method: str,
+    body: [u8], mut client: Client) fails { std.json.Bad } {
+    let .Some(target) = change_target(body)? else {
+        invalidate_all(mut server, mut client)
+        return
+    }
+    let uri = target.uri
+    if method == "textDocument/didOpen" {
+        if server.documents.version(uri).is_some() { return }
+        if target.version is .Some(version) {
+            let item = std.json.Cursor.new(body).field("params")?.field("textDocument")?
+            if unique_member(item, "languageId")? is .Some(field) && (try field.as_str()) is .Ok(language_id) {
+                server.documents.invalid.insert(uri.clone(), Missing { version, language_id, encoding: server.encoding })
+            }
+        }
+        client.show_message(.Warning, SIZE_WARNING)
+    } else if method == "textDocument/didChange" {
+        if target.version is .Some(version) && server.documents.version(uri) is .Some(old) && version <= old { return }
+        if invalidate(mut server, uri, target.version, mut client) { client.show_message(.Warning, SIZE_WARNING) }
+    } else if method == "textDocument/didClose" {
+        close_document(mut server, uri, mut client)
+    }
+}
+
+priv fn skipped_message<S: std.Storable>(mut server: Server<S>, summary: EnvelopeSummary)
+    -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    let client = Client { diagnostics: server.presentation.diagnostics }
+    let reply = std.bytes.Bytes.new()
+    let .Ok(packet) = try jsonrpc.parse_message_bytes(summary.bytes) else {
+        reject(.Null, jsonrpc.ERR_PARSE_ERROR, SIZE_WARNING, mut reply)
+        client.messages.push(move reply)
+        invalidate_all(mut server, mut client)
+        return finish_client(move client)?
+    }
+    match packet {
+        .Request(request) => {
+            if valid_id(request.id) { reject(request.id, INVALID_PARAMS, SIZE_WARNING, mut reply) }
+            else { reject(.Null, jsonrpc.ERR_INVALID_REQUEST, SIZE_WARNING, mut reply) }
+            client.messages.push(move reply)
+        },
+        .Notification(note) => {
+            if server.phase is .Ready && (note.method == "textDocument/didOpen" ||
+                note.method == "textDocument/didChange" || note.method == "textDocument/didClose") {
+                if (try oversized_update(mut server, note.method, summary.bytes, mut client)).is_err() {
+                    invalidate_all(mut server, mut client)
+                }
+            }
+        },
+        .Response(_) => (),
+    }
+    finish_client(move client)?
+}

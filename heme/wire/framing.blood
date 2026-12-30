@@ -1,6 +1,7 @@
 namespace heme
 
 priv const MAX_HEADER: u64 = 8192
+priv const REUSE_BUFFER: u64 = 262144
 pub const MAX_MESSAGE_BYTES: u64 = jsonrpc.DEFAULT_MAX_PAYLOAD_BYTES
 
 @derive(Copy, std.Show)
@@ -68,7 +69,7 @@ priv fn content_length(header: str) -> u64 fails { FrameError } {
                 let b = value.byte(i)
                 if !std.text.is_ascii_digit(b) { fail .BadHeader }
                 size = size * 10 + (b - '0').to_u64()
-                if size > MAX_MESSAGE_BYTES { fail .TooLarge }
+                if size > MAX_DRAIN { fail .TooLarge }
             }
             if size == 0 { fail .BadHeader }
         } else if std.text.eq_ignore_ascii_case(line[..colon], "Content-Type") {
@@ -87,6 +88,7 @@ pub struct Decoder {
     priv start: u64 = 0
     priv scan: u64 = 0
     priv remaining: u64 = 0
+    priv summary: Option<EnvelopeSummary> = .None
 }
 
 pub fn Decoder.new() -> Decoder { Decoder {} }
@@ -95,7 +97,22 @@ pub fn Decoder.push(mut decoder: Decoder, chunk: [u8]) {
     decoder.buffer.push_bytes(chunk)
 }
 
+priv enum Inbound {
+    Body { value: std.bytes.Bytes }
+    Skipped { summary: EnvelopeSummary }
+}
+
+/// The standalone decoder is strict. Only the server can invalidate a
+/// skipped edit, so it opts into draining oversized frames separately.
 pub fn Decoder.next(mut decoder: Decoder) -> Option<std.bytes.Bytes> fails { FrameError } {
+    let .Some(packet) = next_frame(mut decoder, false)? else { return .None }
+    match move packet {
+        .Body(body) => .Some(move body),
+        .Skipped(_) => fail .TooLarge,
+    }
+}
+
+priv fn next_frame(mut decoder: Decoder, drain: bool) -> Option<Inbound> fails { FrameError } {
     let len = decoder.buffer.len()
     if decoder.remaining == 0 {
         let end = std.bytes.find(decoder.buffer, decoder.scan, len, "\r\n\r\n")
@@ -104,7 +121,7 @@ pub fn Decoder.next(mut decoder: Decoder) -> Option<std.bytes.Bytes> fails { Fra
             // every frame would make a burst of small messages quadratic.
             let pending = len - decoder.start
             if pending > MAX_HEADER + 3 { fail .TooLarge }
-            decoder.buffer.consume(decoder.start)
+            compact_buffer(mut decoder)
             decoder.start = 0
             decoder.scan = if pending > 3 { pending - 3 } else { 0 }
             return .None
@@ -113,24 +130,68 @@ pub fn Decoder.next(mut decoder: Decoder) -> Option<std.bytes.Bytes> fails { Fra
         let header = decoder.buffer.to_str_range(decoder.start, end) ?? ""
         decoder.remaining = content_length(header)?
         decoder.start = end + 4
+        if decoder.remaining > MAX_MESSAGE_BYTES {
+            if !drain { fail .TooLarge }
+            decoder.summary = .Some(EnvelopeSummary {})
+        }
+    }
+    if decoder.summary.is_some() {
+        let current = move decoder.summary
+        decoder.summary = .None
+        let .Some(summary) = move current else { fail .BadHeader }
+        let count = std.num.min(len - decoder.start, decoder.remaining)
+        summarize(mut summary, decoder.buffer.view_range(decoder.start, decoder.start + count))
+        decoder.remaining -= count
+        if decoder.remaining > 0 {
+            decoder.summary = .Some(move summary)
+            decoder.buffer.clear()
+            decoder.start = 0
+            decoder.scan = 0
+            return .None
+        }
+        decoder.start += count
+        decoder.scan = decoder.start
+        return .Some(.Skipped(move summary))
     }
     if len - decoder.start < decoder.remaining {
         // Reads may always stop in the next body, never in a header. Discard
         // consumed frames now. Each partial body moves at most once.
         if decoder.start > 0 {
-            decoder.buffer.consume(decoder.start)
+            compact_buffer(mut decoder)
             decoder.start = 0
             decoder.scan = 0
         }
         return .None
     }
     let end = decoder.start + decoder.remaining
+    if end == len && decoder.remaining >= REUSE_BUFFER {
+        // Usually the header is already gone. Transfer the completed body
+        // without allocating a second large buffer at the high-water mark.
+        let body = move decoder.buffer
+        decoder.buffer = std.bytes.Bytes.new()
+        if decoder.start != 0 { body.consume(decoder.start) }
+        decoder.start = 0
+        decoder.scan = 0
+        decoder.remaining = 0
+        return .Some(.Body(move body))
+    }
     let body = std.bytes.Bytes.with_capacity(decoder.remaining)
     body.push_bytes(decoder.buffer.view_range(decoder.start, end))
     decoder.start = end
     decoder.scan = end
     decoder.remaining = 0
-    .Some(move body)
+    .Some(.Body(move body))
+}
+
+priv fn compact_buffer(mut decoder: Decoder) {
+    let left = decoder.buffer.len() - decoder.start
+    if decoder.buffer.cap() > REUSE_BUFFER && left < REUSE_BUFFER && decoder.remaining < REUSE_BUFFER {
+        let small = std.bytes.Bytes.with_capacity(left)
+        small.push_bytes(decoder.buffer.view_range(decoder.start, decoder.buffer.len()))
+        decoder.buffer = move small
+    } else {
+        decoder.buffer.consume(decoder.start)
+    }
 }
 
 pub fn Decoder.finish(decoder: Decoder) fails { FrameError } {
@@ -146,10 +207,10 @@ pub fn frame(payload: [u8]) -> std.bytes.Bytes {
     out
 }
 
-priv fn read_frame(mut decoder: Decoder) -> Option<std.bytes.Bytes>
+priv fn read_frame(mut decoder: Decoder) -> Option<Inbound>
     needs { std.sys.Stdio } fails { std.sys.IoError, FrameError } {
     try {
-        decoder.next()?
+        next_frame(mut decoder, true)?
     } catch {
         FrameError.UnsupportedCharset => {
             let error = std.bytes.Bytes.new()
@@ -170,8 +231,11 @@ pub fn Server.serve_stdio<S: std.Storable>(mut server: Server<S>) -> u8
             decoder.finish()?
             return 1
         }
-        while read_frame(mut decoder)? is .Some(body) {
-            let replies = server.handle(body)?
+        while read_frame(mut decoder)? is .Some(packet) {
+            let replies = match packet {
+                .Body(body) => server.handle(body)?,
+                .Skipped(summary) => skipped_message(mut server, summary)?,
+            }
             for reply in replies {
                 std.sys.Stdio.write_out_no_sigpipe(frame(reply))?
             }

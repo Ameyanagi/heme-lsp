@@ -39,7 +39,7 @@ priv fn normalize_null(body: [u8]) -> jsonrpc.Message fails { std.json.Bad, json
 
 // JavaScript permits unpaired UTF-16 units in editor text. The JSON-RPC
 // package rejects them throughout an envelope, while std.json replaces each
-// lone unit with U+FFFD. Recover only text fields on the cold error path.
+// lone unit with U+FFFD. Recover only editor text and diagnostic messages.
 // Re-parse the rest unchanged so IDs, URIs, keys and escapes remain strict.
 priv fn append_editor_text(raw: [u8], field: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
     let start = field.offset()
@@ -54,15 +54,19 @@ priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad
     if body.len() > MAX_MESSAGE_BYTES { return .None }
     let root = std.json.Cursor.new(body)
     let method = root.field("method")?.as_str()?
-    if method != "textDocument/didOpen" && method != "textDocument/didChange" { return .None }
-    if root.get_field("id")?.is_some() { return .None }
+    let diagnostic = method == "textDocument/codeAction"
+    if !diagnostic && method != "textDocument/didOpen" && method != "textDocument/didChange" { return .None }
+    if root.get_field("id")?.is_some() != diagnostic { return .None }
     let params = root.field("params")?
     let fixed = std.bytes.Bytes.with_capacity(body.len())
     if method == "textDocument/didOpen" {
         let text = params.field("textDocument")?.field("text")?
         append_editor_text(body, text, mut fixed)?
     } else {
-        let changes = params.field("contentChanges")?
+        let changes = if diagnostic {
+            params.field("context")?.field("diagnostics")?
+        } else { params.field("contentChanges")? }
+        let name = if diagnostic { "message" } else { "text" }
         let start = changes.offset()
         let end = start + changes.raw()?.len()
         fixed.push_bytes(body[..start])
@@ -71,13 +75,33 @@ priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad
         while changes.next_elem()? is .Some(item) {
             if !first { fixed.push_byte(',') }
             first = false
-            append_editor_text(item.raw()?, item.field("text")?, mut fixed)?
+            append_editor_text(item.raw()?, item.field(name)?, mut fixed)?
         }
         fixed.push_byte(']')
         fixed.push_bytes(body[end..])
     }
     if (try jsonrpc.parse_message_bytes(fixed)) is .Ok(restored) { return .Some(restored) }
     .None
+}
+
+// Strict JSON-RPC can reject a structurally complete JSON message when a
+// client string contains an unpaired UTF-16 unit. Never dispatch such a
+// message. A possible didChange, even with duplicate methods, must invalidate
+// its target. Truncation, trailing bytes and invalid UTF-8 remain parse errors.
+priv fn classify_unicode_error(body: [u8]) -> Option<InvalidInput> fails { std.json.Bad } {
+    if body.len() > MAX_MESSAGE_BYTES || !std.bytes.is_valid_utf8(body) { return .None }
+    let end: u64 = 0
+    std.json.skip_value(body, mut end)?
+    if std.json.skip_ws(body, end) != body.len() { return .None }
+    let root = std.json.Cursor.new(body)
+    let kind = classify_invalid(body)?
+    if kind is .Response || kind is .Notification(true) { return .Some(move kind) }
+    let .Some(name) = unique_member(root, "method")? else { return .None }
+    let strict = std.json.Pull.with_surrogates(name.raw()?, .Reject)
+    match strict.read_str()? {
+        "textDocument/didChange" | "textDocument/didOpen" | "textDocument/didClose" => .None,
+        _ => .Some(move kind),
+    }
 }
 
 priv fn parse_input(body: [u8]) -> jsonrpc.Message fails { jsonrpc.Error } {
