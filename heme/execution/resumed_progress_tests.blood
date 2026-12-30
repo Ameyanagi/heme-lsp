@@ -1,0 +1,95 @@
+namespace heme
+
+// Name each payload of a direct host, with the progress kind where there is one.
+priv fn direct_progress_messages(out: Vec<std.bytes.Bytes>) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    for bytes in out {
+        let message = std.json.Cursor.new(bytes)
+        if message.get_field("method")? is .Some(method) {
+            let name = method.as_str()?
+            if name == "$$/progress" {
+                let params = message.field("params")?
+                if params.field("token")?.as_str()? != "live" { names.push("wrong token") }
+                let value = params.field("value")?
+                let kind = if value.get_field("kind")? is .Some(k) { k.as_str()? } else { "partial" }
+                names.push("progress:$kind")
+            } else { names.push(name) }
+            continue
+        }
+        let id = std.text.from_utf8_slice(message.field("id")?.raw()?) ?? ""
+        let kind = if message.get_field("error")? is .Some(error) { "${error.field("code")?.as_i64()?}" } else { "ok" }
+        names.push("$id $kind")
+    }
+    names
+}
+
+// The first payload left a visible stream. Cancelling the payload that resumes
+// the command has to end it, whatever the continuation did with it.
+@tag("native")
+test "cancelling a resumed command on a direct host ends its visible progress once" {
+    let plans: Vec<ExecRtState> = [
+        ExecRtState {}
+        ExecRtState { chain_second: true }
+        ExecRtState { chain_second: true, finish_progress_early: true }
+    ]
+    for plan in move plans {
+        let s = exec_rt_server(move plan)?
+        let started = s.handle_cancellable(exec_cmd_body("1", .Some("live")), Cancellation.new())?
+        assert direct_progress_messages(started)? == ["progress:begin", "rt/ask"]
+        let flag = Cancellation.new()
+        flag.cancel()
+        let out = direct_progress_messages(s.handle_cancellable(result_body(1), flag)?)?
+        out.retain({ name => name != "window/logMessage" })
+        assert out == ["progress:end", "1 -32800"]
+        assert s.waiting_requests() == 0 && s.pending_client_requests() == 0 && s.client.work.is_empty()
+    }
+}
+
+@tag("native")
+test "a second direct wait remembers which progress has already ended and releases the token" {
+    for early in [false, true] {
+        let s = exec_rt_server(move ExecRtState { chain_second: true, finish_progress_early: early })?
+        let start = s.handle_cancellable(exec_cmd_body("1", .Some("live")), Cancellation.new())?
+        assert direct_progress_messages(start)? == ["progress:begin", "rt/ask"]
+        let again = direct_progress_messages(s.handle_cancellable(result_body(1), Cancellation.new())?)?
+        if early { assert again == ["progress:end", "rt/second"] }
+        else { assert again == ["rt/second"] }
+        let flag = Cancellation.new()
+        flag.cancel()
+        let finish = direct_progress_messages(s.handle_cancellable(result_body(2), flag)?)?
+        if early { assert finish == ["1 -32800"] }
+        else { assert finish == ["progress:end", "1 -32800"] }
+        let reuse = s.handle_cancellable(exec_cmd_body("2", .Some("live")), Cancellation.new())?
+        assert direct_progress_messages(reuse)? == ["progress:begin", "rt/ask"]
+        let answer = s.handle_cancellable(result_body(3), Cancellation.new())?
+        assert direct_progress_messages(answer)? == ["window/logMessage", "progress:end", "2 ok"]
+        assert s.waiting_requests() == 0 && s.pending_client_requests() == 0 && s.client.work.is_empty()
+    }
+}
+
+// Nothing is owed for a stream that the editor has never seen.
+@tag("native")
+test "cancelling a direct payload does not end progress that never began" {
+    let s = exec_rt_server(move ExecRtState { chain_second: true })?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let first = direct_progress_messages(s.handle_cancellable(exec_cmd_body("1", .Some("live")), flag)?)?
+    assert first == ["1 -32800"]
+    let t = exec_rt_server()?
+    assert direct_progress_messages(t.handle_cancellable(exec_cmd_body("2"), Cancellation.new())?)? == ["rt/ask"]
+    let late = direct_progress_messages(t.handle_cancellable(result_body(1), flag)?)?
+    assert late == ["window/logMessage", "2 -32800"]
+}
+
+// The executor's reader ends the stream itself, so the batch must not repeat it.
+@tag("native")
+test "the executor ends the progress of a cancelled resumed command once" {
+    let s = exec_rt_server(move ExecRtState { cancel_during_step1: .Some("1") })?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, exec_cmd_body("1", .Some("live"))) && exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["$$/progress", "rt/ask"]
+    assert accepted(x, result_body(1)) && exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["$$/progress", "1 -32800", "window/logMessage"]
+}
