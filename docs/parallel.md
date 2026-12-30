@@ -13,11 +13,7 @@ namespace outline
 struct State {}
 
 fn hover(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.Hover> {
-    for number in 0..ctx.document.line_count() {
-        if ctx.is_cancelled() { return .Empty }
-        // Examine one line.
-    }
-    let .Some(before) = ctx.document.line_prefix(at) else { return .Empty }
+    let .Some(before) = ctx.line_prefix(at) else { return .Empty }
     .Value(heme.Hover { text: "${before.char_count()} characters before the cursor" })
 }
 
@@ -66,6 +62,8 @@ pub fn main() -> u8 {
 The package needs the same `heme_concurrent` dependency and capabilities as an application using `heme_concurrent.serve_stdio`.
 
 A `ReadContext` holds one immutable document and a cancellation flag. It has no service state, no other documents and no `Client`, so a read cannot race with an edit, publish diagnostics or report progress. Register a provider that needs any of these in `Handlers`.
+
+For any request with a position, `ctx.offset_at(at)` and `ctx.line_prefix(at)` reuse the byte offset Heme validated before the read. The prefix borrows the current line. A lookup at another position converts it on the same snapshot. Both [indexed reads](indexed-reads.md) and document-only reads get this behavior.
 
 Pass the same named function `reads` to both calls. Blood does not let stored function values cross threads, so `serve_registered` cannot take it from the server. `checked_with_reads`, `serve_registered` and each worker call `reads` once. It must return the same providers every time. Heme checks which methods are present. It cannot compare function identities.
 

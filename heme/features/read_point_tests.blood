@@ -1,0 +1,67 @@
+namespace heme
+
+// Finding this UTF-16 caret from the start would traverse 2,048 non-BMP
+// characters. Both APIs should reuse the request's validated offset.
+@budget(max_steps: 1500, max_heap_allocs: 0)
+priv fn sees_read_point(ctx: ReadContext, at: Position) -> bool {
+    let .Some(prefix) = ctx.line_prefix(at) else { return false }
+    prefix.len() == 8192 && ctx.offset_at(at) == .Some(8192)
+}
+
+priv fn probe_point<T: std.Storable>(ctx: ReadContext, at: Position) -> Answer<T> {
+    if !sees_read_point(ctx, at) || ctx.offset_at(pos(0, 2)) != .Some(4) || ctx.offset_at(pos(0, 1)).is_some() {
+        return .Error { code: -32603, message: "Wrong read cursor" }
+    }
+    .Empty
+}
+
+priv fn point_table() -> Reads {
+    Reads {
+        completion: .Some({ ctx, at, _ => probe_point<CompletionList>(ctx, at) })
+        hover: .Some({ ctx, at => probe_point<Hover>(ctx, at) })
+        definition: .Some({ ctx, at => probe_point<GotoResult>(ctx, at) })
+        references: .Some({ ctx, params => probe_point<Vec<Location>>(ctx, params.position) })
+        document_highlight: .Some({ ctx, at => probe_point<Vec<DocumentHighlight>>(ctx, at) })
+        declaration: .Some({ ctx, at => probe_point<GotoResult>(ctx, at) })
+        type_definition: .Some({ ctx, at => probe_point<GotoResult>(ctx, at) })
+        implementation: .Some({ ctx, at => probe_point<GotoResult>(ctx, at) })
+    }
+}
+
+priv fn indexed_point_table() -> SnapshotReads<u64> {
+    SnapshotReads<u64> {
+        completion: .Some({ _, ctx, at, _ => probe_point<CompletionList>(ctx, at) })
+        hover: .Some({ _, ctx, at => probe_point<Hover>(ctx, at) })
+        definition: .Some({ _, ctx, at => probe_point<GotoResult>(ctx, at) })
+        references: .Some({ _, ctx, params => probe_point<Vec<Location>>(ctx, params.position) })
+        document_highlight: .Some({ _, ctx, at => probe_point<Vec<DocumentHighlight>>(ctx, at) })
+        declaration: .Some({ _, ctx, at => probe_point<GotoResult>(ctx, at) })
+        type_definition: .Some({ _, ctx, at => probe_point<GotoResult>(ctx, at) })
+        implementation: .Some({ _, ctx, at => probe_point<GotoResult>(ctx, at) })
+    }
+}
+
+test "every position read reuses its validated offset with and without a shared index" {
+    let doc = fixture("🔬".repeat(2048), .Utf16)
+    let table = point_table()
+    let indexed = indexed_point_table()
+    let buffer = std.bytes.Bytes.new()
+    let client = Client {}
+    for method in [ReadMethod.Hover, .References, .Declaration, .TypeDefinition, .Definition, .Implementation,
+        .DocumentHighlight, .Completion] {
+        let req = jsonrpc.Request {
+            id: .Str("0005/水"), method: read_method_name(method).to_owned()
+            params: .Some(r#"{"textDocument":{"uri":"untitled:α"},"position":{"line":0,"character":4096},"context":{"triggerKind":1,"includeDeclaration":true}}"#)
+        }
+        let .Some(plan) = plan_read(.Single(doc), client, method, req, mut buffer)? else { assert false; return }
+        let ctx = inline_context(plan, ReadSupport {}, .None)
+        for shared in [false, true] {
+            buffer.clear()
+            if shared { answer_snapshot_read(indexed, 42u64, plan.call, req.id, ctx, mut buffer) }
+            else { answer_read(table, plan.call, req.id, ctx, mut buffer) }
+            let response = std.json.Cursor.new(buffer)
+            assert response.field("id")?.as_str()? == "0005/水"
+            assert response.get_field("error")?.is_none() && response.get_field("result")?.is_some()
+        }
+    }
+}
