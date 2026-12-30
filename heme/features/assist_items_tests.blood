@@ -212,9 +212,12 @@ test "assist resolvers reject malformed ranges, commands and ambiguous data befo
         }
     }
     for target in [
-        r#""target":false"#, r#""target":"" "#, r#""tooltip":{}"#, r#""tooltip":"""#,
-        r#""tooltip":"   ""#, r#""tooltip":"a\nb""#, r#""target":"a","target":"b""#,
-        r#""tooltip":"a","tool\u0074ip":"b""#
+        r#""target":false"#, r#""target":"" "#, r#""tooltip":{}"#,
+        r#""tooltip":{"kind":"markdown","value":"a"}"#, r#""tooltip":["a"]"#, r#""tooltip":false"#,
+        r#""tooltip":"""#, r#""tooltip":"   ""#, r#""tooltip":"\n\t\r ""#,
+        r#""tooltip":"\u0000""#, r#""tooltip":"a\u0000b""#, r#""tooltip":"a\u001bb""#,
+        r#""tooltip":"a\u007fb""#, r#""tooltip":"a\u0085b""#,
+        r#""target":"a","target":"b""#, r#""tooltip":"a","tool\u0074ip":"b""#
     ] {
         let params = ASSIST_ITEM.replace(r#""range":"#, "$target,\"range\":")
         assert assist_error(mut s, "documentLink/resolve", params)? == -32602
@@ -320,7 +323,14 @@ priv fn tooltip_resolve_link(mut state: Index, workspace: Workspace, link: Docum
         "noop" => .Value(DocumentLinkResolution {}),
         "bad-target" => .Value(DocumentLinkResolution.with_tooltip("   ", "Open 水")),
         "bad-tooltip" => .Value(DocumentLinkResolution.with_tooltip("untitled:water", " ")),
-        "multiline-tooltip" => .Value(DocumentLinkResolution.tooltip("a\nb")),
+        "empty-tooltip" => .Value(DocumentLinkResolution.tooltip("")),
+        "whitespace-multiline-tooltip" => .Value(DocumentLinkResolution.tooltip("\n\r\t ")),
+        "control-only-tooltip" => .Value(DocumentLinkResolution.tooltip("\u{0}")),
+        "esc-control-tooltip" => .Value(DocumentLinkResolution.tooltip("Open\u{1b}[31m")),
+        "c1-control-tooltip" => .Value(DocumentLinkResolution.tooltip("Open\u{85}link")),
+        "multiline-both" => .Value(DocumentLinkResolution.with_tooltip("untitled:multi", "Line one\nLine two 🔬水")),
+        "multiline-tooltip" => .Value(DocumentLinkResolution.tooltip("行一\r\n\t行二 🔬水")),
+        "target-only" => .Value(DocumentLinkResolution.target("untitled:kept-tip")),
         _ => .Empty,
     }
 }
@@ -463,7 +473,10 @@ test "documentLink/resolve rejects closed and reopened snapshots even at the sam
 test "documentLink rejects malformed tooltips and targets even when editor lacks tooltipSupport" {
     for caps in ["{}", r#"{"textDocument":{"documentLink":{"tooltipSupport":true}}}"#] {
         let s = assist_fixture(move tooltip_link_handlers(), INIT.replace("{}", caps))?
-        for bad_mode in ["bad-target", "bad-tooltip", "multiline-tooltip"] {
+        for bad_mode in [
+            "bad-target", "bad-tooltip", "empty-tooltip", "whitespace-multiline-tooltip",
+            "control-only-tooltip", "esc-control-tooltip", "c1-control-tooltip"
+        ] {
             let params = ASSIST_ITEM.replace(r#""range":"#,
                 r#""data":{"uri":"file:///a","version":1,"mode":"MODE"},"range":"#.replace("MODE", bad_mode))
             let reply = s.handle(assist_wire("documentLink/resolve", params))?
@@ -476,14 +489,120 @@ test "documentLink rejects malformed tooltips and targets even when editor lacks
             r#""data":{"uri":"file:///a","version":2,"mode":"both"},"range":"#)
         assert assist_error(mut s, "documentLink/resolve", stale)? == CONTENT_MODIFIED.to_i64()
 
-        // Invalid tooltip on textDocument/documentLink is also rejected regardless of tooltipSupport.
-        let bad_list = AssistHandlers<Index> {
-            document_links: .Some({ mut _s, ctx, mut _client =>
-                let range = assist_span(ctx.workspace.encoding)
-                Answer.Value([DocumentLink { range, target: .Some("file:///a"), tooltip: .Some("  ") }])
-            })
+        // Invalid tooltips on textDocument/documentLink are also rejected regardless of tooltipSupport.
+        for bad_tip in ["", "  ", "\n\t\r ", "\u{0}", "Line one\u{1b}Line two", "Line one\u{7f}Line two", "Line one\u{85}Line two"] {
+            let bad_list = AssistHandlers<Index> {
+                document_links: .Some({ mut state, ctx, mut _client =>
+                    let range = assist_span(ctx.workspace.encoding)
+                    let tip = state.visited[0].clone()
+                    Answer.Value([DocumentLink { range, target: .Some("file:///a"), tooltip: .Some(move tip) }])
+                })
+            }
+            let s2 = assist_fixture(move bad_list, INIT.replace("{}", caps))?
+            s2.service.visited.push(bad_tip.clone())
+            assert assist_error(mut s2, "textDocument/documentLink", ASSIST_DOC)? == -32603
         }
-        let s2 = assist_fixture(move bad_list, INIT.replace("{}", caps))?
-        assert assist_error(mut s2, "textDocument/documentLink", ASSIST_DOC)? == -32603
+    }
+}
+
+priv fn multiline_links(mut _state: Index, ctx: Context, mut _client: Client) -> Answer<Vec<DocumentLink>> {
+    let .Some(range) = ctx.document.range(5, 8) else { return .Empty }
+    let eager = DocumentLink {
+        range, target: .Some("file:///multi"), tooltip: .Some("Line one\nLine two")
+    }
+    eager.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "multiline-tooltip" })
+    let lazy = DocumentLink {
+        range, tooltip: .Some("行一\r\n\t行二 🔬水")
+    }
+    lazy.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "target-only" })
+    let lazy_replace = DocumentLink { range }
+    lazy_replace.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "multiline-both" })
+    .Value([move eager, move lazy, move lazy_replace])
+}
+
+priv fn multiline_resolve_link(mut state: Index, workspace: Workspace, link: DocumentLink, mut client: Client)
+    -> Answer<DocumentLinkResolution> {
+    if link.tooltip is .Some(tip) { state.visited.push(tip.clone()) } else { state.visited.push("<none>") }
+    tooltip_resolve_link(mut state, workspace, link, mut client)
+}
+
+priv fn multiline_link_handlers() -> AssistHandlers<Index> {
+    AssistHandlers {
+        document_links: .Some(multiline_links)
+        resolve_document_link: .Some(multiline_resolve_link)
+    }
+}
+
+test "documentLink preserves multiline and Unicode tooltips across list, resolve and capability downlevel" {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let caps = r#"{"general":{"positionEncodings":["ENC"]},"textDocument":{"documentLink":{"tooltipSupport":true}}}"#
+        let init = INIT.replace("{}", caps.replace("ENC", encoding.name()))
+        let s = assist_fixture(move multiline_link_handlers(), init)?
+        let range = assist_span(encoding)
+
+        let listed_wire = s.handle(assist_wire("textDocument/documentLink", ASSIST_DOC))?
+        let listed = assist_reply(listed_wire)?.field("result")?
+        assert listed.index(0)?.field("range")?.decode<Range>()? == range
+        assert listed.index(0)?.field("target")?.as_str()? == "file:///multi"
+        assert listed.index(0)?.field("tooltip")?.as_str()? == "Line one\nLine two"
+        assert listed.index(1)?.field("tooltip")?.as_str()? == "行一\r\n\t行二 🔬水"
+        assert listed.index(2)?.get_field("tooltip")?.is_none()
+
+        // Resolving tooltip-only replaces an existing multiline tooltip with a new CRLF/tab/Unicode tooltip.
+        let tip_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(listed.index(0)?.raw()?)?)
+        let tip_wire = s.handle(tip_req)?
+        let tip_res = assist_reply(tip_wire)?.field("result")?
+        assert tip_res.field("target")?.as_str()? == "file:///multi"
+        assert tip_res.field("tooltip")?.as_str()? == "行一\r\n\t行二 🔬水"
+        assert s.service.visited[0] == "Line one\nLine two"
+
+        // Resolving target-only preserves the inbound multiline Unicode tooltip.
+        let kept_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(listed.index(1)?.raw()?)?)
+        let kept_res = assist_reply(s.handle(kept_req)?)?.field("result")?
+        assert kept_res.field("target")?.as_str()? == "untitled:kept-tip"
+        assert kept_res.field("tooltip")?.as_str()? == "行一\r\n\t行二 🔬水"
+        assert s.service.visited[2] == "行一\r\n\t行二 🔬水"
+
+        // Resolving both target and multiline tooltip sets both fields cleanly.
+        let both_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(listed.index(2)?.raw()?)?)
+        let both_wire = s.handle(both_req)?
+        let both_res = assist_reply(both_wire)?.field("result")?
+        assert both_res.field("target")?.as_str()? == "untitled:multi"
+        assert both_res.field("tooltip")?.as_str()? == "Line one\nLine two 🔬水"
+        if encoding is .Utf16 {
+            assert both_wire[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"target":"untitled:multi","tooltip":"Line one\nLine two 🔬水","data":{"uri":"file:///a","version":1,"mode":"multiline-both"}},"id":"assist/🔬"}"#
+        }
+    }
+
+    // Unsupported editors without tooltipSupport must preserve all links and downlevel tooltips cleanly.
+    let no_tooltip_caps = [
+        "{}",
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":false}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":"true"}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":true,"tooltip\u0053upport":true}}}"#,
+    ]
+    for caps in no_tooltip_caps {
+        let s = assist_fixture(move multiline_link_handlers(), INIT.replace("{}", caps))?
+        let listed_wire = s.handle(assist_wire("textDocument/documentLink", ASSIST_DOC))?
+        let listed = assist_reply(listed_wire)?.field("result")?
+        assert listed.index(0)?.field("target")?.as_str()? == "file:///multi"
+        assert listed.index(0)?.get_field("tooltip")?.is_none()
+        assert listed.index(1)?.get_field("tooltip")?.is_none()
+        assert listed.index(2)?.get_field("tooltip")?.is_none()
+
+        // Resolving a link where the provider returns a multiline tooltip succeeds and strips tooltip.
+        let both_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(listed.index(2)?.raw()?)?)
+        let both_res = assist_reply(s.handle(both_req)?)?.field("result")?
+        assert both_res.field("target")?.as_str()? == "untitled:multi"
+        assert both_res.get_field("tooltip")?.is_none()
+
+        // Inbound documentLink/resolve carrying a valid multiline tooltip from an unsupported editor
+        // is accepted, resolved, and downleveled so no tooltip leaks on the response.
+        let inbound_params = ASSIST_ITEM.replace(r#""range":"#,
+            r#""tooltip":"Line one\nLine two 🔬水","data":{"uri":"file:///a","version":1,"mode":"target-only"},"range":"#)
+        let inbound_res = assist_reply(s.handle(assist_wire("documentLink/resolve", inbound_params))?)?.field("result")?
+        assert inbound_res.field("target")?.as_str()? == "untitled:kept-tip"
+        assert inbound_res.get_field("tooltip")?.is_none()
+        assert s.service.visited[2] == "Line one\nLine two 🔬水"
     }
 }
