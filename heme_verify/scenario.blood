@@ -28,6 +28,7 @@ pub struct Trace<C> {
     priv actions: Vec<fn(mut C) -> bool> = []
     priv started: bool = false
     priv done: bool = false
+    priv refused: Option<u64> = .None
 }
 
 /// Returns false when an action refuses or the path was already run.
@@ -37,7 +38,7 @@ pub fn Trace.run<C>(mut trace: Trace<C>, mut client: C) -> bool {
     trace.started = true
     for i in 0..trace.actions.len() {
         let run = trace.actions[i]
-        if !run(mut client) { return false }
+        if !run(mut client) { trace.refused = .Some(i); return false }
     }
     trace.done = true
     true
@@ -54,6 +55,12 @@ priv struct Driver<C> {
     reach: verify.ReachTracker
 }
 
+priv fn read_trace<C>(d: Driver<C>, steps: Vec<u64>, mut trace: Trace<C>) -> str from {} {
+    for row in steps { trace.actions.push(d.operations[row]) }
+    let read = d.read
+    read(mut trace).clone()
+}
+
 impl<C> verify.Sut<str, u64> for Driver<C> {
     fn reset(mut d: Self) { d.path.clear() }
     fn apply(mut d: Self, i: u64) fails { verify.Refused } {
@@ -62,9 +69,7 @@ impl<C> verify.Sut<str, u64> for Driver<C> {
     }
     fn observe(d: Self) -> str {
         let trace: Trace<C> = Trace {}
-        for row in d.path { trace.actions.push(d.operations[row]) }
-        let read = d.read
-        let value = read(mut trace).clone()
+        let value = read_trace(d, d.path, mut trace)
         if trace.done { value } else { "" }
     }
 }
@@ -98,7 +103,10 @@ pub fn Scenario.step<C>(mut plan: Scenario<C>, source: str, label: str, target: 
     plan.driver.reach.expect(.Reachable, label)
 }
 
-priv fn counterexample(table: Table, steps: Vec<u64>) -> str {
+// Blood's witness gives the path. Run it on a fresh client only after a
+// failed proof to show the actual observation or identify a refused action.
+// A passing replay never changes the original verdict.
+priv fn counterexample<C>(table: Table, driver: Driver<C>, steps: Vec<u64>) -> str from {} {
     let path: Vec<str> = []
     let expected = table.start.clone()
     for i in steps {
@@ -106,7 +114,17 @@ priv fn counterexample(table: Table, steps: Vec<u64>) -> str {
         expected = table.rows[i].target.clone()
     }
     let actions = if path.is_empty() { "at startup" } else { "after ${std.text.join(path, " -> ")}" }
-    "Expected ${std.json.encode(expected)} $actions"
+    let context = "Expected ${std.json.encode(expected)} $actions."
+    let trace: Trace<C> = Trace {}
+    let actual = read_trace(driver, steps, mut trace)
+    if !trace.started { return "$context The observer skipped Trace.run." }
+    if trace.refused is .Some(i) {
+        let label = std.json.encode(path[i])
+        return "$context Action $label returned false on replay."
+    }
+    if !trace.done { return "$context The observer called Trace.run more than once." }
+    if actual == expected { return "$context A fresh replay matched. Check for shared state or nondeterminism." }
+    "$context A fresh replay returned ${std.json.encode(actual)}."
 }
 
 /// Explore the complete table and check each reachable transition on the
@@ -124,8 +142,8 @@ pub fn Scenario.check<C>(move plan: Scenario<C>, name: str)
     let driver = move plan.driver
     let proof = spec.try_conform(graph, mut driver, .{ name: name.clone() })
     if proof is .Violated { witness: verify.Witness.Edge { steps, .. }, .. } {
-        let where = counterexample(spec.model, steps)
-        std.test.fail_msg("$name failed. $where. Run the trace exactly once and check that every action succeeds.")
+        let where = counterexample(spec.model, driver, steps)
+        std.test.fail_msg("$name failed. $where")
     }
     proof.assert_proved()
     let .Proved { stats: .Graph { states, edges, depth, folded, .. } } = proof else {

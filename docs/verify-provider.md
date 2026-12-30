@@ -90,7 +90,11 @@ Run `blood test --frozen -k 'hover reflects'`. Blood explores the table
 and checks its three states and four transitions. To see a counterexample,
 change the text in the undo action from `🔬` to `水🔬` and run the test
 again. The failure should identify `open -> add a symbol -> undo` and the
-expected hover. Restore the original text to make the test pass.
+expected hover. On failure, Heme runs the failing path once more on a fresh
+client to show the actual value. In this example the reply says two scalars
+where the test expected one. If a step returns `false`, Heme names that
+step instead. A successful replay still fails the test and flags possible
+shared state or nondeterminism. Restore the original text to make the test pass.
 
 - `visible` creates a fresh client for each probe. It must run the supplied
   trace once. A skipped trace, a second run, a false result from any action,
