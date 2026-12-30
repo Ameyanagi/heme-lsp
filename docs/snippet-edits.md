@@ -85,4 +85,5 @@ The `Modern` [test profile](test-profiles.md) advertises `snippetEditSupport: tr
 
 - LSP specifies that interactive snippets apply only to the file open in the active editor. For other open or closed files, clients downgrade snippets to non-interactive edits without opening arbitrary files.
 - Only one snippet edit in the active file should define a final cursor position (`$0`). If several do, the editor chooses the final cursor position.
-- Heme validates UTF-8, ranges, overlap, size limits and annotations, but does not parse or evaluate LSP snippet syntax itself.
+- Heme validates UTF-8, ranges, overlap, size limits and annotations. The editor interprets snippet syntax.
+- The 16 MiB limit applies to each replacement and the resulting document. If every snippet in a document has a fallback, Heme checks both complete versions. One strict snippet rules out the plain version, so unused fallbacks count only toward their individual limits.

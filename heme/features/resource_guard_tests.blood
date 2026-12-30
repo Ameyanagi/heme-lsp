@@ -1,0 +1,132 @@
+namespace heme
+
+test "escaped separators cannot turn a resource into a root or a hidden dot segment" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let w = s.workspace()
+    for uri in ["file:///%2f", "FILE:///%5C", "file://host/%2F", "file:///c:%2f",
+        "file:///%43%3A%5c", "file:///x%2f..%2fb", "file:///p%5C.%5cq", "file:///x\\..\\y",
+        "file://host?query=/foo", "file://host#fragment/child", "vscode-notebook-cell:///%2f#1"] {
+        let remove = WorkspaceEdit.new()
+        remove.delete_file(uri, recursive: true)
+        remove.create_file("file:///a", if_exists: .Overwrite)
+        assert prepare_error(w, remove) == .Some(.InvalidUri)
+        let create = WorkspaceEdit.new()
+        create.create_file(uri)
+        assert prepare_error(w, create) == .Some(.InvalidUri)
+        let rename = WorkspaceEdit.new()
+        rename.rename_file("file:///a", uri, if_exists: .Ignore)
+        assert prepare_error(w, rename) == .Some(.InvalidUri)
+        let source = WorkspaceEdit.new()
+        source.rename_file(uri, "file:///x")
+        assert prepare_error(w, source) == .Some(.InvalidUri)
+    }
+}
+
+test "resource paths decode separators once and still allow a named directory" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    for uri in ["file:///d%2fchild", "file:///d%5Cchild", "file:///d%2F", "file:///%252f",
+        "file:///%252e%252e/child", "file:///c%3A%5Cdir", "file://host/share", "mem:/file", "untitled:Draft"] {
+        let edit = WorkspaceEdit.new()
+        edit.create_file(uri)
+        assert prepare_error(s.workspace(), edit).is_none()
+    }
+}
+
+test "declining an ignored create does not forget a known destination" {
+    let s = resource_ready(NOTE_CAPS)?
+    let edit = WorkspaceEdit.new()
+    edit.create_file("file:///b")
+    edit.create_file_annotated("file:///b", ask("Create"), if_exists: .Ignore)
+    edit.create_file("file:///b")
+    assert prepare_error(s.workspace(), edit) == .Some(.TargetExists)
+}
+
+test "declining an ignored rename does not forget its known destination or source" {
+    let s = resource_ready(NOTE_CAPS)?
+    for name in ["file:///b", "file:///c"] {
+        let edit = WorkspaceEdit.new()
+        edit.create_file("file:///b")
+        edit.create_file("file:///c")
+        edit.rename_file_annotated("file:///c", "file:///b", ask("Move"), if_exists: .Ignore)
+        edit.create_file(name)
+        assert prepare_error(s.workspace(), edit) == .Some(.TargetExists)
+    }
+}
+
+test "declining a redundant deletion keeps the path absent" {
+    let s = resource_ready(NOTE_CAPS)?
+    let edit = WorkspaceEdit.new()
+    edit.delete_file("file:///b")
+    edit.delete_file_annotated("file:///b", ask("Delete"), ignore_missing: true)
+    edit.delete_file("file:///b")
+    assert prepare_error(s.workspace(), edit) == .Some(.TargetMissing)
+}
+
+test "a confirmed overwrite cannot make an existing destination absent" {
+    let s = resource_ready(NOTE_CAPS)?
+    for rename in [false, true] {
+        let edit = WorkspaceEdit.new()
+        edit.create_file("file:///b")
+        if rename { edit.rename_file_annotated("file:///c", "file:///b", ask("Move"), if_exists: .Overwrite) }
+        else { edit.create_file_annotated("file:///b", ask("Replace"), if_exists: .Overwrite) }
+        edit.create_file("file:///b")
+        assert prepare_error(s.workspace(), edit) == .Some(.TargetExists)
+    }
+}
+
+// Generate a logical path and a URI spelling together. The reference never
+// splits a URI or decodes a percent escape.
+@derive(Show)
+priv struct ResourceName { uri: str, parts: Vec<str> }
+
+priv fn draw_resource_name(mut t: std.Tape) -> ResourceName from {} {
+    let prefixes = ["file:///", "FILE://host/", "file://localhost/", "vscode-notebook-cell:///"]
+    let pieces = [
+        ("", ""), (".", "%2e"), ("..", ".%2E"), ("..", "%2e%2e"), ("C:", "%43%3A"),
+        ("D:", "D:"), ("%2e", "%252e"), ("x", "x"), ("水", "%e6%b0%b4"), ("..a", "..a")
+    ]
+    let delimiters = ["/", "//", "%2f", "%5C", "\\", "%2f%5c"]
+    let uri = prefixes[t.pick(prefixes.len())].clone()
+    let parts: Vec<str> = []
+    for i in 0..t.pick(5) {
+        if i > 0 { uri.push(delimiters[t.pick(delimiters.len())]) }
+        let pair = pieces[t.pick(pieces.len())]
+        if !pair.0.is_empty() { parts.push(pair.0.clone()) }
+        uri.push(pair.1)
+    }
+    if t.pick(3) == 0 { uri.push("?a=/x#b") }
+    ResourceName { uri, parts }
+}
+
+@derive(Copy, Show)
+priv enum NameFault { None, Empty, Drive, Dots, DoubleDecode }
+
+priv fn named_parts(sample: ResourceName, fault: NameFault) -> bool {
+    if sample.parts.is_empty() { return fault is .Empty }
+    if sample.parts.len() == 1 && (sample.parts[0] == "C:" || sample.parts[0] == "D:") { return fault is .Drive }
+    if fault is .DoubleDecode && sample.parts.contains("%2e") { return false }
+    if sample.parts.contains(".") || sample.parts.contains("..") { return fault is .Dots }
+    true
+}
+
+priv fn usable_resource(sample: ResourceName) -> bool {
+    if !resource_uri(sample.uri) { return false }
+    // Every accepted operation must also reach both closed-file indexes.
+    assert file_key(sample.uri).is_some() && exact_file_key(sample.uri).is_some()
+    true
+}
+
+test "resource guards agree with logical file segments before URI escaping" {
+    let options = verify.TrialOptions { name: "resource segments", seed: 926, trials: 512 }
+    let check = verify.check_compare<ResourceName, bool>(options, draw_resource_name, usable_resource,
+        { sample: ResourceName => named_parts(sample, .None) })
+    check.assert_ok()
+    assert check is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [NameFault.Empty, .Drive, .Dots, .DoubleDecode] {
+        let wrong = verify.check_compare<ResourceName, bool>(options, draw_resource_name, usable_resource,
+            { sample: ResourceName => named_parts(sample, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}

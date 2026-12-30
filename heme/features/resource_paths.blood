@@ -226,9 +226,23 @@ priv fn mark_resource(mut disk: ResourceDisk, key: str, state: ResourceState) {
     }
 }
 
+// Both accepting and declining a write to an existing file leave it present.
+priv fn written_state(known: Option<ResourceState>, may_decline: bool) -> ResourceState {
+    if may_decline && !(known is .Some(.Present)) { .Unknown } else { .Present }
+}
+
+priv fn create_path(mut disk: ResourceDisk, uri: str, policy: IfExists, may_decline: bool) {
+    let key = disk_key(disk, uri)
+    let known = resource_state(disk, key)
+    // A known skip also leaves any earlier marks below the folder intact.
+    if policy is .Ignore && known is .Some(.Present) { return }
+    mark_resource(mut disk, key, written_state(known, may_decline))
+}
+
 priv fn delete_path(mut disk: ResourceDisk, uri: str, may_decline: bool) {
     let key = disk_key(disk, uri)
     if may_decline {
+        if resource_state(disk, key) is .Some(.Absent) { return }
         // The disk may change, but a live buffer can remain in place.
         mark_resource(mut disk, key, .Unknown)
         return
@@ -240,22 +254,44 @@ priv fn delete_path(mut disk: ResourceDisk, uri: str, may_decline: bool) {
     mark_resource(mut disk, key, .Absent)
 }
 
-// Take the buffers along with a file or folder. A skipped rename may leave
-// them behind, so then both places stay protected. Charge the whole subtree
-// before collecting or duplicating any names. Both disks use the same limit.
-priv fn move_path(mut disk: ResourceDisk, old_uri: str, new_uri: str, policy: IfExists,
-    maybe_buffer: bool, may_decline: bool, mut copied: u64) fails { EditError } {
+priv struct PathMove {
+    source: str
+    target: str
+    certain: bool
+    skipped: bool
+    written: ResourceState
+}
+
+// Charge both disks before collecting any names. Their subtrees can have
+// different sizes, and an ignored move can be a known skip on only one.
+priv fn prepare_move(disk: ResourceDisk, old_uri: str, new_uri: str, policy: IfExists,
+    may_decline: bool, mut copied: u64) -> PathMove from {} fails { EditError } {
     let source = disk_key(disk, old_uri)
     let target = disk_key(disk, new_uri)
     let known = resource_state(disk, target)
     let certain = !may_decline && (!(policy is .Ignore) || known is .Some(.Absent))
     // Only an ignored rename to a known target is certain to be skipped.
     // An overwrite awaiting confirmation can still move the buffer there.
-    if source != target && !(policy is .Ignore && known is .Some(.Present)) {
+    let skipped = policy is .Ignore && known is .Some(.Present)
+    if source != target && !skipped {
         if !certain && disk.live.below.lookup(source) is .Some(paths) {
             if paths.count > MAX_COPIED_PATHS - copied { fail EditError.TooLarge }
             copied += paths.count
         }
+    }
+    PathMove { source, target, certain, skipped, written: written_state(known, may_decline) }
+}
+
+// Take the buffers along with a file or folder. A possible skip leaves
+// both places protected. A known skip preserves the source and target.
+priv fn move_path(mut disk: ResourceDisk, step: PathMove, maybe_buffer: bool) {
+    let PathMove { source, target, certain, skipped, written } = step
+    if skipped {
+        // A text edit after the rename still has to be rejected.
+        if resource_state(disk, source).is_none() { mark_resource(mut disk, source, .Unknown) }
+        return
+    }
+    if source != target {
         let moved = index_under(mut disk.live, source)
         if certain {
             for path in moved {
@@ -265,7 +301,7 @@ priv fn move_path(mut disk: ResourceDisk, old_uri: str, new_uri: str, policy: If
         }
         for path in moved { index_add(mut disk.live, "$target${path[source.len()..]}") }
         if maybe_buffer { index_add(mut disk.live, target) }
+        mark_resource(mut disk, source, if certain { .Absent } else { .Unknown })
     }
-    mark_resource(mut disk, source, if certain { .Absent } else { .Unknown })
-    mark_resource(mut disk, target, if may_decline { .Unknown } else { .Present })
+    mark_resource(mut disk, target, written)
 }

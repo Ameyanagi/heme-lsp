@@ -36,7 +36,7 @@ Check `ctx.workspace.resource_support()` to offer an alternative. It returns a `
 One invalid step rejects the entire edit. `workspace.prepare_edit(move edit)` runs the same checks and fails with an `EditError`.
 
 - Text edits need a current snapshot of an open document or the [contents of a closed file](closed-files.md), and each document appears once, apart from [annotated groups](change-annotations.md). Add them **before** any file operation that affects the document. A later one fails with `LateTextEdit`.
-- A file operation needs an absolute URI that names something below the root. Dot segments such as `/../` are refused (`InvalidUri`).
+- A file operation needs an absolute URI that names something below the root. Heme checks file paths after decoding percent escapes once. A root such as `file:///%2f` or a dot segment such as `file:///a%2f..%2fb` fails with `InvalidUri`.
 - A rename cannot target itself, its parent or its own child (`InvalidRename`).
 - A step cannot use a file that an earlier step deleted or renamed (`TargetMissing`). It cannot create a file twice (`TargetExists`).
 - A create or rename cannot replace an open buffer, a closed file edited by an earlier step, or a folder containing one, because the editor could not check its version (`TargetExists`). Edit the text, use `.Ignore`, or delete the file in an earlier step to state the intent.
@@ -55,6 +55,8 @@ edit.create_file("file:///notes", if_exists: .Overwrite)
 ```
 
 A rename with `.Ignore` or a required confirmation can leave the file in either place. Both stay protected. If a user can decline a deletion, later steps cannot assume the path is free. For example, Heme refuses an edit that asks to move an open file and then overwrites its original path. Send a separate edit after the editor confirms what moved.
+
+Heme keeps facts that hold for either answer. For example, if an earlier step created a file, declining a second create with `.Ignore` still leaves that file present. A third create with `.Fail` therefore fails with `TargetExists`.
 
 A before callback has one more rule. Its edit runs before the operation the user asked for, so it cannot create, rename or delete the affected files or a parent folder. It also cannot put anything at or below a pending target. Such a proposal fails with `-32603`.
 
