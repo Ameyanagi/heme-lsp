@@ -1,6 +1,6 @@
 # Convert paths and file URIs
 
-An editor names files with URIs. A project scan, a compiler or a settings file uses paths. `heme.file_path` and `heme.file_uri` convert between them and fail rather than name a different file.
+An editor names files with URIs. A project scan, a compiler or a settings file uses paths. `heme.file_path` and `heme.file_uri` convert between them and reject ambiguous inputs.
 
 ```blood
 let path = heme.file_path("file:///work/a%20b/100%25.md", .Posix)?

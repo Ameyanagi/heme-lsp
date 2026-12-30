@@ -2,6 +2,8 @@
 
 A project-wide rename often reaches files the editor has not opened. Heme has no snapshot or version of them, so it cannot check such an edit against the file. You can still send one by supplying the current contents yourself. Heme never reads or writes the file.
 
+Use [`heme.file_uri(path, flavor)`](file-uris.md) to encode absolute paths from a project scan. For open documents keep the URI spelling the editor sent.
+
 ```blood
 priv fn rename_everywhere(mut _service: Mirror, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
     -> heme.Answer<heme.WorkspaceEdit> {
