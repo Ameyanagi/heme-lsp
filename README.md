@@ -209,6 +209,8 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
 | Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
+| Limit the wait for a specific reply | `client.set_timeout`, `reply.timed_out` | [Editor timeouts](docs/editor-timeouts.md) |
+| Advertise progress per provider | `work_done_progress` | [Work-done progress](docs/work-done.md) |
 | Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |
 | Add your own methods | `custom` | [Custom methods](docs/custom.md) |
 
@@ -241,11 +243,10 @@ scripts/fetch.sh
 blood check
 blood test
 blood lint
-scripts/verify.sh models
 scripts/verify.sh
 ```
 
-The [model report](docs/verification.md#measure-model-coverage) lists the states, transitions and required behaviors Blood checked against the implementation. Run `scripts/verify.sh models` for that focused check.
+The [model report](docs/verification.md#measure-model-coverage) lists the states, transitions and required behaviors Blood checked against the implementation. Run `scripts/verify.sh models` for that focused check. Both commands write `dist/model-coverage.json` with hit counts for each required behavior.
 
 Read the [workflow study](docs/workflows.md) before designing editor interactions. See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.
 

@@ -17,11 +17,8 @@ verify_vm() {
     blood test --frozen --engine vm --tag property --fuzz 256
 }
 
-verify_models() {
+report_models() {
     local log table report
-    mkdir -p dist
-    rm -f dist/model-coverage.json
-    blood test --frozen --tag model
     if ! log=$(blood test --frozen --tag coverage --show-output --no-color 2>&1); then
         printf '%s\n' "$log" >&2
         return 1
@@ -67,12 +64,26 @@ if (( $# > 1 )) || [[ ! ${1-all} =~ ^(all|native|vm|models|concurrency|protocol)
     exit 2
 fi
 
+if [[ ${1-all} == all || ${1-all} == models ]]; then
+    mkdir -p dist
+    rm -f dist/model-coverage.json
+fi
 scripts/fetch.sh
 case "${1-all}" in
-    all) verify_native; verify_vm; verify_concurrency; verify_protocol ;;
+    all)
+        # The complete native suite already includes each model test.
+        verify_native
+        verify_vm
+        verify_concurrency
+        verify_protocol
+        report_models
+        ;;
     native) verify_native ;;
     vm) verify_vm ;;
-    models) verify_models ;;
+    models)
+        blood test --frozen --tag model
+        report_models
+        ;;
     concurrency) verify_concurrency ;;
     protocol) verify_protocol ;;
 esac

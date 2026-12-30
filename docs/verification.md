@@ -20,7 +20,7 @@ blood test --frozen --tag model --skip-tag native --engine vm
 
 The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test prints the table. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
-After a successful run, read `dist/model-coverage.json` or download the **model-coverage** artifact from CI. The file contains the same totals, the kind of proof for each model and a list of the required behaviors with their measured hit counts. To see exactly which deadline cases ran, for example, use this optional query.
+Both `scripts/verify.sh` and `scripts/verify.sh models` write the report. After a successful run, read `dist/model-coverage.json` or download the **model-coverage** artifact from CI. The file contains the same totals, the kind of proof for each model and a list of the required behaviors with their measured hit counts. To see exactly which deadline cases ran, for example, use this optional query.
 
 ```sh
 jq '.models[] | select(.name == "Editor reply deadlines") | .goals' dist/model-coverage.json
