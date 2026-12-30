@@ -66,14 +66,14 @@ These files count as open.
 - The editor opened it under another spelling. Heme ignores letter case, percent encoding, a `localhost` authority, backslashes and repeated slashes.
 - `language_ids` excludes it, or its text was too large or damaged.
 - It lost synchronization and needs a full update.
-- It is an open notebook, or an open cell belongs to it.
-- An earlier message was unreadable and may have been an open. This lasts until the editor reconnects.
+- The file is an open notebook or one of its cells. When a cell also has its own open text document, closing either one leaves the other open. Heme tracks these files even when notebook sync is off.
+- An earlier message may have opened an unidentified file or cell. This can happen when an oversized notebook exceeds the space for tracking cell names. Heme refuses closed-file edits until the editor reconnects.
 
 Heme refuses the whole edit for any of the following reasons.
 
 - The editor lacks `workspace.workspaceEdit.documentChanges` (`Unsupported`, sent as `-32803`). Heme never falls back to the `changes` map.
 - The receiving workspace has the target open or uses a different position encoding. Revision counters are local to one connection, so Heme checks the target again even when the counter matches (`Stale`).
-- Any document was opened or changed after `closed_document` (`Stale`, sent as `-32801`). Closed contents are meant for one callback.
+- Any document was opened, changed or closed after `closed_document`, including a change to notebook metadata (`Stale`, sent as `-32801`). Closed contents are meant for one callback.
 - A range is outside the contents, splits a character or overlaps another (`InvalidRange`, `Overlap`).
 - A file occurs twice, under any spelling (`DuplicateDocument`), or annotated groups were computed from different contents (`Stale`).
 - An earlier step created, renamed or deleted the file or its folder (`LateTextEdit`). A later step may move or delete the file, but cannot put another one in its place (`TargetExists`).
