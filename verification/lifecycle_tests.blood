@@ -16,11 +16,17 @@ priv struct State {
 
 @derive(Copy, Eq, std.Hash, Show)
 priv enum Event {
-    Initialize, BadInitialize, Initialized, Hover, Extension, Cancel, Shutdown, Exit, Reply, BrokenJson
+    Initialize, BadInitialize, RefusedInitialize, Initialized, Hover, Extension, Cancel, Shutdown, Exit, Reply,
+    BrokenJson
 }
 
+// Hooks change the reply to a refused initialize and to failed cleanup.
+// They never change which requests a phase accepts.
+@derive(Copy, Eq)
+priv enum Hooks { Unset, Healthy, FailingCleanup }
+
 @derive(Copy)
-priv struct Lifecycle {}
+priv struct Lifecycle { hooks: Hooks = .Unset }
 
 impl verify.Named<Event> for Lifecycle {
     fn action_name(_m: Self, event: Event) -> str { "$event" }
@@ -29,14 +35,15 @@ impl verify.Named<Event> for Lifecycle {
 impl verify.Model<State, Event> for Lifecycle {
     fn init(_m: Self, mut out: Vec<State>) { out.push(State { phase: .New }) }
 
-    fn actions(_m: Self, _s: State, mut out: Vec<Event>) {
+    fn actions(m: Self, _s: State, mut out: Vec<Event>) {
         for event in [Event.Initialize, Event.BadInitialize, Event.Initialized, Event.Hover,
             Event.Extension, Event.Cancel, Event.Shutdown, Event.Exit, Event.Reply, Event.BrokenJson] {
             out.push(event)
         }
+        if !(m.hooks is .Unset) { out.push(.RefusedInitialize) }
     }
 
-    fn step(_m: Self, s: State, event: Event) -> Option<State> {
+    fn step(m: Self, s: State, event: Event) -> Option<State> {
         let phase = s.phase
         // Notifications, responses and malformed payloads are distinct from requests.
         if phase is .Success || phase is .Failure { return .Some(State { phase }) }
@@ -52,22 +59,31 @@ impl verify.Model<State, Event> for Lifecycle {
             return .Some(match event {
                 .Initialize => State { phase: .Waiting, output: .Initialized },
                 .BadInitialize => State { phase, output: .Error(-32602) },
+                .RefusedInitialize => State { phase, output: .Error(-32803) },
                 _ => State { phase, output: .Error(-32002) },
             })
         }
-        if phase is .Stopping || event is .Initialize || event is .BadInitialize {
+        if phase is .Stopping || initializes(event) {
             return .Some(State { phase, output: .Error(-32600) })
         }
-        if event is .Shutdown { return .Some(State { phase: .Stopping, output: .Null }) }
+        if event is .Shutdown {
+            // Failed cleanup still ends the session. It must not run twice.
+            return .Some(State { phase: .Stopping, output: if m.hooks is .FailingCleanup { .Error(-32803) } else { .Null } })
+        }
         if phase is .Waiting { return .Some(State { phase, output: .Error(-32002) }) }
         .Some(State { phase, output: if event is .Hover { .Null } else { .Error(-32601) } })
     }
+}
+
+priv fn initializes(event: Event) -> bool {
+    event is .Initialize || event is .BadInitialize || event is .RefusedInitialize
 }
 
 priv fn payload(event: Event) -> str {
     match event {
         .Initialize => r#"{"jsonrpc":"2.0","id":"7","method":"initialize","params":{"capabilities":{}}}"#,
         .BadInitialize => r#"{"jsonrpc":"2.0","id":"7","method":"initialize","params":{}}"#,
+        .RefusedInitialize => r#"{"jsonrpc":"2.0","id":"7","method":"initialize","params":{"capabilities":{},"initializationOptions":{"refuse":true}}}"#,
         .Initialized => r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
         .Hover => r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:x"},"position":{"line":0,"character":0}}}"#,
         .Extension => r#"{"jsonrpc":"2.0","id":7,"method":"test/unregistered"}"#,
@@ -82,8 +98,33 @@ priv fn payload(event: Event) -> str {
 @derive(Copy)
 priv struct Empty {}
 
-priv fn empty_server() -> heme.Server<Empty> {
-    heme.Server.new(move Empty {}, move heme.Handlers<Empty> { hover: .Some(no_hover) })
+@derive(Copy, std.Json)
+priv struct Options { refuse: bool }
+
+priv fn accept(mut _s: Empty, workspace: heme.Workspace, mut _reply: heme.InitializeReply)
+    -> Result<(), heme.InitializeError> {
+    let options = workspace.settings.checked_options<Options>()? ?? Options { refuse: false }
+    if options.refuse { return .Err(heme.InitializeError { message: "Refused", retry: .Some(true) }) }
+    .Ok(())
+}
+
+priv fn cleanup(mut _s: Empty, _workspace: heme.Workspace, mut _client: heme.Client) -> Result<(), heme.ShutdownError> {
+    .Ok(())
+}
+
+priv fn failing_cleanup(mut _s: Empty, _workspace: heme.Workspace, mut _client: heme.Client)
+    -> Result<(), heme.ShutdownError> {
+    .Err(heme.ShutdownError { message: "Failed" })
+}
+
+priv fn empty_server(hooks: Hooks) -> heme.Server<Empty> {
+    match hooks {
+        .Unset => heme.Server.new(move Empty {}, hover: .Some(no_hover)),
+        .Healthy => heme.Server.new(move Empty {}, hover: .Some(no_hover), initialize: .Some(accept),
+            shutdown: .Some(cleanup)),
+        .FailingCleanup => heme.Server.new(move Empty {}, hover: .Some(no_hover), initialize: .Some(accept),
+            shutdown: .Some(failing_cleanup)),
+    }
 }
 
 priv fn classify(messages: Vec<std.bytes.Bytes>, event: Event) -> Output fails { std.json.Bad } {
@@ -93,7 +134,7 @@ priv fn classify(messages: Vec<std.bytes.Bytes>, event: Event) -> Output fails {
     if msg.field("jsonrpc")?.as_str()? != "2.0" || msg.get_field("method")?.is_some() { return .Unexpected }
     let id = msg.field("id")?
     if event is .BrokenJson { id.as_null()? }
-    else if event is .Initialize || event is .BadInitialize {
+    else if initializes(event) {
         if id.as_str()? != "7" { return .Unexpected }
     } else if id.as_i64()? != 7 { return .Unexpected }
     if msg.get_field("error")? is .Some(error) {
@@ -129,13 +170,14 @@ priv fn observe_phase(server: heme.Server<Empty>) -> Phase {
 
 priv struct Connection {
     server: heme.Server<Empty>
+    hooks: Hooks = .Unset
     last: Output = .Silent
     drop_shutdown: bool = false
 }
 
 impl verify.Sut<State, Event> for Connection {
     fn reset(mut c: Self) {
-        c.server = empty_server()
+        c.server = empty_server(c.hooks)
         c.last = .Silent
     }
     fn apply(mut c: Self, event: Event) fails { verify.Refused } {
@@ -152,9 +194,28 @@ test "all reachable lifecycle transitions conform over the public API" {
     assert space.is_exhausted()
     assert space.states_len() == 20
     assert space.generated_edges() == 10 * space.states_len()
-    let connection = Connection { server: empty_server() }
+    let connection = Connection { server: empty_server(.Unset) }
     spec.conform(space, mut connection, .{ name: "lifecycle" })
     // Negative control. A lost shutdown result must produce a counterexample.
-    let mutant = Connection { server: empty_server(), drop_shutdown: true }
+    let mutant = Connection { server: empty_server(.Unset), drop_shutdown: true }
     assert spec.try_conform(space, mut mutant, .{ name: "lost shutdown response" }) is .Violated
+}
+
+test "refused initialization and shutdown cleanup conform in every phase" {
+    for hooks in [Hooks.Healthy, Hooks.FailingCleanup] {
+        let spec = verify.spec<Lifecycle, State, Event>(Lifecycle { hooks })
+        let space = spec.explore(.{ name: "lifecycle hooks", deadlock: true })
+        assert space.is_exhausted()
+        assert space.states_len() == 21
+        assert space.generated_edges() == 11 * space.states_len()
+        let connection = Connection { server: empty_server(hooks), hooks }
+        spec.conform(space, mut connection, .{ name: "lifecycle hooks" })
+        // Negative control. Ignoring either hook must produce a counterexample.
+        let ignored = Connection { server: empty_server(.Unset) }
+        assert spec.try_conform(space, mut ignored, .{ name: "ignored hooks" }) is .Violated
+    }
+    let failing = verify.spec<Lifecycle, State, Event>(Lifecycle { hooks: .FailingCleanup })
+    let space = failing.explore(.{ name: "failed cleanup", deadlock: true })
+    let silent = Connection { server: empty_server(.Healthy), hooks: .Healthy }
+    assert failing.try_conform(space, mut silent, .{ name: "swallowed cleanup failure" }) is .Violated
 }
