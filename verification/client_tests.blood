@@ -1,0 +1,173 @@
+namespace conformance
+
+// Two editor calls are outstanding after initialized. Each can finish once
+// by response or local cancellation. Replays use only Heme's public API.
+@derive(Copy, Eq, std.Hash)
+priv enum ClientEffect { Silent, Value, Error, CancelA, CancelB, Stopped, Rejected, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct ClientState {
+    a: bool = true
+    b: bool = true
+    phase: Phase = .Ready
+    last: ClientEffect = .Silent
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClientEvent { Value, Error, CancelA, CancelB, WrongType, Unknown, Malformed, Shutdown, Exit }
+
+@derive(Copy)
+priv struct ClientModel {}
+
+impl verify.Named<ClientEvent> for ClientModel {
+    fn action_name(_m: Self, event: ClientEvent) -> str { "$event" }
+}
+
+impl verify.Model<ClientState, ClientEvent> for ClientModel {
+    fn init(_m: Self, mut out: Vec<ClientState>) { out.push(ClientState {}) }
+
+    fn actions(_m: Self, _s: ClientState, mut out: Vec<ClientEvent>) {
+        for event in [ClientEvent.Value, ClientEvent.Error, ClientEvent.CancelA, ClientEvent.CancelB, ClientEvent.WrongType,
+            ClientEvent.Unknown, ClientEvent.Malformed, ClientEvent.Shutdown, ClientEvent.Exit] {
+            out.push(event)
+        }
+    }
+
+    fn step(_m: Self, s: ClientState, event: ClientEvent) -> Option<ClientState> {
+        if s.phase is .Success | .Failure { return .Some(s) }
+        if event is .Exit {
+            let phase = if s.phase is .Stopping { Phase.Success } else { Phase.Failure }
+            return .Some(ClientState { a: false, b: false, phase })
+        }
+        if event is .Shutdown {
+            let last = if s.phase is .Stopping { ClientEffect.Rejected } else { ClientEffect.Stopped }
+            return .Some(ClientState { a: false, b: false, phase: .Stopping, last })
+        }
+        if s.a && (event is .Value | .CancelA) {
+            return .Some(ClientState { a: false, b: s.b, last: if event is .Value { .Value } else { .CancelA } })
+        }
+        if s.b && (event is .Error | .CancelB) {
+            return .Some(ClientState { a: s.a, b: false, last: if event is .Error { .Error } else { .CancelB } })
+        }
+        .Some(ClientState { a: s.a, b: s.b, phase: s.phase })
+    }
+}
+
+priv fn ask_pair(mut _state: Empty, _workspace: heme.Workspace, mut client: heme.Client) {
+    let _ = client.send_request_no_params("test/a") ?? 0
+    let _ = client.send_request_no_params("test/b") ?? 0
+}
+
+priv fn cancel_call(mut _state: Empty, ctx: heme.Context, mut client: heme.Client) {
+    let id: i64 = if ctx.document.uri() == "untitled:a" { 1 } else { 2 }
+    let _ = client.cancel_request(id) ?? false
+}
+
+priv fn mark_reply(mut _state: Empty, _workspace: heme.Workspace, reply: heme.ClientResponse, mut client: heme.Client) {
+    if reply.id == 1 && reply.method == "test/a" && reply.error.is_none() && (reply.decode<i32>() ?? 0) == 42 {
+        client.log_message(.Info, "value")
+    } else if reply.id == 2 && reply.method == "test/b" && reply.error is .Some(error) &&
+        error.code == -32001 && error.message == "refused" {
+        client.log_message(.Info, "error")
+    } else { client.log_message(.Error, "wrong call") }
+}
+
+priv fn client_input(event: ClientEvent) -> str {
+    match event {
+        .Value => r#"{"jsonrpc":"2.0","id":1,"result":42}"#,
+        .Error => r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"refused"}}"#,
+        .CancelA | .CancelB => {
+            let name = if event is .CancelA { "a" } else { "b" }
+            let raw = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:NAME","languageId":"x","version":1,"text":""}}}"#
+            raw.replace("NAME", name)
+        },
+        .WrongType => r#"{"jsonrpc":"2.0","id":"1","result":42}"#,
+        .Unknown => r#"{"jsonrpc":"2.0","id":3,"result":42}"#,
+        .Malformed => r#"{"jsonrpc":"2.0","id":1,"result":42,"error":null}"#,
+        .Shutdown => payload(.Shutdown),
+        .Exit => payload(.Exit),
+    }
+}
+
+priv fn client_effect(out: Vec<std.bytes.Bytes>, event: ClientEvent) -> ClientEffect fails { std.json.Bad } {
+    if out.is_empty() { return .Silent }
+    if out.len() != 1 { return .Unexpected }
+    if event is .Shutdown {
+        return match classify(out, .Shutdown)? {
+            .Null => .Stopped,
+            .Error(n) => if n == -32600 { .Rejected } else { .Unexpected },
+            _ => .Unexpected,
+        }
+    }
+    let root = std.json.Cursor.new(out[0])
+    if root.field("jsonrpc")?.as_str()? != "2.0" || root.get_field("id")?.is_some() { return .Unexpected }
+    let params = root.field("params")?
+    match root.field("method")?.as_str()? {
+        "$$/cancelRequest" => match params.field("id")?.as_i64()? {
+            1 => .CancelA, 2 => .CancelB, _ => .Unexpected,
+        },
+        "window/logMessage" => match params.field("message")?.as_str()? {
+            "value" => .Value, "error" => .Error, _ => .Unexpected,
+        },
+        _ => .Unexpected,
+    }
+}
+
+priv fn run_client_event(mut server: heme.Server<Empty>, event: ClientEvent) -> ClientEffect {
+    let .Ok(out) = try server.handle(client_input(event)) else { return .Unexpected }
+    client_effect(out, event) ?? ClientEffect.Unexpected
+}
+
+priv struct ClientConnection {
+    initial: heme.Server<Empty>
+    server: heme.Server<Empty>
+    last: ClientEffect = .Silent
+    accept_string_id: bool = false
+}
+
+impl verify.Sut<ClientState, ClientEvent> for ClientConnection {
+    fn reset(mut c: Self) {
+        c.server = c.initial.clone()
+        c.last = .Silent
+    }
+
+    fn apply(mut c: Self, event: ClientEvent) fails { verify.Refused } {
+        let input = if c.accept_string_id && event is .WrongType { ClientEvent.Value } else { event }
+        c.last = run_client_event(mut c.server, input)
+        if c.last is .Unexpected { fail verify.Refused {} }
+    }
+
+    fn observe(c: Self) -> ClientState {
+        // Probe on a disposable copy. A count alone could hide a swapped ID.
+        let probe = c.server.clone()
+        let a = run_client_event(mut probe, .Value) is .Value
+        let b = run_client_event(mut probe, .Error) is .Error
+        let count: u64 = (if a { 1u64 } else { 0u64 }) + (if b { 1u64 } else { 0u64 })
+        let last = if count == c.server.pending_client_requests() { c.last } else { ClientEffect.Unexpected }
+        ClientState { a, b, phase: observe_phase(c.server), last }
+    }
+}
+
+test "client call correlation, cancellation and cleanup conform through the public wire" {
+    let handlers = heme.Handlers<Empty> {
+        initialized: .Some(ask_pair), analyze: .Some(cancel_call), response: .Some(mark_reply)
+    }
+    let server = heme.Server.new(move Empty {}, move handlers)
+    let _ = server.handle(payload(.Initialize))?
+    let calls = server.handle(payload(.Initialized))?
+    assert calls.len() == 2
+    for i in 0..calls.len() {
+        let call = std.json.Cursor.new(calls[i])
+        assert call.field("id")?.as_u64()? == i + 1
+        assert call.field("method")?.as_str()? == (if i == 0 { "test/a" } else { "test/b" })
+    }
+    let spec = verify.spec<ClientModel, ClientState, ClientEvent>(ClientModel {})
+    let space = spec.explore(.{ name: "client replies", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 17
+    assert space.generated_edges() == 153
+    let connection = ClientConnection { initial: server.clone(), server: server.clone() }
+    spec.conform(space, mut connection, .{ name: "client replies" })
+    let mutant = ClientConnection { initial: server.clone(), server, accept_string_id: true }
+    assert spec.try_conform(space, mut mutant, .{ name: "wrong id type" }) is .Violated
+}

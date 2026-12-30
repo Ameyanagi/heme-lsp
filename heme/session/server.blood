@@ -5,6 +5,7 @@ priv enum Phase { New, Initializing, Ready, Shutdown, Exited { code: u8 } }
 
 pub struct Server<S> {
     priv service: S
+    priv client: Client = Client {}
     priv handlers: Handlers<S>
     priv phase: Phase = .New
     priv documents: Documents = Documents.new()
@@ -76,9 +77,13 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         server.settings = settings
         server.markdown = supports_markdown(raw) ?? false
         server.presentation = offered
+        client.workspace_symbols = offered.workspace_symbols
+        client.diagnostics = server.presentation.diagnostics
+        configure_client(mut client, server.settings)
         server.encoding = encoding
         server.phase = .Initializing
     } else if req.method == "shutdown" {
+        close_client(mut client)
         server.phase = .Shutdown
         run_shutdown(mut server, req.id, mut out, mut client)
     } else {
@@ -96,15 +101,18 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     cancellation: Option<view Cancellation>) {
     if note.method == "exit" {
         let code: u8 = if server.phase is .Shutdown { 0 } else { 1 }
+        close_client(mut client)
         server.phase = .Exited(code)
     } else if note.method == "initialized" && server.phase is .Initializing {
         server.phase = .Ready
+        client.ready = true
         if server.handlers.initialized is .Some(callback) {
             let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
             callback(mut server.service, workspace, mut client)
         }
     } else if server.phase is .Ready {
         match note.method {
+            "window/workDoneProgress/cancel" => cancel_progress(mut server, note, mut client, cancellation),
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
                 // Invalid notifications have no reply. Parse before mutating the document.
                 try { sync_document(mut server, note, mut client, cancellation)? } catch {
@@ -127,9 +135,10 @@ priv fn reject_parse_error<S: std.Storable>(mut server: Server<S>) -> Vec<std.by
     fails { ProtocolError } {
     let out = std.bytes.Bytes.new()
     reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error", mut out)
-    let client = Client { messages: [move out], diagnostics: server.presentation.diagnostics }
+    let client = take_client(mut server)
+    client.messages.push(move out)
     invalidate_all(mut server, mut client, true)
-    finish_client(move client)?
+    flush_client(mut server, move client)?
 }
 
 // A malformed envelope can often still identify the affected document
@@ -139,9 +148,9 @@ priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], ki
     if kind is .ParseError && !(complete_json(body) ?? false) { return reject_parse_error(mut server)? }
     let invalid = classify_invalid(body, omitted_method) ?? InvalidInput.Request(.Null)
     if invalid is .Notification(change) {
-        let client = Client { diagnostics: server.presentation.diagnostics }
+        let client = take_client(mut server)
         rejected_notification(mut server, body, change, mut client)
-        return finish_client(move client)?
+        return flush_client(mut server, move client)?
     }
     let .Request(id) = invalid else { return [] }
     let out = std.bytes.Bytes.new()
@@ -158,23 +167,19 @@ priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], ki
 // Shared by the synchronous entry point and the bounded executor.
 priv fn dispatch<S: std.Storable>(mut server: Server<S>, move message: jsonrpc.Message,
     cancellation: Option<view Cancellation>) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
-    match message {
+    let client = take_client(mut server)
+    match move message {
         .Request(req) => {
             let out = std.bytes.Bytes.new()
-            let client = Client {
-                diagnostics: server.presentation.diagnostics, workspace_symbols: server.presentation.workspace_symbols
-            }
+            request_progress(req, mut client)
             server.request(req, mut out, mut client, cancellation)
+            finish_request_progress(mut client)
             client.messages.push(move out)
-            finish_client(move client)?
         },
-        .Notification(note) => {
-            let client = Client { diagnostics: server.presentation.diagnostics }
-            server.notify(note, mut client, cancellation)
-            finish_client(move client)?
-        },
-        .Response(_) => [],
+        .Notification(note) => server.notify(note, mut client, cancellation),
+        .Response(response) => client_response(mut server, move response, mut client, cancellation),
     }
+    flush_client(mut server, move client)?
 }
 
 /// Dispatch a single unframed JSON-RPC payload, returning unframed messages in send order.

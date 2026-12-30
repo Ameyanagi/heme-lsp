@@ -1,0 +1,83 @@
+namespace downstream
+
+@derive(Copy, std.Json)
+priv struct Format { width: u32 }
+
+@derive(Copy, std.Json)
+priv struct WorkspaceFeatures { configuration: bool = true }
+
+@derive(Copy, std.Json)
+priv struct EditorFeatures { workspace: WorkspaceFeatures }
+
+priv struct Formatter {
+    pending: Option<i64> = .None
+    width: u32 = 80
+    unavailable: bool = false
+}
+
+priv fn load_format(mut service: Formatter, _workspace: heme.Workspace, mut client: heme.Client) {
+    let item = heme.ConfigurationItem { section: .Some("example.format") }
+    match try client.configuration(move [move item]) {
+        .Ok(id) => service.pending = .Some(id),
+        .Err(heme.ClientError.Unsupported) => service.unavailable = true,
+        .Err(_) => client.log_message(.Warning, "Could not request settings"),
+    }
+}
+
+priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace, reply: heme.ClientResponse,
+    mut client: heme.Client) {
+    if service.pending != .Some(reply.id) { return }
+    service.pending = .None
+    if reply.error is .Some(error) {
+        client.log_message(.Warning, error.message)
+        return
+    }
+    let .Ok(.Some(options)) = try reply.configuration<Format>(0) else { return }
+    service.width = options.width
+}
+
+priv fn formatter() -> heme.Server<Formatter> {
+    let handlers = heme.Handlers<Formatter> { initialized: .Some(load_format), response: .Some(receive_format) }
+    heme.Server.new(move Formatter {}, move handlers)
+}
+
+test "a downstream server can ask for typed editor settings and handle each response once" {
+    let basic = heme.TestClient.new(move formatter())?
+    assert basic.state().unavailable && basic.messages().is_empty()
+    basic.shutdown()?
+    let options = heme.TestOptions {}
+    options.set_capabilities(EditorFeatures { workspace: WorkspaceFeatures {} })
+    let editor = heme.TestClient.with_options(move formatter(), move options.clone())?
+    assert editor.messages().len() == 1 && editor.messages()[0].method == "workspace/configuration"
+    let id = editor.messages()[0].id.get()?
+    editor.respond_null(id + 1)?
+    assert editor.state().pending == .Some(id)
+    let settings: Vec<Format> = [Format { width: 100 }]
+    editor.respond(id, settings)?
+    assert editor.state().width == 100 && editor.state().pending.is_none()
+    editor.respond_error(id, -42, "Too late")?
+    assert editor.messages().is_empty()
+    editor.shutdown()?
+    let failing = heme.TestClient.with_options(move formatter(), move options)?
+    let other = failing.messages()[0].id.get()?
+    failing.respond_error(other, -42, "Settings unavailable")?
+    assert failing.messages()[0].params<heme.WindowMessage>()?.message == "Settings unavailable"
+    assert failing.state().width == 80 && failing.state().pending.is_none()
+    failing.shutdown()?
+}
+
+test "a downstream service can construct prompts, registrations and progress with typed fields" {
+    let action = heme.MessageActionItem.new("Preview")
+    action.set_data(Format { width: 110 })
+    action.set_property("preferred", true)?
+    assert action.data<Format>()?.get()?.width == 110
+    assert action.property<bool>("preferred")? == .Some(true)
+    let item = heme.Registration.new("watch", "workspace/didChangeConfiguration")
+    item.set_options(Minimal {})
+    assert item.options<Minimal>()?.is_some()
+    let undo = item.unregistration()
+    assert undo.id == "watch" && undo.method == "workspace/didChangeConfiguration"
+    let token = heme.ProgressToken.String("index")
+    let begin = heme.WorkDoneProgressBegin { title: "Index", cancellable: true }
+    assert token == heme.ProgressToken.String("index") && begin.cancellable
+}
