@@ -4,6 +4,7 @@ Set `Handlers.semantic` to a `SemanticHandlers<S>`. Each callback is
 optional. The names follow [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html).
 A document callback receives mutable service state and a `Context`, then
 the inputs in the table. Resolution receives a `Workspace` and the hint.
+Every callback ends with a `mut Client`.
 
 | Request | Registration and additional input | Value inside `Answer` |
 | --- | --- | --- |
@@ -56,12 +57,14 @@ priv fn collect(mut state: State, doc: heme.Document) -> Option<heme.SemanticTok
     .Some(move result)
 }
 
-priv fn full(mut state: State, ctx: heme.Context) -> heme.Answer<heme.SemanticTokens> {
+priv fn full(mut state: State, ctx: heme.Context, mut _client: heme.Client)
+    -> heme.Answer<heme.SemanticTokens> {
     let .Some(tokens) = collect(mut state, ctx.document) else { return .Empty }
     .Value(move tokens)
 }
 
-priv fn delta(mut state: State, ctx: heme.Context, id: str) -> heme.Answer<heme.SemanticTokensUpdate> {
+priv fn delta(mut state: State, ctx: heme.Context, id: str, mut _client: heme.Client)
+    -> heme.Answer<heme.SemanticTokensUpdate> {
     let old = state.previous.remove(ctx.document.uri())
     let .Some(current) = collect(mut state, ctx.document) else { return .Empty }
     .Value(heme.SemanticTokens.update(move current, id, move old))

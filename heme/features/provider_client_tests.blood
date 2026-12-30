@@ -1,0 +1,107 @@
+namespace heme
+
+priv struct Busy { calls: u64 = 0, asked: Option<i64> = .None, notes: Vec<str> = [] }
+
+// Use the client while borrowing both the service and the document.
+priv fn busy_hover(mut s: Busy, ctx: Context, at: Position, mut client: Client) -> Answer<Hover> {
+    let doc = ctx.document
+    let .Some(prefix) = ctx.line_prefix(at) else { return .Empty }
+    s.calls += 1
+    client.log_message(.Info, prefix)
+    for note in s.notes { client.log_message(.Log, note) }
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress(token, "Reading")
+        for i in 0..doc.line_count() {
+            let _ = try client.progress_report(token, WorkDoneProgressReport { message: .Some("line $i") })
+        }
+    }
+    let question: Vec<u64> = [s.calls]
+    if (try client.send_request("example/ask", question)) is .Ok(id) { s.asked = .Some(id) }
+    .Value(Hover { text: "${prefix.len()} of ${doc.text().len()}" })
+}
+
+priv fn busy_symbols(mut _s: Busy, _ctx: Context, mut client: Client) -> Answer<Vec<DocumentSymbol>> {
+    client.show_message(.Warning, "No outline")
+    .Error { code: REQUEST_FAILED, message: "Index building" }
+}
+
+priv fn busy_actions(mut _s: Busy, _ctx: Context, _range: Range, _why: CodeActionContext, mut client: Client)
+    -> Answer<Vec<CodeAction>> {
+    client.log_message(.Info, "offer")
+    .Value([CodeAction.deferred("Fix", "key")])
+}
+
+priv fn busy_fix(mut _s: Busy, ctx: Context, action: DeferredAction, mut client: Client) -> Answer<WorkspaceEdit> {
+    client.log_message(.Info, "resolve ${action.title}")
+    .Value(ctx.document.edit(Range { start: pos(0, 0), end: pos(0, 1) }, "b"))
+}
+
+priv fn busy_find(mut _s: Busy, _w: Workspace, _query: WorkspaceSymbolParams, mut client: Client)
+    -> Answer<Vec<WorkspaceSymbol>> {
+    client.log_message(.Info, "find")
+    .Value([WorkspaceSymbol.deferred("a", .Function, "untitled:a"), WorkspaceSymbol.deferred("b", .Function, "untitled:a")])
+}
+
+priv fn busy_locate(mut _s: Busy, _w: Workspace, symbol: WorkspaceSymbol, mut client: Client) -> Answer<Range> {
+    client.log_message(.Info, "locate ${symbol.name}")
+    .Value(Range { start: pos(0, 0), end: pos(0, 1) })
+}
+
+priv fn busy_server() -> Server<Busy> {
+    Server.new(move Busy { notes: ["note"] },
+        hover: .Some(busy_hover), document_symbols: .Some(busy_symbols),
+        code_actions: .Some(busy_actions), resolve_code_action: .Some(busy_fix),
+        project: .{ workspace_symbols: .Some(busy_find), resolve_workspace_symbol: .Some(busy_locate) },
+    )
+}
+
+priv fn busy_methods(messages: Vec<std.bytes.Bytes>) -> Vec<str> from {} fails { std.json.Bad } {
+    let seen: Vec<str> = []
+    for body in messages {
+        let c = std.json.Cursor.new(body)
+        let .Some(method) = c.opt_field("method")? else { seen.push("reply"); continue }
+        let params = c.field("params")?
+        seen.push(match method.as_str()? {
+            "window/logMessage" => params.field("message")?.as_str()?,
+            "$$/progress" => params.field("value")?.field("kind")?.as_str()?,
+            other => other.clone(),
+        })
+    }
+    seen
+}
+
+test "a typed provider logs and asks the editor before its single reply" {
+    let editor = TestClient.new(move busy_server())?
+    editor.open("untitled:a", "x", "水b\nc")?
+    let hover = editor.hover("untitled:a", pos(0, 1))?
+    assert hover is .Some(value) && value.contents.value == "3 of 6"
+    let sent = editor.messages()
+    assert sent.len() == 3 && sent[0].params<WindowMessage>()?.message == "水"
+    assert sent[1].params<WindowMessage>()?.message == "note" && sent[2].method == "example/ask"
+    assert sent[2].id.is_some() && editor.state().asked == sent[2].id
+    assert (try editor.symbols("untitled:a")) is .Err(TestError.Rejected { code, .. }) && code == REQUEST_FAILED
+    assert editor.messages().len() == 1 && editor.messages()[0].method == "window/showMessage"
+    editor.shutdown()?
+}
+
+priv const BUSY_HOVER: str = r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"workDoneToken":"w","textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":1}}}"#
+
+test "a typed provider reports progress on the token of its request" {
+    let editor = TestClient.new(move busy_server())?
+    editor.open("untitled:a", "x", "ab\nc")?
+    let out = editor.server.handle(BUSY_HOVER)?
+    assert busy_methods(out)? == ["a", "note", "begin", "report", "report", "example/ask", "end", "reply"]
+}
+
+priv const BUSY_ACTIONS: str = r#"{"jsonrpc":"2.0","id":8,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"untitled:a"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"context":{"diagnostics":[]}}}"#
+priv const BUSY_SYMBOLS: str = r#"{"jsonrpc":"2.0","id":9,"method":"workspace/symbol","params":{"query":""}}"#
+priv const BUSY_EDITOR: str = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}}}}}"#
+
+test "fallback resolvers share the client of the request that needs them" {
+    let options = TestOptions {}
+    options.set_capabilities(std.json.Value.parse(BUSY_EDITOR)?)
+    let editor = TestClient.with_options(move busy_server(), move options)?
+    editor.open("untitled:a", "x", "ab\nc")?
+    assert busy_methods(editor.server.handle(BUSY_ACTIONS)?)? == ["offer", "resolve Fix", "reply"]
+    assert busy_methods(editor.server.handle(BUSY_SYMBOLS)?)? == ["find", "locate a", "locate b", "reply"]
+}

@@ -3,7 +3,8 @@
 A completion needs only a label. Add the properties below when they help the user. Heme checks what the editor supports and sends the fallback itself, so a provider needs no capability checks.
 
 ```blood
-priv fn complete(mut _state: Index, ctx: heme.Context, at: heme.Position, _why: heme.CompletionTrigger)
+priv fn complete(mut _state: Index, ctx: heme.Context, at: heme.Position, _why: heme.CompletionTrigger,
+    mut _client: heme.Client)
     -> heme.Answer<heme.CompletionList> {
     let .Some(span) = word_at(ctx, at) else { return .Empty }
     let item = heme.CompletionItem {
