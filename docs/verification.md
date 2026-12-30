@@ -11,6 +11,26 @@ blood test --engine vm --skip-tag native
 blood test --release
 ```
 
+## Measure model coverage
+
+```sh
+scripts/verify.sh models
+blood test --frozen --tag model --skip-tag native --engine vm
+```
+
+The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test needs permission to print the table.
+
+The [reporter](../verification/coverage_tests.blood) uses [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. A successful run has four measurements.
+
+- **States** counts the distinct abstract states the implementation replay reached.
+- **Transitions** counts the legal directed edges actually checked by `try_conform`. It must agree with the exhausted model graph. Unknown, bounded and sampled verdicts fail this gate.
+- **Depth** is the longest shortest path to a state. An edge check also takes the next action.
+- **Goals** counts named behaviors witnessed on those edges. A `verify.ReachTracker` registers each goal before the scan. If a goal never occurs the test fails, even when the state and edge counts stay constant. For instance, the overlay model must hide a broken edit and recover on a full replacement.
+
+Totals sum separate configurations. They measure finite models, not source lines, all message sequences or the probability of finding a bug. Two histories that reach the same abstract state may leave different hidden state in a server. Keep the randomized tests and real editor checks. Wire method tests and injected faults are separate evidence and do not increase transition counts.
+
+When extending a model, add an observable requirement to its goals, exercise it through the production API, and inspect any count changes. Keep the expected graph size next to the model. Register new configurations in the reporting test and update its expected configuration and goal counts after reviewing the differences. Use a negative control or a source mutation to demonstrate what regression the check detects. The [framing model](framing-verification.md) is a compact example.
+
 ## Testing a language service
 
 Use `heme.TestClient` in sibling tests when the behavior is visible to an editor. The [README example](../README.md#test-the-handler-without-launching-an-editor) runs in a clean package with no direct dependency on the JSON-RPC package. Both the consumer and the example run on the native and VM engines in `scripts/test-consumer.sh`.
@@ -40,7 +60,7 @@ The model has 20 reachable combinations of phase and last output, with 200 direc
 
 Two more runs enable initialization and shutdown hooks. Each adds an initialization refusal, reaching 21 states and 231 transitions. One hook configuration succeeds at cleanup and the other returns an error. Both enter the stopping phase. Removing a hook or swallowing an error must cause a mismatch.
 
-Run the public protocol models with `blood test --frozen -k conform -k 'prepared multi-document rename' -k 'server initiated progress'`. The lifecycle test lives in [verification/lifecycle_tests.blood](../verification/lifecycle_tests.blood). Read `step` for the rules, `apply` for what goes through the server and `observe` for the checks visible to an editor.
+Run the public protocol models with `blood test --frozen --tag model`. The lifecycle test lives in [verification/lifecycle_tests.blood](../verification/lifecycle_tests.blood). Read `step` for the rules, `apply` for what goes through the server and `observe` for the checks visible to an editor.
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
 
@@ -112,7 +132,7 @@ The ordered generator builds the expected text independently from retained chunk
 
 ## CI and releases
 
-Run `scripts/verify.sh` for all correctness checks. To repeat a single CI group, append `native`, `vm`, `concurrency` or `protocol`. The protocol group builds the executables used by the mutation and latency checks. Native includes optimized tests, VM includes fuzzing, and concurrency covers 2,048 generated schedules plus ThreadSanitizer.
+Run `scripts/verify.sh` for all correctness checks. To repeat a single CI group, append `native`, `vm`, `models`, `concurrency` or `protocol`. The protocol group builds the executables used by the mutation and latency checks. Native includes optimized tests, VM includes fuzzing, and concurrency covers 2,048 generated schedules plus ThreadSanitizer.
 
 Run `./heme-checks mutations` for every deliberate fault. CI distributes them across three workers, so `./heme-checks mutations 2 3` replays just worker two. Selection is one-based and rejects an empty worker. Each worker runs a passing baseline and then requires the same test to fail on the mutated source. Packaging waits for every group, all mutation workers, memory checks and both editor tests.
 

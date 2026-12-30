@@ -206,7 +206,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |
 | Handle saves, commands, workspace symbols and file events | `project` | [Workspace providers](docs/project.md) |
 | Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
-| Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) |
+| Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
 | Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |
 | Add your own methods | `custom` | [Custom methods](docs/custom.md) |
@@ -225,11 +225,13 @@ A JSON body may take up to 16 MiB including escaped text. See [oversized frame h
 
 ## Protocol coverage
 
-Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). Its [conformance tests](verification/tower_conformance_tests.blood) exercise all 67 incoming methods of the `LanguageServer` trait in [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html), which are 51 requests and 16 notifications. Each test sends a small valid JSON-RPC message through the public `Server.handle` and checks that the matching callback ran once. Requests must also return the expected result. Further tests cover malformed parameters, missing providers and capabilities the editor lacks.
+The wire tests exercise all 95 distinct method names in the [LSP 3.18 model](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/metaModel/metaModel.json). Two methods, `$/cancelRequest` and `$/progress`, work in both directions.
 
-This checks routing and basic results for those methods. It does not cover every parameter combination, Tower's client methods or its transport. Tower can run several handlers at once and Heme runs one.
+- [67 incoming methods](verification/tower_conformance_tests.blood) follow the [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html) inventory. These tests send requests and notifications through Heme, check the selected callbacks and inspect the results.
+- [Eight further incoming methods](verification/lsp_incoming_tests.blood) include inline completion, multi-range formatting, virtual documents, cancellation, progress, tracing and exit.
+- The editor-facing suite checks [requests](verification/server_to_client_requests_tests.blood) and [notifications](verification/server_to_client_notifications_tests.blood) for [22 outgoing methods](verification/server_to_client_inventory_tests.blood).
 
-Heme also has inline completion, multi-range formatting, virtual documents and folding refresh, which are outside those 67 methods.
+Method coverage says which conversations were exercised. Some optional fields and capability combinations remain unsupported. By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy.
 
 ## Verify a change
 
@@ -238,8 +240,11 @@ scripts/fetch.sh
 blood check
 blood test
 blood lint
+scripts/verify.sh models
 scripts/verify.sh
 ```
+
+The [model report](docs/verification.md#measure-model-coverage) lists the states, transitions and required behaviors Blood checked against the implementation. Run `scripts/verify.sh models` for that focused check.
 
 Read the [workflow study](docs/workflows.md) before designing editor interactions. See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.
 

@@ -17,6 +17,29 @@ verify_vm() {
     blood test --frozen --engine vm --tag property --fuzz 256
 }
 
+verify_models() {
+    blood test --frozen --tag model
+    local log table
+    if ! log=$(blood test --frozen --tag coverage --show-output --no-color 2>&1); then
+        printf '%s\n' "$log" >&2
+        return 1
+    fi
+    printf '%s\n' "$log"
+    table=$(sed -n '/^| /p' <<<"$log")
+    if [[ $table != *'| **Total** |'* ]]; then
+        echo 'Missing Blood model coverage report' >&2
+        return 1
+    fi
+    if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+        {
+            echo '## Bounded verification'
+            echo
+            printf '%s\n\n' "$table"
+            echo 'Blood replayed the reachable transitions against Heme. Goals are required behaviors in these finite graphs. Depth is the longest shortest path from an initial state.'
+        } >>"$GITHUB_STEP_SUMMARY"
+    fi
+}
+
 verify_concurrency() {
     blood test --frozen --release --seeds 2048 --tag interleaving
     blood test --frozen --tsan --tag threads
@@ -34,8 +57,8 @@ verify_protocol() {
     scripts/test-consumer.sh
 }
 
-if (( $# > 1 )) || [[ ! ${1-all} =~ ^(all|native|vm|concurrency|protocol)$ ]]; then
-    echo "Usage: $0 [all|native|vm|concurrency|protocol]" >&2
+if (( $# > 1 )) || [[ ! ${1-all} =~ ^(all|native|vm|models|concurrency|protocol)$ ]]; then
+    echo "Usage: $0 [all|native|vm|models|concurrency|protocol]" >&2
     exit 2
 fi
 
@@ -44,6 +67,7 @@ case "${1-all}" in
     all) verify_native; verify_vm; verify_concurrency; verify_protocol ;;
     native) verify_native ;;
     vm) verify_vm ;;
+    models) verify_models ;;
     concurrency) verify_concurrency ;;
     protocol) verify_protocol ;;
 esac
