@@ -1,9 +1,9 @@
 # Describe and confirm changes
 
-An annotation tells the user why part of an edit exists. It can also ask the editor to get the user's approval first. Pass a `ChangeAnnotation` next to the edits it describes:
+An annotation tells the user why part of an edit exists. It can also ask the editor to get the user's approval first. Pass a `ChangeAnnotation` next to each group of related edits.
 
 ```blood
-// Rename the title. Ask before touching the body or deleting the old cache.
+// Rename the title. Ask before changing possible mentions in the body.
 priv fn careful(mut _service: Mirror, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
     -> heme.Answer<heme.WorkspaceEdit> {
     let .Some(title) = ctx.document.range(0, 5) else { return .Empty }
@@ -16,7 +16,6 @@ priv fn careful(mut _service: Mirror, ctx: heme.Context, _at: heme.Position, nam
     }
     if ctx.workspace.annotation_support().can_confirm(.Rename) {
         edit.add_annotated(ctx.document, move [heme.TextEdit { range: mention, new_text: name.clone() }], review)
-        edit.delete_file_annotated("file:///notes/cache", review, recursive: true)
     }
     .Value(edit)
 }
@@ -40,9 +39,9 @@ The plain methods write the same messages as before. A document still takes one 
 | Needs confirmation | Sent | **The whole edit is refused** |
 | Description only | Sent | The edit is sent without the description |
 
-A required confirmation is never dropped. The refusal is `-32803` (`REQUEST_FAILED`), or `ClientError.InvalidEdit(.ConfirmationUnsupported)` from `client.apply_edit`. In a list of code actions only the affected action is skipped, with a warning in the log. Check `can_confirm` first to offer a smaller edit, as the example does.
+When the editor cannot ask, Heme refuses the whole proposed edit. For a rename, file request or action resolution this produces `-32803` (`REQUEST_FAILED`). For `client.apply_edit` it produces `ClientError.InvalidEdit(.ConfirmationUnsupported)`. When building the initial action list, Heme quietly omits unavailable choices and leaves unrelated actions unchanged. Check `can_confirm` first to offer a smaller edit, as in the example.
 
-An editor needs `workspace.workspaceEdit.documentChanges` and a [`changeAnnotationSupport`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEditClientCapabilities) object. A confirmation also needs the promise for its route:
+An editor needs `workspace.workspaceEdit.documentChanges` and a [`changeAnnotationSupport`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEditClientCapabilities) object. Each route has its own additional requirements.
 
 | Route | Used for | Additional capability for a confirmation |
 | --- | --- | --- |
@@ -52,6 +51,8 @@ An editor needs `workspace.workspaceEdit.documentChanges` and a [`changeAnnotati
 | `.ApplyEdit` | `client.apply_edit` | None in LSP 3.18 |
 
 Heme picks the route for each reply. `workspace.prepare_edit(move edit, .Rename)` runs the same check yourself. Without a route it uses `.ApplyEdit`. `annotation_support().groups_on_label` tells you whether the editor groups edits by label.
+
+Use `can_confirm_files(route)` when the same workspace edit includes a file operation. Check [file-operation support](resource-edits.md) separately. Heme blocks the whole proposal if an editor identifying itself as Neovim or nvim would receive both a required confirmation and a file operation, even when only the text is annotated. In a test with Neovim 0.13.0, declining the text changes still deleted a directory in the same group. Its [workspace edit implementation](https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/util.lua) handles confirmations for text and dispatches file operations separately.
 
 A code action that needs confirmation is never marked preferred. If only the resolved edit shows this, Heme removes the mark from the resolved action.
 
@@ -71,9 +72,7 @@ test "the user decides about the mentions" {
     client.open("file:///a", "example", "draft draft")?
     let edit = client.rename("file:///a", heme.Position { line: 0, character: 0 }, "final")?.get()?
     assert edit.needs_confirmation() && edit.changes[0].annotated[0].annotation.label == "Also change mentions"
-    assert edit.resources[0].annotation.is_some()
-    // TestClient has no file tree. Review the text changes alone.
-    edit.resources.clear()
+    assert edit.resources.is_empty()
     assert (try client.apply(move edit.clone())).is_err()
     client.apply_reviewed(move edit, |note: heme.ChangeAnnotation| -> bool { note.label != "Also change mentions" })?
     assert client.workspace().documents.get("file:///a").get()?.text() == "final draft"
@@ -85,8 +84,8 @@ The function runs once per distinct annotation that needs confirmation. `false` 
 
 ## Limits
 
-- The editor asks the user, not Heme. `client.apply_edit` reports `applied: false` if the editor says the edit was not applied. No other route reports the user's answer.
+- The editor controls the prompt. Treat its reply as a client report. For instance, [Neovim 0.13.0](https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/handlers.lua) can report `applied: true` when execution finishes without an error, even if the user declined. Never use the reply as proof of consent.
 - An action's [command](command-actions.md) follows its edit. LSP does not say whether it still runs after the user declines. Do not attach a command that depends on a confirmed change.
-- LSP has no promise to honor confirmations for file operations and `workspace/applyEdit`. Heme relies on `changeAnnotationSupport` there.
+- LSP has no promise to honor confirmations for file operations and `workspace/applyEdit`. Heme checks `changeAnnotationSupport` and the known client exception above. A missing or misleading client identity can prevent recognition.
 - An editor may let the user decline some edits and apply the rest. Make each group useful on its own.
 - Snippet text edits, completion edits and formatting edits have no annotations.

@@ -83,10 +83,15 @@ priv fn note_service(probe: NoteProbe) -> heme.Server<NoteProbe> fails { heme.Cu
     heme.Server.new(move probe, move handlers)
 }
 
-priv fn note_ready(probe: NoteProbe, caps: str) -> heme.Server<NoteProbe>
+priv fn note_ready(probe: NoteProbe, caps: str, neovim: bool = false) -> heme.Server<NoteProbe>
     fails { heme.CustomRouteError, heme.ProtocolError } {
     let server = note_service(probe)?
-    let _ = server.handle(s2c_init_payload(caps))?
+    let init = s2c_init_payload(caps)
+    if neovim {
+        init = init.replace(r#""params":{"capabilities":"#,
+            r#""params":{"clientInfo":{"name":"Neovim","version":"0.13.0"},"capabilities":"#)
+    }
+    let _ = server.handle(init)?
     let _ = server.handle(s2c_initialized_payload())?
     let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
     server
@@ -94,7 +99,7 @@ priv fn note_ready(probe: NoteProbe, caps: str) -> heme.Server<NoteProbe>
 
 // What an edit becomes on the wire, or why there is none.
 @derive(Copy, Eq, Show)
-priv enum NoteOutcome { Annotated, Plain, Legacy, Refused, NotOffered }
+priv enum NoteOutcome { Annotated, Plain, Legacy, Refused, NotOffered, Skipped }
 
 priv fn note_wire(probe: NoteProbe, outcome: NoteOutcome) -> str {
     let id = if outcome is .Annotated { r#","annotationId":"1""# } else { "" }
@@ -110,16 +115,19 @@ priv fn note_wire(probe: NoteProbe, outcome: NoteOutcome) -> str {
 }
 
 // The specification's rules, stated without Heme's own types.
-priv fn note_expected(route: str, probe: NoteProbe, versioned: bool, support: NoteSupport, honors: NoteFlag) -> NoteOutcome {
+priv fn note_expected(route: str, probe: NoteProbe, versioned: bool, support: NoteSupport, honors: NoteFlag,
+    neovim: bool) -> NoteOutcome {
     let known = support is .Empty | .Groups
     if !versioned {
         // Files need documentChanges, and only a rename has an older form.
-        if route == "resolved action" || route == "eager action" || route == "file request" { return .NotOffered }
+        if route.contains("action") || route == "file request" { return .NotOffered }
         if probe.confirm || probe.files || route == "apply_edit" { return .Refused }
         return if route == "rename" { .Legacy } else { .NotOffered }
     }
     let promised = route == "file request" || route == "apply_edit" || honors is .Yes
-    if probe.confirm && !(known && promised) { return .Refused }
+    if probe.confirm && (!(known && promised) || (neovim && probe.files)) {
+        return if route == "action" || route == "eager action" { .Skipped } else { .Refused }
+    }
     if known { .Annotated } else { .Plain }
 }
 
@@ -158,22 +166,23 @@ priv fn note_reply(route: str, mut server: heme.Server<NoteProbe>, mut lazy: hem
 }
 
 // Check one editor and one edit on all routes.
-priv fn check_note_case(mut matrix: heme.Matrix, versioned: bool, support: NoteSupport, flag: NoteFlag, probe: NoteProbe)
+priv fn check_note_case(mut matrix: heme.Matrix, versioned: bool, support: NoteSupport, flag: NoteFlag, probe: NoteProbe,
+    neovim: bool = false)
     needs { std.test.Asserts }
     fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed } {
     // The other method always promises the opposite, so a mix-up shows.
     let other: NoteFlag = if flag is .Yes { .No } else { .Yes }
-    let renames = note_ready(probe, note_caps(versioned, support, flag, other, false))?
-    let actions = note_ready(probe, note_caps(versioned, support, other, flag, false))?
-    let lazy = note_ready(probe, note_caps(versioned, support, other, flag, true))?
+    let renames = note_ready(probe, note_caps(versioned, support, flag, other, false), neovim)?
+    let actions = note_ready(probe, note_caps(versioned, support, other, flag, false), neovim)?
+    let lazy = note_ready(probe, note_caps(versioned, support, other, flag, true), neovim)?
     let known = versioned && support is .Empty | .Groups
     let seen = renames.workspace().annotation_support()
     let _ = matrix.always("Workspace.annotation_support agrees", seen == heme.AnnotationSupport {
-        annotations: known, file_confirmations: known, groups_on_label: known && support is .Groups
+        annotations: known, file_confirmations: known && !neovim, groups_on_label: known && support is .Groups
         honored_in_renames: known && flag is .Yes, honored_in_code_actions: known && other is .Yes
     })
     for route in NOTE_ROUTES {
-        let expected = note_expected(route, probe, versioned, support, flag)
+        let expected = note_expected(route, probe, versioned, support, flag, neovim)
         let (reply, edit) = if route.contains("action") { note_reply(route, mut actions, mut lazy)? }
             else { note_reply(route, mut renames, mut lazy)? }
         let text = reply.to_str()?
@@ -196,6 +205,10 @@ priv fn check_note_case(mut matrix: heme.Matrix, versioned: bool, support: NoteS
                 } else { assert s2c_error_code(reply)? == .Some(-32803) }
                 matrix.reachable("$route: refused")
             },
+            .Skipped => {
+                assert text.contains(r#""result":[]"#)
+                matrix.reachable("$route: unsupported action omitted")
+            },
             .NotOffered => {
                 if route == "file request" { assert s2c_error_code(reply)? == .Some(-32601) }
                 else {
@@ -204,7 +217,10 @@ priv fn check_note_case(mut matrix: heme.Matrix, versioned: bool, support: NoteS
                 }
             },
         }
-        if expected is .Refused | .NotOffered {
+        if neovim && probe.files && probe.confirm {
+            let _ = matrix.always("Neovim receives no unsafe file edit", edit.is_none() && !text.contains("delete"))
+        }
+        if expected is .Refused | .NotOffered | .Skipped {
             assert edit.is_none()
             let _ = matrix.always("a refusal carries no edit", !text.contains("newText") && !text.contains("delete"))
         }
@@ -224,7 +240,8 @@ priv fn change_annotation_matrix() -> heme.MatrixCoverage needs { std.test.Asser
     fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed } {
     let matrix = heme.Matrix.new()
     for route in NOTE_ROUTES {
-        for goal in ["annotated", "plain", "refused"] { matrix.expect(.Reachable, "$route: $goal") }
+        let unavailable = if route == "action" || route == "eager action" { "unsupported action omitted" } else { "refused" }
+        for goal in ["annotated", "plain", unavailable] { matrix.expect(.Reachable, "$route: $goal") }
     }
     for goal in ["rename: single-document fallback", "actions: not offered without versioned edits"] {
         matrix.expect(.Reachable, goal)
@@ -232,6 +249,7 @@ priv fn change_annotation_matrix() -> heme.MatrixCoverage needs { std.test.Asser
     for goal in ["a refusal carries no edit", "a confirmation is never preferred", "Workspace.annotation_support agrees"] {
         matrix.expect(.Always, goal)
     }
+    matrix.expect(.Always, "Neovim receives no unsafe file edit")
     for versioned in [true, false] {
         for support in [NoteSupport.Absent, .Null, .Empty, .Groups, .WrongType, .Repeated] {
             for flag in [NoteFlag.Absent, .No, .Yes, .WrongType, .Repeated] {
@@ -239,11 +257,14 @@ priv fn change_annotation_matrix() -> heme.MatrixCoverage needs { std.test.Asser
             }
         }
     }
-    assert matrix.sites_len() == 23
-    matrix.finish("Change annotations", 240)
+    for flag in [NoteFlag.Yes, .No] {
+        for probe in NOTE_PROBES { check_note_case(mut matrix, true, .Empty, flag, probe, true)? }
+    }
+    assert matrix.sites_len() == 24
+    matrix.finish("Change annotations", 248)
 }
 
-// These 240 cases exceed the step budget of the VM.
+// These 248 cases exceed the step budget of the VM.
 @tag("model", "native")
 test "annotated edits reach only editors that can honor them, on every route" {
     let _ = change_annotation_matrix()?
@@ -256,6 +277,7 @@ test "representative editors honor or refuse annotated edits" {
         for probe in [NOTE_PROBES[1], NOTE_PROBES[3]] { check_note_case(mut matrix, true, support, flag, probe)? }
     }
     check_note_case(mut matrix, false, .Empty, .Yes, NOTE_PROBES[0])?
+    check_note_case(mut matrix, true, .Empty, .Yes, NOTE_PROBES[3], true)?
 }
 
 // One row per matrix above, for the concrete-case coverage report.
