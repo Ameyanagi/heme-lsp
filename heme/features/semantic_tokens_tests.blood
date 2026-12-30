@@ -1,0 +1,162 @@
+namespace heme
+
+priv fn semantic_fixed_tokens(mut state: SemanticExample, _ctx: Context) -> Answer<SemanticTokens> {
+    state.calls += 1
+    if state.cached is .Some(tokens) { return .Value(tokens.clone()) }
+    .Empty
+}
+
+priv fn semantic_token_server(caps: str) -> Server<SemanticExample> fails { ProtocolError } {
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full = .Some(semantic_fixed_tokens)
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    server
+}
+
+test "semantic malformed provider arrays never reach an editor" {
+    let server = semantic_token_server(SEMANTIC_CAPS)?
+    let method = "textDocument/semanticTokens/full"
+    assert semantic_wire_result(mut server, method, SEMANTIC_DOC)? == "null"
+    server.service.cached = .Some(SemanticTokens { data: [] })
+    assert semantic_wire_result(mut server, method, SEMANTIC_DOC)? == r#"{"data":[]}"#
+    let cases: Vec<Vec<u64>> = [
+        [0, 0, 2, 1], [0, 0, 0, 1, 0], [0, 0, 2, 2, 0], [0, 0, 2, 1, 4],
+        [0, 1, 1, 1, 0], [0, 0, 1, 0, 0], [0, 2, 3, 1, 1], [0, 0, 7, 1, 1],
+        [0, 99, 1, 0, 0], [2, 0, 1, 0, 0], [0, 0, 2, 0, 0, 0, 0, 2, 1, 1],
+        [std.u64.MAX, 0, 1, 0, 0], [0, std.u64.MAX, 1, 0, 0], [0, 0, std.u64.MAX, 0, 0],
+        [0, 0, 2, 65536, 0], [0, 0, 2, 0, 2147483648], [1, 0, 1, 0, 0, 2147483647, 0, 1, 0, 0]
+    ]
+    for data in move cases {
+        server.service.cached = .Some(SemanticTokens { data })
+        semantic_wire_error(mut server, method, SEMANTIC_DOC, -32603)?
+    }
+    assert server.documents().get("file:///a").is_some()
+}
+
+test "semantic multiline and overlapping tokens use the exact client units, including both CRLF characters" {
+    let method = "textDocument/semanticTokens/full"
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let offered = SEMANTIC_CAPS.replace(r#""requests":"#,
+            r#""multilineTokenSupport":true,"overlappingTokenSupport":true,"requests":"#)
+        let caps = offered.replace(r#""textDocument":"#, r#""general":{"positionEncodings":["ENC"]},"textDocument":"#.replace("ENC", encoding.name()))
+        let server = semantic_token_server(caps)?
+        let text = "🔬 水\r\nx"
+        let doc = Document.new("a", "test", 1, text.clone(), encoding)
+        let whole = doc.range(0, text.len()).get()?
+        let second = doc.range(5, 8).get()?
+        let legend = semantic_test_legend()
+        let first_token = legend.token(whole, "variable", ["static", "readonly"]).get()?
+        let second_token = legend.token(second, "type", []).get()?
+        let tokens = doc.semantic_tokens([first_token, second_token]).get()?
+        let expected: Vec<u64> = [0, 0, encoding.units(text), 0, 3, 0, encoding.units("🔬 "), encoding.units("水"), 1, 0]
+        assert tokens.data == expected
+        server.service.cached = .Some(move tokens)
+        let result = semantic_wire_result(mut server, method, SEMANTIC_DOC)?
+        assert std.json.Cursor.new(result).field("data")?.decode<Vec<u64>>()? == expected
+        server.service.cached = .Some(SemanticTokens { data: [0, 0, encoding.units("🔬 水\r"), 0, 0] })
+        semantic_wire_error(mut server, method, SEMANTIC_DOC, -32603)?
+        assert doc.semantic_tokens([second_token, first_token]).is_none()
+        let point = Range { start: whole.start, end: whole.start }
+        assert doc.semantic_tokens([SemanticToken { range: point, token_type: 0 }]).is_none()
+        let invalid = Range { start: whole.start, end: Position { line: 0, character: 900 } }
+        assert doc.semantic_tokens([SemanticToken { range: invalid, token_type: 0 }]).is_none()
+        assert legend.token(second, "bogus", []).is_none()
+        assert legend.token(second, "type", ["bogus"]).is_none()
+    }
+}
+
+test "semantic range requests check UTF-8 bytes and UTF-16 scalar interiors before all range providers" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let client = semantic_test_client(encoding)?
+        let uri = "untitled:試"
+        let start = Position { line: 0, character: 0 }
+        let end = Position { line: 0, character: encoding.units("🔬 水") }
+        let good = Range { start, end }
+        let split = if encoding is .Utf32 {
+            Position { line: 0, character: 2147483648 }
+        } else { Position { line: 0, character: 1 } }
+        let bad = Range { start, end: split }
+        let stop = InlineValueContext { frame_id: 0, stopped_location: good }
+        let bad_stop = InlineValueContext { frame_id: 0, stopped_location: bad }
+        assert (try client.semantic_tokens_range(uri, bad)) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert (try client.inlay_hint(uri, bad)) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert (try client.inline_value(uri, bad, stop)) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert (try client.inline_value(uri, good, bad_stop)) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert client.state().calls == 0
+        let .Some(doc) = client.workspace().documents.get(uri) else { assert false; return }
+        assert doc.semantic_tokens([SemanticToken { range: bad, token_type: 0 }]).is_none()
+        let hint = InlayHint { position: split, label: .Text("abc") }
+        assert !hint.fits(doc)
+        client.shutdown()?
+    }
+}
+
+test "semantic all 31 modifier bits are usable and the next bit is rejected" {
+    let names: Vec<str> = []
+    for i in 0..31 { names.push("m$i") }
+    let legend = SemanticTokensLegend { token_types: ["custom"], token_modifiers: names }
+    assert legend.valid() && legend.modifier("m30") == .Some(1073741824u64)
+    let options = TestOptions.semantic(.Utf16, legend)
+    let handlers = SemanticHandlers<SemanticExample> { legend, semantic_tokens_full: .Some(semantic_fixed_tokens) }
+    let state = SemanticExample { cached: .Some(SemanticTokens { data: [0, 0, 2, 0, 2147483647] }) }
+    let instance = Server.new(move state, move Handlers<SemanticExample> { semantic: handlers })
+    let client = TestClient.with_options(move instance, move options)?
+    client.open("a", "test", "ok")?
+    assert client.semantic_tokens_full("a")?.get()?.data[4] == 2147483647
+    client.server.service.cached = .Some(SemanticTokens { data: [0, 0, 2, 0, 2147483648] })
+    assert (try client.semantic_tokens_full("a")) is .Err(.Rejected { code, .. }) && code == -32603
+    client.shutdown()?
+}
+
+// Widths below are independent of Document and Encoding. Track the last
+// visible start separately so a skipped token cannot move the next one.
+@tag("property")
+test "semantic relative data survives Unicode gaps and client filtering" (seed: u64, mut t: std.Tape) {
+    let atoms = ["x", "水", "🔬", "é", "🌊猫"]
+    let breaks = ["\r\n", "\r", "\n"]
+    let vocabulary = SemanticVocabulary { types: [false, true], modifiers: 2, all_modifiers: 3 }
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let widths: Vec<u64> = match encoding {
+            .Utf8 => [1, 3, 4, 3, 7],
+            .Utf16 => [1, 1, 2, 2, 3],
+            .Utf32 => [1, 1, 1, 2, 2],
+        }
+        let text = std.bytes.Bytes.new()
+        let tokens: Vec<SemanticToken> = []
+        let expected: Vec<u64> = []
+        let here = Position { line: 0, character: 0 }
+        let visible = here
+        for _ in 0..t.pick(30) {
+            if t.pick(3) == 0 {
+                text.push_str(breaks[t.pick(breaks.len())])
+                here.line += 1
+                here.character = 0
+            }
+            for _ in 0..t.pick(4) {
+                let gap = t.pick(atoms.len())
+                text.push_str(atoms[gap])
+                here.character += widths[gap]
+            }
+            let start = here
+            let atom = t.pick(atoms.len())
+            text.push_str(atoms[atom])
+            here.character += widths[atom]
+            let kind = t.pick(2)
+            let flags = t.pick(4)
+            tokens.push(SemanticToken { range: Range { start, end: here }, token_type: kind, modifiers: flags })
+            if kind == 1 {
+                let lines = start.line - visible.line
+                let offset = if lines == 0 { start.character - visible.character } else { start.character }
+                expected.append_copy([lines, offset, widths[atom], 1, flags & 2])
+                visible = start
+            }
+        }
+        let doc = Document.new("a", "test", 1, text.to_str()?, encoding)
+        let actual = doc.semantic_tokens(tokens).get()?
+        let _ = semantic_prepare_tokens(.Some(doc), vocabulary, mut actual.data).get()?
+        assert actual.data == expected
+    }
+}

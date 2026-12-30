@@ -1,0 +1,306 @@
+namespace heme
+
+priv const SEMANTIC_CAPS: str = r#"{"textDocument":{
+    "semanticTokens":{"requests":{"full":{"delta":true},"range":{}},
+        "formats":["relative"],"tokenTypes":["variable","type"],"tokenModifiers":["readonly","static"]},
+    "inlineValue":{},"inlayHint":{"resolveSupport":{"properties":[
+        "tooltip","textEdits","label.command","label.location","label.tooltip"]}}
+}}"#
+
+priv const SEMANTIC_SPAN: str = r#"{"start":{"line":0,"character":3},"end":{"line":0,"character":4}}"#
+priv const SEMANTIC_DOC: str = r#"{"textDocument":{"uri":"file:///a"}}"#
+priv const SEMANTIC_HINT: str = r#"{"position":{"line":0,"character":3},"label":"arg:"}"#
+
+priv fn semantic_methods() -> Vec<str> {
+    ["textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range",
+        "textDocument/inlineValue", "textDocument/inlayHint", "inlayHint/resolve"]
+}
+
+priv fn semantic_wire_params(method: str) -> str {
+    let params = match method {
+        "textDocument/semanticTokens/full" => r#"{"textDocument":{"uri":"file:///a"},"workDoneToken":-2,"partialResultToken":"p"}"#,
+        "textDocument/semanticTokens/full/delta" => r#"{"textDocument":{"uri":"file:///a"},"previousResultId":"答/1"}"#,
+        "textDocument/inlineValue" => r#"{"textDocument":{"uri":"file:///a"},"range":SPAN,"context":{"frameId":7,"stoppedLocation":SPAN}}"#,
+        "inlayHint/resolve" => SEMANTIC_HINT,
+        _ => r#"{"textDocument":{"uri":"file:///a"},"range":SPAN}"#,
+    }
+    params.replace("SPAN", SEMANTIC_SPAN)
+}
+
+priv fn semantic_packet(method: str, params: str) -> str {
+    let envelope = r#"{"jsonrpc":"2.0","id":"01/\ud83d\udd2c","method":"METHOD","params":PARAMS}"#
+    envelope.replace("METHOD", method).replace("PARAMS", params)
+}
+
+priv fn semantic_wire_server() -> Server<SemanticExample> fails { ProtocolError } {
+    let server = semantic_test_server()
+    let _ = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    server
+}
+
+// Inspect raw envelopes without Heme's result decoders. Replaying the same
+// parameters as a notification must neither invoke the handler nor reply.
+priv fn semantic_wire_error(mut server: Server<SemanticExample>, method: str, params: str, code: i64)
+    needs { std.r#test.Asserts } fails { ProtocolError, std.json.Bad } {
+    let request = semantic_packet(method, params)
+    let replies = server.handle(request)?
+    assert replies.len() == 1
+    let reply = std.json.Cursor.new(replies[0])
+    assert reply.field("jsonrpc")?.as_str()? == "2.0"
+    assert reply.field("id")?.as_str()? == "01/🔬"
+    assert reply.field("error")?.field("code")?.as_i64()? == code
+    assert reply.get_field("result")?.is_none()
+    let calls = server.service.calls
+    assert server.handle(request.replace(r#""id":"01/\ud83d\udd2c","#, ""))?.is_empty()
+    assert server.service.calls == calls
+}
+
+priv fn semantic_wire_result(mut server: Server<SemanticExample>, method: str, params: str)
+    -> str from {} needs { std.r#test.Asserts } fails { ProtocolError, std.json.Bad, std.Malformed } {
+    let request = semantic_packet(method, params)
+    let calls = server.service.calls
+    assert server.handle(request.replace(r#""id":"01/\ud83d\udd2c","#, ""))?.is_empty()
+    assert server.service.calls == calls
+    let replies = server.handle(request.replace(r#""01/\ud83d\udd2c""#, "-2147483648"))?
+    assert replies.len() == 1
+    let reply = std.json.Cursor.new(replies[0])
+    assert reply.field("jsonrpc")?.as_str()? == "2.0"
+    assert reply.field("id")?.as_i64()? == -2147483648
+    assert reply.get_field("error")?.is_none()
+    std.text.from_utf8_slice(reply.field("result")?.raw()?)?
+}
+
+test "semantic wire capabilities, exact IDs, silent notifications and untagged result unions" {
+    let server = semantic_test_server()
+    let hello = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let tokens = caps.field("semanticTokensProvider")?
+    assert tokens.field("legend")?.field("tokenTypes")?.decode<Vec<str>>()? == ["variable", "type"]
+    assert tokens.field("legend")?.field("tokenModifiers")?.decode<Vec<str>>()? == ["readonly", "static"]
+    assert tokens.field("full")?.field("delta")?.as_bool()? && tokens.field("range")?.as_bool()?
+    assert caps.field("inlineValueProvider")?.kind()? is .Object
+    assert caps.field("inlayHintProvider")?.field("resolveProvider")?.as_bool()?
+    assert server.handle(READY)?.is_empty()
+    assert server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?.is_empty()
+    let methods = semantic_methods()
+    let full = semantic_wire_result(mut server, methods[0], semantic_wire_params(methods[0]))?
+    let encoded = std.json.Cursor.new(full)
+    assert encoded.field("resultId")?.as_str()? == "答/1"
+    assert encoded.get_field("edits")?.is_none()
+    assert encoded.field("data")?.decode<Vec<u64>>()? == [0u64, 0, 2, 1, 3, 0, 3, 1, 0, 0, 1, 0, 1, 1, 1]
+    let changes = semantic_wire_result(mut server, methods[1], semantic_wire_params(methods[1]))?
+    let delta = std.json.Cursor.new(changes)
+    let edits = delta.field("edits")?
+    assert delta.get_field("data")?.is_none() && edits.next_elem()?.is_none()
+    assert delta.field("resultId")?.as_str()? == "答/1"
+    let range = semantic_wire_result(mut server, methods[2], semantic_wire_params(methods[2]))?
+    assert std.json.Cursor.new(range).field("data")?.decode<Vec<u64>>()? == [0u64, 3, 1, 1, 1]
+    assert std.json.Cursor.new(range).get_field("resultId")?.is_none()
+    let values = semantic_wire_result(mut server, methods[3], semantic_wire_params(methods[3]))?
+    let rows = std.json.Cursor.new(values)
+    assert rows.index(0)?.field("text")?.as_str()? == "file:///a#7"
+    assert rows.index(0)?.get_field("caseSensitiveLookup")?.is_none()
+    assert rows.index(1)?.field("variableName")?.as_str()? == "温度"
+    assert rows.index(1)?.field("caseSensitiveLookup")?.as_bool()?
+    assert !rows.index(2)?.field("caseSensitiveLookup")?.as_bool()?
+    assert rows.index(2)?.get_field("variableName")?.is_none()
+    assert rows.index(3)?.field("expression")?.as_str()? == "len(x)"
+    let expression = std.text.from_utf8_slice(rows.index(4)?.raw()?)?
+    assert expression == r#"{"range":SPAN}"#.replace("SPAN", SEMANTIC_SPAN)
+    let hints = semantic_wire_result(mut server, methods[4], semantic_wire_params(methods[4]))?
+    let first = std.json.Cursor.new(hints).index(0)?
+    assert first.field("label")?.as_str()? == "arg:" && first.field("kind")?.as_u64()? == 2
+    assert first.field("paddingRight")?.as_bool()? && first.get_field("data")?.is_none()
+    let second = std.json.Cursor.new(hints).index(1)?
+    assert second.field("label")?.index(1)?.field("value")?.as_str()? == "水"
+    assert !second.field("paddingLeft")?.as_bool()? && second.field("kind")?.as_u64()? == 1
+    assert second.get_field("textEdits")?.is_none() && second.get_field("tooltip")?.is_none()
+    let resolved = semantic_wire_result(mut server, methods[5], std.text.from_utf8_slice(second.raw()?)?)?
+    let result = std.json.Cursor.new(resolved)
+    assert result.field("data")?.field("uri")?.as_str()? == "file:///a"
+    assert result.field("textEdits")?.index(0)?.field("newText")?.as_str()? == ": 水"
+    assert result.field("tooltip")?.field("kind")?.as_str()? == "markdown"
+    let part = result.field("label")?.index(1)?
+    assert part.field("tooltip")?.as_str()? == "Definition"
+    assert part.field("location")?.field("uri")?.as_str()? == "file:///a"
+    let args = part.field("command")?.field("arguments")?
+    assert args.index(0)?.field("version")?.as_i64()? == 1 && args.index(1)?.as_bool()?
+    assert server.service.calls == 6
+}
+
+test "semantic unregistered methods never parse params and negotiated absence is explicit" {
+    for enabled in [true, false] {
+        let server = if enabled { semantic_test_server() } else {
+            Server.new(move SemanticExample {}, move Handlers<SemanticExample> {})
+        }
+        let offered = if enabled { "{}" } else { SEMANTIC_CAPS }
+        let hello = server.handle(INIT.replace("{}", offered))?
+        let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("semanticTokensProvider")?.is_none()
+        assert caps.get_field("inlineValueProvider")?.is_none()
+        assert caps.get_field("inlayHintProvider")?.is_none()
+        let _ = server.handle(READY)?
+        for method in semantic_methods() {
+            semantic_wire_error(mut server, method, "[]", -32601)?
+            semantic_wire_error(mut server, method, semantic_wire_params(method), -32601)?
+        }
+        assert server.service.calls == 0
+    }
+}
+
+test "semantic route and progress fields reject malformed and escaped duplicates before callbacks" {
+    let server = semantic_wire_server()?
+    for method in semantic_methods() {
+        for params in ["[]", "{}", r#"{"textDocument":42}"#, r#"{"textDocument":{"uri":null}}"#] {
+            semantic_wire_error(mut server, method, params, -32602)?
+        }
+        if method == "inlayHint/resolve" { continue }
+        let good = semantic_wire_params(method)
+        for duplicate in [
+            good.replace(r#""uri":"#, r#""u\u0072i":"other","uri":"#),
+            good.replace(r#""textDocument":"#, r#""textDoc\u0075ment":{},"textDocument":"#),
+            good.replace(r#""textDocument":"#, r#""workDoneToken":[],"textDocument":"#),
+            good.replace(r#""textDocument":"#, r#""workDoneToken":1,"workDone\u0054oken":1,"textDocument":"#)
+        ] { semantic_wire_error(mut server, method, duplicate, -32602)? }
+    }
+    let full = "textDocument/semanticTokens/full"
+    for progress in ["null", "true", "2147483648", "-2147483649", "1.5", "{}", "[]"] {
+        let params = SEMANTIC_DOC.replace(r#""textDocument":"#, r#""partialResultToken":TOKEN,"textDocument":"#.replace("TOKEN", progress))
+        semantic_wire_error(mut server, full, params, -32602)?
+    }
+    let delta = "textDocument/semanticTokens/full/delta"
+    for params in [
+        SEMANTIC_DOC, semantic_wire_params(delta).replace(r#""答/1""#, "7"),
+        semantic_wire_params(delta).replace(r#""答/1""#, "null"),
+        semantic_wire_params(delta).replace(r#""答/1""#, r#""1","previousResult\u0049d":"2""#)
+    ] { semantic_wire_error(mut server, delta, params, -32602)? }
+    assert server.service.calls == 0
+}
+
+test "semantic request ranges and debugger context reject malformed or split coordinates" {
+    let server = semantic_wire_server()?
+    for method in ["textDocument/semanticTokens/range", "textDocument/inlineValue", "textDocument/inlayHint"] {
+        let good = semantic_wire_params(method)
+        for span in [
+            "null", "[]", "{}", r#"{"start":0,"end":1}"#,
+            SEMANTIC_SPAN.replace(r#""character":3"#, r#""character":1"#),
+            SEMANTIC_SPAN.replace(r#""character":4"#, r#""character":1"#),
+            SEMANTIC_SPAN.replace(r#""character":4"#, r#""character":-1"#),
+            SEMANTIC_SPAN.replace(r#""character":4"#, r#""character":2147483648"#),
+            SEMANTIC_SPAN.replace(r#""character":3"#, r#""character":20"#),
+            SEMANTIC_SPAN.replace(r#""line":0"#, r#""line":7"#),
+            SEMANTIC_SPAN.replace(r#""line":0"#, r#""li\u006ee":0,"line":1"#),
+            SEMANTIC_SPAN.replace(r#""start":"#, r#""\u0073tart":{},"start":"#)
+        ] { semantic_wire_error(mut server, method, good.replace(SEMANTIC_SPAN, span), -32602)? }
+        for fields in [r#""span":"#, r#""ran\u0067e":{},"range":"#] {
+            semantic_wire_error(mut server, method, good.replace(r#""range":"#, fields), -32602)?
+        }
+    }
+    let method = "textDocument/inlineValue"
+    let good = semantic_wire_params(method)
+    for wrong in [
+        good.replace("context", "unknown"),
+        good.replace(r#""context":"#, r#""context":{},"cont\u0065xt":"#),
+        good.replace("frameId", "frame"),
+        good.replace(r#""frameId":7"#, r#""frameId":2147483648"#),
+        good.replace(r#""frameId":7"#, r#""frameId":-2147483649"#),
+        good.replace(r#""frameId":7"#, r#""frameId":"7""#),
+        good.replace(r#""frameId":7"#, r#""frameId":7,"frame\u0049d":8"#),
+        good.replace("stoppedLocation", "stopped"),
+        good.replace(r#""stoppedLocation":"#, r#""stoppedLocation":{},"stoppedLoca\u0074ion":"#),
+        good.replace(r#""stoppedLocation":{"start":{"line":0,"character":3"#,
+            r#""stoppedLocation":{"start":{"line":0,"character":1"#)
+    ] { semantic_wire_error(mut server, method, wrong, -32602)? }
+    assert server.service.calls == 0
+}
+
+test "semantic invalid inlay resolve shapes never enter a resolver" {
+    let server = semantic_wire_server()?
+    let method = "inlayHint/resolve"
+    for invalid in [
+        r#"{"label":"x"}"#, r#"{"position":{"line":0,"character":0}}"#,
+        SEMANTIC_HINT.replace("3", "2147483648"),
+        SEMANTIC_HINT.replace(r#""position":"#, r#""position":{},"po\u0073ition":"#),
+        SEMANTIC_HINT.replace(r#""label":"#, r#""label":"x","labe\u006c":"#),
+        SEMANTIC_HINT.replace(r#""label":"#, r#""data":1,"da\u0074a":2,"label":"#)
+    ] { semantic_wire_error(mut server, method, invalid, -32602)? }
+    for label in [
+        "null", "true", "42", "{}", r#""""#, "[]", r#"["p"]"#, r#"[{}]"#, r#"[{"value":""}]"#,
+        r#"[{"value":"x","v\u0061lue":"y"}]"#,
+        r#"[{"value":"x","tooltip":{"kind":"rich","value":"?"}}]"#,
+        r#"[{"value":"x","location":{"uri":"file:///a","range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}}}}]"#,
+        r#"[{"value":"x","command":{"title":"run","command":"x","arguments":{}}}]"#,
+        r#"[{"value":"x","command":{"title":"run","command":""}}]"#
+    ] {
+        semantic_wire_error(mut server, method, SEMANTIC_HINT.replace(r#""arg:""#, label), -32602)?
+    }
+    for extra in [
+        r#""kind":0"#, r#""kind":3"#, r#""kind":"type""#, r#""paddingLeft":3"#, r#""paddingRight":"true""#,
+        r#""tooltip":{"kind":"html","value":"x"}"#, r#""tooltip":{"value":"x"}"#, r#""tooltip":false"#,
+        r#""textEdits":[{"range":SPAN}]"#,
+        r#""textEdits":[{"range":SPAN,"newText":"x"},{"range":SPAN,"newText":"y"}]"#,
+        r#""textEdits":[{"range":{"start":{"line":2,"character":0},"end":{"line":1,"character":0}},"newText":""}]"#
+    ] {
+        let fields = extra.replace("SPAN", SEMANTIC_SPAN)
+        let params = SEMANTIC_HINT.replace(r#""label":"#, "$fields,\"label\":")
+        semantic_wire_error(mut server, method, params, -32602)?
+    }
+    assert server.service.calls == 0
+    for data in ["null", "7", "false", r#"["any",{"id":17}]"#, r#"{"extension":"α","number":2.5}"#] {
+        let params = SEMANTIC_HINT.replace(r#""label":"#, "\"data\":$data,\"label\":")
+        let result = semantic_wire_result(mut server, method, params)?
+        assert std.text.from_utf8_slice(std.json.Cursor.new(result).field("data")?.raw()?)? == data
+    }
+}
+
+test "semantic document methods distinguish closed files, lost changes and stale snapshots" {
+    let server = semantic_wire_server()?
+    let lost = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+        "textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"text":"x","range":{
+            "start":{"line":0,"character":1},"end":{"line":0,"character":2}}}]}}"#
+    let _ = server.handle(lost)?
+    assert server.documents().needs_refresh("file:///a")
+    for method in semantic_methods() {
+        if method == "inlayHint/resolve" { continue }
+        let params = semantic_wire_params(method)
+        semantic_wire_error(mut server, method, params, -32801)?
+        assert semantic_wire_result(mut server, method, params.replace("file:///a", "untitled:closed"))? == "null"
+    }
+    assert server.service.calls == 0
+}
+
+priv fn semantic_decline_full(mut _s: SemanticExample, ctx: Context) -> Answer<SemanticTokens> {
+    Answer.error_with_data(REQUEST_FAILED, "Index unavailable", ctx.document.uri().to_owned())
+}
+
+priv fn semantic_decline_delta(mut _s: SemanticExample, _ctx: Context, previous: str) -> Answer<SemanticTokensUpdate> {
+    Answer.error_with_data(REQUEST_FAILED, "Cannot refresh", previous)
+}
+
+priv fn semantic_decline_resolution(mut _s: SemanticExample, _ws: Workspace, hint: InlayHint) -> Answer<InlayHint> {
+    Answer.error_with_data(INVALID_PARAMS, "Unknown hint", hint.position)
+}
+
+test "semantic encoders preserve typed provider error payloads" {
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full = .Some(semantic_decline_full)
+    group.semantic_tokens_full_delta = .Some(semantic_decline_delta)
+    group.inlay_hint_resolve = .Some(semantic_decline_resolution)
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let client = TestClient.with_options(move server, move TestOptions.semantic(.Utf8, semantic_test_legend()))?
+    let uri = "untitled:水"
+    client.open(uri, "test", "🔬")?
+    let .Err(full) = try client.semantic_tokens_full(uri) else { assert false; return }
+    assert full is .Rejected { code, .. } && code == REQUEST_FAILED
+    assert full.data<str>()?.get()? == uri
+    let previous = SemanticTokens { result_id: .Some("answer/α"), data: [] }
+    let .Err(delta) = try client.semantic_tokens_full_delta(uri, previous) else { assert false; return }
+    assert delta.data<str>()? == previous.result_id
+    let hint = InlayHint { position: Position { line: 0, character: 4 }, label: .Text(": str") }
+    let .Err(resolve) = try client.inlay_hint_resolve(hint) else { assert false; return }
+    assert resolve is .Rejected { code, .. } && code == INVALID_PARAMS
+    assert resolve.data<Position>()? == .Some(hint.position)
+    client.shutdown()?
+}

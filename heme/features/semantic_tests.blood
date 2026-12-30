@@ -1,0 +1,290 @@
+namespace heme
+
+priv struct SemanticExample {
+    calls: u64 = 0
+    cached: Option<SemanticTokens> = .None
+    delta: Option<SemanticTokensDelta> = .None
+    requests: Vec<Range> = []
+    stops: Vec<InlineValueContext> = []
+    previous: Vec<str> = []
+    source: Option<SnapshotId> = .None
+}
+
+priv fn semantic_test_legend() -> SemanticTokensLegend {
+    SemanticTokensLegend { token_types: ["variable", "type"], token_modifiers: ["readonly", "static"] }
+}
+
+priv fn semantic_test_full(mut state: SemanticExample, ctx: Context) -> Answer<SemanticTokens> {
+    state.calls += 1
+    let doc = ctx.document
+    let at: u64 = if doc.text().starts_with("\n") { 1 } else { 0 }
+    let .Some(first) = doc.range(at, at + 4) else { return .Empty }
+    let .Some(second) = doc.range(at + 5, at + 8) else { return .Empty }
+    let .Some(last) = doc.range(at + 10, at + 11) else { return .Empty }
+    let .Some(tokens) = doc.semantic_tokens([
+        SemanticToken { range: first, token_type: 1, modifiers: 3 },
+        SemanticToken { range: second, token_type: 0 },
+        SemanticToken { range: last, token_type: 1, modifiers: 1 }
+    ]) else { return .Empty }
+    tokens.result_id = .Some("答/${doc.version()}")
+    state.cached = .Some(tokens.clone())
+    .Value(move tokens)
+}
+
+test "semantic full registration and relative token units through the public client" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let handlers = Handlers<SemanticExample> {
+            semantic: SemanticHandlers {
+                legend: semantic_test_legend()
+                semantic_tokens_full: .Some(semantic_test_full)
+            }
+        }
+        let server = Server.new(move SemanticExample {}, move handlers)
+        let options = TestOptions.semantic(encoding, semantic_test_legend())
+        let client = TestClient.with_options(move server, move options)?
+        let .Some(caps) = client.capabilities().semantic_tokens else { assert false; return }
+        assert caps.legend.token_types[1] == "type"
+        assert caps.legend.token_modifiers[0] == "readonly"
+        assert !caps.full.get()?.delta && caps.range.is_none()
+        assert client.capabilities().inline_value.is_none()
+        assert client.capabilities().inlay_hint.is_none()
+        let uri = "untitled:試"
+        client.open(uri, "test", "🔬 水\r\nx")?
+        let tokens = client.semantic_tokens_full(uri)?.get()?
+        let wide = encoding.units("🔬")
+        let water = encoding.units("水")
+        let expected: Vec<u64> = [0, 0, wide, 1, 3, 0, wide + 1, water, 0, 0, 1, 0, 1, 1, 1]
+        assert tokens.data == expected
+        assert tokens.result_id == .Some("答/1")
+        assert client.state().calls == 1
+        client.shutdown()?
+    }
+}
+
+priv fn semantic_test_delta(mut state: SemanticExample, ctx: Context, previous_id: str) -> Answer<SemanticTokensUpdate> {
+    state.previous.push(previous_id.clone())
+    let cached = move state.cached
+    state.cached = .None
+    let answer = semantic_test_full(mut state, ctx)
+    let .Value(current) = move answer else { return .Empty }
+    .Value(SemanticTokens.update(move current, previous_id, move cached))
+}
+
+priv fn semantic_test_range(mut state: SemanticExample, ctx: Context, span: Range) -> Answer<SemanticTokens> {
+    state.calls += 1
+    state.requests.push(span)
+    if span.start == span.end { return .Value(SemanticTokens { data: [] }) }
+    let .Some(token) = semantic_test_legend().token(span, "type", ["readonly"]) else { return .Empty }
+    let .Some(result) = ctx.document.semantic_tokens([token]) else { return .Empty }
+    .Value(move result)
+}
+
+priv fn semantic_test_inline(mut state: SemanticExample, ctx: Context, span: Range, stop: InlineValueContext)
+    -> Answer<Vec<InlineValue>> {
+    state.calls += 1
+    state.requests.push(span)
+    state.stops.push(stop)
+    let uri = ctx.document.uri()
+    let frame = stop.frame_id
+    .Value([
+        InlineValue.Text { range: span, text: "$uri#$frame" },
+        .VariableLookup { range: span, variable_name: .Some("温度"), case_sensitive_lookup: true },
+        .VariableLookup { range: span, variable_name: .None, case_sensitive_lookup: false },
+        .EvaluatableExpression { range: span, expression: .Some("len(x)") },
+        .EvaluatableExpression { range: span, expression: .None }
+    ])
+}
+
+@derive(std.Json)
+priv struct SemanticKey { uri: str, version: i32, selection: Range }
+
+priv fn semantic_test_hints(mut state: SemanticExample, ctx: Context, span: Range) -> Answer<Vec<InlayHint>> {
+    state.calls += 1
+    state.requests.push(span)
+    let doc = ctx.document
+    let first = InlayHint {
+        position: span.start, label: .Text("arg:"), kind: .Some(.Parameter), padding_right: .Some(true)
+        tooltip: .Some(.Text("Parameter"))
+    }
+    let second = InlayHint {
+        position: span.end, kind: .Some(.Type), padding_left: .Some(false)
+        label: .Parts([InlayHintLabelPart { value: ": " }, InlayHintLabelPart { value: "水" }])
+    }
+    state.source = .Some(doc.snapshot_id())
+    second.set_data(SemanticKey { uri: doc.uri().to_owned(), version: doc.version(), selection: span })
+    .Value([first, second])
+}
+
+priv fn semantic_test_resolve(mut state: SemanticExample, workspace: Workspace, hint: InlayHint)
+    -> Answer<InlayHint> {
+    state.calls += 1
+    if hint.label is .Text(_) { return .Empty }
+    let .Some(key) = hint.data<SemanticKey>() ?? .None else {
+        return .Error { code: INVALID_PARAMS, message: "Invalid hint key" }
+    }
+    let .Some(source) = state.source else { return .Empty }
+    let .Some(doc) = workspace.documents.lookup(source) else {
+        return .Error { code: CONTENT_MODIFIED, message: "Source changed or closed" }
+    }
+    if doc.uri() != key.uri || doc.version() != key.version {
+        return .Error { code: INVALID_PARAMS, message: "Wrong source" }
+    }
+    if !hint.fits(doc) { return .Error { code: INVALID_PARAMS, message: "Invalid position" } }
+    let support = workspace.settings.inlay_hint_resolve_support()
+    let result = hint.clone()
+    let .Parts(parts) = move result.label else { return .Empty }
+    if parts.len() != 2 { return .Empty }
+    if support.tooltip { result.tooltip = .Some(.Markup(Markup { kind: "markdown", value: "**水**" })) }
+    if support.text_edits {
+        let range = Range { start: hint.position, end: hint.position }
+        result.text_edits = .Some([TextEdit { range, new_text: ": 水" }])
+    }
+    if support.label_location { parts[1].location = .Some(doc.location(key.selection)) }
+    if support.label_tooltip { parts[1].tooltip = .Some(.Text("Definition")) }
+    if support.label_command {
+        let command = Command { title: "Inspect", command: "test.inspect" }
+        command.add_argument(key)
+        command.add_argument(true)
+        parts[1].command = .Some(move command)
+    }
+    result.label = .Parts(move parts)
+    .Value(move result)
+}
+
+priv fn semantic_test_handlers() -> SemanticHandlers<SemanticExample> {
+    SemanticHandlers {
+        legend: semantic_test_legend()
+        semantic_tokens_full: .Some(semantic_test_full)
+        semantic_tokens_full_delta: .Some(semantic_test_delta)
+        semantic_tokens_range: .Some(semantic_test_range)
+        inline_value: .Some(semantic_test_inline)
+        inlay_hint: .Some(semantic_test_hints)
+        inlay_hint_resolve: .Some(semantic_test_resolve)
+    }
+}
+
+priv fn semantic_test_server() -> Server<SemanticExample> {
+    let handlers = Handlers<SemanticExample> { semantic: semantic_test_handlers() }
+    Server.new(move SemanticExample {}, move handlers)
+}
+
+priv fn semantic_test_client(encoding: Encoding) -> TestClient<SemanticExample> fails { TestError } {
+    let options = TestOptions.semantic(encoding, semantic_test_legend())
+    let client = TestClient.with_options(move semantic_test_server(), move options)?
+    client.open("untitled:試", "test", "🔬 水\r\nx")?
+    client
+}
+
+test "semantic range uses document coordinates and a delta can change a single integer" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let uri = "untitled:試"
+        let client = semantic_test_client(encoding)?
+        let .Some(caps) = client.capabilities().semantic_tokens else { assert false; return }
+        assert caps.full.get()?.delta && caps.range == .Some(true)
+        let wide = encoding.units("🔬")
+        let water = encoding.units("水")
+        let span = Range {
+            start: Position { line: 0, character: wide + 1 }
+            end: Position { line: 0, character: 999 }
+        }
+        let visible = client.semantic_tokens_range(uri, span)?.get()?
+        assert visible.data == [0u64, wide + 1, water, 1, 1]
+        assert visible.result_id.is_none()
+        assert client.state().requests[0].end.character == wide + 1 + water
+        let first = client.semantic_tokens_full(uri)?.get()?
+        let start = Position { line: 0, character: 0 }
+        let insert = TextEdit { range: Range { start, end: start }, new_text: "\n" }
+        client.change(uri, move [insert])?
+        let update = client.semantic_tokens_full_delta(uri, first)?.get()?
+        let .Delta { delta, .. } = update else { assert false; return }
+        assert delta.result_id == .Some("答/2")
+        assert delta.edits.len() == 1 && delta.edits[0].start == 0
+        assert delta.edits[0].delete_count == 1 && delta.edits[0].data == [1u64]
+        let next = update.tokens().get()?
+        assert next.data[0] == 1 && next.data.slice(1, 15) == first.data.slice(1, 15)
+        let repeated = client.semantic_tokens_full_delta(uri, next)?.get()?
+        let .Delta { delta: again, .. } = repeated else { assert false; return }
+        assert again.edits.is_empty()
+        assert repeated.tokens().get()?.data == next.data
+        let foreign = SemanticTokens { result_id: .Some("older/🔬"), data: [] }
+        let fallback = client.semantic_tokens_full_delta(uri, foreign)?.get()?
+        let .Full(fresh) = fallback else { assert false; return }
+        assert fresh.data == next.data && fresh.result_id == .Some("答/2")
+        assert client.state().previous == ["答/1", "答/2", "older/🔬"]
+        let caret = Range { start, end: start }
+        assert client.semantic_tokens_range(uri, caret)?.get()?.data.is_empty()
+        client.close(uri)?
+        assert client.semantic_tokens_full(uri)?.is_none()
+        client.shutdown()?
+    }
+}
+
+test "semantic inline values preserve the debugger location and all three alternatives" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let uri = "untitled:試"
+        let client = semantic_test_client(encoding)?
+        assert client.capabilities().inline_value.is_some()
+        let start = Position { line: 0, character: encoding.units("🔬 ") }
+        let end = Position { line: 0, character: encoding.units("🔬 水") }
+        let range = Range { start, end }
+        let frame = InlineValueContext {
+            frame_id: -2147483648
+            stopped_location: Range {
+                start: Position { line: 1, character: 0 }
+                end: Position { line: 2, character: 0 }
+            }
+        }
+        let values = client.inline_value(uri, range, frame)?.get()?
+        assert client.state().stops[0].stopped_location.end == (Position { line: 1, character: 1 })
+        assert client.state().stops[0].frame_id == -2147483648
+        assert client.state().requests[0] == range
+        assert values.len() == 5
+        assert values[0] == (InlineValue.Text { range, text: "untitled:試#-2147483648" })
+        assert values[1] == (InlineValue.VariableLookup { range, variable_name: .Some("温度"), case_sensitive_lookup: true })
+        assert values[2] == (InlineValue.VariableLookup { range, variable_name: .None, case_sensitive_lookup: false })
+        assert values[3] == (InlineValue.EvaluatableExpression { range, expression: .Some("len(x)") })
+        assert values[4] == (InlineValue.EvaluatableExpression { range, expression: .None })
+        client.shutdown()?
+    }
+}
+
+test "semantic inlay hints preserve both label forms, typed data, edits and interactive parts" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let uri = "untitled:試"
+        let client = semantic_test_client(encoding)?
+        let .Some(options) = client.capabilities().inlay_hint else { assert false; return }
+        assert options.resolve_provider == .Some(true)
+        let range = Range {
+            start: Position { line: 0, character: encoding.units("🔬 ") }
+            end: Position { line: 0, character: encoding.units("🔬 水") }
+        }
+        let hints = client.inlay_hint(uri, range)?.get()?
+        assert hints.len() == 2 && hints[0].kind == .Some(.Parameter)
+        assert hints[0].padding_right == .Some(true)
+        let same = client.inlay_hint_resolve(hints[0])?
+        assert same.label is .Text(text) && text == "arg:"
+        assert same.tooltip is .Some(.Text(title)) && title == "Parameter"
+        assert hints[1].kind == .Some(.Type) && hints[1].padding_left == .Some(false)
+        assert hints[1].tooltip.is_none() && hints[1].text_edits.is_none()
+        let hint = client.inlay_hint_resolve(hints[1])?
+        assert hint.position == range.end
+        assert hint.tooltip is .Some(.Markup(content)) && content.kind == "markdown" && content.value == "**水**"
+        assert hint.data<SemanticKey>()?.get()?.uri == uri
+        let .Parts(parts) = hint.label else { assert false; return }
+        assert parts.len() == 2 && parts[0].value == ": " && parts[1].value == "水"
+        assert parts[1].tooltip is .Some(.Text(title)) && title == "Definition"
+        assert parts[1].location is .Some(link) && link.uri == uri && link.range == range
+        let .Some(command) = parts[1].command else { assert false; return }
+        assert command.command == "test.inspect" && command.arguments is .Some(args) && args.len() == 2
+        assert command.argument<SemanticKey>(0)?.get()?.selection == range
+        assert command.argument<bool>(1)?.get()?
+        let .Some(doc) = client.workspace().documents.get(uri) else { assert false; return }
+        assert hint.fits(doc)
+        let .Some(edits) = hint.text_edits else { assert false; return }
+        assert doc.apply_edits(move edits.clone())? == "🔬 水: 水\r\nx"
+        client.replace(uri, "updated")?
+        let stale = try client.inlay_hint_resolve(hints[1])
+        assert stale is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+        client.shutdown()?
+    }
+}

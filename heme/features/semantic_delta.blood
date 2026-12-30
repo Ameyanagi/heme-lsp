@@ -1,0 +1,123 @@
+namespace heme
+
+/// start and delete_count index individual integers, not token records.
+/// Every edit refers to the same array in the previous result.
+@derive(std.Json)
+pub struct SemanticTokensEdit {
+    pub start: u64
+    @std.Json(rename: "deleteCount") pub delete_count: u64
+    @std.Json(omit_empty: true) pub data: Vec<u64> = []
+}
+
+@derive(std.Json)
+pub struct SemanticTokensDelta {
+    @std.Json(rename: "resultId", omit_empty: true) pub result_id: Option<str> = .None
+    pub edits: Vec<SemanticTokensEdit>
+}
+
+/// A delta carries its original base for local validation only. Heme sends
+/// just the edits and optional resultId. Return Full on a cache miss.
+pub enum SemanticTokensUpdate {
+    Full { tokens: SemanticTokens }
+    Delta { previous: SemanticTokens, delta: SemanticTokensDelta }
+}
+
+/// Compute one splice after trimming the common prefix and suffix. A shift
+/// by one line at the top of a file can change just the very first integer.
+pub fn SemanticTokens.delta_to(previous: SemanticTokens, current: SemanticTokens) -> SemanticTokensDelta from {} {
+    let before = previous.data
+    let after = current.data
+    let start: u64 = 0
+    let a = before.len()
+    let b = after.len()
+    while start < a && start < b && before[start] == after[start] { start += 1 }
+    while a > start && b > start && before[a - 1] == after[b - 1] {
+        a -= 1
+        b -= 1
+    }
+    let delta = SemanticTokensDelta { result_id: current.result_id.clone(), edits: [] }
+    if a != start || b != start {
+        delta.edits.push(SemanticTokensEdit { start, delete_count: a - start, data: after.slice(start, b) })
+    }
+    delta
+}
+
+/// Give the client a full answer when the previous ID is unknown. The
+/// caller owns its cache, which can use the document URI as the key.
+pub fn SemanticTokens.update(move current: SemanticTokens, previous_id: str, move cached: Option<SemanticTokens>)
+    -> SemanticTokensUpdate from {} {
+    if move cached is .Some(previous) && previous.result_id is .Some(id) && id == previous_id {
+        let delta = previous.delta_to(current)
+        return .Delta { previous, delta }
+    }
+    .Full(move current)
+}
+
+/// Apply edits in ascending order, retaining the order of inserts at a
+/// common start. Reject out-of-bounds integers and splices, overlapping
+/// deletions and arrays with incomplete token records.
+pub fn SemanticTokensDelta.apply(delta: SemanticTokensDelta, previous: SemanticTokens) -> Option<SemanticTokens> from {} {
+    if previous.data.len() % 5 != 0 { return .None }
+    for value in previous.data { if value > 2147483647 { return .None } }
+    let order = Vec.with_capacity<u64>(delta.edits.len())
+    for i in 0..delta.edits.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { delta.edits[a].start.cmp(delta.edits[b].start) })
+    let start: u64 = 0
+    let data = Vec.with_capacity<u64>(previous.data.len())
+    for i in order {
+        let edit = delta.edits[i]
+        if edit.start > 2147483647 || edit.delete_count > 2147483647 ||
+            edit.start < start || edit.start > previous.data.len() ||
+            edit.delete_count > previous.data.len() - edit.start { return .None }
+        for j in start..edit.start { data.push(previous.data[j]) }
+        for value in edit.data {
+            if value > 2147483647 { return .None }
+            data.push(value)
+        }
+        start = edit.start + edit.delete_count
+    }
+    for i in start..previous.data.len() { data.push(previous.data[i]) }
+    if data.len() % 5 != 0 { return .None }
+    .Some(SemanticTokens { result_id: delta.result_id.clone(), data })
+}
+
+pub fn SemanticTokensUpdate.tokens(update: SemanticTokensUpdate) -> Option<SemanticTokens> from {} {
+    match update {
+        .Full(tokens) => .Some(tokens.clone()),
+        .Delta { previous, delta } => delta.apply(previous),
+    }
+}
+
+priv fn semantic_checked_delta(ctx: Context, legend: SemanticTokensLegend, requested: str,
+    move previous: SemanticTokens, move delta: SemanticTokensDelta) -> Option<SemanticTokensDelta> from {} {
+    let id = previous.result_id?
+    if id != requested { return .None }
+    let current = delta.apply(previous)?
+    let allowed = semantic_vocabulary(ctx.workspace.settings, legend) ?? SemanticVocabulary {}
+    let before = semantic_prepare_tokens(.None, allowed, mut previous.data)?
+    let after = semantic_prepare_tokens(.Some(ctx.document), allowed, mut current.data)?
+    // If either side was filtered, the provider's offsets refer to a
+    // different array from the client's. Diff the two visible arrays.
+    if before || after { return .Some(previous.delta_to(current)) }
+    .Some(move delta)
+}
+
+priv fn semantic_encode_delta(id: jsonrpc.Id, ctx: Context, legend: SemanticTokensLegend, requested: str,
+    mut answer: Answer<SemanticTokensUpdate>, stream: SemanticStream, mut out: std.bytes.Bytes, mut client: Client) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Value(.Full(tokens)) => {
+            let full = Answer.Value(move tokens)
+            semantic_encode_tokens(id, ctx, legend, mut full, stream, mut out, mut client)
+        },
+        .Value(.Delta { previous, delta }) => {
+            let checked = semantic_checked_delta(ctx, legend, requested, move previous, move delta)
+            if move checked is .Some(result) {
+                semantic_send_delta(id, move result, stream, mut out, mut client)
+            } else { reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid semantic token delta", mut out) }
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message, data } => semantic_token_error(id, ctx, code, message, data, mut out),
+    }
+}

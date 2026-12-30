@@ -1,0 +1,179 @@
+# Semantic tokens, inline values and inlay hints
+
+Set `Handlers.semantic` to a `SemanticHandlers<S>`. Each callback is
+optional. The names follow [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html).
+A document callback receives mutable service state and a `Context`, then
+the inputs in the table. Resolution receives a `Workspace` and the hint.
+
+| Request | Registration and additional input | Value inside `Answer` |
+| --- | --- | --- |
+| `textDocument/semanticTokens/full` | `semantic_tokens_full` | `SemanticTokens` |
+| `textDocument/semanticTokens/full/delta` | `semantic_tokens_full_delta` and the previous result ID | `SemanticTokensUpdate` |
+| `textDocument/semanticTokens/range` | `semantic_tokens_range` and a `Range` | `SemanticTokens` |
+| `textDocument/inlineValue` | `inline_value`, a `Range` and an `InlineValueContext` | `Vec<InlineValue>` |
+| `textDocument/inlayHint` | `inlay_hint` and a `Range` | `Vec<InlayHint>` |
+| `inlayHint/resolve` | `inlay_hint_resolve` | `InlayHint` |
+
+The editor must offer the corresponding `textDocument` capability. Heme
+advertises only the intersection with the registered callbacks. Delta
+requires full support on both sides. Resolving a hint requires a hint
+provider and at least one supported lazy property. Unavailable methods
+return `-32601`. A malformed request returns `-32602`. A closed document
+returns `null`, and a lost change returns `CONTENT_MODIFIED` until recovery.
+
+## Highlight a word
+
+This example highlights the first `TODO` on each line. The service retains
+one previous array per open document. Every full computation gets an ID
+unique to this connection, including when the editor reopens a URI at a
+previously used version.
+
+```blood
+namespace highlights
+
+priv struct State {
+    serial: u64 = 0
+    previous: Map<str, heme.SemanticTokens> = Map.new<str, heme.SemanticTokens>()
+}
+
+priv fn legend() -> heme.SemanticTokensLegend {
+    heme.SemanticTokensLegend { token_types: ["keyword"] }
+}
+
+priv fn collect(mut state: State, doc: heme.Document) -> Option<heme.SemanticTokens> from {} {
+    let tokens: Vec<heme.SemanticToken> = []
+    for line in 0..doc.line_count() {
+        let text = doc.line(line)?
+        let .Ok(start) = try text.find("TODO") else { continue }
+        let range = doc.line_range(line, start, start + 4)?
+        tokens.push(heme.SemanticToken { range, token_type: 0 })
+    }
+    let result = doc.semantic_tokens(tokens)?
+    state.serial += 1
+    let serial = state.serial
+    result.result_id = .Some("$serial")
+    state.previous.insert(doc.uri().to_owned(), result.clone())
+    .Some(move result)
+}
+
+priv fn full(mut state: State, ctx: heme.Context) -> heme.Answer<heme.SemanticTokens> {
+    let .Some(tokens) = collect(mut state, ctx.document) else { return .Empty }
+    .Value(move tokens)
+}
+
+priv fn delta(mut state: State, ctx: heme.Context, id: str) -> heme.Answer<heme.SemanticTokensUpdate> {
+    let old = state.previous.remove(ctx.document.uri())
+    let .Some(current) = collect(mut state, ctx.document) else { return .Empty }
+    .Value(heme.SemanticTokens.update(move current, id, move old))
+}
+
+priv fn removed(mut state: State, _ws: heme.Workspace, uri: str, _reason: heme.Removal, mut _client: heme.Client) {
+    let _ = state.previous.remove(uri)
+}
+
+priv fn server() -> heme.Server<State> {
+    let handlers = heme.Handlers<State> {
+        removed: .Some(removed)
+        semantic: heme.SemanticHandlers {
+            legend: legend()
+            semantic_tokens_full: .Some(full)
+            semantic_tokens_full_delta: .Some(delta)
+        }
+    }
+    heme.Server.new(move State {}, move handlers)
+}
+```
+
+### Test through the dispatcher
+
+Put this test beside the example. `TestOptions.semantic` offers all six
+requests with the supplied vocabulary and all lazy hint properties. It
+replaces the standard test editor's capability set. Each request has a
+`TestClient` method with the same name as the callback.
+
+```blood
+namespace highlights
+
+test "an inserted line changes the first relative token integer" {
+    let options = heme.TestOptions.semantic(.Utf16, legend())
+    let client = heme.TestClient.with_options(move server(), move options)?
+    let uri = "untitled:example"
+    client.open(uri, "notes", "🔬 TODO")?
+    let first = client.semantic_tokens_full(uri)?.get()?
+    assert first.data == [0u64, 3, 4, 0, 0]
+    client.replace(uri, "\n🔬 TODO")?
+    let update = client.semantic_tokens_full_delta(uri, first)?.get()?
+    assert update is .Delta { .. }
+    assert update.tokens().get()?.data == [1u64, 3, 4, 0, 0]
+    client.shutdown()?
+}
+```
+
+## Token rules
+
+- Use a [legend](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/language/semanticTokens.md)
+  with distinct, nonblank names in each list, 1–65,536 token types and up
+  to 31 modifiers. `legend.token(span, "type", ["readonly"])` looks up a
+  type index and modifier bits. `type_index` and `modifier` expose those
+  lookups individually. An invalid legend disables only token requests.
+- Submit absolute, nonempty ranges in source order. `doc.semantic_tokens`
+  converts to relative integers in the negotiated encoding. It also works
+  with ranges obtained from `doc.positions()`. The first token of a range
+  result is relative to the document origin. Include tokens crossing the
+  edges of the requested range. A complete, broader answer is permitted.
+- The client must support `relative`. Heme checks token shape, legend
+  bounds, positions and lengths, including multiline and overlap support.
+  Following the [gopls encoder](https://github.com/golang/tools/blob/master/gopls/internal/protocol/semtok/semtok.go),
+  Heme keeps indices stable while skipping unsupported types and clearing
+  unsupported modifier bits. `SemanticTokens { data: [] }` explicitly
+  clears highlighting. `.Empty` returns `null`.
+- Read `ctx.workspace.settings.semantic_tokens_support()` to check whether
+  the editor accepts multiline or overlapping tokens, whether it augments
+  syntax highlighting and whether it retries server cancellations. Return
+  `SERVER_CANCELLED` only when `server_cancel` is true. Otherwise Heme
+  reports `REQUEST_FAILED` with the same provider message and error data.
+- `SemanticTokens.update` computes a single splice or returns `.Full`
+  when the previous ID is unknown. For custom deltas return
+  `.Delta { previous, delta }`. Offsets and deletion counts refer to individual
+  integers in one original array. Edits can arrive unsorted. Heme verifies
+  the base ID, replays the edits and checks the reconstructed tokens. It
+  recomputes the visible delta if filtering changed either array. The base
+  is never serialized. Your service owns its association with the URI and ID.
+- A positive `partial_batch_size` opts into [partial results](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/types/partialResults.md)
+  when the request supplies `partialResultToken`. Heme validates the entire
+  result before queuing `$/progress` batches of whole tokens or delta edits
+  and a final `null` response. Empty arrays and answers carrying `resultId`
+  stay in one response. The partial shapes have no result ID field.
+
+## Debugger values and hints
+
+[Inline values](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/language/inlineValue.md)
+receive a signed `frame_id` and an independently checked `stopped_location`.
+Return `.Text`, `.VariableLookup` or `.EvaluatableExpression` with a range
+inside the request. A missing variable name or expression asks the editor
+to extract it from the source.
+
+[Inlay hints](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/language/inlayHint.md)
+use `.Text` or `.Parts` labels. Each part can carry a tooltip, a location
+and a `Command`. Use `command.add_argument(value)` for each typed
+argument. A tooltip can be plain text or a `Markup` value with kind
+`plaintext` or `markdown`. Heme checks positions, simultaneous text edits,
+nonempty labels and locations in open documents.
+
+Check `ctx.workspace.settings.inlay_hint_resolve_support()` before deferring
+a tooltip, text edits or label part properties. Attach an application key
+with `hint.set_data(key)`. Read it with `hint.data<T>()`. A missing field
+returns `.None`. To distinguish an explicit `null`, use an optional type
+such as `hint.data<Option<str>>()`, which returns `.Some(.None)` for `null`.
+
+The editor can modify the key. A resolve request has no document identifier,
+so look up the key in the service's own state. Keep a `doc.snapshot_id()` there and use
+`workspace.documents.lookup(key)` to reject closed, changed or reopened
+sources. Use `hint.fits(doc)` to check the exact source position and edit
+boundaries before and after enrichment. Without that source, Heme can
+check only their structure, integer bounds and edit overlap.
+
+Return an enriched copy of the original hint. Only missing properties that
+the editor supports may be added. `.Empty` returns the original hint
+unchanged because resolution requires a non-null answer. See the
+[typed tests](../heme/features/semantic_tests.blood) for all six handlers.

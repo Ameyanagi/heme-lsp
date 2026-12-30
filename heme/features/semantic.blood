@@ -1,0 +1,216 @@
+namespace heme
+
+/// Optional methods corresponding to the semantic token, inline value and
+/// inlay hint methods of LanguageServer. Keep previous token sets in S.
+pub struct SemanticHandlers<S> {
+    pub legend: SemanticTokensLegend = SemanticTokensLegend {}
+    /// Optional progress batches of whole tokens or delta edits. An answer
+    /// with a result ID stays whole so the editor can request the next delta.
+    pub partial_batch_size: u64 = 0
+    pub semantic_tokens_full: Option<fn(mut S, Context) -> Answer<SemanticTokens>> = .None
+    pub semantic_tokens_full_delta: Option<fn(mut S, Context, str) -> Answer<SemanticTokensUpdate>> = .None
+    pub semantic_tokens_range: Option<fn(mut S, Context, Range) -> Answer<SemanticTokens>> = .None
+    pub inline_value: Option<fn(mut S, Context, Range, InlineValueContext) -> Answer<Vec<InlineValue>>> = .None
+    pub inlay_hint: Option<fn(mut S, Context, Range) -> Answer<Vec<InlayHint>>> = .None
+    pub inlay_hint_resolve: Option<fn(mut S, Workspace, InlayHint) -> Answer<InlayHint>> = .None
+}
+
+pub fn SemanticHandlers.new<S: ?std.Discard>() -> SemanticHandlers<S> { SemanticHandlers<S> {} }
+
+@derive(Copy, std.Json)
+pub struct InlineValueOptions {}
+
+@derive(Copy, std.Json)
+pub struct InlayHintOptions {
+    @std.Json(rename: "resolveProvider", omit_empty: true) pub resolve_provider: Option<bool> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct SemanticTokensFull { pub delta: bool = false }
+
+@derive(std.Json)
+pub struct SemanticTokensOptions {
+    pub legend: SemanticTokensLegend
+    @std.Json(omit_empty: true) pub range: Option<bool> = .None
+    @std.Json(omit_empty: true) pub full: Option<SemanticTokensFull> = .None
+}
+
+priv fn semantic_editor(settings: Settings, name: str) -> std.json.Cursor from { settings } fails { std.json.Bad } {
+    let source: [u8] = settings.capabilities
+    let caps = std.json.Cursor.new(source)
+    let text = required_member(caps, "textDocument")?
+    let options = required_member(text, name)?
+    if !(options.kind()? is .Object) {
+        fail std.json.Bad { at: options.offset(), field: .Some(name.clone()), expected: "object", found: .Missing }
+    }
+    let start = options.offset()
+    std.json.Cursor.new(source[start..])
+}
+
+@derive(Copy)
+priv struct SemanticRequests {
+    full: bool = false
+    delta: bool = false
+    range: bool = false
+}
+
+// Both request options can be boolean or an object. Only an explicit
+// full.delta opts the client into deltas.
+priv fn semantic_requests(settings: Settings) -> SemanticRequests fails { std.json.Bad } {
+    let options = semantic_editor(settings, "semanticTokens")?
+    let formats = required_member(options, "formats")?
+    let relative = false
+    while formats.next_elem()? is .Some(format) {
+        if format.as_str()? == "relative" { relative = true }
+    }
+    let result = SemanticRequests {}
+    if !relative { return result }
+    let requests = required_member(options, "requests")?
+    if unique_member(requests, "full")? is .Some(full) {
+        if full.kind()? is .Object {
+            result.full = true
+            if unique_member(full, "delta")? is .Some(delta) { result.delta = delta.as_bool()? }
+        } else { result.full = full.as_bool()? }
+    }
+    if unique_member(requests, "range")? is .Some(range) {
+        result.range = range.kind()? is .Object || range.as_bool()?
+    }
+    result
+}
+
+// Commit only after initialize has succeeded. The same slots drive both
+// advertisement and dispatch. Malformed optional capabilities are isolated.
+priv fn semantic_negotiate<S>(mut handlers: SemanticHandlers<S>, settings: Settings) {
+    if handlers.semantic_tokens_full.is_some() || handlers.semantic_tokens_range.is_some() {
+        let requests = semantic_requests(settings) ?? SemanticRequests {}
+        if !handlers.legend.valid() || (try semantic_vocabulary(settings, handlers.legend)).is_err() {
+            requests = SemanticRequests {}
+        }
+        if !requests.full { handlers.semantic_tokens_full = .None }
+        if !requests.delta { handlers.semantic_tokens_full_delta = .None }
+        if !requests.range { handlers.semantic_tokens_range = .None }
+    }
+    if handlers.semantic_tokens_full.is_none() { handlers.semantic_tokens_full_delta = .None }
+    if handlers.inline_value.is_some() && (try semantic_editor(settings, "inlineValue")).is_err() {
+        handlers.inline_value = .None
+    }
+    if handlers.inlay_hint.is_some() && (try semantic_editor(settings, "inlayHint")).is_err() {
+        handlers.inlay_hint = .None
+    }
+    if handlers.inlay_hint.is_none() || !settings.inlay_hint_resolve_support().any() {
+        handlers.inlay_hint_resolve = .None
+    }
+}
+
+priv fn semantic_capabilities<S>(handlers: SemanticHandlers<S>, mut caps: ServerCapabilities) {
+    if handlers.semantic_tokens_full.is_some() || handlers.semantic_tokens_range.is_some() {
+        let options = SemanticTokensOptions { legend: handlers.legend.clone() }
+        if handlers.semantic_tokens_range.is_some() { options.range = .Some(true) }
+        if handlers.semantic_tokens_full.is_some() {
+            options.full = .Some(SemanticTokensFull { delta: handlers.semantic_tokens_full_delta.is_some() })
+        }
+        caps.semantic_tokens = .Some(move options)
+    }
+    if handlers.inline_value.is_some() { caps.inline_value = .Some(InlineValueOptions {}) }
+    if handlers.inlay_hint.is_some() {
+        let options = InlayHintOptions {}
+        if handlers.inlay_hint_resolve.is_some() { options.resolve_provider = .Some(true) }
+        caps.inlay_hint = .Some(options)
+    }
+}
+
+@derive(Copy)
+priv enum SemanticQuery<S> {
+    Full { run: fn(mut S, Context) -> Answer<SemanticTokens> }
+    Delta { run: fn(mut S, Context, str) -> Answer<SemanticTokensUpdate> }
+    Range { run: fn(mut S, Context, Range) -> Answer<SemanticTokens> }
+    Inline { run: fn(mut S, Context, Range, InlineValueContext) -> Answer<Vec<InlineValue>> }
+    Hints { run: fn(mut S, Context, Range) -> Answer<Vec<InlayHint>> }
+    Resolve { run: fn(mut S, Workspace, InlayHint) -> Answer<InlayHint> }
+}
+
+priv fn semantic_query<S>(handlers: SemanticHandlers<S>, method: str) -> Option<SemanticQuery<S>> {
+    match method {
+        "textDocument/semanticTokens/full" => .Some(.Full(handlers.semantic_tokens_full?)),
+        "textDocument/semanticTokens/full/delta" => .Some(.Delta(handlers.semantic_tokens_full_delta?)),
+        "textDocument/semanticTokens/range" => .Some(.Range(handlers.semantic_tokens_range?)),
+        "textDocument/inlineValue" => .Some(.Inline(handlers.inline_value?)),
+        "textDocument/inlayHint" => .Some(.Hints(handlers.inlay_hint?)),
+        "inlayHint/resolve" => .Some(.Resolve(handlers.inlay_hint_resolve?)),
+        _ => .None,
+    }
+}
+
+priv fn semantic_selection(doc: Document, span: Range) -> Option<Range> {
+    if !span.valid() { return .None }
+    let start = resolve_point(doc, span.start)?.position
+    let end = if span.end.line == doc.line_count() && span.end.character == 0 {
+        doc.position_at(doc.text().len())?
+    } else if span.start == span.end { start } else { resolve_point(doc, span.end)?.position }
+    .Some(Range { start, end })
+}
+
+priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHandlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let .Some(query) = semantic_query(handlers, req.method) else { return false }
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    if query is .Resolve(run) {
+        let hint = params.decode<InlayHint>()?
+        if !semantic_valid_hint(workspace, .None, hint) {
+            reject(req.id, INVALID_PARAMS, "Invalid inlay hint", mut out)
+        } else {
+            let answer = run(mut service, workspace, hint)
+            semantic_resolved(req.id, workspace, hint, answer, mut out)
+        }
+        return true
+    }
+    let item = required_member(params, "textDocument")?
+    let uri = required_member(item, "uri")?.as_str()?
+    let _ = pull_token(params, "workDoneToken")?
+    let stream = SemanticStream { limit: handlers.partial_batch_size }
+    if query is .Full | .Delta | .Range {
+        stream.token = pull_token(params, "partialResultToken")?
+    }
+    let previous = if query is .Delta(_) { required_member(params, "previousResultId")?.as_str()? } else { "" }
+    let selection: Option<Range> = if query is .Full(_) || query is .Delta(_) {
+        .None
+    } else { .Some(required_member(params, "range")?.decode<Range>()?) }
+    let stopped: Option<InlineValueContext> = if query is .Inline(_) {
+        .Some(required_member(params, "context")?.decode<InlineValueContext>()?)
+    } else { .None }
+    if (selection is .Some(r) && !r.valid()) || (stopped is .Some(c) && !c.stopped_location.valid()) {
+        reject(req.id, INVALID_PARAMS, "Invalid range", mut out)
+        return true
+    }
+    let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+    let ctx = Context { document: doc, workspace }
+    if query is .Full(run) {
+        let answer = run(mut service, ctx)
+        semantic_encode_tokens(req.id, ctx, handlers.legend, mut answer, stream, mut out, mut client)
+    } else if query is .Delta(run) {
+        let answer = run(mut service, ctx, previous)
+        semantic_encode_delta(req.id, ctx, handlers.legend, previous, mut answer, stream, mut out, mut client)
+    } else if selection is .Some(requested) {
+        let .Some(span) = semantic_selection(doc, requested) else {
+            reject(req.id, INVALID_PARAMS, "Invalid document range", mut out)
+            return true
+        }
+        if query is .Range(run) {
+            let answer = run(mut service, ctx, span)
+            semantic_encode_tokens(req.id, ctx, handlers.legend, mut answer, stream, mut out, mut client)
+        } else if query is .Inline(run) && stopped is .Some(context) {
+            let .Some(location) = semantic_selection(doc, context.stopped_location) else {
+                reject(req.id, INVALID_PARAMS, "Invalid stopped location", mut out)
+                return true
+            }
+            let stop = InlineValueContext { frame_id: context.frame_id, stopped_location: location }
+            let answer = run(mut service, ctx, span, stop)
+            semantic_encode_inline(req.id, doc, span, answer, mut out)
+        } else if query is .Hints(run) {
+            let answer = run(mut service, ctx, span)
+            semantic_encode_hints(req.id, ctx, span, answer, mut out)
+        }
+    }
+    true
+}
