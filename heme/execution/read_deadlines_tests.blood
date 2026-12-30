@@ -39,3 +39,94 @@ test "reply deadlines stay live while a parallel request owns a snapshot" {
         assert sent(rig.x)? == ["7 ok"] && rig.x.read_load().snapshots == 0
     }
 }
+
+// A full queue can park the next read indefinitely. An admitted reply from
+// before the deadline must still win, otherwise expiry needs no free worker.
+@tag("native")
+test "an editor deadline advances while a read waits for space or a snapshot" {
+    for tight in [false, true] {
+        for scenario in ["silent", "early", "exact", "late"] {
+            let server = asker_server()
+            server.register_reads(text_reads)?
+            let _ = server.handle(START)?
+            let _ = server.handle(READY)?
+            let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+            let limits = if tight { ReadLimits { workers: 2, waiting: 3, snapshot_bytes: 0 } }
+                else { ReadLimits { workers: 1, waiting: 1 } }
+            let rig = new_rig(limits)
+            defer close_rig(move rig)
+            start_limits(mut server.client, 0)
+            assert arrive(rig.x, hover_body("7"), 0)
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 0)? is .Ran
+            assert begin(mut rig)
+            // Either retain another version or exhaust the one waiting place.
+            assert arrive(rig.x, if tight { change_body(2, "new") } else { hover_body("8") }, 1)
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 1)? is .Ran
+            assert arrive(rig.x, hover_body("9"), 2)
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 2)? is .Idle
+            assert rig.held.is_some() && rig.x.read_load().running == 1
+            if scenario != "silent" {
+                let at = if scenario == "early" { 2 * TICK - 1 } else if scenario == "exact" { 2 * TICK } else { 3 * TICK }
+                assert arrive(rig.x, result_body(1), at)
+            }
+            let now = 4 * TICK
+            let timed_out = scenario != "early"
+            if timed_out {
+                assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+                assert sent(rig.x)? == ["$$/cancelRequest", "window/logMessage"]
+                assert server.service.finished == [Finished { id: 1, code: REQUEST_FAILED, late: true, retired: true }]
+            }
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Idle
+            assert rig.held.is_some() && server.client.is_pending(1) == !timed_out
+            // Timing out a client call cannot release or complete the held read.
+            finish(mut rig, 0, now)
+            if !tight { assert begin(mut rig) }
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+            assert rig.held.is_none()
+            if !tight { finish(mut rig, 0, now) }
+            finish_all(mut rig)
+            assert sent(rig.x)? == (if tight { ["7 ok", "9 ok"] } else { ["7 ok", "8 ok", "9 ok"] })
+            if scenario != "silent" {
+                assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+            }
+            assert sent(rig.x)? == (if timed_out { [] } else { ["window/logMessage"] })
+            assert server.service.finished.len() == 1 && server.service.finished[0].late == timed_out
+            assert !server.client.is_pending(1) && server.client.is_pending(2)
+        }
+    }
+}
+
+// Simulate the input thread cancelling the parked read from inside the
+// timeout callback. The callback belongs to a different request direction.
+priv fn cancel_parked(mut state: Asker, w: Workspace, reply: ClientResponse, mut client: Client) {
+    if w.runtime is .Some(host) && host.execution is .Some(x) {
+        let _ = accepted(x, cancel_body("9"))
+        if !w.is_cancelled() { note_finish(mut state, w, reply, mut client) }
+    }
+}
+
+@tag("native")
+test "cancelling a parked read leaves its concurrent timeout callback running" {
+    let handlers = Handlers<Asker> { initialized: .Some(ask_limited), response: .Some(cancel_parked) }
+    let server = Server.new(move Asker {}, move handlers)
+    server.register_reads(text_reads)?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    start_limits(mut server.client, 0)
+    assert arrive(rig.x, hover_body("7"), 0) && arrive(rig.x, hover_body("9"), 0)
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 1)? is .Ran
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 2)? is .Idle
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 2 * TICK)? is .Ran
+    assert server.service.finished == [Finished { id: 1, code: REQUEST_FAILED, late: true, retired: true }]
+    assert sent(rig.x)? == ["9 -32800", "$$/cancelRequest", "window/logMessage"]
+    // The old read was answered once. Reusing its id must succeed.
+    assert arrive(rig.x, hover_body("9"), 3 * TICK)
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran && rig.held.is_none()
+    finish_all(mut rig)
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["7 ok", "9 ok"]
+}

@@ -36,8 +36,8 @@ priv linear struct Traffic {
     bytes: u64 = 0
     busy: bool = false
     running: Option<jsonrpc.Id> = .None
-    // False for messages no cancellation can answer, including initialize.
-    // Their progress is still wanted although running names no request.
+    // True when cancellation of running should interrupt the current callback.
+    // A read waiting for space may own running during an unrelated timeout.
     cancellable: bool = false
     live_work: Option<ProgressToken> = .None
     output: Vec<std.bytes.Bytes> = []
@@ -174,7 +174,7 @@ priv fn settle(mut t: Traffic, execution: Execution, target: Option<jsonrpc.Id>)
         end_live_work(mut t)
         let running = std.mem.replace(mut t.running, move Option<jsonrpc.Id>.None)
         if move running is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
-        execution.current.cancel()
+        if t.cancellable { execution.current.cancel() }
     }
     let i: u64 = 0
     while i < t.queue.len() {
@@ -446,6 +446,23 @@ priv enum Progress { Ran, Idle, Done }
 // everything behind it waits, so documents keep changing in order.
 priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mut held: Option<Job>,
     limit: Option<ReplyLimit> = .None, now: u64 = 0) -> Progress fails { ProtocolError } {
+    // A parked read still owns its id, but the service thread is available.
+    // Never take another input message or complete the read on the timer's behalf.
+    if held.is_some() && limit is .Some(next) && next.at <= now {
+        let due = execution.traffic.with { mut t => {
+            if t.closed || t.running.is_none() { return Option<i64>.None }
+            let id = overdue_call(t, limit, now)
+            // Cancelling the parked read must not cancel this unrelated callback.
+            // next_job sets the flag again for the next ordinary request.
+            if id.is_some() { t.cancellable = false }
+            id
+        } }
+        if due is .Some(id) {
+            let replies = perform(mut server, move Work.Overdue(id), execution.current, .Some(execution))?
+            for reply in move replies.messages { if !send_output(execution, move reply) { return .Done } }
+            return .Ran
+        }
+    }
     let waiting = std.mem.replace(mut held, move Option<Job>.None)
     let job = if move waiting is .Some(old) { move old } else {
         match next_job(execution, limit, now) {

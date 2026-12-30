@@ -60,6 +60,7 @@ assert editor.messages().is_empty()
 ## Precision
 
 - Callbacks still run one at a time. A timeout waits for the running callback and for messages that arrived before the deadline. Messages that arrive after the deadline cannot delay it.
+- A parallel read can wait for a worker or a document snapshot without stopping the timer. An earlier message still queued behind that read keeps its place, including a reply accepted before the deadline.
 - A reply arrives when Heme accepts it into the input queue. If that queue is full, a reply still waiting outside it can miss the deadline.
 - If the editor stops reading and the output queue fills up, a callback waits for space there and so do timeouts. `Options.stall_ms` covers that case.
 - A timeout does not undo work in the editor. An `apply_edit` may still be applied after its limit, so rely on `didChange` for the document text.
