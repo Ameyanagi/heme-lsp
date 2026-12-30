@@ -1,0 +1,126 @@
+namespace conformance
+
+// Every combination of the two places an editor could put the flag, crossed
+// with each path a diagnostic takes to or from the editor. The expected form
+// is stated here independently of Heme's own negotiation.
+@derive(Copy)
+priv struct MarkupProbe {}
+
+@derive(Copy, Eq, Show)
+priv enum MarkupFlag { Absent, No, Yes, WrongType, Repeated }
+
+priv const MARKUP_FLAGS: [MarkupFlag; 5] = [.Absent, .No, .Yes, .WrongType, .Repeated]
+
+priv fn markup_flag_json(flag: MarkupFlag) -> str {
+    match flag {
+        .Absent => "{}",
+        .No => r#"{"markupMessageSupport":false}"#,
+        .Yes => r#"{"markupMessageSupport":true}"#,
+        .WrongType => r#"{"markupMessageSupport":"true"}"#,
+        .Repeated => r#"{"markupMessageSupport":true,"markupMessageSupport":true}"#,
+    }
+}
+
+// The provider describes the hint it received in its action title.
+priv fn describe_hint(request: heme.CodeActionContext) -> str {
+    if request.diagnostics.is_empty() { return "none" }
+    let hint = request.diagnostics[0]
+    let form = if hint.markdown is .Some(source) { "markdown $source" } else { "string" }
+    let code = if hint.code is .Some(.Integer(n)) { "$n" } else { "lost" }
+    "$form, ${hint.message}, code $code"
+}
+
+priv fn hint_title(reply: Vec<std.bytes.Bytes>) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(reply[0]).field("result")?.index(0)?.field("title")?.as_str()?
+}
+
+priv fn markup_finding() -> heme.Diagnostic {
+    let start = heme.Position { line: 0, character: 0 }
+    heme.Diagnostic { range: heme.Range { start, end: start }, message: "plain", markdown: .Some("**rich**") }
+}
+
+priv fn markup_service() -> heme.Server<MarkupProbe> {
+    let handlers = heme.Handlers<MarkupProbe> {
+        analyze: .Some({ mut _s, ctx, mut client =>
+            client.publish_diagnostics(ctx.document, move [markup_finding()])
+        })
+        code_actions: .Some({ mut _s, ctx, range, request, mut _client =>
+            let action = heme.CodeAction.quick_fix(describe_hint(request), ctx.document.edit(range, "x"))
+            action.diagnostics.push(markup_finding())
+            .Value([move action])
+        })
+    }
+    handlers.pull.document = .Some({ mut _s, _ctx, _params, mut _client =>
+        .Value(heme.DocumentDiagnosticReport { report: .Full { items: [markup_finding()], result_id: .None } })
+    })
+    handlers.pull.workspace = .Some({ mut _s, _workspace, _params, mut _client =>
+        .Value(heme.WorkspaceDiagnosticReport { items: [
+            heme.DocumentDiagnostics.unversioned("virtual:a", .Full { items: [markup_finding()], result_id: .None })
+        ] })
+    })
+    heme.Server.new(move MarkupProbe {}, move handlers)
+}
+
+test "Markdown diagnostics reach only editors that asked, on every path" {
+    let paths = ["push", "pull", "workspace pull", "code action"]
+    let reach = verify.ReachTracker.new()
+    for path in paths {
+        for goal in ["Markdown after opt-in", "plain without opt-in", "plain after a misplaced opt-in", "plain after a damaged opt-in"] {
+            reach.expect(.Reachable, "$path: $goal")
+        }
+    }
+    for goal in ["Markdown hint read", "plaintext markup hint read", "string hint read", "damaged hint dropped"] {
+        reach.expect(.Reachable, goal)
+    }
+    let span = r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}"#
+    let ask = r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///s2c.txt"},
+        "range":SPAN,"context":{"diagnostics":[{"range":SPAN,"code":7,"message":MESSAGE}]}}}"#
+    for publish in MARKUP_FLAGS {
+        for pull in MARKUP_FLAGS {
+            let caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{
+                "codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":[]}}},
+                "publishDiagnostics":PUBLISH,"diagnostic":PULL}}"#
+                .replace("PUBLISH", markup_flag_json(publish)).replace("PULL", markup_flag_json(pull))
+            let server = markup_service()
+            let _ = server.handle(s2c_init_payload(caps))?
+            let _ = server.handle(s2c_initialized_payload())?
+            let pushed = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
+            let document = server.handle(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/diagnostic","params":{"textDocument":{"uri":"file:///s2c.txt"}}}"#)?
+            let all = server.handle(r#"{"jsonrpc":"2.0","id":3,"method":"workspace/diagnostic","params":{"previousResultIds":[]}}"#)?
+            let asks = ask.replace("SPAN", span)
+            let offered = server.handle(asks.replace("MESSAGE", r#""plain""#))?
+            assert hint_title(offered)? == "string, plain, code 7"
+            reach.reachable("string hint read")
+            let expected = if pull is .Yes { r#"{"kind":"markdown","value":"**rich**"}"# } else { r#""plain""# }
+            let found = [
+                std.json.Cursor.new(pushed[0]).field("params")?.field("diagnostics")?.index(0)?
+                std.json.Cursor.new(document[0]).field("result")?.field("items")?.index(0)?
+                std.json.Cursor.new(all[0]).field("result")?.field("items")?.index(0)?.field("items")?.index(0)?
+                std.json.Cursor.new(offered[0]).field("result")?.index(0)?.field("diagnostics")?.index(0)?
+            ]
+            for i in 0..paths.len() {
+                assert found[i].field("message")?.raw()?.to_str()? == expected
+                let path = paths[i]
+                match pull {
+                    .Yes => reach.reachable("$path: Markdown after opt-in"),
+                    .Absent | .No => {
+                        reach.reachable("$path: plain without opt-in")
+                        if publish is .Yes { reach.reachable("$path: plain after a misplaced opt-in") }
+                    },
+                    .WrongType | .Repeated => reach.reachable("$path: plain after a damaged opt-in"),
+                }
+            }
+            // The editor's own flag never changes what the provider can read.
+            let reply = server.handle(asks.replace("MESSAGE", r#"{"kind":"markdown","value":"**theirs**"}"#))?
+            assert hint_title(reply)? == "markdown **theirs**, **theirs**, code 7"
+            reach.reachable("Markdown hint read")
+            let plaintext = server.handle(asks.replace("MESSAGE", r#"{"kind":"plaintext","value":"theirs"}"#))?
+            assert hint_title(plaintext)? == "string, theirs, code 7"
+            reach.reachable("plaintext markup hint read")
+            let damaged = server.handle(asks.replace("MESSAGE", r#"{"kind":"markdown","kind":"plaintext","value":"x"}"#))?
+            assert hint_title(damaged)? == "none"
+            reach.reachable("damaged hint dropped")
+        }
+    }
+    reach.assert_all()
+}

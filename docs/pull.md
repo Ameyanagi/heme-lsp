@@ -96,6 +96,11 @@ empty full report for each workspace URI whose old findings should clear.
   `textDocument.diagnostic.relatedDocumentSupport`. Push diagnostics
   (`Client.diagnostic_support`) continue to read only
   `textDocument.publishDiagnostics`.
+- `params.request.support.markdown` comes only from
+  `textDocument.diagnostic.markupMessageSupport` (LSP 3.18). It never
+  inherits, and a non-boolean or repeated flag counts as unsupported. The
+  same flag governs push diagnostics and those attached to code actions.
+  See [Markdown messages](client.md#markdown-diagnostic-messages).
 - `.Error { code, message }` preserves the provider's error. Use
   `heme.Answer.cancel_pull(move message, retrigger_request: false)` to return
   `SERVER_CANCELLED` without requesting a retry. Set the flag to true to

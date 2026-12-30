@@ -88,6 +88,16 @@ Use `log_message` for a log entry and `show_message` for a popup. Both accept `.
 
 `publish_diagnostics` includes the document version. `client.support().diagnostic_versions` tells you whether the editor reports interpreting this field. Keep checking for stale work on the server, especially when the editor ignores versions. Use `publish_unversioned` for a URI managed outside the open document store.
 
+### Markdown diagnostic messages
+
+Always write a complete plain `message`. Set the optional `markdown` as well when formatting helps:
+
+```blood
+heme.Diagnostic { range, message: "Unused name: total", markdown: .Some("Unused name: `total`") }
+```
+
+Heme sends `markdown` only to an editor that set `textDocument.diagnostic.markupMessageSupport` to `true`. Every other editor gets `message`. This applies to published and pulled diagnostics and to those attached to code actions. LSP defines no separate flag for published diagnostics, so Heme ignores one under `publishDiagnostics`. Check `client.diagnostic_support().markdown` before building expensive formatting. VS Code's language client currently declines Markdown messages. Escape any document text you place in `markdown`, because Heme passes it through unchanged.
+
 `telemetry_event(data)` accepts a typed value. It forwards objects and arrays and wraps a scalar in a one-element array. Use telemetry only when your service has permission to collect that data.
 
 ## Extensions and failures

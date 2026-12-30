@@ -25,7 +25,7 @@ The default advertised kind is `quickfix`. To implement other kinds, list the fa
 
 Use an exact range from `doc.range` or `doc.line_range`. Each range uses the negotiated position encoding. Keep all coordinates relative to the original document. Multiple inserts at the same point retain their original order. Put a replacement at that point after any inserts. See the [edit contract](architecture.md#provider-edits) for ordering and limits.
 
-Read `request.diagnostics` as optional hints. Other extensions can supply a numeric or string code, an earlier range or unrelated data. Use `d.data<T>()` with a type that implements `std.Json`, and handle absent or invalid data. A malformed individual hint is skipped. Null data means no attachment. Null `only` or `triggerKind` fields get the same defaults as absent values. When testing, convert your own `Diagnostic` with `reported()`.
+Read `request.diagnostics` as optional hints. Other extensions can supply a numeric or string code, an earlier range or unrelated data. Use `d.data<T>()` with a type that implements `std.Json`, and handle absent or invalid data. `d.message` always holds the text. If the client sent a Markdown message, `d.markdown` is set and both fields hold its source. Heme never renders it, so treat it as untrusted input. A malformed individual hint is skipped, including one whose message has an unknown markup kind or a repeated property. Null data means no attachment. Null `only` or `triggerKind` fields get the same defaults as absent values. When testing, convert your own `Diagnostic` with `reported()`.
 
 ## Check the workflow
 

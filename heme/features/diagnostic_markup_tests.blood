@@ -1,0 +1,267 @@
+namespace heme
+
+priv struct MarkupFixture {
+    hints: Vec<ReportedDiagnostic> = []
+    resolved: u64 = 0
+}
+
+priv const RICH: str = "**Unused** `name` 🔬"
+
+priv fn rich_finding(range: Range) -> Diagnostic from {} {
+    let item = Diagnostic { range, message: "Unused name", markdown: .Some(RICH), code: .Some("42") }
+    item.set_data(Options { mode: "fast" })
+    item
+}
+
+priv fn markup_handlers() -> Handlers<MarkupFixture> {
+    let handlers = Handlers<MarkupFixture> {
+        analyze: .Some({ mut _s, ctx, mut client =>
+            let range = Range { start: pos(0, 0), end: pos(0, 1) }
+            client.publish_diagnostics(ctx.document, move [rich_finding(range)])
+            client.publish_unversioned("virtual:a", move [rich_finding(range)])
+        })
+        code_actions: .Some({ mut s, ctx, range, request, mut _client =>
+            s.hints.clear()
+            for hint in request.diagnostics { s.hints.push(hint.clone()) }
+            let later = CodeAction.deferred("Later", 1u64)
+            later.diagnostics.push(rich_finding(range))
+            let off = CodeAction.disabled("Off", "Read-only")
+            off.diagnostics.push(rich_finding(range))
+            let now = CodeAction { title: "Now", edit: ctx.document.edit(range, "N") }
+            now.diagnostics.push(rich_finding(range))
+            .Value([move now, move later, move off])
+        })
+        resolve_code_action: .Some({ mut s, ctx, _action, mut _client =>
+            s.resolved += 1
+            .Value(ctx.document.edit(Range { start: pos(0, 0), end: pos(0, 1) }, "L"))
+        })
+    }
+    handlers.pull.partial_batch_size = 1
+    handlers.pull.document = .Some({ mut _s, _ctx, _params, mut _client =>
+        let range = Range { start: pos(0, 0), end: pos(0, 1) }
+        let peer = DocumentDiagnostics.unversioned("virtual:peer", .Full { items: [rich_finding(range)], result_id: .None })
+        .Value(DocumentDiagnosticReport {
+            report: .Full { items: [rich_finding(range)], result_id: .None }, related_documents: [move peer]
+        })
+    })
+    handlers.pull.workspace = .Some({ mut _s, _workspace, _params, mut _client =>
+        let range = Range { start: pos(0, 0), end: pos(0, 1) }
+        .Value(WorkspaceDiagnosticReport {
+            items: [DocumentDiagnostics.unversioned("virtual:peer", .Full { items: [rich_finding(range)], result_id: .None })]
+        })
+    })
+    handlers
+}
+
+priv fn markup_caps(text: str) -> str {
+    r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{
+        "codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"disabledSupport":true,
+        "dataSupport":true,"resolveSupport":{"properties":["edit"]}}EXTRA}}"#.replace("EXTRA", text)
+}
+
+priv fn markup_server(caps: str) -> Server<MarkupFixture> fails { ProtocolError } {
+    let server = Server.new(move MarkupFixture {}, move markup_handlers())
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    server
+}
+
+// Expect one wire form everywhere. The plain form must not mention Markdown.
+priv fn check_message(diagnostic: std.json.Cursor, rich: bool) needs { std.test.Asserts } fails { std.json.Bad } {
+    let message = diagnostic.field("message")?
+    if rich {
+        assert message.field("kind")?.as_str()? == "markdown" && message.field("value")?.as_str()? == RICH
+    } else {
+        assert message.as_str()? == "Unused name"
+    }
+    assert diagnostic.get_field("markdown")?.is_none()
+    assert diagnostic.field("code")?.as_str()? == "42"
+}
+
+priv fn check_everywhere(caps: str, rich: bool) needs { std.test.Asserts } fails { std.json.Bad, ProtocolError } {
+    let s = markup_server(caps)?
+    let pushed = s.handle(OPEN)?
+    assert pushed.len() == 2
+    for packet in pushed {
+        check_message(std.json.Cursor.new(packet).field("params")?.field("diagnostics")?.index(0)?, rich)?
+    }
+    let offered = s.handle(ACTION_REQUEST)?
+    let actions = std.json.Cursor.new(offered[0]).field("result")?
+    for i in 0u64..3 { check_message(actions.index(i)?.field("diagnostics")?.index(0)?, rich)? }
+    let later = actions.index(1)?.raw()?.to_str() ?? ""
+    let resolved = s.handle(resolve_call("codeAction", later))?
+    check_message(std.json.Cursor.new(resolved[0]).field("result")?.field("diagnostics")?.index(0)?, rich)?
+    assert s.service.resolved == 1
+    let single = s.handle(PULL_DOC)?
+    let result = std.json.Cursor.new(single[0]).field("result")?
+    check_message(result.field("items")?.index(0)?, rich)?
+    if result.get_field("relatedDocuments")? is .Some(related) {
+        check_message(related.field("virtual:peer")?.field("items")?.index(0)?, rich)?
+    }
+    let all = s.handle(PULL_ALL)?
+    check_message(std.json.Cursor.new(all[0]).field("result")?.field("items")?.index(0)?.field("items")?.index(0)?, rich)?
+    let stream = s.handle(PULL_ALL.replace(r#""previousResultIds""#, r#""partialResultToken":7,"previousResultIds""#))?
+    assert stream.len() == 2
+    let batch = std.json.Cursor.new(stream[0]).field("params")?.field("value")?
+    check_message(batch.field("items")?.index(0)?.field("items")?.index(0)?, rich)?
+}
+
+test "diagnostic Markdown needs one exact capability on push, pull and code actions" {
+    let yes = r#""markupMessageSupport":true"#
+    for (extra, rich) in [
+        // LSP 3.18, alone and beside an otherwise broken sibling.
+        (r#","diagnostic":{YES}"#, true)
+        (r#","diagnostic":{YES,"relatedDocumentSupport":true}"#, true)
+        (r#","publishDiagnostics":{"dataSupport":false},"diagnostic":{YES}"#, true)
+        (r#","publishDiagnostics":7,"diagnostic":{YES,"tagSupport":false}"#, true)
+        // Older editors and explicit refusals.
+        ("", false)
+        (r#","diagnostic":{}"#, false)
+        (r#","diagnostic":{"relatedDocumentSupport":true}"#, false)
+        (r#","diagnostic":{"markupMessageSupport":false}"#, false)
+        // The property belongs only to textDocument.diagnostic. Hover's Markdown is unrelated.
+        (r#","publishDiagnostics":{YES}"#, false)
+        (r#","publishDiagnostics":{YES},"diagnostic":{"markupMessageSupport":false}"#, false)
+        (r#","hover":{"contentFormat":["markdown"]}"#, false)
+        // Wrong types and repeated names grant nothing.
+        (r#","diagnostic":null"#, false)
+        (r#","diagnostic":[true]"#, false)
+        (r#","diagnostic":true"#, false)
+        (r#","diagnostic":{"markupMessageSupport":null}"#, false)
+        (r#","diagnostic":{"markupMessageSupport":1}"#, false)
+        (r#","diagnostic":{"markupMessageSupport":"true"}"#, false)
+        (r#","diagnostic":{"markupMessageSupport":["markdown"]}"#, false)
+        (r#","diagnostic":{YES,YES}"#, false)
+        (r#","diagnostic":{"markupMessageSupport":false,YES}"#, false)
+        (r#","diagnostic":{YES,"markup\u004dessageSupport":false}"#, false)
+        (r#","diagnostic":{YES},"diagnostic":{YES}"#, false)
+    ] {
+        check_everywhere(markup_caps(extra.replace("YES", yes)), rich)?
+    }
+}
+
+priv fn hinted(batch: str) -> str {
+    let span = std.json.encode(Range { start: pos(0, 0), end: pos(0, 1) })
+    ACTION_REQUEST.replace("[]", batch.replace(":R", ":SPAN").replace("SPAN", span))
+}
+
+test "incoming markup messages keep their text, code type and opaque data" {
+    // Reading does not depend on what this editor can display.
+    for extra in ["", r#","diagnostic":{"markupMessageSupport":true}"#] {
+        let s = markup_server(markup_caps(extra))?
+        let _ = s.handle(OPEN)?
+        let reply = s.handle(hinted(r#"[
+            {"range":R,"message":{"kind":"markdown","value":"**one**"},"code":42,"data":{"mode":"fast", "n":1e2}},
+            {"range":R,"message":{"value":"*two*","kind":"plaintext"},"code":"42","source":"other","severity":2},
+            {"range":R,"message":{"kind":"markdown","value":"","future":[1]}},
+            {"range":R,"message":"three"}
+        ]"#))?
+        assert std.json.Cursor.new(reply[0]).field("result")?.decode<Vec<CodeActionResult>>()?.len() == 3
+        let hints = s.service.hints
+        assert hints.len() == 4
+        assert hints[0].message == "**one**" && hints[0].markdown == .Some("**one**")
+        assert hints[0].code == .Some(.Integer(42)) && hints[0].data_json == r#"{"mode":"fast", "n":1e2}"#
+        assert hints[0].data<Options>()?.get()?.mode == "fast"
+        assert hints[1].message == "*two*" && hints[1].markdown.is_none()
+        assert hints[1].code == .Some(.Text("42")) && hints[1].source == .Some("other") && hints[1].severity == .Some(.Warning)
+        assert hints[2].message.is_empty() && hints[2].markdown == .Some("")
+        assert hints[3].message == "three" && hints[3].markdown.is_none()
+    }
+}
+
+test "a malformed or ambiguous markup message drops only its own hint" {
+    let s = markup_server(markup_caps(""))?
+    let _ = s.handle(OPEN)?
+    for bad in ["null", "7", "true", "[]", r#"["text"]"#, "{}", r#"{"kind":"markdown"}"#, r#"{"value":"x"}"#
+        r#"{"kind":"html","value":"x"}"#, r#"{"kind":"Markdown","value":"x"}"#, r#"{"kind":null,"value":"x"}"#
+        r#"{"kind":"markdown","value":null}"#, r#"{"kind":"markdown","value":["x"]}"#
+        r#"{"language":"c","value":"x"}"#, r#"{"kind":"markdown","kind":"plaintext","value":"x"}"#
+        r#"{"kind":"markdown","value":"x","value":"y"}"#, r#"{"kind":"markdown","value":"x","val\u0075e":"y"}"#
+        r#""x","message":{"kind":"markdown","value":"y"}"#] {
+        let batch = r#"[{"range":R,"message":BAD},{"range":R,"message":"kept"}]"#.replace("BAD", bad)
+        let reply = s.handle(hinted(batch))?
+        assert std.json.Cursor.new(reply[0]).field("result")?.index(0)?.field("title")?.as_str()? == "Now"
+        assert s.service.hints.len() == 1 && s.service.hints[0].message == "kept"
+    }
+}
+
+test "lone UTF-16 units are repaired in a markup value and nowhere else in the hint" {
+    let s = markup_server(markup_caps(""))?
+    let _ = s.handle(OPEN)?
+    let reply = s.handle(hinted(r#"[
+        {"code":7,"message":{"kind":"markdown","value":"a \ud83d"},"range":R,"data":{"mode":"fast"}},
+        {"range":R,"message":{"kind":"markdown","value":"intact"}},
+        {"range":R,"message":{"kind":"mark\ud800","value":"x"}},
+        {"range":R,"message":{"kind":"markdown","value":"x","extra":"\udc00"}},
+        {"range":R,"message":{"kind":"markdown","value":"x"},"data":"\udc00"},
+        {"range":R,"message":"plain \udc00"}
+    ]"#))?
+    assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "act"
+    let hints = s.service.hints
+    assert hints.len() == 3
+    assert hints[0].markdown == .Some("a �") && hints[0].message == "a �"
+    assert hints[0].code == .Some(.Integer(7)) && hints[0].data_json == r#"{"mode":"fast"}"#
+    assert hints[1].markdown == .Some("intact") && hints[2].message == "plain �" && hints[2].markdown.is_none()
+}
+
+test "resolving an action never returns markup the editor did not negotiate" {
+    for (extra, rich) in [("", false), (r#","diagnostic":{"markupMessageSupport":true}"#, true)] {
+        let s = markup_server(markup_caps(extra))?
+        let _ = s.handle(OPEN)?
+        let offered = s.handle(ACTION_REQUEST)?
+        let list = std.json.Cursor.new(offered[0]).field("result")?
+        let sent = std.json.encode(if rich { DiagnosticMessage.Markdown(RICH) } else { DiagnosticMessage.Text("Unused name") })
+        for i in [0u64, 1] {
+            let action = list.index(i)?.raw()?.to_str()?
+            let before = s.service.resolved
+            for (message, valid) in [(r#"{"kind":"markdown","value":"<img>"}"#, rich), (r#"{"kind":"plaintext","value":"x"}"#, rich)
+                (r#"{"kind":"html","value":"x"}"#, false), ("3", false), (r#""changed""#, true)] {
+                let edited = action.replace(sent, message)
+                assert edited != action
+                let reply = s.handle(resolve_call("codeAction", edited))?
+                assert reply.len() == 1
+                if valid {
+                    let back = std.json.Cursor.new(reply[0]).field("result")?.field("diagnostics")?.index(0)?
+                    assert back.field("message")?.raw()?.to_str()? == message
+                } else {
+                    assert error_code(reply)? == -32602
+                }
+            }
+            let calls: u64 = if i == 0 { 0 } else if rich { 3 } else { 1 }
+            assert s.service.resolved == before + calls
+        }
+    }
+}
+
+test "the typed editor shows and returns the message form it negotiated" {
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    for (profile, rich) in [(TestProfile.Modern, true), (TestProfile.Modern, false), (TestProfile.Minimal, false)] {
+        let c = TestClient.with_options(Server.new(move MarkupFixture {}, move markup_handlers()),
+            move TestOptions { profile, prefer_markdown: rich })?
+        let uri = "file:///a"
+        c.open(uri, "test", "hello")?
+        let text = if rich { RICH } else { "Unused name" }
+        let markdown: Option<str> = if rich { .Some(RICH) } else { .None }
+        let shown = c.diagnostics(uri).get()?.diagnostics[0].reported()
+        assert shown.message == text && shown.markdown == markdown
+        let report = c.pull_diagnostics(uri)?
+        assert report.report.items().get()?[0].message == text && report.report.items().get()?[0].markdown == markdown
+        let all = c.pull_workspace_diagnostics()?
+        assert all.items[0].report.items().get()?[0].markdown == markdown
+        if profile is .Minimal { c.shutdown()?; continue }
+        // The local finding still has both forms. The editor sends only one it could have received.
+        let request = CodeActionContext { diagnostics: [move shown, rich_finding(span).reported()] }
+        let actions = c.code_actions_with(uri, span, move request)?.get()?
+        for action in actions {
+            assert action.diagnostics[0].message == text && action.diagnostics[0].markdown == markdown
+        }
+        for hint in c.state().hints {
+            assert hint.message == text && hint.markdown == markdown && hint.code == .Some(.Text("42"))
+            assert hint.data<Options>()?.get()?.mode == "fast"
+        }
+        assert c.state().hints.len() == 2
+        let ready = c.resolve_action(actions[1])?
+        assert ready.has_edit() && ready.diagnostics[0].markdown == markdown
+        c.shutdown()?
+    }
+}

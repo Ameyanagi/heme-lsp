@@ -66,7 +66,7 @@ Editors parse a command's `arguments` and write them again, so Heme compares the
 
 An entry without data is returned byte for byte. Resolved responses keep unknown properties and data byte for byte too.
 
-The checksum detects stale, mixed-up and altered fields. It is **not a signature**, because a client can compute it. Detail, documentation, additional edits, diagnostics and the preferred flag are not covered. Heme checks returned additional edits against the document before calling the resolver. Treat decoded data as untrusted input, and check it against `ctx.document`. Never use it to authorize access to a file or another resource.
+The checksum detects stale, mixed-up and altered fields. It is **not a signature**, because a client can compute it. Detail, documentation, additional edits, diagnostics and the preferred flag are not covered. Heme checks returned additional edits against the document before calling the resolver. It rejects a returned action whose diagnostics carry malformed markup, or any markup the editor did not negotiate. Treat decoded data as untrusted input, and check it against `ctx.document`. Never use it to authorize access to a file or another resource.
 
 Any later edit makes an offer stale, including typing that an editor uses to filter an open completion list. Set `is_incomplete: true` if documentation must remain available while the user types. The editor then asks for a new list.
 
