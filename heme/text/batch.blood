@@ -12,7 +12,6 @@ priv struct Splice {
 
 priv struct BatchPlan {
     reverse: bool
-    bounds: Range
     offsets: Vec<Splice>
 }
 
@@ -34,7 +33,6 @@ priv fn plan_batch(doc: Document, changes: Vec<Change>) -> Option<BatchPlan> {
     let .Set(first) = changes[0].range else { return .None }
     let .Set(last) = changes[count - 1].range else { return .None }
     let reverse = last.end.at_or_before(first.start)
-    let first_point = if reverse { last.start } else { first.start }
     let offsets = Vec.with_capacity<Splice>(count)
     let cursor = EditCursor {}
     let previous = Position { line: 0, character: 0 }
@@ -53,19 +51,77 @@ priv fn plan_batch(doc: Document, changes: Vec<Change>) -> Option<BatchPlan> {
             previous = Position { line: range.start.line, character: range.start.character + doc.encoding.units(change.text) }
         }
     }
-    let bounds = Range { start: first_point, end: cursor.point }
-    .Some(BatchPlan { reverse, bounds, offsets })
+    .Some(BatchPlan { reverse, offsets })
+}
+
+// Append the starts created by separators in text[from..to]. A CR at the end
+// of the range forms one separator with an LF that follows it.
+priv fn push_breaks(text: [u8], mut starts: Vec<u64>, from: u64, to: u64) {
+    let at = from
+    while at < to {
+        let end = std.bytes.find_byte2(text, at, to, '\r', '\n')
+        if end == to { return }
+        at = end + 1
+        if text[end] == '\r' && at < text.len() && text[at] == '\n' {
+            if at == to { return }
+            at += 1
+        }
+        starts.push(at)
+    }
+}
+
+// Shorter unchanged gaps are cheaper to scan along with the edits around them.
+priv const COPIED_GAP: u64 = 256
+
+// Whether a line starts at an offset depends only on the bytes on either
+// side of it. Copy and shift the starts strictly inside each long gap, and
+// inspect the rendered text only from one such gap to the next.
+// Planned ranges keep their original line numbers: reverse edits only follow
+// changes further down, and forward edits never add or remove a line.
+priv fn batch_index(doc: Document, changes: Vec<Change>, plan: BatchPlan, text: str, capacity: u64)
+    -> Option<Vec<u64>> {
+    let count = changes.len()
+    let starts = Vec.with_capacity<u64>(capacity)
+    starts.push(0)
+    // The rendered text still to scan begins at from. The previous edit ends
+    // before line in the original, at old there and at in the rendered text.
+    let from: u64 = 0
+    let line: u64 = 1
+    let old: u64 = 0
+    let at: u64 = 0
+    for n in 0..count {
+        let i = if plan.reverse { count - n - 1 } else { n }
+        let .Set(range) = changes[i].range else { return .None }
+        let span = plan.offsets[n]
+        let start = span.start - old + at
+        if span.start - old >= COPIED_GAP {
+            push_breaks(text, mut starts, from, at)
+            let first = range.start.line
+            let last = if doc.starts[first] < span.start { first + 1 } else { first }
+            push_shifted(mut starts, doc.starts, line, last, old, at)
+            from = start - 1
+        }
+        at = start + changes[i].text.len()
+        old = span.end
+        line = range.end.line + 1
+    }
+    push_breaks(text, mut starts, from, at)
+    push_shifted(mut starts, doc.starts, line, doc.line_count(), old, at)
+    .Some(starts)
 }
 
 priv fn apply_batch(doc: Document, version: i32, changes: Vec<Change>, plan: BatchPlan) -> Option<Document> {
     // Check each intermediate size in wire order before allocating. The
     // original byte offsets remain in document order, ready to stream.
     let size = doc.text.len()
+    let lines = doc.line_count()
     let count = changes.len()
     for i in 0..count {
         let n = if plan.reverse { count - 1 - i } else { i }
         let span = plan.offsets[n]
         size = changed_size(size, 0, span.end - span.start, changes[i].text.len())?
+        let .Set(range) = changes[i].range else { return .None }
+        lines = lines - (range.end.line - range.start.line) + estimated_breaks(changes[i].text)
     }
     let data = std.text.Builder.with_capacity(size)
     let at: u64 = 0
@@ -77,11 +133,8 @@ priv fn apply_batch(doc: Document, version: i32, changes: Vec<Change>, plan: Bat
         at = span.end
     }
     data.push_str_range(doc.text, at, doc.text.len() - at)
-    // Index the rendered span once, including unchanged gaps between edits.
     let text = data.finish()
-    let from = plan.offsets[0].start
-    let to = size - (doc.text.len() - at)
-    let starts = splice_index(doc, plan.bounds, from, at, text[from..to])
+    let starts = batch_index(doc, changes, plan, text, lines)?
     .Some(Document {
         uri: doc.uri.clone(), language_id: doc.language_id.clone(), version, text, encoding: doc.encoding, starts
     })

@@ -171,3 +171,80 @@ test "mixed edits and malformed boundaries agree with sequential application" (s
         assert doc.text() == text
     }
 }
+
+@tag("native")
+test "line tables for sparse batches and large pastes are allocated once" {
+    let doc = fixture("ab\n".repeat(65536), .Utf16)
+    let changes: Vec<Change> = [patch(pos(65000, 1), pos(65000, 1), "x"), patch(pos(1, 1), pos(1, 1), "y")]
+    let plan = plan_batch(doc, changes).get()?
+    let before = std.perf.heap_allocs()
+    let sparse = apply_batch(doc, 2, changes, plan).get()?
+    assert std.perf.heap_allocs() - before <= 2
+    assert sparse.line_count() == doc.line_count()
+    for separator in ["\r\n", "\n", "\r"] {
+        let pasted = "a${separator}".repeat(10000)
+        let start = std.perf.heap_allocs()
+        let next = doc.replace(Range { start: pos(3, 1), end: pos(3, 1) }, pasted, 2).get()?
+        assert std.perf.heap_allocs() - start <= 2
+        assert next.line_count() == doc.line_count() + 10000
+    }
+}
+
+test "separators merge on either side of a long unchanged gap" {
+    let gap = "x\n".repeat(COPIED_GAP)
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture("a\n${gap}b\rQ\nc", enc)
+        let line = COPIED_GAP + 2
+        // Each inserted CR joins the LF after it. The LF joins the CR before it.
+        check_batch(doc, move [
+            patch(pos(line, 1), pos(line, 1), "\r"),
+            patch(pos(line - 1, 1), pos(line, 0), "\r\n"),
+            patch(pos(0, 1), pos(0, 1), "\r")
+        ], "a\r\n${gap}b\r\nQ\r\nc")
+        check_batch(doc, move [
+            patch(pos(0, 0), pos(0, 1), "🔬"),
+            patch(pos(line + 1, 1), pos(line + 1, 1), "d")
+        ], "🔬\n${gap}b\rQ\ncd")
+        // The start right at the second edit is neither copied nor lost.
+        check_batch(doc, move [
+            patch(pos(0, 0), pos(0, 1), ""),
+            patch(pos(line - 1, 0), pos(line - 1, 1), "B")
+        ], "\n${gap}B\rQ\nc")
+    }
+}
+
+// Build disjoint reverse batches at arbitrary boundaries, including both
+// sides of CR and LF, so separators often merge or split at each join.
+@tag("property")
+test "batches of separators agree with a freshly scanned line index" (seed: u64, mut t: std.Tape) {
+    let atoms = ["a", "\r", "\n", "\r\n", "🔬", "b\n", ""]
+    let gaps = ["", "x".repeat(COPIED_GAP), "\n".repeat(COPIED_GAP), "\r\n".repeat(COPIED_GAP), "y\r".repeat(COPIED_GAP)]
+    let text = ""
+    let sites: Vec<u64> = []
+    for _ in 0..(2 + t.pick(5)) {
+        text.push(gaps[t.pick(gaps.len())])
+        for _ in 0..(1 + t.pick(5)) { text.push(atoms[t.pick(atoms.len())]) }
+        sites.push(text.len())
+    }
+    text.push(atoms[t.pick(atoms.len())])
+    sites.reverse()
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture(text.clone(), enc)
+        let changes: Vec<Change> = []
+        let limit = text.len()
+        for site in sites {
+            let near = std.num.min(site + t.pick(3), limit)
+            let end = prior_boundary(text, near - t.pick(std.num.min(near, 4) + 1))
+            let start = prior_boundary(text, end - t.pick(std.num.min(end, 4) + 1))
+            let span = doc.range(start, end).get()?
+            changes.push(patch(span.start, span.end, atoms[t.pick(atoms.len())].clone()))
+            limit = start
+        }
+        let expected = replay_edits(move fixture(text.clone(), enc), changes)
+        if plan_batch(doc, changes) is .Some(plan) {
+            let result = apply_batch(doc, 11, changes, plan).get()?
+            assert expected is .Some(oracle) && result.text == oracle.text
+            assert result.starts == fixture(result.text.clone(), enc).starts
+        }
+    }
+}
