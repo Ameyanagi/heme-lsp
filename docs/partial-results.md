@@ -59,7 +59,7 @@ test "one search serves editors with and without partial results" {
 }
 ```
 
-If the editor accepts partial results, `stream` sends the matches and empties `found`. Otherwise `found` keeps them. Whatever is left is the answer, so the provider needs no branch for either editor.
+Pass the request's `ctx` to `stream`, even while looking in other documents. Heme checks ranges against the original snapshot. If the editor accepts the page and there is room for it, `stream` sends the matches and empties `found`. When the token is missing, the queue is busy or the context points at another document, `found` keeps the items. Return whatever is left.
 
 In the test the editor receives these messages, shown without their ranges.
 
@@ -114,7 +114,9 @@ These lists have a batch size of their own: [symbols](symbols.md#partial-results
 - **Errors.** `.Error` after some parts keeps its code, message and data. [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#partialResults) tells the editor to discard the parts of a failed request. After a cancellation it may show them as incomplete.
 - **Cancellation.** `stream` sends nothing once the request is cancelled. Parts that are still queued are dropped.
 
-At most 256 messages and 16 MiB can wait for delivery. If there is no room, `stream` keeps the matches in `found` and they arrive with the answer. Small batches are combined to fit. Heme counts items and not bytes, so choose a smaller size for large items.
+The outgoing queue allows 256 messages and 16 MiB per batch of checked sends. Heme counts the encoded bytes of each page, including the escaped token. It combines small batches to fit and reserves one message for any remaining matches. An early flush in the concurrent runner frees the queue for the next page.
+
+When there is no room for the first page, the provider can still return a single ordinary answer. After the first page, all remaining matches must also travel in progress messages. If those matches cannot fit, Heme ends the request with `RequestFailed` (`-32803`) so the editor discards the incomplete list. For large searches, call `stream` regularly and keep other messages short.
 
 ## What it costs
 

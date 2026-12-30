@@ -209,9 +209,12 @@ test "a batch size splits only a list that exceeds it, for an editor that offers
         let cases: Vec<(u64, Vec<u64>)> = [(1, [1]), (3, [3]), (4, [3, 1, 0]), (7, [3, 3, 1, 0])]
         for (count, expected) in cases {
             page_search(mut server, [], count)
-            assert page_counts(page_values(server.handle(page_request(method, "7"))?)?)? == expected
+            let parts = page_values(server.handle(page_request(method, "7"))?)?
+            assert page_counts(parts)? == expected
             page_search(mut server, [], count)
-            assert page_counts(page_values(server.handle(page_request(method, ""))?)?)? == [count]
+            let ordinary = page_values(server.handle(page_request(method, ""))?)?
+            assert page_counts(ordinary)? == [count]
+            assert page_joined(parts) == ordinary[0]
         }
         // An absent result stays null.
         page_search(mut server, [], 0)
@@ -394,7 +397,7 @@ test "a cancelled provider keeps its items and sends none of them" {
 
 test "a full queue leaves the items for the reply, and scarce slots combine batches" {
     let cases: Vec<(u64, Vec<u64>, Vec<u64>)> = [
-        (MAX_CLIENT_MESSAGES - 3, [0, 0], [1, 1, 3, 0]), (MAX_CLIENT_MESSAGES - 1, [0, 3], [2, 3, 0])
+        (MAX_CLIENT_MESSAGES - 3, [0, 3], [1, 1, 3, 0]), (MAX_CLIENT_MESSAGES - 1, [2, 5], [5, 0])
         (MAX_CLIENT_MESSAGES, [2, 5], [5])
     ]
     for (chatter, kept, expected) in cases {
@@ -412,13 +415,16 @@ test "a full queue leaves the items for the reply, and scarce slots combine batc
     let req = jsonrpc.Request { id: .Int(1), method: "textDocument/references", params: .Some("{\"partialResultToken\":7}") }
     let client = take_client(mut server)
     request_progress(req, mut client)?
-    client.partial_items = partial_items(server.handlers, client.support.reads, req.method)
     let ctx = server.workspace().context("file:///a").get()?
+    begin_items(mut client, ctx.document, .References)
     let items: Vec<Location> = [page_location(ctx.document, 0)]
     client.queued_bytes = MAX_MESSAGE_BYTES
     client.stream(ctx, mut items)
     assert items.len() == 1 && client.messages.is_empty()
     client.queued_bytes = MAX_MESSAGE_BYTES - 1
+    client.stream(ctx, mut items)
+    assert items.len() == 1 && client.messages.is_empty() && client.request_progress.is_empty()
+    client.queued_bytes = 0
     client.stream(ctx, mut items)
     assert items.is_empty() && client.messages.len() == 1 && client.request_progress == [0u64]
 }
@@ -559,4 +565,108 @@ test "preflight validation accepts a batch size beside any one provider that can
     unused.partial_batch_size = 0
     unused.validate()?
     page_alone("textDocument/definition").validate_with_reads(reads())?
+}
+
+priv fn cross_document_marks(mut state: Pages, ctx: Context, _point: Position, mut client: Client)
+    -> Answer<Vec<DocumentHighlight>> {
+    let .Some(other) = ctx.workspace.context("file:///b") else { return .Empty }
+    let hit = DocumentHighlight { range: page_span(10) }
+    let found: Vec<DocumentHighlight> = [hit]
+    client.stream(other, mut found)
+    state.kept.push(found.len())
+    .Value(move found)
+}
+
+test "a partial list cannot validate a range against a different open document" {
+    let handlers = page_handlers(0)
+    handlers.structure.document_highlight = .Some(cross_document_marks)
+    let server = page_server(move handlers)?
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b").replace("hello", PAGE_LINES.replace("j", r#"j\nk"#)))?
+    for token in ["", "7"] {
+        let out = server.handle(page_request("textDocument/documentHighlight", token))?
+        assert out.len() == 1
+        assert std.json.Cursor.new(out[0]).field("error")?.field("code")?.as_i64()? == -32603
+    }
+    assert server.service.kept == [1u64, 1]
+}
+
+test "streaming reserves room for the final matches even after a long list of messages" {
+    let server = page_server(page_handlers(1))?
+    for free in 1u64..5 {
+        let chatter = MAX_CLIENT_MESSAGES - free
+        server.service = Pages { sizes: [2, 1, 2], rest: 2, chatter }
+        let out = server.handle(page_request("textDocument/references", "7"))?
+        assert out.len() <= MAX_CLIENT_MESSAGES + 1
+        let tail: Vec<std.bytes.Bytes> = []
+        for i in chatter..out.len() { tail.push(out[i].clone()) }
+        let total = 0u64
+        for n in page_counts(page_values(tail)?)? { total += n }
+        assert total == 7
+    }
+}
+
+priv fn boundary_client(ctx: Context, token: ProgressToken, available: u64) -> Client from {} {
+    let client = Client { partial_token: .Some(token.clone()), queued_bytes: MAX_MESSAGE_BYTES - available }
+    begin_items(mut client, ctx.document, .References)
+    client.partial_items.batch = 1
+    client
+}
+
+test "partial list admission counts escaped tokens and combines batches at the exact byte limit" {
+    let server = page_server(page_handlers(1))?
+    let ctx = server.workspace().context("file:///a").get()?
+    let matches: Vec<Location> = [page_location(ctx.document, 0), page_location(ctx.document, 1), page_location(ctx.document, 2)]
+    for token in [ProgressToken.Integer(-2147483648), .String("uses\n水\t\"\\")] {
+        let params = ProgressParams<Vec<Location>> { token: token.clone(), value: matches.clone() }
+        let whole = std.bytes.Bytes.new()
+        jsonrpc.encode_notification_typed_into("$$/progress", params, mut whole)?
+        let exact = whole.len()
+        let fit = boundary_client(ctx, token, exact)
+        let found = matches.clone()
+        fit.stream(ctx, mut found)
+        assert found.is_empty() && fit.messages.len() == 1
+        assert fit.queued_bytes == MAX_MESSAGE_BYTES && fit.messages[0].to_str()? == whole.to_str()?
+        assert fit.request_progress == [0u64]
+
+        // Another item after a delivered prefix must never disappear.
+        let last: Vec<Location> = [page_location(ctx.document, 3)]
+        fit.stream(ctx, mut last)
+        assert last.len() == 1 && fit.messages.len() == 1
+        let rest = Answer.Value(move last)
+        let response = std.bytes.Bytes.new()
+        assert finish_items(.Str("tail"), mut rest, ctx, mut response, mut fit)
+        let error = std.json.Cursor.new(response)
+        assert error.field("id")?.as_str()? == "tail"
+        assert error.field("error")?.field("code")?.as_i64()? == -32803
+
+        // Before the first page, an ordinary response is still possible.
+        let short = boundary_client(ctx, token, exact - 1)
+        let pending = matches.clone()
+        short.stream(ctx, mut pending)
+        assert std.json.encode(pending) == std.json.encode(matches) && short.messages.is_empty() && short.request_progress.is_empty()
+        assert !short.partial_items.begun && short.queued_bytes == MAX_MESSAGE_BYTES - exact + 1
+        let answer = Answer.Value(move pending)
+        let out = std.bytes.Bytes.new()
+        assert !finish_items(.Int(17), mut answer, ctx, mut out, mut short)
+        assert out.is_empty() && short.messages.is_empty() && short.request_progress.is_empty()
+        assert answer is .Value(items) && std.json.encode(items) == std.json.encode(matches)
+    }
+}
+
+test "a refused page keeps unsupported link tooltips and folds for the provider" {
+    let server = page_server(page_handlers(1))?
+    let ctx = server.workspace().context("file:///a").get()?
+    let client = boundary_client(ctx, .Integer(1), 1)
+    let link = DocumentLink { range: page_span(0), target: .Some("file:///z"), tooltip: .Some("keep") }
+    let links: Vec<DocumentLink> = [move link]
+    begin_items(mut client, ctx.document, .DocumentLinks(false))
+    client.stream(ctx, mut links)
+    assert links.len() == 1 && links[0].tooltip == .Some("keep")
+    let fold = FoldingRange.lines(0, 1)
+    fold.collapsed_text = .Some("keep")
+    let folds: Vec<FoldingRange> = [move fold]
+    begin_items(mut client, ctx.document, .Folds)
+    client.stream(ctx, mut folds)
+    assert folds.len() == 1 && folds[0].collapsed_text == .Some("keep")
+    assert client.messages.is_empty() && !client.partial_items.begun && client.partial_items.folds == 0
 }

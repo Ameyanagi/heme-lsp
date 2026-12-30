@@ -36,7 +36,7 @@ priv fn search_hand_over(rules: SearchRules, mut s: SearchView) {
     if s.misplaced { s.broken = true }
     if !s.broken {
         let shown = std.num.min(s.held, rules.limit - s.received)
-        let size = if s.crowded || rules.batch == 0 { rules.most } else { rules.batch }
+        let size = if rules.batch == 0 { rules.most } else { rules.batch }
         s.received += shown
         s.parts += (shown + size - 1) / size
     }
@@ -87,6 +87,11 @@ impl verify.Model<SearchView, SearchEvent> for SearchRules {
         }
         let batches = s.token && !s.crowded && rules.batch > 0 && s.held > rules.batch
         if s.begun || batches {
+            // An editor already collecting parts cannot append a nonempty
+            // ordinary reply. A full queue leaves no room for another part.
+            if s.crowded && s.held > 0 && s.received < rules.limit && !s.misplaced && !s.broken {
+                return .Some(SearchView { received: s.received, parts: s.parts, last: .Refused })
+            }
             search_hand_over(rules, mut s)
             s.last = if s.broken { .Invalid } else { .Closed }
         } else if s.misplaced { s.last = .Invalid }
@@ -155,7 +160,7 @@ priv struct SearchWire {
 }
 
 @derive(Copy, Eq, Show)
-priv enum SearchFault { None, EndsWithNull, RepeatsLastPart, LosesLastPart, HidesMistake }
+priv enum SearchFault { None, EndsWithNull, RepeatsLastPart, LosesLastPart, HidesMistake, Truncates }
 
 priv fn search_tamper(mut wire: SearchWire, fault: SearchFault) {
     if wire.parts.is_empty() { return }
@@ -165,6 +170,9 @@ priv fn search_tamper(mut wire: SearchWire, fault: SearchFault) {
         .RepeatsLastPart => { if wire.code == 0 { wire.result = wire.parts[wire.parts.len() - 1].clone() } },
         .LosesLastPart => { let _ = try wire.parts.pop() },
         .HidesMistake => { if wire.code == -32603 { wire.code = 0; wire.result = "[]" } },
+        .Truncates => {
+            if wire.busy == SEARCH_QUEUE && wire.code == -32803 { wire.code = 0; wire.result = "[]" }
+        },
     }
 }
 
@@ -310,7 +318,7 @@ priv fn search_goals(folds: bool) -> Vec<(str, fn(SearchView, SearchEvent, Searc
         ("an abandoned search has no result", { s, a, t => !s.begun && s.held > 0 && a is .Abandon && t.last is .Null }),
         ("an editor without a token gets one list", { s, a, t => !s.token && s.held > 2 && a is .Finish && t.last is .Whole }),
         ("a full queue leaves items to the reply", { s, a, t => s.token && s.crowded && s.held > 0 && a is .Send && s == t }),
-        ("a full queue still completes a stream", { s, a, t => s.crowded && s.parts > 0 && a is .Finish && t.parts == s.parts + 1 }),
+        ("a full queue cannot silently truncate a stream", { s, a, t => s.crowded && s.parts > 0 && a is .Finish && t.last is .Refused }),
         ("a mistake after valid parts fails the request", { s, a, t => s.parts > 0 && s.misplaced && a is .Finish && t.last is .Invalid }),
         ("nothing follows a mistake", { s, a, t => s.broken && s.held > 0 && a is .Send && t.parts == s.parts && t.held == 0 }),
         ("an error may follow valid parts", { s, a, t => s.parts > 0 && a is .Fail && t.last is .Refused }),
@@ -339,7 +347,7 @@ priv fn search_coverage(folds: bool) -> heme_verify.ReplayCoverage needs { std.t
     assert graph.generated_edges() == if folds { 757 } else { 839 }
     let report = heme_verify.replay_graph(name, spec, graph, mut session, search_goals(folds))
     let caught: Vec<verify.BreakVerdict> = []
-    for fault in [SearchFault.EndsWithNull, .RepeatsLastPart, .LosesLastPart, .HidesMistake] {
+    for fault in [SearchFault.EndsWithNull, .RepeatsLastPart, .LosesLastPart, .HidesMistake, .Truncates] {
         session.fault = fault
         let proof = spec.try_conform(graph, mut session, .{ name: "$fault" })
         caught.push(verify.breaks("$fault", proof, .{ kind: .Some(.ConformDrift) }))

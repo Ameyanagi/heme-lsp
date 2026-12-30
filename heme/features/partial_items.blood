@@ -23,6 +23,7 @@ priv enum TargetShape { Open, Locations, Links }
 @derive(Copy)
 priv struct PartialItems {
     rule: PartialRule = .None
+    source: u64 = 0
     batch: u64 = 0
     // The provider handed over items, even if none were left for the editor.
     begun: bool = false
@@ -31,20 +32,13 @@ priv struct PartialItems {
     folds: u64 = 0
 }
 
-priv fn partial_items<S>(handlers: Handlers<S>, reads: ReadSupport, method: str) -> PartialItems {
-    let rule: PartialRule = match method {
-        "textDocument/references" => .References,
-        "textDocument/definition" => .Goto(reads.definition_links),
-        "textDocument/declaration" => .Goto(reads.declaration_links),
-        "textDocument/typeDefinition" => .Goto(reads.type_definition_links),
-        "textDocument/implementation" => .Goto(reads.implementation_links),
-        "textDocument/documentHighlight" => .Highlights,
-        "textDocument/foldingRange" => .Folds,
-        "textDocument/documentLink" => .DocumentLinks(handlers.assists.resolve_document_link.is_some()),
-        "textDocument/codeLens" => .CodeLenses(handlers.assists.resolve_code_lens.is_some()),
-        _ => return PartialItems {},
-    }
-    PartialItems { rule, batch: handlers.partial_batch_size }
+// Use the resolved provider's own choices for links and lazy items. A
+// provider can borrow another context while searching the workspace, but
+// its result ranges must still refer to the request's original snapshot.
+priv fn begin_items(mut client: Client, doc: Document, rule: PartialRule) {
+    if client.partial_token.is_none() { return }
+    client.partial_items.source = doc.revision
+    client.partial_items.rule = rule
 }
 
 // The items of a list that can arrive in parts. The trait is private, so
@@ -155,13 +149,45 @@ priv fn put_items<T: PartialItem + std.Json + std.Storable>(items: [T], rule: Pa
     std.json.put(mut out, mut at, "]")
 }
 
-// JSON writers count the bytes that do not fit. Measure the message first, so
-// that it needs one allocation of the right size.
-priv fn emit_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, token: ProgressToken,
-    rule: PartialRule, items: [T]) {
+// Count the encoded array without allocating its bytes.
+priv fn items_size<T: PartialItem + std.Json + std.Storable>(items: [T], rule: PartialRule) -> u64 {
     let nowhere: [u8; 1] = [0u8]
     let size: u64 = 0
     put_items(items, rule, mut nowhere, mut size)
+    size
+}
+
+// The normal one-page case needs no allocation for the plan.
+priv struct ItemBatches {
+    limit: u64
+    first: u64
+    rest: Vec<u64> = []
+}
+
+// Reserve every byte, including each escaped token, before sending a page.
+// If just the repeated frames would exceed the budget, send a single array.
+priv fn item_batches<T: PartialItem + std.Json + std.Storable>(items: [T], rule: PartialRule, limit: u64,
+    frame: u64, room: u64) -> Option<ItemBatches> from {} {
+    let count = 1 + (items.len() - 1) / limit
+    let plan = ItemBatches { limit, first: 0, rest: Vec.with_capacity<u64>(count - 1) }
+    let combined = 1u64
+    for i in 0..count {
+        let at = i * limit
+        let end = at + std.num.min(limit, items.len() - at)
+        let size = items_size(items[at..end], rule)
+        // Joining two arrays replaces "][" with ",".
+        combined += size - 1
+        if combined + frame > room { return .None }
+        if i == 0 { plan.first = size } else { plan.rest.push(size) }
+    }
+    if combined + frame + (count - 1) * (frame + 1) > room {
+        return .Some(ItemBatches { limit: items.len(), first: combined })
+    }
+    .Some(move plan)
+}
+
+priv fn emit_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, token: ProgressToken,
+    size: u64, rule: PartialRule, items: [T]) {
     emit_partial_with(mut client, token, size) { mut dst =>
         let start = dst.len()
         dst.resize(start + size, 0u8)
@@ -171,41 +197,53 @@ priv fn emit_items<T: PartialItem + std.Json + std.Storable>(mut client: Client,
     }
 }
 
-// The items streamed by a provider and the rest of its answer both come
-// through here. Nothing is queued unless the whole list is valid.
-priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>) {
+// Leave the caller's vector intact on admission failure. An explicit page
+// reserves one message for any remaining matches returned by the provider.
+priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>,
+    more: bool) -> bool {
     let state = client.partial_items
-    if state.invalid || items.is_empty() { return }
+    if items.is_empty() { return true }
+    let reserved = if more { 1u64 } else { 0u64 }
+    let preferred = if state.batch == 0 { items.len() } else { state.batch }
+    let limit = partial_limit(client, preferred, items.len(), reserved)
+    if more && (limit == 0 || client.queued_bytes >= MAX_MESSAGE_BYTES) { return false }
+    if state.invalid { return true }
+    let .Some(offered) = client.partial_token else { return false }
+    let frame = partial_frame_size(offered)
+    let room = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
+    // Only these two rules can change the vector in fit. They only remove
+    // fields or items, so the original size bounds a single adapted batch.
+    if more && (state.rule is .Folds | .DocumentLinks(_)) && items_size(items, state.rule) + frame > room {
+        return false
+    }
     state.begun = true
     state.invalid = !PartialItem.fit<T>(mut items, ctx, mut state)
+    if state.invalid || items.is_empty() { client.partial_items = state; return true }
+    if limit == 0 { return false }
+    let .Some(plan) = item_batches(items, state.rule, limit, frame, room) else { return false }
+    let token = offered.clone()
     client.partial_items = state
-    if state.invalid { return }
-    let .Some(token) = client.partial_result_token() else { return }
-    // Without a preferred size or a free slot, one message takes them all.
-    let limit = partial_limit(client, state.batch, items.len())
-    if limit == 0 { limit = items.len() }
-    let at: u64 = 0
-    while at < items.len() {
-        let end = at + std.num.min(limit, items.len() - at)
-        emit_items(mut client, token, state.rule, items[at..end])
-        at = end
+    for i in 0..(1 + plan.rest.len()) {
+        let at = i * plan.limit
+        let end = at + std.num.min(plan.limit, items.len() - at)
+        let size = if i == 0 { plan.first } else { plan.rest[i - 1] }
+        emit_items(mut client, token, size, state.rule, items[at..end])
     }
+    true
 }
 
 /// Send the items a provider has found so far, while it goes on searching.
 /// Works in definition, references, the location, highlight and folding
 /// providers of structure, and document_links and code_lenses of assists.
 ///
-/// If the editor accepts partial results, this empties items, and a concurrent
-/// connection delivers them at once. Otherwise items stays as it is. Return
-/// whatever is left in items as the answer, so one provider serves both
-/// editors. Heme checks and adapts each item as in a complete reply. An
-/// invalid one makes the whole request fail.
+/// Use the request's original context. A page that fits in the outgoing
+/// queue empties items, and a concurrent connection delivers it at once.
+/// Without a token or room to send, items stays as it is. Return whatever
+/// is left as the answer. An invalid item makes the whole request fail.
 pub fn Client.stream<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>) {
     if items.is_empty() || !PartialItem.belongs<T>(client.partial_items.rule) || ctx.is_cancelled() { return }
-    // The answer can still carry what the queue has no room for.
-    if client.messages.len() >= MAX_CLIENT_MESSAGES || client.queued_bytes >= MAX_MESSAGE_BYTES { return }
-    queue_items(mut client, ctx, mut items)
+    if ctx.document.revision != client.partial_items.source { return }
+    if !queue_items(mut client, ctx, mut items, true) { return }
     items.clear()
     ctx.flush(mut client)
 }
@@ -219,8 +257,15 @@ priv fn answers_in_parts(client: Client, count: u64) -> bool {
 
 // LSP requires an empty final reply. An array is the neutral element when an
 // editor appends it, while null would say that there was no result.
-priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client) {
+priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client, sent: bool) -> bool {
     let state = client.partial_items
+    if !sent {
+        if !state.begun { return false }
+        // The editor has already seen a prefix. A successful empty reply
+        // would make a truncated search look complete.
+        reject(id, REQUEST_FAILED, "Partial results exceed the client queue limit", mut out)
+        return true
+    }
     if state.invalid {
         let problem = match state.rule {
             .DocumentLinks(_) => "Invalid document link",
@@ -228,24 +273,28 @@ priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client) {
             _ => "Invalid structure provider result",
         }
         reject(id, jsonrpc.ERR_INTERNAL_ERROR, problem, mut out)
-        return
+        return true
     }
     let none: Vec<Location> = []
     jsonrpc.encode_result_into(id, none, mut out)
+    true
 }
 
-// Returns false, with the answer untouched, if one complete reply is due.
+// Returns false with the items in answer if one complete reply is due.
 priv fn finish_items<T: PartialItem + std.Json + std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<T>>, ctx: Context,
     mut out: std.bytes.Bytes, mut client: Client) -> bool {
     let count = if answer is .Value(items) { items.len() } else { 0u64 }
     if !answers_in_parts(client, count) { return false }
+    let sent = true
     match std.mem.replace(mut answer, .Empty) {
-        .Value(items) => queue_items(mut client, ctx, mut items),
+        .Value(items) => {
+            sent = queue_items(mut client, ctx, mut items, false)
+            if !sent { answer = .Value(move items) }
+        },
         .Empty => (),
         .Error { code, message, data } => { reject_answer(id, code, message, data, mut out); return true },
     }
-    close_items(id, mut out, client)
-    true
+    close_items(id, mut out, client, sent)
 }
 
 priv fn finish_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context, mut out: std.bytes.Bytes,
@@ -254,20 +303,26 @@ priv fn finish_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context
         match found { .Location(_) => 1u64, .Locations(items) => items.len(), .Links(items) => items.len() }
     } else { 0u64 }
     if !answers_in_parts(client, count) { return false }
+    let sent = true
     match std.mem.replace(mut answer, .Empty) {
         .Value(found) => match move found {
             .Location(loc) => {
                 let items: Vec<Location> = [move loc]
-                queue_items(mut client, ctx, mut items)
+                sent = queue_items(mut client, ctx, mut items, false)
             },
-            .Locations(items) => queue_items(mut client, ctx, mut items),
-            .Links(items) => queue_items(mut client, ctx, mut items),
+            .Locations(items) => {
+                sent = queue_items(mut client, ctx, mut items, false)
+                if !sent { answer = .Value(.Locations(move items)) }
+            },
+            .Links(items) => {
+                sent = queue_items(mut client, ctx, mut items, false)
+                if !sent { answer = .Value(.Links(move items)) }
+            },
         },
         .Empty => (),
         .Error { code, message, data } => { reject_answer(id, code, message, data, mut out); return true },
     }
-    close_items(id, mut out, client)
-    true
+    close_items(id, mut out, client, sent)
 }
 
 // Shared by the four location methods.

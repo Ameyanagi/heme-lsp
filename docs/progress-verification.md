@@ -95,7 +95,7 @@ The [stream model](../verification/partial_stream_tests.blood) runs searches one
 | Folds, in batches of two with a limit of three | 156 | 757 | 17 |
 | References without a batch size | 180 | 839 | 14 |
 
-To see the state in the middle of a search, the adapter repeats the search on a copy of the server and asks the provider what it still holds. Four faults on the wire must each produce a counterexample. The reply is null after a part, repeats the last part or hides a mistake, or the last part is lost.
+To see the state in the middle of a search, the adapter repeats the search on a copy of the server and asks the provider what it still holds. Five faults on the wire must each produce a counterexample. The checks catch a null reply after a part, a repeated or lost last part, a hidden mistake and a truncated search reported as a success. When the queue fills after a page has left, the provider can finish successfully only if every remaining item fits or the editor has received its requested limit.
 
 ### Outside these checks
 
