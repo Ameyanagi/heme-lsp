@@ -18,12 +18,13 @@ verify_vm() {
 }
 
 report_models() {
-    local log table report liveness matrix_table matrices
+    local log table report liveness matrix_table matrices protocol protocol_summary
     if ! log=$(blood test --frozen --tag coverage --show-output --no-color 2>&1); then
         printf '%s\n' "$log" >&2
         return 1
     fi
-    sed -e '/^HEME_COVERAGE=/d' -e '/^HEME_MATRIX=/d' -e 's/^HEME_MATRIX_ROW=//' -e 's/^HEME_LIVE_ROW=//' <<<"$log"
+    sed -e '/^HEME_PROTOCOL_COVERAGE /d' -e 's/^HEME_PROTOCOL_ROW=//' \
+        -e '/^HEME_COVERAGE=/d' -e '/^HEME_MATRIX=/d' -e 's/^HEME_MATRIX_ROW=//' -e 's/^HEME_LIVE_ROW=//' <<<"$log"
     liveness=$(sed -n 's/^HEME_LIVE_ROW=//p' <<<"$log")
     if [[ $liveness != *'| Liveness |'* ]]; then
         echo 'Missing Blood liveness report' >&2
@@ -41,9 +42,16 @@ report_models() {
         echo 'Missing Blood capability coverage report' >&2
         return 1
     fi
+    protocol=$(sed -n 's/^HEME_PROTOCOL_COVERAGE //p' <<<"$log")
+    protocol_summary=$(sed -n 's/^HEME_PROTOCOL_ROW=//p' <<<"$log")
+    if [[ -z $protocol_summary || $protocol_summary == *$'\n'* || $protocol != '{'*'}' || $protocol == *$'\n'* ]]; then
+        echo 'Missing Blood protocol coverage report' >&2
+        return 1
+    fi
+    printf '%s\n' "$protocol" >dist/protocol-coverage.json
     printf '%s\n' "$report" >dist/model-coverage.json
     printf '%s\n' "$matrices" >dist/capability-coverage.json
-    echo 'See dist/model-coverage.json and dist/capability-coverage.json for individual goals and hit counts.'
+    echo 'See dist/{model,capability,protocol}-coverage.json for the measured goals and wire observations.'
     if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         {
             echo '## Bounded verification'
@@ -60,6 +68,11 @@ report_models() {
             echo
             printf '%s\n\n' "$matrix_table"
             echo 'A case is a checked input to a capability test. A single case may cover several conditions. The model-coverage artifact includes the checks in capability-coverage.json.'
+            echo
+            echo '### Protocol coverage'
+            echo
+            echo "$protocol_summary"
+            echo 'Each row in protocol-coverage.json identifies an observed request or notification. A row does not establish support for all fields or capability combinations.'
         } >>"$GITHUB_STEP_SUMMARY"
     fi
 }
@@ -99,7 +112,7 @@ fi
 
 if [[ ${1-all} == all || ${1-all} == models ]]; then
     mkdir -p dist
-    rm -f dist/model-coverage.json dist/capability-coverage.json
+    rm -f dist/model-coverage.json dist/capability-coverage.json dist/protocol-coverage.json
 elif [[ $1 == mutations ]]; then
     mkdir -p dist
     rm -f dist/mutation-coverage.json

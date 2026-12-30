@@ -257,7 +257,7 @@ blood lint
 scripts/verify.sh
 ```
 
-Run `scripts/verify.sh models` to [check the finite models and editor capabilities](docs/verification.md#measure-model-coverage). Both commands write `dist/model-coverage.json` and `dist/capability-coverage.json` with hit counts for each required behavior.
+Run `scripts/verify.sh models` to [check the finite models and editor capabilities](docs/verification.md#measure-model-coverage). Both commands write `dist/model-coverage.json` and `dist/capability-coverage.json` with hit counts for each required behavior. The [wire report](docs/protocol-coverage.md) in `dist/protocol-coverage.json` records the evidence for each method and direction.
 
 To see which regressions the suite catches, run `scripts/verify.sh mutations`. The [mutation report](docs/verification.md#check-that-a-test-catches-a-regression) pairs each deliberate source change with its passing and failing test runs.
 

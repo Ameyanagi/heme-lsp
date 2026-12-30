@@ -2,6 +2,8 @@
 
 The [coverage test](../verification/protocol_coverage_tests.blood) lists each LSP method that crossed the wire, with the direction and message kind that were observed.
 
+Run `scripts/verify.sh models` to write `dist/protocol-coverage.json`, or download `model-coverage` from CI. For a focused check, run the test directly.
+
 ```sh
 blood test --frozen --tag coverage --show-output
 blood test --frozen -k 'report each LSP method' --show-output 2>&1 |
