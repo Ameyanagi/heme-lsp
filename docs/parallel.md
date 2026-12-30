@@ -94,6 +94,7 @@ test "hover counts the characters before the cursor" {
 ## What the editor sees
 
 - **Revision.** A read answers for the document as it was when the request's turn came. Every earlier edit is included and no later one. An edit does not cancel older reads. The editor decides whether to cancel them.
+- **Retries.** `ctx.stale_requests` carries the editor's [cancellation and retry preferences](client.md#check-how-the-editor-handles-stale-results) for this method. A worker can return `Answer.content_modified("Project index changed")` if its data becomes unusable.
 - **Order.** Replies may arrive in any order. `shutdown` and `exit` still wait for the replies to all earlier reads.
 - **Cancellation.** A cancelled read is answered with `-32800` at once, whether it is queued, waiting or running. Its late result is dropped, and its id can be used again immediately.
 

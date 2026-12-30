@@ -1,0 +1,97 @@
+namespace heme
+
+priv const STALE_CAPS: str = r#"{"general":{"staleRequestSupport":{"cancel":true,"retryOnContentModified":["textDocument/hover","example/rebuild"]}}}"#
+
+test "general capabilities preserve engine names and distinguish absent and empty Markdown tags" {
+    let offered = Settings { capabilities: r#"{"general":{"regularExpressions":{"engine":"ECMAScript","version":"ES2020"},"markdown":{"parser":"custom","version":"3","allowedTags":["b","kbd"]}}}"# }
+    let engine = offered.regular_expression_engine().get()?
+    let markdown = offered.markdown_parser().get()?
+    assert engine.engine == "ECMAScript" && engine.version == .Some("ES2020")
+    assert markdown.parser == "custom" && markdown.version == .Some("3")
+    assert markdown.allowed_tags.get()? == ["b", "kbd"]
+    let empty = Settings { capabilities: r#"{"general":{"regularExpressions":{"engine":"bespoke"},"markdown":{"parser":"other","allowedTags":[]}}}"# }
+    assert empty.regular_expression_engine() == .Some(RegularExpressionEngine { engine: "bespoke" })
+    assert empty.markdown_parser().get()?.allowed_tags.get()?.is_empty()
+    let missing = Settings { capabilities: r#"{"general":{"markdown":{"parser":"other"}}}"# }
+    assert missing.markdown_parser() == .Some(MarkdownParser { parser: "other" })
+    assert missing.regular_expression_engine().is_none()
+}
+
+test "duplicate and malformed optional metadata never overrides a valid sibling" {
+    let offered = Settings { capabilities: r#"{"general":{"regularExpressions":{"engine":"one","version":"1","vers\u0069on":"2"},"markdown":{"parser":"p","version":123,"allowedTags":["p",false]},"staleRequestSupport":{"cancel":true}}}"# }
+    assert offered.markdown_parser() == .Some(MarkdownParser { parser: "p" })
+    assert offered.regular_expression_engine() == .Some(RegularExpressionEngine { engine: "one" })
+    assert offered.stale_request_support("example/rebuild") == StaleRequestSupport { cancel: true }
+    for caps in [
+        r#"{"general":{"markdown":{"parser":"p","p\u0061rser":"q"},"regularExpressions":{"engine":"a","engine":"b"}}}"#,
+        r#"{"general":{"markdown":{"parser":42},"regularExpressions":{"engine":null}}}"#,
+        r#"{"general":{"markdown":{"parser":"p"},"markdown":{},"regularExpressions":true}}"#,
+        r#"{"general":{"markdown":{"parser":"x"},"regularExpressions":{"engine":"custom"},"staleRequestSupport":{"cancel":true}},"g\u0065neral":{}}"#,
+        r#"{"general":{"staleRequestSupport":{"cancel":true},"staleRequestSupport":{"retryOnContentModified":["a"]}}}"#,
+        r#"{"general":{"staleRequestSupport":["a"]}}"#, r#"{"general":null}"#, "{}",
+    ] {
+        let config = Settings { capabilities: caps.clone() }
+        assert config.markdown_parser().is_none() && config.regular_expression_engine().is_none()
+        assert config.stale_request_support("a") == StaleRequestSupport {}
+    }
+}
+
+test "rejected initialization forgets the editor retry policy before another offer" {
+    let server = Server.new(move Echo {}, initialize: .Some({ mut _s, _w, mut _reply, mut client =>
+        if client.stale_request_support("example/rebuild").retry_on_content_modified {
+            return .Err(InitializeError { message: "Declined", retry: .Some(true) })
+        }
+        .Ok(())
+    }))
+    let rejected = server.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#).replace("CAPS", STALE_CAPS))?
+    assert rejected.len() == 1 && rejected[0].to_str()?.contains("Declined")
+    assert server.client.stale_request_support("example/rebuild") == StaleRequestSupport {}
+    let accepted = server.handle(INIT)?
+    assert accepted.len() == 1 && accepted[0].to_str()?.contains("capabilities")
+    let _ = server.handle(READY)?
+    assert server.client.stale_request_support("textDocument/hover") == StaleRequestSupport {}
+}
+
+priv fn stale_hover(ctx: ReadContext, _at: Position) -> Answer<Hover> {
+    if ctx.stale_requests.retry_on_content_modified && ctx.document.text() == "stale" {
+        return Answer.content_modified("Index changed")
+    }
+    .Value(Hover { text: "${ctx.document.text()}/${ctx.stale_requests.cancel}/${ctx.stale_requests.retry_on_content_modified}" })
+}
+
+priv fn retry_reads() -> Reads { Reads { hover: .Some(stale_hover), document_symbols: .Some(text_symbols) } }
+
+@derive(Copy)
+priv struct RetryIndex {}
+impl ReadSnapshot<u64> for RetryIndex {
+    fn snapshot_key(_s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey.for_document(doc, 8))
+    }
+    fn build_snapshot(_s: Self, doc: Document, _w: Workspace) -> Option<u64> { .Some(doc.revision) }
+    fn reads() -> SnapshotReads<u64> {
+        SnapshotReads { hover: .Some({ _epoch, ctx, at => stale_hover(ctx, at) }) }
+    }
+}
+
+test "an indexed inline provider can signal ContentModified without retrying for the editor" {
+    for advertised in [false, true] {
+        let server = Server.checked_with_snapshot(move RetryIndex {}, move Handlers<RetryIndex> {})?
+        let caps = if advertised { STALE_CAPS } else { "{}" }
+        let init = server.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#).replace("CAPS", caps))?
+        assert init.len() == 1 && init[0].to_str()?.contains(r#""hoverProvider":true"#)
+        assert server.handle(READY)?.is_empty()
+        assert server.handle(OPEN.replace("hello", "stale"))?.is_empty()
+        let request = HOVER.replace(r#""id":3"#, r#""id":"03""#)
+        let answers = server.handle(request)?
+        assert answers.len() == 1
+        let answer = std.json.Cursor.new(answers[0])
+        assert answer.field("id")?.as_str()? == "03"
+        if advertised {
+            assert answer.field("error")?.field("code")?.as_i64()? == -32801
+            assert answer.field("error")?.field("message")?.as_str()? == "Index changed"
+        } else {
+            assert answer.field("result")?.field("contents")?.field("value")?.as_str()? == "stale/false/false"
+        }
+        assert server.handle(request.replace(r#""id":"03","#, ""))?.is_empty()
+    }
+}

@@ -55,6 +55,14 @@ of `retry`. It keeps none of the offered settings, encoding or client
 capabilities. Heme cannot undo the hook's own changes to your state, so
 validate first and assign last.
 
+### Editor preferences
+
+`workspace.settings.markdown_parser()` returns the advertised parser name, optional version and optional list of allowed HTML tags. An absent list and an explicitly empty list are distinct. The editor can still sanitize markup. Check each method's format preference separately with [client support](client.md#choose-a-method).
+
+`workspace.settings.regular_expression_engine()` returns the advertised engine name and optional version. Heme preserves unfamiliar names. Both helpers return `.None` when a required name is missing or malformed. Read these values once here if they affect how your service renders results.
+
+For the editor's cancellation and retry promises, see [stale requests](client.md#check-how-the-editor-handles-stale-results).
+
 ### Messages during initialize
 
 The hook's last argument is the `Client`, already configured with this editor's

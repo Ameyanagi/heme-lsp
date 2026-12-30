@@ -66,6 +66,22 @@ priv fn hover(mut _state: Notes, ctx: heme.Context, at: heme.Position, mut clien
 }
 ```
 
+## Check how the editor handles stale results
+
+An edit can arrive while a hover is still running. The editor might be able to move that hover to its new position. Keep using the immutable document for that request until cancellation, even if a newer document is already available.
+
+A change inside the server can make an answer unusable. For example, closing a project can invalidate the index behind a lookup. Return `heme.Answer.content_modified("Project index changed")` to report `-32801`. The [LSP guidance on stale requests](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#staleRequestSupportOptions) leaves the retry to the editor.
+
+| Where you are | How to check one method |
+| --- | --- |
+| During initialization | `workspace.settings.stale_request_support("textDocument/hover")` |
+| In a handler with a client | `client.stale_request_support("textDocument/hover")` |
+| In an ordinary or indexed read | `ctx.stale_requests` for the current request |
+
+The two flags are independent. `cancel` means the editor actively cancels requests it no longer needs. `retry_on_content_modified` means the editor advertises a retry for that exact method. Method names are case-sensitive and may be custom. A malformed list grants no retries. The client caches the offer at initialization, and a worker carries only the two flags for its request.
+
+A server can still signal an invalid answer when the editor cannot retry. Prefer a usable snapshot whenever one is available. Heme never resends the request on behalf of the editor. The [installed-package example](../tests/consumer/stale_requests_tests.blood) tests retry and fallback behavior with `TestOptions.patch_capability_group(.General, ...)`.
+
 ## Choose a method
 
 `client.support()` returns the negotiated [ClientFeatures](../heme/session/client_support.blood). The named helpers also check support when called. Missing, malformed and ambiguous flags grant no support. Each request returns `i64 fails { heme.ClientError }`.

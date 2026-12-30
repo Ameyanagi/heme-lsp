@@ -146,6 +146,8 @@ The [progress matrix](../verification/work_done_tests.blood) requires all 30 eli
 
 The [read preferences matrix](../verification/read_support_tests.blood) crosses all 16 combinations of location link support with four hover, outline and completion profiles. It compares the initialization callback with a read provider and the actual encoded hover, including escaped duplicate keys and malformed options.
 
+The [stale request matrix](../verification/general_support_tests.blood) checks 80 combinations of the cancellation flag and retry list. It compares the cached and uncached answers for two standard methods and an extension, then checks the actual hover and outline replies. [Worker tests](../heme/execution/stale_request_tests.blood) keep an older snapshot live through an edit, cancel a later request and exercise a cached project index.
+
 ## Testing a language service
 
 To check a capability matrix or replay a table of expected transitions in a separate repository, [add `heme_verify` as a test dependency](verify-provider.md).

@@ -1,0 +1,61 @@
+namespace heme
+
+priv fn ready_to_retry<S: std.Storable>(mut server: Server<S>) fails { ProtocolError } {
+    let _ = server.handle(START.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#).replace("CAPS", STALE_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(open_msg("untitled:a", "one"))?
+}
+
+@tag("native")
+test "a retry promise leaves earlier reads intact and explicit cancellation still wins" {
+    let server = Server.checked_with_reads(move Probe {}, retry_reads, move Handlers<Probe> {})?
+    ready_to_retry(mut server)?
+    let rig = new_rig(ReadLimits { workers: 2 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1"))
+    assert settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+    assert accepted(rig.x, change_body(2, "stale")) && accepted(rig.x, hover_body(r#""1""#))
+    assert settle_service(mut rig, mut server)? == 2 && begin(mut rig)
+    assert bodies(rig.x).is_empty()
+    finish(mut rig, 1, 0, retry_reads())
+    finish(mut rig, 0, 0, retry_reads())
+    let replies = bodies(rig.x)
+    assert replies.len() == 2
+    let newer = std.json.Cursor.new(replies[0])
+    assert newer.field("id")?.as_str()? == "1" && newer.field("error")?.field("code")?.as_i64()? == -32801
+    let older = std.json.Cursor.new(replies[1])
+    assert older.field("id")?.as_i64()? == 1
+    assert older.field("result")?.field("contents")?.field("value")?.as_str()? == "one/true/true"
+    assert accepted(rig.x, hover_body("2"))
+    assert settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+    assert accepted(rig.x, cancel_body("2"))
+    finish(mut rig, 0, 0, retry_reads())
+    assert sent(rig.x)? == ["2 -32800"]
+    assert rig.x.read_load().running == 0 && rig.x.read_load().snapshots == 0
+}
+
+@tag("native")
+test "indexed workers receive the retry policy on an index build and on reuse" {
+    let server = Server.checked_with_snapshot(move RetryIndex {}, move Handlers<RetryIndex> {})?
+    ready_to_retry(mut server)?
+    let x = SnapshotExecution.new<u64>(ExecutionLimits {}, ReadLimits { workers: 1 })
+    defer SnapshotExecution.close(move x)
+    let held: Option<Job> = .None
+    for id in ["11", "12"] {
+        assert accepted(x.execution, hover_body(id))
+        let step = advance_with(x.execution, mut server, mut held, .None, 0) { mut session, job =>
+            route_snapshot_read(x, mut session, job)
+        }?
+        assert step is .Ran
+        let .Run { slot, job, document } = take_read(x.execution) else { assert false; return }
+        let snapshot: Option<Shared<u64>> = if job.index_handle is .Some(handle) {
+            share_snapshot_handle(x.store, handle)
+        } else { .None }
+        let table = ReadSnapshot.reads<RetryIndex>()
+        let out = compute_snapshot_read(x.execution, table, slot, job, document, snapshot)
+        finish_snapshot_read(x, slot, move document, move snapshot, move out, 0, job.observe)
+        let replies = bodies(x.execution)
+        assert replies.len() == 1 && replies[0].contains("\"id\":$id")
+        assert replies[0].contains("one/true/true")
+    }
+}
