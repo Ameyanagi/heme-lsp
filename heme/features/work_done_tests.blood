@@ -1,0 +1,82 @@
+namespace heme
+
+priv fn slow_references(mut _state: Unit, _ctx: Context, _params: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> {
+    if client.work_done_token() is .Some(token) && (try client.progress(token, "Searching")).is_ok() {
+        let _ = try client.progress_end(token, .None)
+    }
+    .Value([])
+}
+
+@derive(Copy)
+priv struct Unit {}
+
+priv fn work_done_find(mut _state: Unit, _w: Workspace, _p: WorkspaceSymbolParams, mut _c: Client)
+    -> Answer<Vec<WorkspaceSymbol>> { .Value([]) }
+
+priv fn work_done_rename(mut _state: Unit, _ctx: Context, _at: Position, _name: str, mut _c: Client)
+    -> Answer<WorkspaceEdit> { .Empty }
+
+priv fn work_done_handlers() -> Handlers<Unit> {
+    let handlers = Handlers<Unit> { references: .Some(slow_references), work_done_progress: [.References, .WorkspaceSymbols] }
+    handlers.project.workspace_symbols = .Some(work_done_find)
+    handlers
+}
+
+test "an editor without window.workDoneProgress still sees the opt-in and receives progress" {
+    let c = TestClient.with_options(Server.checked(move Unit {}, work_done_handlers())?, capabilities_json: .Some("{}"))?
+    assert c.reports_work_done(.References) && c.reports_work_done(.WorkspaceSymbols) && !c.reports_work_done(.Hover)
+    assert c.capabilities().references == .Some(true)
+    c.open("file:///a.txt", "text", "word")?
+    let params = r#"{"textDocument":{"uri":"file:///a.txt"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true},"workDoneToken":"t"}"#
+    let _ = c.request("textDocument/references", std.json.Value.parse(params)?)?
+    let methods = [m.method.clone() for m in c.messages()]
+    assert methods == ["$$/progress", "$$/progress"]
+}
+
+test "the opt-in has the documented wire form" {
+    let s = Server.new(move Unit {}, work_done_handlers())
+    let reply = s.handle(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#)?
+    let text = reply[0].to_str()?
+    assert text.contains(r#""referencesProvider":{"workDoneProgress":true}"#)
+    assert text.contains(r#""workspaceSymbolProvider":{"workDoneProgress":true}"#)
+}
+
+test "the opt-in survives beside server info and experimental data naming a provider" {
+    let handlers = work_done_handlers()
+    handlers.server_info = .Some(ServerInfo { name: "Notes" })
+    handlers.initialize = .Some({ mut _s, _w, mut reply, mut _c =>
+        reply.set_experimental(ServerInfo { name: "referencesProvider" })
+        .Ok(())
+    })
+    let c = TestClient.new(Server.new(move Unit {}, move handlers))?
+    assert c.reports_work_done(.References)
+    assert c.server_info() is .Some(info) && info.name == "Notes"
+    assert c.capabilities().experimental<ServerInfo>()? is .Some(extra) && extra.name == "referencesProvider"
+}
+
+priv fn work_done_error(move handlers: Handlers<Unit>) -> str from {} {
+    match try handlers.validate() {
+        .Ok(_) => "",
+        .Err(error) => "${error.field}: ${error.message}",
+    }
+}
+
+test "checked registration rejects unregistered and repeated work-done entries" {
+    assert work_done_error(work_done_handlers()) == ""
+    let missing = work_done_handlers()
+    missing.work_done_progress.push(.Rename)
+    let message = work_done_error(move missing)
+    assert message.contains("work_done_progress[2]: ") && message.contains("rename")
+    let twice = work_done_handlers()
+    twice.work_done_progress.push(.References)
+    assert work_done_error(move twice).contains("work_done_progress[2]: duplicate")
+}
+
+test "the editor reader separates the option from every other member" {
+    let received = receive_work_done(
+        r#"{"hoverProvider":{"workDoneProgress":true},"renameProvider":{"workDoneProgress":false},"inlineValueProvider":{"workDoneProgress":true},"completionProvider":{"triggerCharacters":["."],"workDoneProgress":true},"definitionProvider":true,"other":{"workDoneProgress":true}}"#)?
+    assert received.json ==
+        r#"{"hoverProvider":true,"renameProvider":true,"inlineValueProvider":{},"completionProvider":{"triggerCharacters":["."]},"definitionProvider":true,"other":{"workDoneProgress":true}}"#
+    assert received.work_done == [WorkDoneProvider.Hover, .InlineValue, .Completion]
+}

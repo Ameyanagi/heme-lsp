@@ -106,6 +106,8 @@ Use `client.send_request("example/method", params)` or `client.send_notification
 
 Use `reply.decode<T>()?` for an extension result, including `Option<T>` for a nullable result. Typed getters fail with `std.json.Bad` for a mismatched type. A valid response envelope finishes the call even if decoding its result fails. A well-delimited JSON-RPC 2.0 response with a unique pending integer ID whose payload is malformed (such as invalid Unicode or lone surrogates, a malformed `error` object, or conflicting/duplicate `result` or `error` fields) terminates the call with a local `ClientResponseError` (code `-32700`), frees its pending slot and any `workDoneProgress/create` token, and invokes `Handlers.response`. An oversized response (over 16 MiB) is drained without full decoding and terminates the matching pending call with a local `ClientResponseError` (code `-32803` / `REQUEST_FAILED`), releasing its slot and token before invoking `Handlers.response`. Unknown, duplicate (including escaped duplicates), cancelled, stringified, non-integer, out-of-range, non-`2.0`, `params`-bearing or `method`-bearing messages never consume a pending call. An object with only `jsonrpc` and `id` does not identify a response. The editor may use that same ID for a request, so Heme leaves the outbound call pending. Heme sends no automatic response to a response. Only messages your callback queues are emitted.
 
+Under the concurrent runner, call `client.set_timeout(id, 5000)` to wait up to five seconds for an automatic reply. Test `reply.timed_out()` in the response handler. Calls have no time limit by default, so people can take their time answering a prompt. See [editor timeouts](editor-timeouts.md) for timing and cancellation rules.
+
 Call `client.cancel_request(id)` to send `$/cancelRequest` and retire a pending call. It returns false for an unknown or finished ID. A failed send leaves the call pending. Clear your own saved state on successful cancellation. Late replies are ignored. Applications can use `client.is_pending(id)`, `client.pending_count()` and `server.pending_client_requests()` to inspect outstanding work. Calls have no implicit timeout. Shutdown, exit and termination of the stdio connection discard pending calls and progress without invoking response handlers.
 
 ## Editor-controlled tracing
@@ -115,6 +117,8 @@ The [trace setting](https://github.com/microsoft/language-server-protocol/blob/g
 `client.log_trace(message, .Some(details))` uses the negotiated level. At `.Messages` only the message is sent. At `.Verbose` both fields are sent. Heme does not include source text or filenames automatically. Keep secrets out of both fields. Use `TestClient.set_trace(level)` and `TestMessage.params<TraceMessage>()` to check changes mid-session.
 
 ## Work done progress
+
+Use `work_done_progress: [.References, .WorkspaceSymbols]` to tell editors which providers can report progress. Each entry requires a registered handler. [The provider list](work-done.md) explains how to check the advertised options with `TestClient.reports_work_done`.
 
 1. Choose a fresh `heme.ProgressToken.String("index-1")` or `.Integer(1)`. A string and a number are distinct tokens. Queue `client.create_work_done_progress(token)`.
 2. In `Handlers.response`, match the request ID and check `reply.is_null()`. Only this acknowledgement authorizes the token in `reply.progress_token`. Remote errors, malformed responses and oversized responses release the token.

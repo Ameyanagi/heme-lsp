@@ -38,6 +38,7 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 | Group | Static mistakes rejected |
 | --- | --- |
 | Identity and document selection | Blank or multi-line `server_info.name` or `server_info.version`, blank, padded, duplicate or `"*"` entries in `language_ids` (leave `language_ids` empty to accept all languages) |
+| [Work-done progress](work-done.md) | A repeated entry in `work_done_progress` or an entry without its corresponding provider. |
 | Notebooks | Blank, padded or duplicate entries in `notebooks.notebook_types`, combining `"*"` with specific notebook types in `notebooks.notebook_types` |
 | Rename and formatting | `prepare_rename` without `rename`, `ranges_formatting` without `range_formatting`, `on_type_formatting` without `formatting_triggers`, `formatting_triggers` without `on_type_formatting`, multi-scalar, empty or duplicate triggers |
 | Code actions | `code_action_kinds`, `legacy_code_actions: true`, or `resolve_code_action` without `code_actions`, malformed or duplicate entries in `code_action_kinds` |
