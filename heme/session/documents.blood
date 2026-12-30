@@ -197,6 +197,11 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i32, batch: Op
     if version <= previous_version { return .Ignored }
     let .Some(raw) = batch else { return .Invalid }
     let .Ok(changes) = try std.json.decode_bytes<Vec<Change>>(raw) else { return .Invalid }
+    apply_change(mut store, uri, version, previous_version, move changes)
+}
+
+priv fn apply_change(mut store: Documents, uri: str, version: i32, previous_version: i32,
+    move changes: Vec<Change>) -> Update {
     if changes.is_empty() {
         let .Some(i) = store.open.index_of_str_opt(uri) else { return .Invalid }
         // Reuse the bytes and line table, but retire any delayed work
@@ -429,9 +434,42 @@ priv fn sync_open<S: std.Storable>(mut server: Server<S>, raw: [u8], mut client:
     overlay_analyze(mut server, uri, .None, mut client, runtime)
 }
 
+// A second look at a short header pays off when it avoids scanning a
+// large replacement just to bound the array. Keep small edits on the
+// general path, which also decides what to invalidate on malformed input.
+priv const DIRECT_CHANGE_BYTES: u64 = 8192
+
+@derive(std.Json)
+priv struct ChangePayload {
+    @std.Json(rename: "textDocument") doc: WireTarget
+    @std.Json(rename: "contentChanges") changes: Vec<Change>
+}
+
+priv fn read_large_change(store: Documents, raw: [u8]) -> Option<(ChangePayload, i32)> from {} fails { std.json.Bad } {
+    let fields = std.json.Pull.new(raw)
+    fields.enter_object()?
+    let .Some(first) = fields.next_field_key()? else { return .None }
+    if !std.json.key_eq(first, "textDocument") { return .None }
+    let doc = fields.decode<WireTarget>()?
+    let .Some(previous) = store.version(doc.uri) else { return .None }
+    if doc.version <= previous || store.notebooks.owners.contains(doc.uri) { return .None }
+    // The typed record rejects a second target or batch, even after the
+    // edit list. Unknown fields may occur in any position.
+    let batch = std.json.decode_bytes<ChangePayload>(raw)?
+    .Some((move batch, previous))
+}
+
 priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
     runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
     let raw: view str = raw_params(note.params)
+    if raw.len() >= DIRECT_CHANGE_BYTES && note.method == "textDocument/didChange" {
+        let decoded = read_large_change(server.documents, raw) ?? .None
+        if move decoded is .Some((batch, previous)) {
+            let update = apply_change(mut server.documents, batch.doc.uri, batch.doc.version, previous, move batch.changes)
+            finish_changes(mut server, batch.doc.uri, batch.doc.version, move update, mut client, runtime)
+            return
+        }
+    }
     let (item, changes) = sync_fields(raw)?
     let uri = required_member(item, "uri")?.as_str()?
     if note.method == "textDocument/didClose" {
@@ -447,6 +485,11 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         return
     }
     let update = server.documents.change(uri, version, changes)
+    finish_changes(mut server, uri, version, move update, mut client, runtime)
+}
+
+priv fn finish_changes<S: std.Storable>(mut server: Server<S>, uri: str, version: i32, move update: Update,
+    mut client: Client, runtime: Option<view CallbackRuntime>) {
     let previous = match move update {
         .Applied { previous, previous_version, changes } => {
             if server.handlers.did_change is .Some(callback) && server.documents.get(uri) is .Some(doc) {
