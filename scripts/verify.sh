@@ -18,26 +18,38 @@ verify_vm() {
 }
 
 report_models() {
-    local log table report
+    local log table report matrix_table matrices
     if ! log=$(blood test --frozen --tag coverage --show-output --no-color 2>&1); then
         printf '%s\n' "$log" >&2
         return 1
     fi
-    sed '/^HEME_COVERAGE=/d' <<<"$log"
+    sed -e '/^HEME_COVERAGE=/d' -e '/^HEME_MATRIX=/d' -e 's/^HEME_MATRIX_ROW=//' <<<"$log"
     report=$(sed -n 's/^HEME_COVERAGE=//p' <<<"$log")
     table=$(sed -n '/^| /p' <<<"$log")
     if [[ $table != *'| **Total** |'* || $report != '{'*'}' || $report == *$'\n'* ]]; then
         echo 'Missing Blood model coverage report' >&2
         return 1
     fi
+    matrices=$(sed -n 's/^HEME_MATRIX=//p' <<<"$log")
+    matrix_table=$(sed -n 's/^HEME_MATRIX_ROW=//p' <<<"$log")
+    if [[ $matrix_table != *'| **Total** |'* || $matrices != '{'*'}' || $matrices == *$'\n'* ]]; then
+        echo 'Missing Blood capability coverage report' >&2
+        return 1
+    fi
     printf '%s\n' "$report" >dist/model-coverage.json
-    echo 'Model goals and hit counts are in dist/model-coverage.json'
+    printf '%s\n' "$matrices" >dist/capability-coverage.json
+    echo 'See dist/model-coverage.json and dist/capability-coverage.json for individual goals and hit counts.'
     if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         {
             echo '## Bounded verification'
             echo
             printf '%s\n\n' "$table"
             echo 'Blood replayed the reachable transitions against Heme. Goals are required behaviors in these finite graphs. Depth is the longest shortest path from an initial state. Download the model-coverage artifact for the named goals and hit counts.'
+            echo
+            echo '## Editor capability checks'
+            echo
+            printf '%s\n\n' "$matrix_table"
+            echo 'A case is a checked input to a capability test. A single case may cover several conditions. The model-coverage artifact includes the checks in capability-coverage.json.'
         } >>"$GITHUB_STEP_SUMMARY"
     fi
 }
@@ -68,7 +80,7 @@ fi
 
 if [[ ${1-all} == all || ${1-all} == models ]]; then
     mkdir -p dist
-    rm -f dist/model-coverage.json
+    rm -f dist/model-coverage.json dist/capability-coverage.json
 fi
 scripts/fetch.sh
 case "${1-all}" in
