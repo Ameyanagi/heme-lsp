@@ -4,6 +4,16 @@ namespace heme
 @derive(Copy, Eq, Show)
 pub enum DeferredField { Detail, Documentation, AdditionalEdits, ActionEdit, Command, ActionCommand }
 
+/// The completion properties that a resolver supplies for one item.
+@derive(Copy, Eq, Show)
+pub struct DeferredCompletion {
+    pub detail: bool = false
+    /// Covers documentation and markdown.
+    pub documentation: bool = false
+    pub additional_edits: bool = false
+    pub command: bool = false
+}
+
 /// Lazy completion properties. Omitted values keep what the editor has.
 /// Label, filter, order and primary edit cannot change during resolution.
 pub struct CompletionResolution {
@@ -49,10 +59,21 @@ pub fn DeferredAction.data<T: std.Json>(action: DeferredAction) -> Option<T> fai
     decode_data<T>(action.data_json)?
 }
 
-/// Keep typed data for the completion resolver. Heme omits it if the editor
-/// cannot resolve items. Data returned to the editor is sealed by Heme.
+/// Keep typed data for the completion resolver and defer the detail and the
+/// documentation. Both are optional: an editor that cannot resolve them shows
+/// the item as offered. Use resolve_with for an edit, a command or text that
+/// must not be missing. Data returned to the editor is sealed by Heme.
 pub fn CompletionItem.set_data<T: std.Json>(mut item: CompletionItem, value: T) {
     item.data_json = std.json.encode(value)
+}
+
+/// Keep typed data and promise the named properties. If the editor cannot
+/// resolve one of them later and the item has no value for it, Heme calls the
+/// resolver while it answers the list. A value set on the item is the fallback
+/// for such an editor. Returning any other edit or command is an error.
+pub fn CompletionItem.resolve_with<T: std.Json>(mut item: CompletionItem, value: T, fields: DeferredCompletion) {
+    item.set_data(value)
+    item.defers = fields
 }
 
 /// Decode provider data inside a completion resolver.
@@ -93,7 +114,7 @@ priv fn defers_command(parts: DeferredParts) -> bool { !(parts is .Edit) }
 
 /// Whether this connection can supply the property later. Compute it now
 /// when this returns false. Deferred actions have an automatic fallback. So
-/// do completion items with data, if additional edits cannot be deferred.
+/// do the properties named in CompletionItem.resolve_with.
 pub fn Context.can_defer(ctx: Context, field: DeferredField) -> bool {
     match field {
         .Detail => ctx.resolution.detail,
@@ -123,6 +144,57 @@ priv struct ResolutionSupport {
 
 priv fn resolves_items(support: ResolutionSupport) -> bool {
     support.detail || support.documentation || support.additional_edits || support.command
+}
+
+// set_data names no property. Text is all it can defer, because losing it does
+// not change what the item does.
+priv fn declared_fields(item: CompletionItem) -> DeferredCompletion {
+    if field_bits(item.defers) == 0 { return DeferredCompletion { detail: true, documentation: true } }
+    item.defers
+}
+
+priv fn lazy_fields(fields: DeferredCompletion, support: ResolutionSupport) -> DeferredCompletion {
+    DeferredCompletion {
+        detail: fields.detail && support.detail
+        documentation: fields.documentation && support.documentation
+        additional_edits: fields.additional_edits && support.additional_edits
+        command: fields.command && support.command
+    }
+}
+
+// What the list itself must have: promised, not available later and not set.
+priv fn early_fields(item: CompletionItem, support: ResolutionSupport) -> DeferredCompletion {
+    let fields = item.defers
+    DeferredCompletion {
+        detail: fields.detail && !support.detail && item.detail.is_none()
+        documentation: fields.documentation && !support.documentation && item.documentation.is_none() && item.markdown.is_none()
+        additional_edits: fields.additional_edits && !support.additional_edits && item.additional_edits.is_empty()
+        command: fields.command && !support.command && item.command.is_none()
+    }
+}
+
+// One bit for each property. The seal omits the value for ordinary text.
+priv const TEXT_FIELDS: u64 = 3
+
+priv fn field_bits(fields: DeferredCompletion) -> u64 {
+    let bits: u64 = if fields.detail { 1 } else { 0 }
+    if fields.documentation { bits += 2 }
+    if fields.additional_edits { bits += 4 }
+    if fields.command { bits += 8 }
+    bits
+}
+
+priv fn bit_fields(bits: u64) -> Option<DeferredCompletion> {
+    if bits == 0 || bits > 15 { return .None }
+    .Some(DeferredCompletion {
+        detail: (bits & 1) != 0, documentation: (bits & 2) != 0
+        additional_edits: (bits & 4) != 0, command: (bits & 8) != 0
+    })
+}
+
+priv fn sealed_fields(item: CompletionItem) -> Option<u64> {
+    let bits = field_bits(declared_fields(item))
+    if bits == TEXT_FIELDS { .None } else { .Some(bits) }
 }
 
 priv fn resolves_actions(support: ResolutionSupport) -> bool { support.action_edit || support.action_command }
@@ -205,6 +277,8 @@ priv struct SealedData {
     value: str
     // Only for actions. An absent value means a deferred edit.
     @std.Json(omit_empty: true) defers: Option<DeferredParts> = .None
+    // Only for completion items. An absent value means TEXT_FIELDS.
+    @std.Json(omit_empty: true) fields: Option<u64> = .None
 }
 
 priv fn seal_text(mut buffer: std.bytes.Bytes, text: str) {
@@ -242,6 +316,7 @@ priv fn seal_range(mut buffer: std.bytes.Bytes, range: Range) {
 
 priv fn item_check(doc: Document, item: CompletionItem, value: str) -> str from {} {
     let buffer = begin_check("completion", doc, value)
+    buffer.push_u64_be(field_bits(declared_fields(item)))
     seal_text(mut buffer, item.label)
     buffer.push_u64_be(item_number(item.kind))
     seal_optional(mut buffer, item.filter_text)
@@ -399,8 +474,10 @@ priv fn action_check(doc: Document, title: str, kind: str, parts: DeferredParts,
     finish_check(buffer)
 }
 
-priv fn sealed_data(doc: Document, move check: str, value: str) -> str from {} {
-    std.json.encode(SealedData { revision: doc.revision, version: doc.version, check, value: value.clone() })
+priv fn sealed_data(doc: Document, move check: str, item: CompletionItem) -> str from {} {
+    std.json.encode(SealedData {
+        revision: doc.revision, version: doc.version, check, value: item.data_json.clone(), fields: sealed_fields(item)
+    })
 }
 
 priv fn sealed_action(doc: Document, action: CodeAction) -> str from {} {
@@ -519,6 +596,44 @@ priv struct CompletionPatch {
     @std.Json(omit_empty: true) command: Option<Command> = .None
 }
 
+priv fn same_command(a: Option<Command>, b: Option<Command>) -> bool {
+    let left = std.bytes.Bytes.new()
+    let right = std.bytes.Bytes.new()
+    seal_command(mut left, a)
+    seal_command(mut right, b)
+    left.view_of() == right.view_of()
+}
+
+// The list and the resolve request use the same rules. Keep only the wanted
+// properties. A promised one that is not wanted is already in the list. An
+// edit or command that was never promised would be lost in some editors, so
+// it is an error unless it repeats what the item has.
+priv fn checked_completion(doc: Document, item: CompletionItem, fields: DeferredCompletion, wanted: DeferredCompletion,
+    move resolved: CompletionResolution) -> CompletionResolution from {} fails { CompletionFailure } {
+    if !fields.command && resolved.command.is_some() && !same_command(resolved.command, item.command) {
+        fail CompletionFailure { message: "The resolver returned a command that the item does not defer. Use resolve_with" }
+    }
+    if !fields.additional_edits && !resolved.additional_edits.is_empty() &&
+        std.json.encode(resolved.additional_edits) != std.json.encode(item.additional_edits) {
+        fail CompletionFailure { message: "The resolver returned additional edits that the item does not defer. Use resolve_with" }
+    }
+    if !wanted.detail { resolved.detail = .None }
+    if !wanted.documentation {
+        resolved.documentation = .None
+        resolved.markdown = .None
+    }
+    if !wanted.command { resolved.command = .None }
+    if !wanted.additional_edits { resolved.additional_edits.clear() }
+    if !runnable(resolved.command) { fail CompletionFailure { message: "Invalid completion command" } }
+    if !resolved.additional_edits.is_empty() &&
+        (try check_additional_edits(doc, primary_span(item), resolved.additional_edits)) is .Err(error) {
+        fail CompletionFailure { message: "Invalid additional edits ($error)" }
+    }
+    resolved
+}
+
+priv struct CompletionFailure { message: str }
+
 priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport,
     workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool
     fails { std.json.Bad } {
@@ -537,8 +652,16 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
     }
     let sealed = data.decode<SealedData>()?
     let .Some(doc) = sealed_document(workspace.documents, sealed, req.id, mut out) else { return true }
+    let fields = bit_fields(sealed.fields ?? TEXT_FIELDS) ?? DeferredCompletion {}
+    item.defers = fields
     if sealed.check != item_check(doc, item, sealed.value) {
         reject(req.id, INVALID_PARAMS, "Completion fields do not match the offered item", mut out)
+        return true
+    }
+    // The checksum has no secret, so check again what Heme never offers.
+    let wanted = lazy_fields(fields, support)
+    if field_bits(wanted) == 0 {
+        reject(req.id, INVALID_PARAMS, "This editor was not offered such an item", mut out)
         return true
     }
     // The checksum leaves out these edits because a resolver can add them. The
@@ -549,93 +672,78 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
         return true
     }
     item.data_json = move sealed.value
+    item.defers = wanted
     let answer = run(mut service, Context { document: doc, workspace, resolution: support }, item, mut client)
     match std.mem.replace(mut answer, .Empty) {
         .Empty => encode_resolved(req.id, raw, mut out),
         .Error { code, message, data } => reject_answer(req.id, code, message, data, mut out),
         .Value(resolved) => {
-            let patch = CompletionPatch {}
-            if support.detail { patch.detail = move resolved.detail }
-            if support.documentation {
-                adapt_documentation(mut resolved.documentation, mut resolved.markdown, support.markdown)
-                if move resolved.markdown is .Some(source) { patch.documentation = .Some(.Markdown(move source)) }
-                else if move resolved.documentation is .Some(text) { patch.documentation = .Some(.Text(move text)) }
+            let ready = match try checked_completion(doc, item, fields, wanted, move resolved) {
+                .Ok(value) => value,
+                .Err(problem) => {
+                    reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, problem.message, mut out)
+                    return true
+                },
             }
-            if !runnable(resolved.command) {
-                reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid completion command", mut out)
-                return true
+            adapt_documentation(mut ready.documentation, mut ready.markdown, support.markdown)
+            let patch = CompletionPatch {
+                detail: move ready.detail, additional_edits: move ready.additional_edits, command: move ready.command
             }
-            if move resolved.command is .Some(command) {
-                if support.command { patch.command = .Some(move command) }
-                else if support.additional_edits || item.command.is_none() {
-                    client.log_message(.Warning, "Skipped a completion command the editor cannot resolve.")
-                }
-            }
-            if !resolved.additional_edits.is_empty() {
-                if !support.additional_edits {
-                    // The list already had these edits, unless that failed.
-                    if item.additional_edits.is_empty() { client.log_message(.Warning, "Skipped additional completion edits the editor cannot resolve.") }
-                } else {
-                    if (try check_additional_edits(doc, primary_span(item), resolved.additional_edits)) is .Err(error) {
-                        reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid additional edits ($error)", mut out)
-                        return true
-                    }
-                    patch.additional_edits = move resolved.additional_edits
-                }
-            }
+            if move ready.markdown is .Some(source) { patch.documentation = .Some(.Markdown(move source)) }
+            else if move ready.documentation is .Some(text) { patch.documentation = .Some(.Text(move text)) }
             encode_resolved(req.id, merge_members(raw, std.json.encode(patch), [])?, mut out)
         },
     }
     true
 }
 
-// Finish items now for an editor that cannot ask for their additional edits
-// later. Losing an import breaks the user's code, so do not depend on the
-// provider checking can_defer. Add only what the editor cannot resolve. An
-// item that the resolver cannot finish stays as it was offered.
-priv fn settle_items<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context, point: Position,
-    move answer: Answer<CompletionList>, mut client: Client) -> Answer<CompletionList> {
-    let support = ctx.resolution
-    let .Some(run) = handlers.resolve_completion else { return answer }
-    if support.additional_edits { return answer }
-    match move answer {
-        .Value(list) => {
-            let failed: u64 = 0
-            let reason = ""
-            let checked = CheckedSpans {}
-            for i in 0..list.items.len() {
-                if list.items[i].data_json.is_empty() { continue }
-                // Do not repair an invalid offer. It is rejected with the list.
-                if item_problem(ctx.document, list.items[i], point, mut checked).is_some() { continue }
-                let reply = run(mut service, ctx, list.items[i], mut client)
-                match std.mem.replace(mut reply, .Empty) {
-                    .Empty => (),
-                    .Error { message, .. } => {
-                        if failed == 0 { reason = message }
-                        failed += 1
-                    },
-                    .Value(resolved) => settle_item(mut list.items[i], move resolved, support),
-                }
-            }
-            if failed > 0 {
-                let noun = if failed == 1 { "completion item" } else { "completion items" }
-                client.log_message(.Warning, "Could not finish $failed $noun. $reason")
-            }
-            .Value(move list)
-        },
-        .Empty => .Empty,
-        .Error { code, message, data } => .Error { code, message, data },
+// Supply the promised properties that this editor cannot ask for later. The
+// caller has checked the whole list, so an invalid one costs no resolver call.
+// An item that cannot be finished stays as offered, because the other
+// entries are still useful. Return false if the request was cancelled.
+priv fn settle_items<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context,
+    mut items: Vec<CompletionItem>, mut client: Client) -> bool {
+    let .Some(run) = handlers.resolve_completion else { return true }
+    let failed: u64 = 0
+    let reason = ""
+    for i in 0..items.len() {
+        if ctx.is_cancelled() { return false }
+        let wanted = early_fields(items[i], ctx.resolution)
+        if field_bits(wanted) == 0 { continue }
+        let fields = items[i].defers
+        let asked = items[i].clone()
+        asked.defers = wanted
+        let answer = run(mut service, ctx, asked, mut client)
+        match std.mem.replace(mut answer, .Empty) {
+            .Empty => (),
+            .Error { message, .. } => {
+                if failed == 0 { reason = message }
+                failed += 1
+            },
+            .Value(resolved) => match try checked_completion(ctx.document, items[i], fields, wanted, move resolved) {
+                .Ok(ready) => settle_item(mut items[i], move ready),
+                .Err(problem) => {
+                    if failed == 0 { reason = problem.message.clone() }
+                    failed += 1
+                },
+            },
+        }
     }
+    // The last resolver can stop because of a cancellation. That is no failure.
+    if ctx.is_cancelled() { return false }
+    if failed > 0 {
+        let noun = if failed == 1 { "completion item" } else { "completion items" }
+        client.log_message(.Warning, "Could not finish $failed $noun. $reason")
+    }
+    true
 }
 
-priv fn settle_item(mut item: CompletionItem, move resolved: CompletionResolution, support: ResolutionSupport) {
-    if !support.detail && resolved.detail.is_some() { item.detail = move resolved.detail }
-    if !support.documentation && (resolved.documentation.is_some() || resolved.markdown.is_some()) {
-        item.documentation = move resolved.documentation
-        item.markdown = move resolved.markdown
-    }
-    if !resolved.additional_edits.is_empty() { item.additional_edits = move resolved.additional_edits }
-    if !support.command && resolved.command.is_some() { item.command = move resolved.command }
+priv fn settle_item(mut item: CompletionItem, move ready: CompletionResolution) {
+    if ready.detail.is_some() { item.detail = move ready.detail }
+    if ready.documentation.is_some() { item.documentation = move ready.documentation }
+    if ready.markdown.is_some() { item.markdown = move ready.markdown }
+    if !ready.additional_edits.is_empty() { item.additional_edits = move ready.additional_edits }
+    if ready.command.is_some() { item.command = move ready.command }
 }
 
 @derive(std.Json)

@@ -113,7 +113,7 @@ Heme rejects the whole list with `-32603` if an item is invalid. The result does
 
 ## Compute properties later
 
-A [resolver](resolution.md) can return `detail`, `documentation`, `markdown`, `additional_edits` and `command`. Lazy documentation uses the fallback in the table above. Check `ctx.can_defer(.Command)` before leaving out a command, because many editors cannot resolve one. If a resolver returns a command such an editor did not ask for, Heme omits it and logs a warning. An editor that cannot resolve additional edits, including Neovim, gets both [in the list](resolution.md#editors-that-cannot-resolve-additional-edits).
+A [resolver](resolution.md) can return `detail`, `documentation`, `markdown`, `additional_edits` and `command`. Lazy documentation uses the fallback in the table above. Name the edits and commands with `item.resolve_with(data, .{ additional_edits: true, command: true })`. An editor that cannot resolve one of them in time gets it [in the list](resolution.md#editors-that-cannot-resolve-a-property). `item.set_data(data)` defers only the detail and the documentation.
 
 The snippet format and both ranges are part of the item's identity, so an altered or stale item never reaches the resolver.
 

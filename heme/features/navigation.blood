@@ -310,18 +310,15 @@ priv fn encode_symbols(id: jsonrpc.Id, move answer: Answer<Vec<DocumentSymbol>>,
     }
 }
 
-priv fn encode_completion(id: jsonrpc.Id, mut answer: Answer<CompletionList>, ctx: Context, point: Position,
-    prefs: Presentation, server_wide: bool, mut out: std.bytes.Bytes) {
+priv fn encode_completion<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<CompletionList>, ctx: Context, point: Position,
+    mut service: S, handlers: Handlers<S>, prefs: Presentation, mut out: std.bytes.Bytes, mut client: Client) {
     let result = move answer
     answer = .Empty
     match move result {
         .Value(list) => {
             let checked = CheckedSpans {}
-            let sealed = resolves_items(ctx.resolution)
-            let stamp: Option<DataStamp> = if sealed && shares_stamp(list.items, prefs.completion.lists) {
-                .Some(DataStamp { revision: ctx.document.revision, version: ctx.document.version })
-            } else { .None }
             for i in 0..list.items.len() {
+                if ctx.is_cancelled() { reject(id, REQUEST_CANCELLED, "Request cancelled", mut out); return }
                 if !has_kind(prefs.items, item_number(list.items[i].kind)) {
                     list.items[i].kind = legacy_item(list.items[i].kind)
                 }
@@ -329,21 +326,43 @@ priv fn encode_completion(id: jsonrpc.Id, mut answer: Answer<CompletionList>, ct
                     reject(id, jsonrpc.ERR_INTERNAL_ERROR, problem, mut out)
                     return
                 }
-                adapt_item(mut list.items[i], prefs.completion)
-                if !list.items[i].data_json.is_empty() {
-                    let data = if sealed {
-                        let check = item_check(ctx.document, list.items[i], list.items[i].data_json)
-                        if stamp.is_some() {
-                            std.json.encode(StampedData { check, value: list.items[i].data_json.clone() })
-                        } else { sealed_data(ctx.document, move check, list.items[i].data_json) }
-                    } else { "" }
-                    list.items[i].data_json = move data
+                if handlers.resolve_completion.is_none() && field_bits(early_fields(list.items[i], ctx.resolution)) != 0 {
+                    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Deferred completion item has no resolver", mut out)
+                    return
                 }
             }
+            if !settle_items(mut service, handlers, ctx, mut list.items, mut client) {
+                reject(id, REQUEST_CANCELLED, "Request cancelled", mut out)
+                return
+            }
+            let stamp = seal_items(mut list.items, ctx, prefs.completion)
+            let server_wide = !handlers.completion_commit_characters.is_empty()
             let defaults = list_defaults(list.items, prefs.completion.lists, server_wide, stamp)
             jsonrpc.encode_result_into(id, CompletionReply { list, defaults }, mut out)
         },
         .Empty => jsonrpc.encode_result_null_into(id, mut out),
         .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
     }
+}
+
+// Reduce each item to what the editor supports and seal its data. An item
+// with nothing left to resolve has no data. Return what the seals share.
+priv fn seal_items(mut items: Vec<CompletionItem>, ctx: Context, support: CompletionSupport) -> Option<DataStamp> {
+    for i in 0..items.len() {
+        adapt_item(mut items[i], support)
+        if field_bits(lazy_fields(declared_fields(items[i]), ctx.resolution)) == 0 { items[i].data_json = "" }
+    }
+    let stamp: Option<DataStamp> = if shares_stamp(items, support.lists) { .Some(data_stamp(ctx.document, items)) } else { .None }
+    for i in 0..items.len() {
+        if items[i].data_json.is_empty() { continue }
+        let check = item_check(ctx.document, items[i], items[i].data_json)
+        let data = if stamp is .Some(shared) {
+            let own = sealed_fields(items[i])
+            std.json.encode(StampedData {
+                check, value: items[i].data_json.clone(), fields: if own == shared.fields { .None } else { own }
+            })
+        } else { sealed_data(ctx.document, move check, items[i]) }
+        items[i].data_json = move data
+    }
+    stamp
 }

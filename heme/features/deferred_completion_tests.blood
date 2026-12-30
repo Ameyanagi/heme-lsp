@@ -1,0 +1,280 @@
+namespace heme
+
+// An item names what its resolver supplies. These tests count each resolver
+// call, because one call too many is slow and one too few loses an import.
+priv struct Later {
+    items: Vec<CompletionItem>
+    mode: str = ""
+    asked: Vec<str> = []
+    fields: Vec<DeferredCompletion> = []
+}
+
+priv const ALL_FIELDS: DeferredCompletion = DeferredCompletion { detail: true, documentation: true, additional_edits: true, command: true }
+priv const IMPORT_ONLY: DeferredCompletion = DeferredCompletion { additional_edits: true }
+
+priv fn later_list(mut s: Later, _ctx: Context, _at: Position, _why: CompletionTrigger, mut _client: Client) -> Answer<CompletionList> {
+    .Value(CompletionList { items: s.items.clone() })
+}
+
+priv fn later_finish(mut s: Later, _ctx: Context, item: CompletionItem, mut _client: Client) -> Answer<CompletionResolution> {
+    s.asked.push(item.label.clone())
+    s.fields.push(item.defers)
+    let command = Command { title: "", command: "late.${item.label}" }
+    let edits = item.additional_edits.clone()
+    edits.push(replacement(0, 0, "import ${item.label}\n"))
+    match s.mode {
+        "error" => if item.label == "b" { return .Error { code: REQUEST_FAILED, message: "Index is not ready" } },
+        "blank" => if item.label == "b" { command.command = " " },
+        _ => (),
+    }
+    let resolved = CompletionResolution {
+        detail: .Some("late detail"), documentation: .Some("late text"), additional_edits: move edits, command: .Some(move command)
+    }
+    match s.mode {
+        "text" => { resolved.additional_edits.clear(); resolved.command = .None },
+        "edits" => { resolved.command = .None },
+        "command" => { resolved.additional_edits.clear() },
+        "repeat" => { resolved.additional_edits = item.additional_edits.clone(); resolved.command = item.command.clone() },
+        _ => (),
+    }
+    .Value(move resolved)
+}
+
+priv fn later_server(properties: str, move items: Vec<CompletionItem>) -> Server<Later> fails { ProtocolError } {
+    let s = Server.new(move Later { items }, move Handlers<Later> { completion: .Some(later_list), resolve_completion: .Some(later_finish) })
+    let caps = r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":NAMES}},"completionList":LIST}}}"#
+    let _ = s.handle(INIT.replace("{}", caps.replace("NAMES", properties).replace("LIST", ALL_DEFAULTS)))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", LAZY_TEXT))?
+    s
+}
+
+priv fn later_item(label: str, fields: DeferredCompletion) -> CompletionItem {
+    let item = CompletionItem { label: label.clone() }
+    item.resolve_with(label, fields)
+    item
+}
+
+priv fn later_items(fields: DeferredCompletion) -> Vec<CompletionItem> {
+    [later_item("a", fields), later_item("b", fields), later_item("c", fields)]
+}
+
+// Apply the list defaults, as an editor does before it resolves an item.
+priv fn later_offer(mut s: Server<Later>) -> Vec<CompletionItem> fails { ProtocolError, std.json.Bad } {
+    let reply = s.handle(ITEMS)?
+    std.json.Cursor.new(reply[reply.len() - 1]).field("result")?.decode<CompletionList>()?.items
+}
+
+test "a mixed list calls the resolver only for missing properties the editor cannot resolve" {
+    let eager = later_item("eager", ALL_FIELDS)
+    eager.additional_edits = [replacement(0, 0, "import mine\n")]
+    eager.command = .Some(Command { title: "", command: "mine" })
+    let half = later_item("half", ALL_FIELDS)
+    half.command = .Some(Command { title: "", command: "mine" })
+    let hint = CompletionItem { label: "hint" }
+    hint.set_data(1u64)
+    let null = CompletionItem { label: "null" }
+    let none: Option<u64> = .None
+    null.set_data(none)
+    let items: Vec<CompletionItem> = [
+        move eager, move half, move hint, move null, CompletionItem { label: "plain" }
+        later_item("docs", .{ documentation: true }), later_item("import", IMPORT_ONLY)
+    ]
+    let s = later_server(r#"["detail","documentation"]"#, move items)?
+    let offered = later_offer(mut s)?
+    assert s.service.asked == ["half", "import"]
+    assert s.service.fields == [IMPORT_ONLY, IMPORT_ONLY]
+    // The provider's own values stay. Only the missing part is added.
+    assert offered[0].additional_edits[0].new_text == "import mine\n" && offered[0].additional_edits.len() == 1
+    assert offered[1].additional_edits[0].new_text == "import half\n"
+    for i in 0..2u64 { assert offered[i].command.clone().get()?.command == "mine" }
+    for item in offered { assert item.detail.is_none() && item.documentation.is_none() }
+    // An item without lazy text has nothing left to ask for.
+    let sealed: Vec<bool> = []
+    for item in offered { sealed.push(!item.data_json.is_empty()) }
+    assert sealed == [true, true, true, true, false, true, false]
+    // Resolving the text cannot touch the edits or repeat them.
+    let reply = s.handle(resolve_call("completionItem", std.json.encode(offered[0])))?
+    assert reply.len() == 1
+    let ready = std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionItem>()?
+    assert ready.documentation == .Some("late text") && ready.additional_edits.len() == 1
+    assert ready.command.clone().get()?.command == "mine"
+    assert s.service.fields[2] == DeferredCompletion { detail: true, documentation: true }
+}
+
+test "each combination of support and promised properties is split without loss" {
+    let names = ["detail", "documentation", "additionalTextEdits", "command"]
+    for support in 0..16u64 {
+        let listed: Vec<str> = []
+        for i in 0..4u64 { if (support >> i.to_u32()) & 1 == 1 { listed.push(names[i].clone()) } }
+        for bits in 1..16u64 {
+            let fields = bit_fields(bits).get()?
+            let s = later_server(std.json.encode(listed), later_items(fields))?
+            // Heme drops what was promised but is not wanted now. Return only promised effects.
+            s.service.mode = if fields.additional_edits && fields.command { "" }
+                else if fields.additional_edits { "edits" } else if fields.command { "command" } else { "text" }
+            let early = bits & (15 - support)
+            let lazy = bits & support
+            let item = later_offer(mut s)?[1].clone()
+            assert s.service.asked.len() == (if early == 0 { 0u64 } else { 3 })
+            for seen in s.service.fields { assert field_bits(seen) == early }
+            assert held_bits(item) == early && item.data_json.is_empty() == (lazy == 0)
+            if lazy == 0 { continue }
+            let reply = s.handle(resolve_call("completionItem", std.json.encode(item)))?
+            assert reply.len() == 1
+            assert held_bits(std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionItem>()?) == bits
+            assert field_bits(s.service.fields[s.service.fields.len() - 1]) == lazy
+        }
+    }
+}
+
+priv fn held_bits(item: CompletionItem) -> u64 {
+    field_bits(DeferredCompletion {
+        detail: item.detail.is_some(), documentation: item.documentation.is_some()
+        additional_edits: !item.additional_edits.is_empty(), command: item.command.is_some()
+    })
+}
+
+test "set_data defers only text and never delays the list" {
+    for properties in ["[]", r#"["documentation"]"#, r#"["additionalTextEdits","command"]"#, r#"["detail","documentation","additionalTextEdits","command"]"#] {
+        let item = CompletionItem { label: "a" }
+        item.set_data("a")
+        let s = later_server(properties, [move item])?
+        let offered = later_offer(mut s)?
+        assert s.service.asked.is_empty() && offered[0].data_json.is_empty() == !properties.contains("doc")
+        if offered[0].data_json.is_empty() { continue }
+        // The mistake is the same error in every editor.
+        for (mode, word) in [("", "command"), ("edits", "additional edits"), ("command", "command")] {
+            s.service.mode = mode.clone()
+            let reply = s.handle(resolve_call("completionItem", std.json.encode(offered[0])))?
+            assert reply.len() == 1 && error_code(reply)? == -32603
+            assert error_message(reply)?.contains(word) && error_message(reply)?.contains("resolve_with")
+        }
+        s.service.mode = "text"
+        let reply = s.handle(resolve_call("completionItem", std.json.encode(offered[0])))?
+        assert result_text(reply)?.contains("late text")
+    }
+}
+
+test "a resolver may repeat an undeclared edit and command but not change them" {
+    let item = later_item("a", .{ documentation: true })
+    item.additional_edits = [replacement(0, 0, "import a\n")]
+    item.command = .Some(Command { title: "", command: "mine" })
+    let s = later_server(r#"["documentation"]"#, [move item])?
+    s.service.mode = "repeat"
+    let offered = later_offer(mut s)?
+    let call = resolve_call("completionItem", std.json.encode(offered[0]))
+    assert result_text(s.handle(call)?)?.contains("late text")
+    s.service.mode = "edits"
+    assert error_code(s.handle(call)?)? == -32603
+}
+
+test "an invalid list calls no resolver, wherever the bad item is" {
+    for i in 0..3u64 {
+        let items = later_items(ALL_FIELDS)
+        items[i].command = .Some(Command { title: "", command: " " })
+        let s = later_server("[]", move items)?
+        let reply = s.handle(ITEMS)?
+        assert reply.len() == 1 && error_code(reply)? == -32603 && s.service.asked.is_empty()
+    }
+}
+
+test "a promise without a registered resolver is an error, not a missing import" {
+    let s = later_server(r#"["additionalTextEdits"]"#, later_items(IMPORT_ONLY))?
+    s.handlers.resolve_completion = .None
+    s.presentation.resolution = enabled_resolution(s.handlers, s.presentation.resolution, .None)
+    let reply = s.handle(ITEMS)?
+    assert error_code(reply)? == -32603 && error_message(reply)?.contains("no resolver")
+    // Optional text and an item that has everything are fine.
+    s.service.items = [later_item("a", IMPORT_ONLY), later_item("b", .{})]
+    s.service.items[0].additional_edits = [replacement(0, 0, "import a\n")]
+    assert later_offer(mut s)?.all(|item| { item.data_json.is_empty() })
+}
+
+test "an item that cannot be finished stays as offered with one warning" {
+    for (mode, reason) in [("error", "Index is not ready"), ("blank", "Invalid completion command")] {
+        let s = later_server("[]", later_items(ALL_FIELDS))?
+        s.service.mode = mode.clone()
+        let reply = s.handle(ITEMS)?
+        assert reply.len() == 2 && s.service.asked == ["a", "b", "c"]
+        assert reply[0].to_str()?.contains("Could not finish 1 completion item. $reason")
+        let items = std.json.Cursor.new(reply[1]).field("result")?.decode<CompletionList>()?.items
+        // Nothing of the faulty result is used, not even its valid edits.
+        assert held_bits(items[0]) == 15 && held_bits(items[1]) == 0 && held_bits(items[2]) == 15
+    }
+    // An early answer follows the same declaration as a later one.
+    let s = later_server("[]", later_items(IMPORT_ONLY))?
+    let reply = s.handle(ITEMS)?
+    assert reply.len() == 2 && reply[0].to_str()?.contains("Could not finish 3 completion items. The resolver returned a command")
+}
+
+// The mode is the resolver call that receives the cancellation. Zero means
+// that it arrives in the provider.
+priv fn stop_now(ctx: Context) { if ctx.workspace.runtime is .Some(host) { host.flag.cancel() } }
+
+priv fn stopped_list(mut s: Later, ctx: Context, at: Position, why: CompletionTrigger, mut client: Client) -> Answer<CompletionList> {
+    if s.mode == "0" { stop_now(ctx) }
+    later_list(mut s, ctx, at, why, mut client)
+}
+
+priv fn stopped_finish(mut s: Later, ctx: Context, item: CompletionItem, mut client: Client) -> Answer<CompletionResolution> {
+    if s.mode != "${s.asked.len() + 1}" { return later_finish(mut s, ctx, item, mut client) }
+    s.asked.push(item.label.clone())
+    stop_now(ctx)
+    .Error { code: REQUEST_FAILED, message: "Stopped" }
+}
+
+@tag("native")
+test "cancellation stops the list between items without a warning" {
+    for (stop, calls) in [(0u64, 0u64), (1, 1), (2, 2), (3, 3)] {
+        let s = later_server("[]", later_items(ALL_FIELDS))?
+        s.handlers.completion = .Some(stopped_list)
+        s.handlers.resolve_completion = .Some(stopped_finish)
+        s.service.mode = "$stop"
+        let reply = s.handle_cancellable(ITEMS, Cancellation.new())?
+        assert reply.len() == 1 && error_code(reply)? == -32800
+        assert s.service.asked.len() == calls
+        // The next request is complete again.
+        s.service.mode = ""
+        let next = s.handle_cancellable(ITEMS, Cancellation.new())?
+        assert next.len() == 1 && s.service.asked.len() == calls + 3
+        assert std.json.Cursor.new(next[0]).field("result")?.decode<CompletionList>()?.items.all(|item| { held_bits(item) == 15 })
+    }
+}
+
+test "the seal covers the promise and shares it when all items agree" {
+    let everything = r#"["detail","documentation","additionalTextEdits","command"]"#
+    let items = later_items(ALL_FIELDS)
+    items.push(later_item("d", ALL_FIELDS))
+    let s = later_server(everything, items.clone())?
+    let raw = result_text(s.handle(ITEMS)?)?
+    assert std.text.count(raw, "\"fields\":15") == 1
+    let good = std.json.encode(std.json.Cursor.new(raw).decode<CompletionList>()?.items[0])
+    for bad in ["4", "3", "0", "16", "null", "18446744073709551615"] {
+        let reply = s.handle(resolve_call("completionItem", good.replace("\"fields\":15", "\"fields\":$bad")))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+    }
+    assert s.service.asked.is_empty()
+    assert result_text(s.handle(resolve_call("completionItem", good))?)?.contains("late.a")
+    // Different promises stay with their items. Ordinary text needs no entry.
+    items[0] = later_item("a", .{ detail: true, documentation: true })
+    let mixed = later_server(everything, move items)?
+    let split = result_text(mixed.handle(ITEMS)?)?
+    assert std.text.count(split, "\"fields\"") == 3 && split.contains("\"itemDefaults\":{\"data\"")
+    for item in std.json.Cursor.new(split).decode<CompletionList>()?.items {
+        mixed.service.mode = if item.label == "a" { "text" } else { "" }
+        assert result_text(mixed.handle(resolve_call("completionItem", std.json.encode(item)))?)?.contains("late text")
+    }
+}
+
+test "a seal for a property this editor cannot resolve never reaches the resolver" {
+    let s = later_server(r#"["detail"]"#, [later_item("a", .{ detail: true })])?
+    let _ = s.handle(ITEMS)?
+    let doc = s.documents.get("file:///a").get()?
+    let forged = later_item("a", IMPORT_ONLY)
+    let check = item_check(doc, forged, forged.data_json)
+    forged.data_json = sealed_data(doc, move check, forged)
+    let reply = s.handle(resolve_call("completionItem", std.json.encode(forged)))?
+    assert error_code(reply)? == -32602 && error_message(reply)?.contains("not offered")
+    assert s.service.asked.is_empty()
+}

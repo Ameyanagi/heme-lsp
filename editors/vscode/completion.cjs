@@ -19,6 +19,9 @@ exports.testCompletion = async function (waitFor) {
     { command: process.env.HEME_COMPLETION_SERVER, transport: TransportKind.stdio },
     { documentSelector: [{ language: 'plaintext', scheme: 'untitled' }], middleware: { sendRequest } }
   )
+  // VS Code cannot resolve a command, so the list must have it.
+  const commands = []
+  const counter = vscode.commands.registerCommand('fixture.count', () => { commands.push('count') })
   await client.start()
   try {
     const doc = await vscode.workspace.openTextDocument({ language: 'plaintext', content: 'Plan\n朝 🔬  終' })
@@ -39,10 +42,11 @@ exports.testCompletion = async function (waitFor) {
     const wire = lists.at(-1)
     const { data, ...shared } = wire.itemDefaults
     assert.deepEqual(shared, { editRange: { start: { line: 1, character: 5 }, end: { line: 1, character: 7 } }, insertTextFormat: 2 })
-    assert.deepEqual(Object.keys(data).sort(), ['revision', 'version'])
+    assert.deepEqual(Object.keys(data).sort(), ['fields', 'revision', 'version'])
     assert.deepEqual(wire.applyKind, { data: 2 })
     for (const item of wire.items) {
-      assert.ok(!item.textEdit && item.textEditText && !item.documentation)
+      assert.ok(!item.textEdit && item.textEditText && !item.documentation && !item.additionalTextEdits)
+      assert.equal(item.command.command, 'fixture.count')
       assert.deepEqual(Object.keys(item.data).sort(), ['check', 'value'])
     }
 
@@ -53,10 +57,11 @@ exports.testCompletion = async function (waitFor) {
     await focused('mean')
     await vscode.commands.executeCommand('selectNextSuggestion')
     const { param, result } = await focused('measure')
-    assert.deepEqual(Object.keys(param.data).sort(), ['check', 'revision', 'value', 'version'])
+    assert.deepEqual(Object.keys(param.data).sort(), ['check', 'fields', 'revision', 'value', 'version'])
     assert.deepEqual(result.documentation, { kind: 'markdown', value: 'Insert the **measure** template 📘' })
     await vscode.commands.executeCommand('acceptSelectedSuggestion')
     await waitFor(() => doc.getText() === '#measure\nPlan\n朝 🔬 測定 🔬: value ± error 終', 'Wrong text after accepting')
+    await waitFor(() => commands.length === 1, 'The command of the accepted item did not run')
     await waitFor(() => doc.getText(editor.selection) === 'value', 'The first placeholder is not selected')
     await vscode.commands.executeCommand('type', { text: '12' })
     await vscode.commands.executeCommand('jumpToNextSnippetPlaceholder')
@@ -65,6 +70,7 @@ exports.testCompletion = async function (waitFor) {
     assert.ok(doc.isUntitled && doc.isDirty)
     console.log('VS Code completion passed itemDefaults', Object.keys(wire.itemDefaults).sort().join(', '), 'applyKind', wire.applyKind)
   } finally {
+    counter.dispose()
     await client.stop()
   }
 }

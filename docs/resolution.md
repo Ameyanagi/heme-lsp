@@ -4,35 +4,53 @@ Send a short list first and compute expensive properties when the user selects a
 
 ## Defer completion properties
 
-Attach typed data to the item and register a resolver next to the completion provider.
+Attach typed data to the item, name the properties to compute later and register a resolver next to the completion provider.
 
 ```blood
 @derive(std.Json)
 priv struct SymbolRef { id: u64 }
 
-priv fn complete(mut _state: Index, ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger,
+priv fn complete(mut _state: Index, _ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger,
     mut _client: heme.Client)
     -> heme.Answer<heme.CompletionList> {
     let item = heme.CompletionItem { label: "Map", kind: .Class }
-    if ctx.can_defer(.Documentation) {
-        item.set_data(SymbolRef { id: 42 })
-    } else {
-        item.documentation = .Some("A key-value table")
-    }
+    item.resolve_with(SymbolRef { id: 42 }, .{ documentation: true, additional_edits: true })
     .Value(heme.CompletionList { items: [move item] })
 }
 
-priv fn describe(mut _state: Index, _ctx: heme.Context, item: heme.CompletionItem,
-    mut _client: heme.Client)
+priv fn finish(mut _state: Index, _ctx: heme.Context, item: heme.CompletionItem, mut _client: heme.Client)
     -> heme.Answer<heme.CompletionResolution> {
     let .Ok(.Some(symbol)) = try item.data<SymbolRef>() else { return .Empty }
-    .Value(heme.CompletionResolution { documentation: .Some("Symbol ${symbol.id}") })
+    let top = heme.Position { line: 0, character: 0 }
+    .Value(heme.CompletionResolution {
+        documentation: if item.defers.documentation { .Some("Symbol ${symbol.id}") } else { .None }
+        additional_edits: [heme.TextEdit { range: heme.Range { start: top, end: top }, new_text: "import Map\n" }]
+    })
 }
 ```
 
-Set `completion: .Some(complete)` and `resolve_completion: .Some(describe)` in `Handlers<Index>`. A resolver can return `detail`, `documentation`, `markdown`, `additional_edits` and `command`. See [rich completion items](completion.md) for their fallbacks. Its return type has no label, filter, order or primary edit because the protocol forbids changing them. An omitted property keeps its current value. A nonempty `additional_edits` replaces the edits offered earlier, which the resolver receives in `item.additional_edits`. Include them again if they still apply. `.Empty` returns the whole item unchanged.
+Set `completion: .Some(complete)` and `resolve_completion: .Some(finish)` in `Handlers<Index>`. The [consumer test](../tests/consumer/resolution_tests.blood) runs this provider in editors with and without lazy edits.
+
+| Offer | Defers | If the editor cannot resolve a property |
+| --- | --- | --- |
+| `item.resolve_with(data, .{ ... })` | The named `detail`, `documentation`, `additional_edits` and `command` | Heme calls the resolver [while it answers the list](#editors-that-cannot-resolve-a-property) |
+| `item.set_data(data)` | `detail` and `documentation` | The item stays as offered. The resolver is not called for the list |
+
+`documentation` also covers `markdown`. In the resolver, `item.defers` holds the properties that this call can deliver, so check it before expensive work. Heme ignores the other promised properties and any text that was not promised.
+
+A resolver that returns additional edits or a command that the item did not promise is an error, unless they equal those in the offer. Otherwise they would be lost in some editors. The message names `resolve_with`.
+
+The return type has no label, filter, order or primary edit because the protocol forbids changing them. An omitted property keeps its current value. A value that you set on the item is the fallback: an editor that can resolve the property gets the new value, and any other editor keeps yours. So nonempty `additional_edits` replace the edits offered earlier, which the resolver receives in `item.additional_edits`. Include them again if they still apply. `.Empty` returns the whole item unchanged. See [rich completion items](completion.md) for the fallbacks of each property.
 
 Additional edits change other parts of the same document, for example to add an import. They must use exact positions, and must not overlap or share a start with each other or with `text_edit`. Without a `text_edit`, only the editor knows the primary range, so Heme checks just the additional edits. These rules also apply to `additional_edits` in an immediate item.
+
+### Migrate from set_data
+
+Earlier versions let `set_data` defer every property.
+
+- If the resolver returns only `detail`, `documentation` or `markdown`, change nothing. If that text must also appear in an editor without lazy text, use `resolve_with`.
+- If it returns additional edits or a command, replace `item.set_data(data)` with `item.resolve_with(data, .{ additional_edits: true, command: true })` and name the text it returns too.
+- Remove `ctx.can_defer` checks that only chose between a deferred and an immediate value. They still work.
 
 ## Defer an action's edit or command
 
@@ -90,36 +108,42 @@ Use `with_command` to attach a known command to a deferred edit. An action that 
 
 `edit` and `command` are negotiated separately. An `.EditOrCommand` action is lazy only if the editor can resolve both. `ctx.can_defer(.ActionEdit)` and `ctx.can_defer(.ActionCommand)` report the two decisions.
 
-An editor that does not declare `resolveSupport` can resolve only `detail` and `documentation`. This is the [LSP default](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_completion), and editors older than 3.16 rely on it. It also applies if `completionItem`, `completion` or `textDocument` is absent or null. Such an editor gets plain text unless it lists Markdown in `documentationFormat`. A malformed or duplicate declaration is not absent. It turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property that the editor cannot resolve, Heme omits it from the reply. It logs a warning for skipped edits and commands, unless the list had them.
+An editor that does not declare `resolveSupport` can resolve only `detail` and `documentation`. This is the [LSP default](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_completion), and editors older than 3.16 rely on it. It also applies if `completionItem`, `completion` or `textDocument` is absent or null. Such an editor gets plain text unless it lists Markdown in `documentationFormat`. A malformed or duplicate declaration is not absent. It turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. An item without any property left to resolve has no data.
 
-## Editors that cannot resolve additional edits
+## Editors that cannot resolve a property
 
-If `ctx.can_defer(.AdditionalEdits)` is false, Heme calls the completion resolver for every item with data while it answers the list request. It adds the properties that the editor cannot resolve later: always the additional edits, and the detail, documentation or command if needed. So an automatic import works even if the provider does not check the hint. An item stays as offered if the resolver returns `.Empty` or an error. Heme logs one warning for all errors in a list. An invalid edit or command rejects the list, like any other [invalid item](completion.md#validation).
+`resolve_with` works in every editor. Heme calls the resolver while it answers the list request for each item that promises a property which the editor cannot resolve and which the item does not have yet. It adds only those properties. The rest stay lazy. VS Code, for example, resolves the import of an item later but gets its command in the list.
 
-This costs one resolver call per item. For a long list, or a slow resolver, check the hint and attach data only to the items that need it. If only `command` cannot be resolved, as in VS Code, Heme does not do this. Check `ctx.can_defer(.Command)` there.
+- Heme checks the whole list first. An [invalid item](completion.md#validation) rejects it without any resolver call.
+- A promise without a registered `resolve_completion` also rejects the list, unless the item already has the value.
+- It checks for a cancellation before each item and then stops without a warning.
+- If the resolver returns `.Empty`, the item stays as offered.
+- If it returns an error, an invalid edit or command, or one that was not promised, that item stays as offered and the others are still sent. Heme logs one warning for the list with the count and the first reason.
 
-Neovim is always in this group, although it declares both `additionalTextEdits` and `command`. It inserts an accepted item first and resolves it afterwards. The document has then changed, so Heme [rejects the request](#identity-checks). Heme recognizes the client names `Neovim` and `nvim` in any case and ignores the version, because 0.11.6 and 0.13.0 both work this way. The rule also covers completion plugins, which report the same name. A client without a name keeps the properties it declares.
+This costs one resolver call for each such item, and again each time the editor asks for the list. For a long list or a slow resolver, defer only what the item needs, and set cheap values directly.
+
+Neovim cannot resolve additional edits or a command, although it declares both. It inserts an accepted item first and resolves it afterwards. The document has then changed, so Heme [rejects the request](#identity-checks). Heme recognizes the client names `Neovim` and `nvim` in any case and ignores the version, because 0.11.6 and 0.13.0 both work this way. The rule also covers completion plugins, which report the same name. A client without a name keeps the properties it declares.
 
 | | Neovim 0.11.6 | Neovim 0.13.0 |
 | --- | --- | --- |
 | Declares | `additionalTextEdits`, `command` | The same, `documentation` and `detail` |
-| Lazy with Heme | Nothing, so there is no `resolveProvider` | `documentation` and `detail` |
+| Lazy with Heme | Nothing, so there is no `resolveProvider` and lists have all promised properties | `documentation` and `detail` |
 | Resolves | After it inserts the accepted item | The same, and when an item is selected |
 
-In 0.13.0, lazy documentation appears if selecting an item does not change the text, as with `<Down>`. `<C-n>` inserts the selected word, so the request is stale and Neovim shows the error instead. Set `documentation` immediately if it must always appear. Accepting an item without additional edits also sends a stale request there. Neovim shows that error once and still runs the item's own command.
+In 0.13.0, lazy documentation appears if selecting an item does not change the text, as with `<Down>`. `<C-n>` inserts the selected word, so the request is stale and Neovim shows the error instead. Set `documentation` immediately if it must always appear. Accepting an item with lazy text but no additional edits also sends a stale request there. Neovim shows that error once and still runs the item's own command.
 
 Lazy code actions are not affected, because Neovim resolves them before it changes the text.
 
 ## Identity checks
 
-A resolve request does not name its document. Heme wraps provider data with the snapshot's connection-local revision, its version and a checksum of the URI, data and fields that must stay the same. Provider data is stored as a string, so 64-bit integers survive editors that use JavaScript numbers. Items in one list can [share the revision and version](completion.md#large-lists). The checksum of an action also covers its command and the parts it defers. Treat the `data` of a returned item as opaque outside a resolver.
+A resolve request does not name its document. Heme wraps provider data with the snapshot's connection-local revision, its version and a checksum of the URI, data and fields that must stay the same. Provider data is stored as a string, so 64-bit integers survive editors that use JavaScript numbers. Items in one list can [share the revision and version](completion.md#large-lists). The checksum of a completion item also covers the properties it defers. The checksum of an action also covers its command and the parts it defers. Treat the `data` of a returned item as opaque outside a resolver.
 
 | Response | Cause |
 | --- | --- |
 | `-32801` | The original document changed, closed or was reopened, or an action's edit target is stale |
-| `-32602` | A field is missing, duplicated, malformed or different from the offer, the returned additional edits are not valid for the document, the returned command is malformed or has a blank identifier, the data did not come from this feature, or an action that defers a command came back with an edit, a command or the preferred flag |
+| `-32602` | A field is missing, duplicated, malformed or different from the offer, the returned additional edits are not valid for the document, the returned command is malformed or has a blank identifier, the data did not come from this feature, the item promises nothing that this editor can resolve, or an action that defers a command came back with an edit, a command or the preferred flag |
 | `-32803` | A deferred action is no longer available |
-| `-32603` | The resolver returned an invalid edit, a completion command with a blank identifier, an invalid action command, or a part that the action did not promise |
+| `-32603` | The resolver returned an invalid edit, a completion command with a blank identifier, an invalid action command, or an edit or command that the item or action did not promise |
 
 Editors parse a command's `arguments` and write them again, so Heme compares their values and not their spelling. Key order, whitespace, string escapes and number forms such as `1.0`, `1` and `10e-1` make no difference. Neither does the sign of zero. Everything else does, including array order, Unicode normalization, and the presence, order and values of duplicate keys. Numbers are compared exactly. An editor that rounds a 64-bit integer to a JavaScript number has changed the command, and gets `-32602`. Send such integers as strings.
 
@@ -131,4 +155,4 @@ Any later edit makes an offer stale, including typing that an editor uses to fil
 
 ## Test it
 
-`TestClient` advertises every property above. Pass returned entries to `resolve_completion(item)` and `resolve_action(action)`. Use `action.is_deferred()` to see whether an edit or command is missing. `apply_action` refuses an unresolved action. See the [wire tests](../heme/features/resolution_tests.blood) for capability, staleness and malformed input cases, and the [action matrix](../heme/features/action_resolution_tests.blood) for each combination of client support and deferred parts.
+`TestClient` advertises every property above. Pass returned entries to `resolve_completion(item)` and `resolve_action(action)`. Use `action.is_deferred()` to see whether an edit or command is missing. `apply_action` refuses an unresolved action. See the [wire tests](../heme/features/resolution_tests.blood) for capability, staleness and malformed input cases, the [deferred completion tests](../heme/features/deferred_completion_tests.blood) for every combination of support and promised properties, and the [action matrix](../heme/features/action_resolution_tests.blood) for each combination of client support and deferred parts.
