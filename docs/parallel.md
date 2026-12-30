@@ -27,6 +27,21 @@ fn highlights(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<Vec<heme.
     .Value([heme.DocumentHighlight { range: span, kind: .Some(.Read) }])
 }
 
+fn analyze(mut _s: State, ctx: heme.Context, mut client: heme.Client) {
+    // A newer edit can replace this scan. Nothing in State depends on it.
+    if ctx.has_pending_change() { return }
+    let _ = ctx.offer_reads()
+    let issues: Vec<heme.Diagnostic> = []
+    for n in 0..ctx.document.line_count() {
+        if ctx.is_cancelled() { return }
+        let .Some(line) = ctx.document.line(n) else { continue }
+        if !line.starts_with("\t") { continue }
+        let .Some(range) = ctx.document.line_range(n, 0, 1) else { continue }
+        issues.push(heme.Diagnostic { range, severity: .Warning, message: "Indent with spaces" })
+    }
+    client.publish_diagnostics(ctx.document, move issues)
+}
+
 fn reads() -> heme.Reads {
     heme.Reads { hover: .Some(hover), document_highlight: .Some(highlights) }
 }
@@ -34,7 +49,8 @@ fn reads() -> heme.Reads {
 // Shared by main and the tests.
 fn server() -> heme.Server<State> fails { heme.RegistrationError } {
     heme.Server.checked_with_reads(move State {}, reads,
-        server_info: .Some(heme.ServerInfo { name: "Outline" }))?
+        server_info: .Some(heme.ServerInfo { name: "Outline" }),
+        analyze: .Some(analyze))?
 }
 
 pub fn main() -> u8 {
@@ -88,6 +104,10 @@ test "hover counts the characters before the cursor" {
     assert hover.contents.value == "2 characters before the cursor"
     let marks = editor.document_highlight("untitled:a", at)?.get()?
     assert marks.len() == 1 && marks[0].kind == .Some(.Read)
+    editor.replace("untitled:a", "unit\n\tchild")?
+    let published = editor.diagnostics("untitled:a").get()?
+    assert published.diagnostics.len() == 1 && published.diagnostics[0].range.start.line == 1
+    editor.shutdown()?
 }
 ```
 
@@ -149,6 +169,23 @@ Parallel outlines follow the editor's preferences for nesting, symbol kinds and 
 Parallel goto methods (`definition`, `declaration`, `type_definition` and `implementation`) negotiate each method's `linkSupport` independently and downgrade `.Links` to selection locations when unsupported, just like `Handlers` and `Handlers.structure`. Dynamic registration in `Handlers.dynamic_providers` works with every read provider.
 
 Heme validates `origin_selection_range`, document highlights, document symbols and any target in `ctx.document` against `ctx.document`'s exact scalar boundaries. Because workers intentionally do not copy `Documents`, targets pointing to other URIs are checked structurally (non-blank URI, valid range ordering and `target_range` containing `target_selection_range`), matching closed-file targets in `Handlers`. Inline hosts (`TestClient`, `Server.handle` and `Server.serve_stdio`) apply the same validation rules so tests and workers agree.
+
+## Serve reads during a slow analysis
+
+A slow `analyze` callback keeps the service thread busy. In the example above, `ctx.offer_reads()` lets a worker answer a hover for the newly committed text while the service looks for indentation problems. Without that call, reads wait until analysis returns.
+
+Call it from `analyze` during a text document open or change. It returns `true` if Heme admitted at least one waiting read or is ready to accept new ones. The analyzer can keep working either way. In a typing burst, check `ctx.has_pending_change()` first if it is safe to skip the whole scan. Keep state updates that depend on each edit in [document callbacks](document-events.md).
+
+Heme takes up to `min(ReadLimits.waiting, 64)` eligible requests from the front of the queue. Once the queue empties, incoming requests for that document can go straight to workers. An edit, a request for another document or any message that needs the service thread blocks every request behind it. This includes [completion that needs eager resolution](completion.md#run-on-a-worker). Cancellation can remove a blocker. Call `offer_reads()` again at a convenient checkpoint to retry.
+
+The offer shares one snapshot with the workers until `analyze` returns. It counts against `ReadLimits.snapshot_bytes`, including the usual allowance for one large document alone. Opening the offer may copy a document even if the editor never requests a read. Use it for analysis that takes long enough to justify that cost.
+
+Heme keeps ordinary dispatch in these cases.
+
+- The host runs callbacks inline, has no read workers or uses `SnapshotReads`. Notebook cells also keep ordinary dispatch.
+- Request hooks or an observer need to see callbacks in order. An editor reply deadline is active, including one started by `ctx.flush(mut client)`.
+- The request has invalid parameters, a duplicate ID, a disabled provider, more than 8 KiB of parameters or a string ID longer than 4 KiB.
+- The connection is stopping, the callback is cancelled, or the output queue or read pool has no room.
 
 ## Other hosts
 

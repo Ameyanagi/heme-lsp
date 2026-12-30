@@ -1,0 +1,394 @@
+namespace heme_concurrent
+
+priv fn sleep_poll_ms(ctx: heme.Context, total_ms: u64) {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let started = std.perf.now_ns()
+    let target = total_ms * MS
+    while !ctx.is_cancelled() {
+        let elapsed = std.perf.now_ns() - started
+        if elapsed >= target { break }
+        let step = std.num.min(5 * MS, target - elapsed)
+        let _ = pause.wait_timeout(step)
+    }
+}
+
+priv fn offer_stress_hover(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    for _ in 0..80 { if ctx.is_cancelled() { return .Empty } }
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn offer_stress_symbols(ctx: heme.ReadContext) -> heme.Answer<Vec<heme.DocumentSymbol>> {
+    let .Some(span) = ctx.document.range(0, ctx.document.text().len()) else { return .Empty }
+    .Value([heme.DocumentSymbol {
+        name: ctx.document.text().to_owned(), kind: .String, range: span, selection_range: span
+    }])
+}
+
+priv fn offer_stress_goto(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.GotoResult> {
+    let .Some(span) = ctx.document.range(0, ctx.document.text().len()) else { return .Empty }
+    let sel = heme.Range { start: at, end: at }
+    .Value(.Links([heme.LocationLink {
+        origin_selection_range: .Some(sel)
+        target_uri: "file:///rev/${ctx.document.text()}"
+        target_range: span
+        target_selection_range: sel
+    }]))
+}
+
+priv fn offer_stress_refs(ctx: heme.ReadContext, params: heme.ReferenceParams) -> heme.Answer<Vec<heme.Location>> {
+    let out: Vec<heme.Location> = [heme.Location {
+        uri: "file:///rev/${ctx.document.text()}"
+        range: heme.Range { start: params.position, end: params.position }
+    }]
+    if params.include_declaration {
+        if ctx.document.range(0, ctx.document.text().len()) is .Some(span) {
+            out.push(ctx.document.location(span))
+        }
+    }
+    .Value(move out)
+}
+
+priv fn offer_stress_marks(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    let .Some(span) = ctx.document.range(0, ctx.document.text().len()) else { return .Value([]) }
+    .Value([
+        heme.DocumentHighlight { range: span, kind: .Some(.Write) },
+        heme.DocumentHighlight { range: heme.Range { start: at, end: at }, kind: .Some(.Read) },
+    ])
+}
+
+priv fn offer_stress_reads() -> heme.Reads {
+    heme.Reads {
+        hover: .Some(offer_stress_hover)
+        document_symbols: .Some(offer_stress_symbols)
+        definition: .Some(offer_stress_goto)
+        references: .Some(offer_stress_refs)
+        document_highlight: .Some(offer_stress_marks)
+        declaration: .Some(offer_stress_goto)
+    }
+}
+
+priv fn offer_stress_analyze(mut _s: Counter, ctx: heme.Context, mut client: heme.Client) {
+    let _ = ctx.offer_reads()
+    // Short busy work so reads arrive both before and after offer_reads engages.
+    let started = std.perf.now_ns()
+    while !ctx.is_cancelled() && std.perf.now_ns() - started < 200000 { }
+    client.publish_diagnostics(ctx.document, move [])
+}
+
+priv fn feed_offer_stress(execution: heme.Execution, count: u64) {
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true}}}"#
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":CAPS}}"#.replace("CAPS", caps))
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":0,"text":"v0"}}}"#)
+    for i in 0..count {
+        if i % 2 == 1 {
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":"vVER"}]}}"#
+                .replace("VER", "$i"))
+        }
+        let req = match i % 7 {
+            0 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            1 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:a"}}}"#,
+            2 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/definition","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            3 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/references","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}}}"#,
+            4 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            5 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/declaration","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            // Malformed workDoneToken acts as a barrier and must fail with -32602.
+            _ => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"workDoneToken":false,"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+        }
+        deliver(execution, req.replace("ID", "$i"))
+        if i % 5 == 0 && i % 7 != 6 {
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$i"))
+        }
+    }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "offered reads racing with slow analysis, edits, cancellations and malformed requests preserve exact revisions" {
+    let count: u64 = 350
+    provide { std.tasks.PoolTasks } {
+        let execution = heme.Execution.with_reads(
+            heme.ExecutionLimits { messages: 6, output_messages: 4 },
+            heme.ReadLimits { workers: 2, waiting: 3, snapshot_bytes: 512 },
+        )
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.checked_with_reads(
+            move Counter {},
+            offer_stress_reads,
+            analyze: .Some(offer_stress_analyze),
+        )?
+        let messages = scope {
+            let output = fork { collect(execution) }
+            let input = fork { feed_offer_stress(execution, count) }
+            let code = run_with_readers(execution, mut server, 2, offer_stress_reads) ?? 9u8
+            assert code == 0
+            input.join_ok()
+            output.join_ok()
+        }
+        let seen = Vec.filled(count, 0u64)
+        let last_id: i64 = 0
+        for text in messages {
+            let msg = std.json.Cursor.new(text)
+            if msg.get_field("method")?.is_some() { continue }
+            let id = msg.field("id")?.as_i64()?
+            last_id = id
+            if id < 0 { continue }
+            let n = id.to_u64()
+            seen[n] += 1
+            if n % 7 == 6 {
+                assert msg.field("error")?.field("code")?.as_i64()? == -32602
+                continue
+            }
+            if msg.get_field("error")? is .Some(err) {
+                assert err.field("code")?.as_i64()? == -32800 && n % 5 == 0
+                continue
+            }
+            let latest = if n % 2 == 1 { n } else if n == 0 { 0u64 } else { n - 1 }
+            let want = "v$latest"
+            match n % 7 {
+                0 => assert msg.field("result")?.field("contents")?.field("value")?.as_str()? == want,
+                1 => assert msg.field("result")?.index(0)?.field("name")?.as_str()? == want,
+                2 => assert msg.field("result")?.index(0)?.field("targetUri")?.as_str()? == "file:///rev/$want",
+                3 => {
+                    assert msg.field("result")?.index(0)?.field("uri")?.as_str()? == "file:///rev/$want"
+                    assert msg.field("result")?.index(1)?.field("uri")?.as_str()? == "untitled:a"
+                },
+                4 => assert msg.field("result")?.index(0)?.field("range")?.field("end")?.field("character")?.as_u64()? == want.len(),
+                _ => assert msg.field("result")?.index(0)?.field("uri")?.as_str()? == "file:///rev/$want",
+            }
+        }
+        assert last_id == -2
+        for c in seen { assert c == 1 }
+        let load = execution.read_load()
+        assert load.waiting == 0 && load.running == 0 && load.snapshots == 0 && load.snapshot_bytes == 0
+    }
+}
+
+// --- Paired before-and-after latency experiments over real Duplex transport ---
+
+@derive(Copy)
+priv enum AnalysisWork { WaitForEdit, Pause { ms: u64 }, Scan }
+
+@derive(Copy)
+priv struct LatencyState {
+    offer: bool
+    work: AnalysisWork
+}
+
+priv fn simple_hover(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    let first = ctx.document.line(0) ?? ""
+    .Value(heme.Hover { text: first.to_owned() })
+}
+
+priv fn simple_reads() -> heme.Reads { heme.Reads { hover: .Some(simple_hover) } }
+
+priv fn scan_todo_count(doc: heme.Document, ctx: heme.Context) -> u64 {
+    let found: u64 = 0
+    for _pass in 0..256 {
+        for line_no in 0..doc.line_count() {
+            if line_no % 256 == 0 && ctx.is_cancelled() { return found }
+            let .Some(line) = doc.line(line_no) else { continue }
+            if line.contains("TODO") { found += 1 }
+        }
+    }
+    found
+}
+
+priv fn slow_latency_analyze(mut s: LatencyState, ctx: heme.Context, mut client: heme.Client) {
+    if ctx.document.version() <= 1 {
+        client.publish_diagnostics(ctx.document, move [])
+        return
+    }
+    if s.work is .WaitForEdit && ctx.document.version() == 3 { return }
+    let active = s.offer && ctx.offer_reads()
+    client.log_message(.Info, "analyze-start ${ctx.document.version()} $active")
+    ctx.flush(mut client)
+    if s.work is .Scan {
+        let count = scan_todo_count(ctx.document, ctx)
+        let diags: Vec<heme.Diagnostic> = if count > 0 {
+            let range = ctx.document.range(0, 4) ?? heme.Range {
+                start: heme.Position { line: 0, character: 0 }
+                end: heme.Position { line: 0, character: 1 }
+            }
+            [heme.Diagnostic { range, severity: .Warning, message: "found $count" }]
+        } else { [] }
+        client.publish_diagnostics(ctx.document, move diags)
+    } else {
+        if s.work is .Pause(ms) { sleep_poll_ms(ctx, ms) }
+        else {
+            // The editor will send this edit only after receiving the hover.
+            // The timeout lets an implementation that blocks the hover fail.
+            let started = std.perf.now_ns()
+            while !ctx.has_pending_change() && !ctx.is_cancelled() && std.perf.now_ns() - started < 3000 * MS {
+                sleep_poll_ms(ctx, 1)
+            }
+        }
+        client.publish_diagnostics(ctx.document, move [])
+    }
+}
+
+priv fn duplex_send(end: Duplex, body: str) fails { std.sys.IoError } {
+    end.write_all(heme.frame(body))?
+}
+
+priv fn duplex_recv(end: Duplex, mut decoder: heme.Decoder) -> str
+    fails { std.sys.IoError, heme.FrameError, std.Malformed } {
+    let scratch = std.bytes.Bytes.new()
+    loop {
+        if decoder.next()? is .Some(frame) { return frame.to_str()? }
+        let ready = end.wait_read(.Some(5000 * MS))
+        if ready is .Timeout { fail std.sys.io(.TimedOut, "<duplex>") }
+        scratch.clear()
+        let got = try { end.read(mut scratch)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?,
+        }
+        if got == 0 { fail std.sys.io(.UnexpectedEof, "<duplex>") }
+        decoder.push(scratch)
+    }
+}
+
+priv struct LatencyReport {
+    samples_ns: Vec<u64>
+    hover_before_diag: u64
+}
+
+priv fn run_latency_editor(editor_end: Duplex, state: LatencyState, filler: str, rounds: u64)
+    -> LatencyReport needs { std.test.Asserts }
+    fails { std.sys.IoError, heme.FrameError, std.Malformed, std.json.Bad } {
+    let decoder = heme.Decoder.new()
+    let samples: Vec<u64> = []
+    let before_diag: u64 = 0
+    duplex_send(editor_end, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#)?
+    let init = duplex_recv(editor_end, mut decoder)?
+    assert std.json.Cursor.new(init).field("id")?.as_i64()? == -1
+    duplex_send(editor_end, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)?
+    duplex_send(editor_end, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"init"}}}"#)?
+    let open_diag = duplex_recv(editor_end, mut decoder)?
+    assert std.json.Cursor.new(open_diag).field("method")?.as_str()? == "textDocument/publishDiagnostics"
+
+    for r in 0..rounds {
+        let ver = r + 2
+        let header = "TODO rev-$ver"
+        let text = if state.work is .Scan { "$header\n$filler" } else { header.clone() }
+        let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":TEXT}]}}"#
+            .replace("VER", "$ver").replace("TEXT", std.json.encode(text))
+        duplex_send(editor_end, change)?
+        let start_note = duplex_recv(editor_end, mut decoder)?
+        assert std.json.Cursor.new(start_note).field("method")?.as_str()? == "window/logMessage"
+        assert std.json.Cursor.new(start_note).field("params")?.field("message")?.as_str()? == "analyze-start $ver ${state.offer}"
+        let t0 = std.perf.now_ns()
+        duplex_send(editor_end, hover_request("$ver"))?
+        let saw_hover = false
+        let saw_diag = false
+        let hover_first = false
+        while !saw_hover || !saw_diag {
+            let wire = duplex_recv(editor_end, mut decoder)?
+            let msg = std.json.Cursor.new(wire)
+            if msg.get_field("method")? is .Some(m) {
+                assert m.as_str()? == "textDocument/publishDiagnostics"
+                assert msg.field("params")?.field("version")?.as_u64()? == ver
+                saw_diag = true
+            } else {
+                let elapsed = std.perf.now_ns() - t0
+                assert msg.field("id")?.as_u64()? == ver
+                let got = msg.field("result")?.field("contents")?.field("value")?.as_str()?
+                assert got == header
+                if !saw_diag { hover_first = true }
+                samples.push(elapsed)
+                saw_hover = true
+                if state.work is .WaitForEdit {
+                    duplex_send(editor_end, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":3},"contentChanges":[{"text":"acknowledged"}]}}"#)?
+                }
+            }
+        }
+        if hover_first { before_diag += 1 }
+    }
+    duplex_send(editor_end, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)?
+    let stop = duplex_recv(editor_end, mut decoder)?
+    assert std.json.Cursor.new(stop).field("id")?.as_i64()? == -2
+    duplex_send(editor_end, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    LatencyReport { samples_ns: move samples, hover_before_diag: before_diag }
+}
+
+priv fn measure_hover_during_analyze(offer: bool, work: AnalysisWork, rounds: u64)
+    -> LatencyReport needs { std.tasks.Tasks, std.test.Asserts }
+    fails { heme.RegistrationError } {
+    let (server_end, editor_end) = Duplex.pair(65536)
+    defer Duplex.close(move server_end)
+    defer Duplex.close(move editor_end)
+    let state = LatencyState { offer, work }
+    let server = heme.Server.checked_with_reads(move state, simple_reads, analyze: .Some(slow_latency_analyze))?
+    let options = ParallelOptions {
+        base: Options { grace_ms: 500, stall_ms: 5000 }
+        reads: heme.ReadLimits { workers: 2, waiting: 8 }
+    }
+    let filler = if work is .Scan { "ordinary prose line without markers for scanning work\n".repeat(4096) } else { "" }
+    let (code, report) = scope {
+        let editor = fork {
+            let out: Option<LatencyReport> = try run_latency_editor(editor_end, state, filler, rounds)
+            out
+        }
+        let exit_code: Option<u8> = provide { Transport.Duplex(server_end) } {
+            try serve_transport_registered(mut server, simple_reads, options)
+        }
+        (exit_code, editor.join_ok())
+    }
+    assert code == .Some(0u8)
+    let .Some(measured) = move report else {
+        assert false
+        return LatencyReport { samples_ns: [], hover_before_diag: 0 }
+    }
+    measured
+}
+
+priv fn percentile_us(samples: Vec<u64>, pct: u64) -> u64 {
+    let sorted = samples.clone()
+    sorted.sort()
+    sorted[(sorted.len() - 1) * pct / 100] / 1000
+}
+
+@tag("native", "threads")
+test "offered reads deliver a hover before the editor releases the analyzer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let report = measure_hover_during_analyze(true, .WaitForEdit, 1)?
+        assert report.hover_before_diag == 1
+    }
+}
+
+// Report real latencies, but do not make correctness depend on a busy
+// host scheduling a worker inside a narrow time window.
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "offered reads measure hover latency during a slow 200ms analysis callback over duplex transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rounds: u64 = 5
+        let base = measure_hover_during_analyze(false, .Pause(200), rounds)?
+        let opt = measure_hover_during_analyze(true, .Pause(200), rounds)?
+        let base_p50 = percentile_us(base.samples_ns, 50)
+        let base_max = percentile_us(base.samples_ns, 100)
+        let opt_p50 = percentile_us(opt.samples_ns, 50)
+        let opt_max = percentile_us(opt.samples_ns, 100)
+        std.sys.Stdio.eprintln("offer_reads 200ms analyze: baseline p50=${base_p50}us max=${base_max}us (before_diag=${base.hover_before_diag}/$rounds); opt-in p50=${opt_p50}us max=${opt_max}us (before_diag=${opt.hover_before_diag}/$rounds)")
+        assert base.hover_before_diag == 0 && opt.samples_ns.len() == rounds
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "offered reads measure hover latency during a CPU-bound document scan" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rounds: u64 = 4
+        let base = measure_hover_during_analyze(false, .Scan, rounds)?
+        let opt = measure_hover_during_analyze(true, .Scan, rounds)?
+        let base_p50 = percentile_us(base.samples_ns, 50)
+        let base_max = percentile_us(base.samples_ns, 100)
+        let opt_p50 = percentile_us(opt.samples_ns, 50)
+        let opt_max = percentile_us(opt.samples_ns, 100)
+        std.sys.Stdio.eprintln("offer_reads CPU scan: baseline p50=${base_p50}us max=${base_max}us (before_diag=${base.hover_before_diag}/$rounds); opt-in p50=${opt_p50}us max=${opt_max}us (before_diag=${opt.hover_before_diag}/$rounds)")
+        assert base.hover_before_diag == 0 && opt.samples_ns.len() == rounds
+    }
+}

@@ -50,6 +50,11 @@ callback in order. The next `ctx.previous` refers to the last applied
 snapshot, even if you skipped its diagnostics. When correctness depends
 on every analysis, keep doing the work.
 
+If your server also uses document-only [parallel reads](parallel.md#serve-reads-during-a-slow-analysis),
+call `let _ = ctx.offer_reads()` after checking `ctx.has_pending_change()`
+so workers can answer hover, completion, outline and navigation requests for the
+newly committed document while a long `analyze` runs.
+
 ## Compare two snapshots
 
 Use `ctx.document.byte_change_since(old)` when the final text matters more than the intermediate steps. For a readable `old` snapshot it returns `None` only when the bytes are identical. Otherwise `ByteChange` describes one replacement, including the gaps between disjoint edits.

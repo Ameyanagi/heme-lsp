@@ -88,6 +88,10 @@ The [pending change model](../heme/execution/pending_change_model_tests.blood) c
 
 The [parallel read outcomes model](../heme/execution/read_outcome_model_tests.blood) covers 2,078 states and 4,482 transitions across worker answers, provider errors, cancellations, input stall relief, reused IDs beside stale workers, parked reads and shutdown ordering. It checks that pending completions never exceed the read pool capacity, late stale worker returns never emit duplicate outcomes and `shutdown` runs only after every handed-off read's `after_handoff` callback has been delivered. Negative controls verify that early shutdown, late duplicate outcomes and dropped observer deliveries are caught.
 
+The [model for reads during analysis](../heme/execution/offer_reads_model_tests.blood) covers 759 states and 1,783 transitions at depth 15, with 14 required goals. One worker, one waiting slot and a zero byte budget force two revisions to take turns. Four negative controls let reads cross an edit or a malformed request, ignore the snapshot limit or keep an offer active after the analyzer returns. [Completion tests](../heme/execution/offer_completion_tests.blood) check the same trigger, retry policy and resolver behavior for a queued request and one arriving during analysis.
+
+In the [duplex test](../runner/offer_reads_tests.blood) the analyzer waits for an edit that the editor sends only after receiving hover. Separate timing runs measure a 200 ms delay and a CPU-bound scan. Run `blood test --frozen --release --show-output -k 'offered reads measure hover latency'` to compare them with ordinary dispatch.
+
 The [checked reads matrix](../verification/checked_reads_tests.blood) tries 256
 ways to register hover and document symbols across `Handlers` and `Reads`,
 including missing providers, duplicate registrations, labels, batching and

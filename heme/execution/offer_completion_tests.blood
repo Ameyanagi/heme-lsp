@@ -1,0 +1,91 @@
+namespace heme
+
+// These calls straddle both an edit and a resolver barrier. Check the
+// already queued prefix and the live intake path against inline dispatch.
+priv fn offer_completion_table() -> Reads {
+    Reads {
+        hover: .Some({ ctx, _at =>
+            let stale = ctx.stale_requests
+            .Value(Hover { text: "hover/${ctx.document.version()}/${stale.cancel}/${stale.retry_on_content_modified}" })
+        })
+        completion: .Some({ ctx, at, why =>
+            let .Character(ch) = why else { return Answer.Empty }
+            let .Some(prefix) = ctx.line_prefix(at) else { return Answer.Empty }
+            let stale = ctx.stale_requests
+            let lazy = ctx.can_defer(.Detail)
+            let item = CompletionItem {
+                label: "$prefix/$ch/${ctx.document.version()}/${stale.cancel}/${stale.retry_on_content_modified}/$lazy"
+            }
+            item.resolve_with("selection", DeferredCompletion { detail: true })
+            .Value(CompletionList { items: [move item] })
+        })
+    }
+}
+
+priv fn offer_complete_detail(mut s: OfferProbe, _ctx: Context, _item: CompletionItem, mut _client: Client)
+    -> Answer<CompletionResolution> {
+    s.step_events.push("detail")
+    .Value(CompletionResolution { detail: .Some("chosen") })
+}
+
+priv fn offer_menu_analyze(mut s: OfferProbe, ctx: Context, mut _client: Client) {
+    if ctx.document.version() != 2 { return }
+    let .Some(x) = hook_execution(ctx.workspace) else { return }
+    s.results.push(ctx.offer_reads())
+    for request in s.mid_bodies { if !accepted(x, request) { s.ok = false } }
+    let waiting = x.read_load().waiting
+    let queued = x.load().queued
+    let drained = drain_workers_once(x, offer_completion_table())
+    s.step_events.push("$waiting/$queued/$drained")
+}
+
+priv fn offer_menu_calls(trigger: str = "水") -> Vec<str> {
+    let context = r#","context":{"triggerKind":2,"triggerCharacter":"CHAR"}"#.replace("CHAR", trigger)
+    let completion = offer_nav_msg(r#""0/水""#, "textDocument/completion", "untitled:a", context)
+    [
+        offer_hover_msg("41", "untitled:a"),
+        completion.replace(r#""character":0"#, r#""character":3"#),
+        offer_hover_msg("42", "untitled:a"),
+    ]
+}
+
+@tag("native")
+test "offer_reads preserves trigger and retry preferences and stops at an eager or invalid completion" {
+    for prequeued in [false, true] {
+        for mode in ["lazy", "eager", "neovim", "bad"] {
+            let init = menu_handshake(if mode == "eager" { 0 } else { 15 }, mode == "neovim")
+                .replace(r#""textDocument":"#,
+                    r#""general":{"staleRequestSupport":{"cancel":true,"retryOnContentModified":["textDocument/completion"]}},"textDocument":"#)
+            let requests = offer_menu_calls(if mode == "bad" { "ab" } else { "水" })
+            let server = Server.checked_with_reads(move OfferProbe {}, offer_completion_table,
+                analyze: .Some(offer_menu_analyze), resolve_completion: .Some(offer_complete_detail))?
+            let _ = server.handle(init)?
+            let _ = server.handle(READY)?
+            let _ = server.handle(offer_open_msg("untitled:a", "old"))?
+            let change = offer_change_msg("untitled:a", 2, "map.")
+            let inline = server.clone()
+            let _ = inline.handle(change)?
+            let expected: Vec<str> = []
+            for request in requests {
+                for body in inline.handle(request)? { expected.push(body.to_str()?) }
+            }
+            assert expected.len() == 3 && expected[0].contains("hover/2/true/false")
+            let menu = std.json.Cursor.new(expected[1])
+            assert menu.field("id")?.as_str()? == "0/水"
+            if mode == "bad" { assert menu.field("error")?.field("code")?.as_i64()? == -32602 }
+            else { assert expected[1].contains("map/水/2/true/true/") }
+            let rig = new_rig(ReadLimits { workers: 2, waiting: 4 })
+            defer close_rig(move rig)
+            assert accepted(rig.x, change)
+            if prequeued { for request in requests { assert accepted(rig.x, request) } }
+            else { server.service.mid_bodies = move requests }
+            let _ = settle_offer(mut rig, mut server)?
+            assert server.service.ok && server.service.results == [true]
+            let early = mode == "lazy"
+            assert server.service.step_events[0] == (if early { "3/0/3" } else { "1/2/1" })
+            assert drain_workers_once(rig.x, offer_completion_table()) == (if early { 0u64 } else { 1u64 })
+            assert bodies(rig.x) == expected
+            assert !offer_window_open(rig.x) && rig.x.read_load().snapshot_bytes == 0
+        }
+    }
+}

@@ -25,7 +25,7 @@ pub struct ExecutionLoad {
 
 // The arrival time orders input against the time limits on editor requests.
 // A callback that saw a progress cancellation has set polled.
-priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0, polled: bool = false }
+priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0, polled: bool = false, seq: u64 = 0 }
 
 // Everything the threads share. A request is outstanding while it is queued,
 // named by running, suspended or held by reads. Under the lock it leaves that state
@@ -34,6 +34,7 @@ priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0, po
 priv linear struct Traffic {
     limits: ExecutionLimits
     queue: Vec<Job> = []
+    next_seq: u64 = 0
     bytes: u64 = 0
     busy: bool = false
     running: Option<jsonrpc.Id> = .None
@@ -87,6 +88,7 @@ priv enum Step { Run { job: Job }, ReadDone { done: CompletedRead }, Idle, Done 
 pub struct Execution {
     priv traffic: std.sync.Mutex<Traffic>
     priv current: Cancellation
+    priv intake_offered: std.sync.Atomic<bool>
     // One pending wake per waiting role. A waiter rechecks the state, so a
     // wake that finds the slot full is already covered by the one inside.
     priv work: std.sync.Channel<()>
@@ -120,6 +122,7 @@ priv fn new_execution(limits: ExecutionLimits, reads: Option<ReadLimits>) -> Exe
     Execution {
         traffic: std.sync.Mutex.new(Traffic { limits: bounded, reads: move pool })
         current: Cancellation.new()
+        intake_offered: std.sync.Atomic.new(false)
         work: std.sync.Channel.new(1)
         input_room: std.sync.Channel.new(1)
         output_room: std.sync.Channel.new(1)
@@ -131,11 +134,12 @@ priv fn new_execution(limits: ExecutionLimits, reads: Option<ReadLimits>) -> Exe
 
 /// Release the queues after every role has returned.
 pub fn Execution.close(move execution: Execution) {
-    let Execution { traffic, current, work, input_room, output_room, output, reads, .. } = move execution
+    let Execution { traffic, current, intake_offered, work, input_room, output_room, output, reads, .. } = move execution
     let Traffic { reads: pool, .. } = std.sync.Mutex.into_inner(move traffic)
     close_read_pool(move pool)
     let Cancellation { flag } = move current
     let _ = std.sync.Atomic.into_inner(move flag)
+    let _ = std.sync.Atomic.into_inner(move intake_offered)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move input_room)
     std.sync.Channel.release(move output_room)
@@ -240,6 +244,10 @@ pub fn Execution.offer(execution: Execution, move incoming: Incoming) -> Option<
 }
 
 priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
+    if offer_window_open(execution) && try_offered_intake(execution, incoming, now) {
+        wake(execution.reads)
+        return .None
+    }
     let (left, retired): (Option<Incoming>, bool) = execution.traffic.with { mut t => {
         let refused = admit(mut t, execution, move incoming, now)
         if refused.is_none() { t.blocked = .None }
@@ -282,8 +290,9 @@ priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now
     if shutdown { t.shutdowns += 1 }
     if exits || shutdown { begin_stop(mut t, now) }
     let Incoming { work, id, size } = move incoming
+    t.next_seq += 1
     t.bytes += size
-    t.queue.push(Job { work: move work, id: move id, size, at: now })
+    t.queue.push(Job { work: move work, id: move id, size, at: now, seq: t.next_seq })
     .None
 }
 
@@ -386,7 +395,7 @@ priv fn expire_at(execution: Execution, now: u64, grace_ns: u64) -> Option<u64> 
 /// Output can no longer be delivered. Drop the queues, tell every running
 /// callback, and make every role return.
 pub fn Execution.abort(execution: Execution) {
-    execution.traffic.with { mut t => {
+    let dropped: Option<Snapshot> = execution.traffic.with { mut t => {
         t.aborted = true
         t.ended = true
         t.closed = true
@@ -402,12 +411,15 @@ pub fn Execution.abort(execution: Execution) {
         t.shutdowns = 0
         t.bytes = 0
         settle_reads(mut t, execution.read_flags, .None)
+        let offered = revoke_offered_locked(mut t, execution)
         clear_idle_indexes(mut t.reads)
         t.reads.completions.clear()
         t.output.clear()
         t.output_bytes = 0
         execution.current.cancel()
+        move offered
     } }
+    if move dropped is .Some(snapshot) { release_snapshot(move snapshot) }
     execution.wake_all()
 }
 
@@ -462,6 +474,7 @@ priv fn complete_at(execution: Execution, request: bool, shutdown: bool, refused
         t.running = .None
         t.live_work = .None
         t.callback = .None
+        t.reads.offer_disabled = false
         renew_grace(mut t, now)
         note_progress(mut t, now)
         if shutdown && t.shutdowns > 0 { t.shutdowns -= 1 }

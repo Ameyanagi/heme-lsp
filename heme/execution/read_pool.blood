@@ -76,6 +76,9 @@ priv linear struct ReadPool {
     started: u64 = 0
     // Monotonic LRU order for idle cached index snapshots.
     uses: u64 = 0
+    // Temporary opt-in exposure of one already committed document during analyze.
+    offered: Option<ReadOfferPolicy> = .None
+    offer_disabled: bool = false
 }
 
 // No slots means that every request runs on the service thread.
@@ -116,30 +119,39 @@ priv fn ReadPool.held_bytes(pool: ReadPool) -> u64 {
 }
 
 // The length if no read holds this revision.
-priv fn ReadPool.find(pool: ReadPool, revision: u64) -> u64 {
+priv fn find_read_snapshot(pool: ReadPool, revision: u64) -> u64 {
     let i: u64 = 0
     while i < pool.snapshots.len() && pool.snapshots[i].revision != revision { i += 1 }
     i
 }
 
-priv fn ReadPool.has_room(pool: ReadPool, revision: u64, bytes: u64) -> bool {
-    if pool.waiting.len() >= pool.limits.waiting { return false }
-    if pool.snapshots.is_empty() || pool.find(revision) < pool.snapshots.len() { return true }
+priv fn read_snapshot_fits(pool: ReadPool, revision: u64, bytes: u64) -> bool {
+    if pool.snapshots.is_empty() || find_read_snapshot(pool, revision) < pool.snapshots.len() { return true }
     let held = pool.held_bytes()
     held <= pool.limits.snapshot_bytes && bytes <= pool.limits.snapshot_bytes - held
 }
 
-// One reader of this revision is done. The last one frees the snapshot.
-priv fn ReadPool.release(mut pool: ReadPool, revision: u64) {
-    let i = pool.find(revision)
+priv fn ReadPool.has_room(pool: ReadPool, revision: u64, bytes: u64) -> bool {
+    if pool.waiting.len() >= pool.limits.waiting { return false }
+    read_snapshot_fits(pool, revision, bytes)
+}
+
+// Remove the final pin under the traffic lock. Callers can release the
+// detached document after unlocking, including an unused analysis offer.
+priv fn unpin_read_document(mut pool: ReadPool, revision: u64) -> Option<Snapshot> {
+    let i = find_read_snapshot(pool, revision)
     pool.snapshots[i].readers -= 1
-    if pool.snapshots[i].readers > 0 { return }
-    let last = pool.snapshots.try_remove(i)
+    if pool.snapshots[i].readers > 0 { return .None }
+    pool.snapshots.try_remove(i)
+}
+
+priv fn ReadPool.release(mut pool: ReadPool, revision: u64) {
+    let last = unpin_read_document(mut pool, revision)
     if move last is .Some(snapshot) { release_snapshot(move snapshot) }
 }
 
 priv fn pin_read_document(mut pool: ReadPool, revision: u64, bytes: u64, document: Shared<Document>) {
-    let i = pool.find(revision)
+    let i = find_read_snapshot(pool, revision)
     if i < pool.snapshots.len() {
         pool.snapshots[i].readers += 1
         return
@@ -178,7 +190,7 @@ priv fn total_index_bytes(pool: ReadPool) -> u64 {
 priv fn has_room_with_index(pool: ReadPool, revision: u64, doc_bytes: u64, key: SnapshotKey) -> bool {
     if !pool.has_room(revision, doc_bytes) { return false }
     if pool.snapshots.is_empty() { return true }
-    let has_doc = pool.find(revision) < pool.snapshots.len()
+    let has_doc = find_read_snapshot(pool, revision) < pool.snapshots.len()
     let idx_pos = find_index_slot(pool, key.scope, key.revision)
     let has_idx = idx_pos < pool.indexes.len()
     let need_doc = if has_doc { 0u64 } else { doc_bytes }
@@ -232,7 +244,7 @@ priv fn pin_read_index(mut pool: ReadPool, key: SnapshotKey, revision: u64, doc_
     staged: Option<u64>) -> Option<u64> {
     let i = find_index_slot(pool, key.scope, key.revision)
     if i == pool.indexes.len() {
-        let need_doc = if pool.find(revision) < pool.snapshots.len() { 0u64 } else { doc_bytes }
+        let need_doc = if find_read_snapshot(pool, revision) < pool.snapshots.len() { 0u64 } else { doc_bytes }
         evict_superseded_idle(mut pool, key.scope)
         evict_idle_for(mut pool, need_doc.saturating_add(key.bytes), true)
         let handle = staged?
@@ -408,7 +420,7 @@ priv fn read_room(execution: Execution, revision: u64, bytes: u64, index: Option
             return ReadRoom.Full
         }
         if callback { resume_parked(mut t, execution, now) }
-        let i = t.reads.find(revision)
+        let i = find_read_snapshot(t.reads, revision)
         ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
     } }
 }
@@ -452,15 +464,15 @@ priv fn note_handoff<S: std.Storable>(execution: Execution, mut service: S, hand
 
 // Invalid input stays on the ordinary path so hooks and wire errors follow
 // precisely the same rules with and without workers.
-priv fn worker_plan(documents: Documents, client: Client, reads: ReadMethods, req: jsonrpc.Request)
-    -> Option<ReadPlan> from { documents } {
+priv fn worker_plan(targets: TargetDocs, client: Client, reads: ReadMethods, req: jsonrpc.Request)
+    -> Option<ReadPlan> from { targets } {
     if !valid_id(req.id) { return .None }
     let .Some(method) = read_method(reads, req.method) else { return .None }
     if method is .Completion && completion_needs_service(client.read_completion) { return .None }
     if !provider_enabled(client, req.method) { return .None }
     if (try request_tokens(req)).is_err() { return .None }
     let unused = std.bytes.Bytes.new()
-    let .Ok(plan) = try plan_read(documents, client, method, req, mut unused) else { return .None }
+    let .Ok(plan) = try plan_read(targets, client, method, req, mut unused) else { return .None }
     plan
 }
 
@@ -470,7 +482,8 @@ priv fn worker_plan(documents: Documents, client: Client, reads: ReadMethods, re
 priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>, job: Job) -> ReadRoute {
     if execution.read_flags.is_empty() || !(server.phase is .Ready) { return .Ordinary }
     let .Message(.Request(req)) = job.work else { return .Ordinary }
-    let .Some(plan) = worker_plan(server.documents, server.client, read_methods(server.reads), req) else {
+    let targets = TargetDocs.Workspace(server.documents)
+    let .Some(plan) = worker_plan(targets, server.client, read_methods(server.reads), req) else {
         return .Ordinary
     }
     let doc = plan.document
@@ -567,7 +580,7 @@ priv fn take_read(execution: Execution) -> ReadStep {
         while slot < t.reads.slots.len() && t.reads.slots[slot].busy { slot += 1 }
         if slot == t.reads.slots.len() { return (ReadStep.Idle, false) }
         let .Ok(job) = try t.reads.waiting.remove(0) else { return (ReadStep.Idle, false) }
-        let document = t.reads.snapshots[t.reads.find(job.revision)].document.share()
+        let document = t.reads.snapshots[find_read_snapshot(t.reads, job.revision)].document.share()
         t.reads.started += 1
         t.reads.slots[slot] = ReadSlot {
             busy: true, id: .Some(job.id.clone()), revision: job.revision

@@ -1,0 +1,698 @@
+namespace heme
+
+// Bounded state-transition model for opt-in `Context.offer_reads()` during a
+// slow text-document `analyze` callback.
+//
+// Limits: 1 worker, 1 waiting slot, tight `snapshot_bytes = 0` (at most one
+// document revision pinned at a time).
+//
+// Actors:
+// - `old`: an optional v1 hover already running on Worker 0 before didChange(v2)
+//   enters `analyze(v2)`. Blocks `offer_reads()` under the tight budget until
+//   it returns.
+// - `r1` (id 1): valid hover, cancellable at any stage.
+// - `r2` (id 2): second valid hover (ordered after `r1`).
+// - `barrier`: either an `Edit` (`didChange(v3, "three")`) or a malformed hover
+//   `Bad` (`workDoneToken: false`, id "bad", must reply -32602). Neither may
+//   be overtaken by a later read.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OfferPhase { Before, Inside, After }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OldStage { Absent, Running, Done }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OfferReadStage {
+    Absent
+    Queued
+    Held
+    Dropped
+    Waiting { ver: u8 }
+    Running { ver: u8 }
+    Stale { ver: u8 }
+    Retired
+    Cancelled
+    Answered { ver: u8 }
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OfferBarrierKind { None, Edit, Bad }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OfferBarrierStage { Absent, Queued, Done }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OfferQueueItem { Read1, Read2, Edit, Bad }
+
+@derive(Eq, std.Hash, Show)
+priv struct OfferState {
+    phase: OfferPhase = .Before
+    version: u8 = 1
+    offered: bool = false
+    old: OldStage = .Absent
+    r1: OfferReadStage = .Absent
+    r2: OfferReadStage = .Absent
+    barrier: OfferBarrierKind = .None
+    barrier_stage: OfferBarrierStage = .Absent
+    queue: Vec<OfferQueueItem> = []
+    snap_v1: u8 = 0
+    snap_v2: u8 = 0
+    snap_v3: u8 = 0
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum OfferAction {
+    StartOld
+    EnterAnalyze
+    OfferReads
+    Ask1
+    Ask2
+    SendEdit
+    SendBad
+    Cancel1
+    StartWorker
+    FinishWorker
+    LeaveAnalyze
+    Serve
+}
+
+@derive(Copy, Eq)
+priv enum OfferFault {
+    None
+    AdvancePastEdit
+    AdvancePastBad
+    IgnoreBudget
+    LeakWindow
+}
+
+@derive(Copy)
+priv struct OfferModel {}
+
+priv fn offer_waiting_is_empty(s: OfferState) -> bool {
+    !(s.r1 is .Waiting(_)) && !(s.r2 is .Waiting(_))
+}
+
+priv fn offer_worker_busy(s: OfferState) -> bool {
+    s.old is .Running || s.r1 is .Running(_) || s.r1 is .Stale(_) || s.r2 is .Running(_)
+}
+
+priv fn offer_held_any(s: OfferState) -> bool {
+    s.r1 is .Held | .Dropped || s.r2 is .Held
+}
+
+priv fn offer_pin_count(s: OfferState, ver: u8) -> u8 {
+    let n: u8 = 0
+    if ver == 1 && s.old is .Running { n += 1 }
+    if ver == 2 && s.offered { n += 1 }
+    if s.r1 is .Waiting(v) | .Running(v) | .Stale(v) && v == ver { n += 1 }
+    if s.r2 is .Waiting(v) | .Running(v) && v == ver { n += 1 }
+    n
+}
+
+priv fn offer_recompute_pins(mut s: OfferState) {
+    s.snap_v1 = offer_pin_count(s, 1)
+    s.snap_v2 = offer_pin_count(s, 2)
+    s.snap_v3 = offer_pin_count(s, 3)
+}
+
+priv fn offer_tight_fits(s: OfferState, ver: u8) -> bool {
+    let p1 = offer_pin_count(s, 1)
+    let p2 = offer_pin_count(s, 2)
+    let p3 = offer_pin_count(s, 3)
+    match ver {
+        1 => p2 == 0 && p3 == 0,
+        2 => p1 == 0 && p3 == 0,
+        3 => p1 == 0 && p2 == 0,
+        _ => false,
+    }
+}
+
+priv fn offer_step_call(mut s: OfferState) {
+    if !offer_tight_fits(s, 2) { return }
+    if s.queue.is_empty() {
+        s.offered = true
+        return
+    }
+    if !offer_waiting_is_empty(s) { return }
+    match s.queue[0] {
+        .Read1 => {
+            let _ = try s.queue.remove(0)
+            s.r1 = .Waiting(2)
+            if s.queue.is_empty() { s.offered = true }
+        },
+        .Read2 => {
+            let _ = try s.queue.remove(0)
+            s.r2 = .Waiting(2)
+            if s.queue.is_empty() { s.offered = true }
+        },
+        .Edit | .Bad => (),
+    }
+}
+
+priv fn offer_step_serve(mut s: OfferState) {
+    if s.r1 is .Dropped {
+        s.r1 = .Cancelled
+        return
+    }
+    if s.r1 is .Held {
+        if offer_waiting_is_empty(s) && offer_tight_fits(s, s.version) { s.r1 = .Waiting(s.version) }
+        return
+    }
+    if s.r2 is .Held {
+        if offer_waiting_is_empty(s) && offer_tight_fits(s, s.version) { s.r2 = .Waiting(s.version) }
+        return
+    }
+    let .Ok(head) = try s.queue.remove(0) else { return }
+    match head {
+        .Edit => {
+            s.version = 3
+            s.barrier_stage = .Done
+        },
+        .Bad => {
+            s.barrier_stage = .Done
+        },
+        .Read1 => {
+            if offer_waiting_is_empty(s) && offer_tight_fits(s, s.version) {
+                s.r1 = .Waiting(s.version)
+            } else {
+                s.r1 = .Held
+            }
+        },
+        .Read2 => {
+            if offer_waiting_is_empty(s) && offer_tight_fits(s, s.version) {
+                s.r2 = .Waiting(s.version)
+            } else {
+                s.r2 = .Held
+            }
+        },
+    }
+}
+
+impl verify.Named<OfferAction> for OfferModel {
+    fn action_name(_m: Self, action: OfferAction) -> str { "$action" }
+}
+
+impl verify.Model<OfferState, OfferAction> for OfferModel {
+    fn init(_m: Self, mut out: Vec<OfferState>) { out.push(OfferState {}) }
+
+    fn actions(_m: Self, s: OfferState, mut out: Vec<OfferAction>) {
+        if s.phase is .Before {
+            if s.old is .Absent { out.push(.StartOld) }
+            out.push(.EnterAnalyze)
+            return
+        }
+        if s.phase is .Inside {
+            if !s.offered || !s.queue.is_empty() { out.push(.OfferReads) }
+            if s.r1 is .Absent && s.queue.len() < 2 { out.push(.Ask1) }
+            if !(s.r1 is .Absent) && s.r2 is .Absent && s.queue.len() < 2 { out.push(.Ask2) }
+            if s.barrier is .None && s.queue.len() < 2 {
+                out.push(.SendEdit)
+                out.push(.SendBad)
+            }
+            out.push(.LeaveAnalyze)
+        }
+        if s.r1 is .Queued | .Held | .Waiting(_) | .Running(_) { out.push(.Cancel1) }
+        if !offer_worker_busy(s) && !offer_waiting_is_empty(s) { out.push(.StartWorker) }
+        if offer_worker_busy(s) { out.push(.FinishWorker) }
+        if s.phase is .After && (offer_held_any(s) || !s.queue.is_empty()) { out.push(.Serve) }
+    }
+
+    fn step(_m: Self, s: OfferState, action: OfferAction) -> Option<OfferState> {
+        let next = s.clone()
+        match action {
+            .StartOld => { next.old = .Running },
+            .EnterAnalyze => {
+                next.phase = .Inside
+                next.version = 2
+            },
+            .OfferReads => offer_step_call(mut next),
+            .Ask1 => {
+                if s.offered && s.queue.is_empty() && offer_waiting_is_empty(s) {
+                    next.r1 = .Waiting(2)
+                } else {
+                    next.r1 = .Queued
+                    next.queue.push(.Read1)
+                }
+            },
+            .Ask2 => {
+                if s.offered && s.queue.is_empty() && offer_waiting_is_empty(s) {
+                    next.r2 = .Waiting(2)
+                } else {
+                    next.r2 = .Queued
+                    next.queue.push(.Read2)
+                }
+            },
+            .SendEdit => {
+                next.barrier = .Edit
+                next.barrier_stage = .Queued
+                next.queue.push(.Edit)
+            },
+            .SendBad => {
+                next.barrier = .Bad
+                next.barrier_stage = .Queued
+                next.queue.push(.Bad)
+            },
+            .Cancel1 => match s.r1 {
+                .Queued => {
+                    next.queue = [item for item in s.queue if !(item is .Read1)]
+                    next.r1 = .Cancelled
+                },
+                .Held => { next.r1 = .Dropped },
+                .Waiting(_) => { next.r1 = .Cancelled },
+                .Running(v) => { next.r1 = .Stale(v) },
+                _ => return .None,
+            },
+            .StartWorker => {
+                if s.r1 is .Waiting(v) { next.r1 = .Running(v) }
+                else if s.r2 is .Waiting(v) { next.r2 = .Running(v) }
+                else { return .None }
+            },
+            .FinishWorker => {
+                if s.old is .Running { next.old = .Done }
+                else if s.r1 is .Running(v) { next.r1 = .Answered(v) }
+                else if s.r1 is .Stale(_) { next.r1 = .Retired }
+                else if s.r2 is .Running(v) { next.r2 = .Answered(v) }
+                else { return .None }
+            },
+            .LeaveAnalyze => {
+                next.phase = .After
+                next.offered = false
+            },
+            .Serve => offer_step_serve(mut next),
+        }
+        offer_recompute_pins(mut next)
+        .Some(move next)
+    }
+
+    fn check(_m: Self, s: OfferState, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("offer_reads", .Custom("implementation diverged"))) }
+        let snapshots_live = (if s.snap_v1 > 0 { 1u8 } else { 0 }) + (if s.snap_v2 > 0 { 1u8 } else { 0 }) +
+            (if s.snap_v3 > 0 { 1u8 } else { 0 })
+        if snapshots_live > 1 {
+            broken.push(verify.FailureId.invariant("offer_reads", .Custom("exceeded tight snapshot budget")))
+        }
+        if !(s.phase is .Inside) && s.offered {
+            broken.push(verify.FailureId.invariant("offer_reads", .Custom("offer window outlived analyze")))
+        }
+        let waiting: u8 = (if s.r1 is .Waiting(_) { 1u8 } else { 0 }) + (if s.r2 is .Waiting(_) { 1u8 } else { 0 })
+        if waiting > 1 {
+            broken.push(verify.FailureId.invariant("offer_reads", .Custom("exceeded waiting read limit")))
+        }
+    }
+}
+
+priv struct ActiveWorker {
+    owner: u8
+    slot: u64
+    job: ReadJob
+}
+
+priv const MODEL_BAD_HOVER: str = r#"{"jsonrpc":"2.0","id":"bad","method":"textDocument/hover","params":{"workDoneToken":false,"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#
+
+priv struct OfferTraceState {
+    actions: Vec<OfferAction> = []
+    pos: u64 = 0
+    v1_rev: u64 = 0
+    v2_rev: u64 = 0
+    v3_rev: u64 = 0
+    old_started: bool = false
+    old_done: bool = false
+    r1_asked: bool = false
+    r2_asked: bool = false
+    r1_stale: bool = false
+    r1_reply: Option<OfferReadStage> = .None
+    r2_reply: Option<OfferReadStage> = .None
+    barrier: OfferBarrierKind = .None
+    barrier_done: bool = false
+    bad_replied: bool = false
+    holding: Option<u8> = .None
+    worker: Option<ActiveWorker> = .None
+    inside_snapshot: Option<OfferState> = .None
+    broken: bool = false
+    fault: OfferFault = .None
+}
+
+priv fn model_version_of(text: str) -> u8 {
+    match text { "one" => 1, "two" => 2, "three" => 3, _ => 0 }
+}
+
+priv fn model_rev_version(s: OfferTraceState, rev: u64) -> u8 {
+    if rev == s.v1_rev { 1 } else if rev == s.v2_rev { 2 } else if rev == s.v3_rev { 3 } else { 0 }
+}
+
+priv fn model_drain_output(mut s: OfferTraceState, x: Execution) {
+    for body in bodies(x) {
+        let msg = std.json.Cursor.new(body)
+        if (msg.get_field("method") ?? .None).is_some() { continue }
+        let raw_id: Option<str> = try { std.text.from_utf8_slice(msg.field("id")?.raw()?)? }
+        let .Some(id) = move raw_id else { s.broken = true; continue }
+        let err_code: Option<i64> = if (msg.get_field("error") ?? .None) is .Some(err) {
+            try { err.field("code")?.as_i64()? }
+        } else { .None }
+        if id == "\"old\"" {
+            let text: Option<str> = try { msg.field("result")?.field("contents")?.field("value")?.as_str()? }
+            if text != .Some("one") || s.old_done { s.broken = true }
+            s.old_done = true
+        } else if id == "\"bad\"" {
+            if err_code != .Some(-32602) || s.bad_replied { s.broken = true }
+            s.bad_replied = true
+            s.barrier_done = true
+        } else if id == "1" {
+            if s.r1_reply.is_some() { s.broken = true }
+            if err_code == .Some(-32800) {
+                s.r1_reply = .Some(.Cancelled)
+            } else if err_code.is_none() {
+                let text: Option<str> = try { msg.field("result")?.field("contents")?.field("value")?.as_str()? }
+                let v = model_version_of(text ?? "")
+                if v == 0 { s.broken = true } else { s.r1_reply = .Some(.Answered(v)) }
+            } else { s.broken = true }
+        } else if id == "2" {
+            if s.r2_reply.is_some() { s.broken = true }
+            if err_code.is_none() {
+                let text: Option<str> = try { msg.field("result")?.field("contents")?.field("value")?.as_str()? }
+                let v = model_version_of(text ?? "")
+                if v == 0 { s.broken = true } else { s.r2_reply = .Some(.Answered(v)) }
+            } else { s.broken = true }
+        } else {
+            s.broken = true
+        }
+    }
+}
+
+priv fn model_observe_now(s: OfferTraceState, x: Execution, phase: OfferPhase, doc_ver: u8) -> OfferState {
+    x.traffic.with { mut t => {
+        let out = OfferState {
+            phase, version: doc_ver
+            offered: t.reads.offered.is_some()
+            barrier: s.barrier
+            broken: s.broken
+        }
+        if offer_window_open(x) != out.offered { out.broken = true }
+        if s.old_started {
+            if s.old_done { out.old = .Done }
+            else if s.worker is .Some(w) && w.owner == 0 && t.reads.slots[0].busy { out.old = .Running }
+            else { out.broken = true }
+        }
+        if !(s.barrier is .None) {
+            if s.barrier_done { out.barrier_stage = .Done } else { out.barrier_stage = .Queued }
+        }
+        // Reconstruct queue items in exact wire order.
+        for job in t.queue {
+            if job.work is .Message(.Notification(_)) {
+                out.queue.push(.Edit)
+            } else if job.work is .Message(.Request(req)) {
+                match req.id {
+                    .Int(1) => out.queue.push(.Read1),
+                    .Int(2) => out.queue.push(.Read2),
+                    .Str("bad") => out.queue.push(.Bad),
+                    _ => { out.broken = true },
+                }
+            } else { out.broken = true }
+        }
+        // Reconstruct r1 and r2 from queue, held, waiting, worker, and replies.
+        out.r1 = model_observe_read(s, x, t, 1, s.r1_asked, s.r1_reply, s.r1_stale)
+        out.r2 = model_observe_read(s, x, t, 2, s.r2_asked, s.r2_reply, false)
+        // Observe actual snapshot pin counts from ReadPool.snapshots.
+        for snap in t.reads.snapshots {
+            if snap.readers == 0 { out.broken = true }
+            match model_rev_version(s, snap.revision) {
+                1 => { out.snap_v1 += snap.readers.to_u8() },
+                2 => { out.snap_v2 += snap.readers.to_u8() },
+                3 => { out.snap_v3 += snap.readers.to_u8() },
+                _ => { out.broken = true },
+            }
+        }
+        // Inject deliberate faults ONLY in negative-control runs.
+        match s.fault {
+            .None => (),
+            .AdvancePastEdit => {
+                if phase is .Inside && out.barrier is .Edit && out.barrier_stage is .Queued &&
+                    out.r2 is .Queued { out.r2 = .Waiting(2) }
+            },
+            .AdvancePastBad => {
+                if phase is .Inside && out.barrier is .Bad && out.barrier_stage is .Queued &&
+                    out.r2 is .Queued { out.r2 = .Waiting(2) }
+            },
+            .IgnoreBudget => {
+                if phase is .Inside && out.old is .Running && !out.offered { out.offered = true }
+            },
+            .LeakWindow => {
+                if phase is .After && !out.offered { out.offered = true }
+            },
+        }
+        out
+    } }
+}
+
+priv fn model_observe_read(s: OfferTraceState, x: Execution, t: Traffic, target: u8, asked: bool,
+    reply: Option<OfferReadStage>, stale: bool) -> OfferReadStage {
+    if !asked { return .Absent }
+    let id = jsonrpc.Id.Int(target.to_i64())
+    if reply is .Some(done) {
+        if !(done is .Cancelled) { return done }
+        if s.holding == .Some(target) { return .Dropped }
+        if s.worker is .Some(w) && w.owner == target && t.reads.slots[0].busy && x.read_flags[0].is_cancelled() {
+            return .Stale(model_rev_version(s, t.reads.slots[0].revision))
+        }
+        return if stale { .Retired } else { .Cancelled }
+    }
+    if s.holding == .Some(target) && same_id(t.running, id) { return .Held }
+    for job in t.queue { if same_id(job.id, id) { return .Queued } }
+    for job in t.reads.waiting { if job.id == id { return .Waiting(model_rev_version(s, job.revision)) } }
+    if s.worker is .Some(w) && w.owner == target && t.reads.slots[0].busy && same_id(t.reads.slots[0].id, id) {
+        return .Running(model_rev_version(s, t.reads.slots[0].revision))
+    }
+    .Absent
+}
+
+priv fn model_start_worker(mut s: OfferTraceState, x: Execution) {
+    match take_read(x) {
+        .Run { slot, job, document } => {
+            let owner: u8 = match job.id {
+                .Str("old") => 0u8,
+                .Int(1) => 1u8,
+                .Int(2) => 2u8,
+                _ => { s.broken = true; 9u8 },
+            }
+            // The snapshot remains pinned in ReadPool.snapshots until finish_read.
+            Shared.release(move document)
+            s.worker = .Some(ActiveWorker { owner, slot, job: move job })
+        },
+        .Idle | .Done => { s.broken = true },
+    }
+}
+
+priv fn model_finish_worker(mut s: OfferTraceState, x: Execution) {
+    let .Some(active) = std.mem.take(mut s.worker) else { s.broken = true; return }
+    let ActiveWorker { slot, job, .. } = move active
+    let held: Option<Shared<Document>> = x.traffic.with { mut t => {
+        let i = find_read_snapshot(t.reads, job.revision)
+        if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None }
+    } }
+    let .Some(document) = move held else { s.broken = true; return }
+    let out = compute_read(x, text_reads(), slot, job, document)
+    finish_read(x, slot, move document, move out, 0, job.observe)
+    model_drain_output(mut s, x)
+}
+
+priv fn model_step_shared(mut s: OfferTraceState, x: Execution, action: OfferAction) -> bool {
+    match action {
+        .Ask1 => {
+            s.r1_asked = true
+            if !accepted(x, offer_hover_msg("1", "untitled:a")) { s.broken = true }
+            model_drain_output(mut s, x)
+            true
+        },
+        .Ask2 => {
+            s.r2_asked = true
+            if !accepted(x, offer_hover_msg("2", "untitled:a")) { s.broken = true }
+            model_drain_output(mut s, x)
+            true
+        },
+        .SendEdit => {
+            s.barrier = .Edit
+            if !accepted(x, offer_change_msg("untitled:a", 3, "three")) { s.broken = true }
+            model_drain_output(mut s, x)
+            true
+        },
+        .SendBad => {
+            s.barrier = .Bad
+            if !accepted(x, MODEL_BAD_HOVER) { s.broken = true }
+            model_drain_output(mut s, x)
+            true
+        },
+        .Cancel1 => {
+            let was_running = s.worker is .Some(w) && w.owner == 1
+            if !accepted(x, cancel_body("1")) { s.broken = true }
+            if was_running { s.r1_stale = true }
+            model_drain_output(mut s, x)
+            true
+        },
+        .StartWorker => {
+            model_start_worker(mut s, x)
+            true
+        },
+        .FinishWorker => {
+            model_finish_worker(mut s, x)
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn model_analyze(mut s: OfferTraceState, ctx: Context, mut _c: Client) {
+    if ctx.document.version() == 3 {
+        s.v3_rev = ctx.document.revision
+        s.barrier_done = true
+        return
+    }
+    if ctx.document.version() != 2 { return }
+    s.v2_rev = ctx.document.revision
+    let .Some(x) = hook_execution(ctx.workspace) else { s.broken = true; return }
+    while s.pos < s.actions.len() {
+        let action = s.actions[s.pos]
+        s.pos += 1
+        match action {
+            .OfferReads => { let _ = ctx.offer_reads() },
+            .LeaveAnalyze => return,
+            _ => if !model_step_shared(mut s, x, action) { s.broken = true; return },
+        }
+    }
+    // Trace ended while still inside analyze; observe live state before defer revokes.
+    s.inside_snapshot = .Some(model_observe_now(s, x, .Inside, 2))
+}
+
+priv struct OfferTrace {
+    base: Server<OfferTraceState>
+    actions: Vec<OfferAction> = []
+    fault: OfferFault = .None
+}
+
+priv fn observe_offer_trace(trace: OfferTrace) -> OfferState fails { ProtocolError } {
+    let x = Execution.with_reads(ExecutionLimits { messages: 4 },
+        ReadLimits { workers: 1, waiting: 1, snapshot_bytes: 0 })
+    defer Execution.close(move x)
+    let server = trace.base.clone()
+    let v1_rev = if server.documents.get("untitled:a") is .Some(d) { d.revision } else { 0u64 }
+    server.service = OfferTraceState {
+        actions: trace.actions.clone(), v1_rev, fault: trace.fault
+    }
+    let held: Option<Job> = .None
+    let phase = OfferPhase.Before
+
+    while server.service.pos < server.service.actions.len() {
+        let action = server.service.actions[server.service.pos]
+        server.service.pos += 1
+        match action {
+            .StartOld => {
+                server.service.old_started = true
+                if !accepted(x, offer_hover_msg("\"old\"", "untitled:a")) { server.service.broken = true }
+                if !(advance(x, mut server, mut held)? is .Ran) { server.service.broken = true }
+                model_start_worker(mut server.service, x)
+            },
+            .EnterAnalyze => {
+                if !accepted(x, offer_change_msg("untitled:a", 2, "two")) { server.service.broken = true }
+                // Runs model_analyze; consumes all Inside actions until LeaveAnalyze or end.
+                if !(advance(x, mut server, mut held)? is .Ran) { server.service.broken = true }
+                if server.service.inside_snapshot is .Some(snap) { return snap.clone() }
+                phase = .After
+            },
+            .Serve => {
+                let _ = advance(x, mut server, mut held)?
+                if held is .Some(job) && job.id is .Some(.Int(id)) {
+                    server.service.holding = .Some(id.to_u8())
+                } else {
+                    server.service.holding = .None
+                }
+                model_drain_output(mut server.service, x)
+            },
+            _ => if !model_step_shared(mut server.service, x, action) { server.service.broken = true },
+        }
+    }
+    let ver: u8 = (server.documents.version("untitled:a") ?? 1).to_u8()
+    model_observe_now(server.service, x, phase, ver)
+}
+
+impl verify.Sut<OfferState, OfferAction> for OfferTrace {
+    fn reset(mut trace: Self) { trace.actions.clear() }
+    fn apply(mut trace: Self, action: OfferAction) fails { verify.Refused } { trace.actions.push(action) }
+    fn observe(trace: Self) -> OfferState {
+        let seen: Option<OfferState> = try observe_offer_trace(trace)
+        seen ?? OfferState { broken: true }
+    }
+}
+
+/// Test-only. Replays every reachable state of opt-in `Context.offer_reads()`
+/// through real `Execution`, `analyze`, `offer_at`, `take_read` and `advance`.
+pub fn offer_reads_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { ProtocolError, RegistrationError } {
+    let base = Server.checked_with_reads(move OfferTraceState {}, text_reads, analyze: .Some(model_analyze))?
+    let _ = base.handle(START)?
+    let _ = base.handle(READY)?
+    let _ = base.handle(offer_open_msg("untitled:a", "one"))?
+
+    let spec = verify.spec<OfferModel, OfferState, OfferAction>(OfferModel {})
+    let space = spec.explore(.{ name: "offered reads during analyze" })
+    assert space.is_exhausted() && space.states_len() == 759 && space.generated_edges() == 1783
+
+    let sut = OfferTrace { base: move base }
+    let report = heme_verify.replay_graph("offered reads during analyze", spec, space, mut sut, [
+        ("intake admits a valid read while analyze runs", { s, a, t =>
+            a is .Ask1 && s.phase is .Inside && s.offered && t.r1 == .Waiting(2) }),
+        ("prefix drain admits a queued read ahead of an edit barrier", { s, a, t =>
+            a is .OfferReads && s.r1 is .Queued && s.barrier is .Edit &&
+            t.r1 == .Waiting(2) && t.queue == [OfferQueueItem.Edit] }),
+        ("worker finishes an offered read before analyze returns", { s, a, t =>
+            a is .FinishWorker && s.phase is .Inside && t.phase is .Inside && t.r1 == .Answered(2) }),
+        ("edit barrier stops later reads from advancing past it", { s, a, t =>
+            a is .Ask2 && s.phase is .Inside && s.offered && s.barrier is .Edit &&
+            s.barrier_stage is .Queued && t.r2 is .Queued }),
+        ("malformed read acts as a barrier and stops later reads", { s, a, t =>
+            a is .Ask2 && s.phase is .Inside && s.offered && s.barrier is .Bad &&
+            s.barrier_stage is .Queued && t.r2 is .Queued }),
+        ("read behind edit observes the newer version after analyze returns", { s, a, t =>
+            a is .FinishWorker && s.phase is .After && t.r2 == .Answered(3) }),
+        ("tight snapshot budget declines offer while an older worker runs", { s, a, t =>
+            a is .OfferReads && s.old is .Running && !t.offered && t.snap_v2 == 0 }),
+        ("offer succeeds in the same analyze after the older worker finishes", { s, a, t =>
+            a is .OfferReads && s.old is .Done && !s.offered && t.offered && t.snap_v2 == 1 }),
+        ("waiting limit queues a second read without overtaking", { s, a, t =>
+            a is .Ask2 && s.phase is .Inside && s.offered && s.r1 == .Waiting(2) && t.r2 is .Queued }),
+        ("cancelling a waiting offered read frees the slot while keeping the window", { s, a, t =>
+            a is .Cancel1 && s.phase is .Inside && s.offered && s.r1 == .Waiting(2) &&
+            t.r1 is .Cancelled && t.offered && t.snap_v2 == 1 }),
+        ("cancelling a running offered read drops its late reply and keeps worker busy", { s, a, t =>
+            a is .FinishWorker && s.r1 == .Stale(2) && t.r1 is .Retired }),
+        ("cancelling a queued read exposes an empty queue for offer", { s, a, t =>
+            a is .Cancel1 && s.phase is .Inside && s.queue == [OfferQueueItem.Read1] &&
+            t.queue.is_empty() && t.r1 is .Cancelled }),
+        ("cancelling a queued read behind an edit preserves the edit barrier", { s, a, t =>
+            a is .Cancel1 && s.phase is .Inside && s.queue == [OfferQueueItem.Edit, .Read1] &&
+            t.queue == [OfferQueueItem.Edit] && t.r1 is .Cancelled }),
+        ("leaving analyze revokes the offer window and releases its snapshot", { s, a, t =>
+            a is .LeaveAnalyze && s.offered && s.snap_v2 == 1 && !t.offered && t.snap_v2 == 0 }),
+    ])
+
+    // Negative controls: advancing past edit, advancing past malformed input,
+    // ignoring tight budget, and leaking the offer window must all fail replay.
+    for (fault, label) in [
+        (OfferFault.AdvancePastEdit, "read advances past queued edit"),
+        (OfferFault.AdvancePastBad, "read advances past malformed input"),
+        (OfferFault.IgnoreBudget, "offer ignores tight snapshot budget"),
+        (OfferFault.LeakWindow, "offer window leaks past analyze"),
+    ] {
+        sut.fault = fault
+        let res = spec.try_conform(space, mut sut, .{ name: label.clone() })
+        verify.breaks(label, res, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    sut.fault = .None
+    report
+}
+
+@tag("model", "native")
+@timeout(ms: 120000)
+test "opt-in offered reads agree with the bounded model across barriers, budgets and cancellation" {
+    let report = offer_reads_coverage()?
+    assert report.states > 0 && report.edges > 0
+}

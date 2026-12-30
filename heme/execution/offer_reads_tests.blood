@@ -1,0 +1,961 @@
+namespace heme
+
+priv struct OfferProbe {
+    results: Vec<bool> = []
+    did_open_offer: Vec<bool> = []
+    did_change_offer: Vec<bool> = []
+    hover_offer: Vec<bool> = []
+    removed_offer: Vec<bool> = []
+    mode: str = "offer"
+    step_events: Vec<str> = []
+    mid_bodies: Vec<str> = []
+    ok: bool = true
+}
+
+priv fn offer_open_msg(uri: str, text: str, version: i32 = 1) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"URI","languageId":"x","version":VER,"text":TEXT}}}"#
+        .replace("URI", uri)
+        .replace("VER", "$version")
+        .replace("TEXT", std.json.encode(text))
+}
+
+priv fn offer_change_msg(uri: str, version: i32, text: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"URI","version":VER},"contentChanges":[{"text":TEXT}]}}"#
+        .replace("URI", uri)
+        .replace("VER", "$version")
+        .replace("TEXT", std.json.encode(text))
+}
+
+priv fn offer_hover_msg(id: str, uri: str, line: u64 = 0, ch: u64 = 0) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"URI"},"position":{"line":L,"character":C}}}"#
+        .replace("ID", id).replace("URI", uri).replace("L", "$line").replace("C", "$ch")
+}
+
+priv fn offer_nav_msg(id: str, method: str, uri: str, extra: str = "") -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"METHOD","params":{"textDocument":{"uri":"URI"},"position":{"line":0,"character":0}EXTRA}}"#
+        .replace("ID", id).replace("METHOD", method).replace("URI", uri).replace("EXTRA", extra)
+}
+
+priv fn all_eight_reads() -> Reads {
+    Reads {
+        hover: .Some(rich_hover)
+        document_symbols: .Some(text_symbols)
+        definition: .Some(rich_nav_goto)
+        references: .Some(rich_nav_references)
+        document_highlight: .Some(rich_nav_highlights)
+        declaration: .Some(rich_nav_goto)
+        type_definition: .Some(rich_nav_goto)
+        implementation: .Some(rich_nav_goto)
+    }
+}
+
+priv fn all_eight_handlers() -> Handlers<OfferProbe> {
+    Handlers<OfferProbe> {
+        hover: .Some({ mut _s, ctx, at, mut c => rich_hover(ReadContext { document: ctx.document, support: c.support().reads }, at) })
+        document_symbols: .Some({ mut _s, ctx, mut c => text_symbols(ReadContext { document: ctx.document, support: c.support().reads }) })
+        definition: .Some({ mut _s, ctx, at, mut c => rich_nav_goto(ReadContext { document: ctx.document, support: c.support().reads }, at) })
+        references: .Some({ mut _s, ctx, p, mut c => rich_nav_references(ReadContext { document: ctx.document, support: c.support().reads }, p) })
+        structure: .{
+            document_highlight: .Some({ mut _s, ctx, at, mut c => rich_nav_highlights(ReadContext { document: ctx.document, support: c.support().reads }, at) })
+            declaration: .Some({ mut _s, ctx, at, mut c => rich_nav_goto(ReadContext { document: ctx.document, support: c.support().reads }, at) })
+            type_definition: .Some({ mut _s, ctx, at, mut c => rich_nav_goto(ReadContext { document: ctx.document, support: c.support().reads }, at) })
+            implementation: .Some({ mut _s, ctx, at, mut c => rich_nav_goto(ReadContext { document: ctx.document, support: c.support().reads }, at) })
+        }
+    }
+}
+
+priv fn hover_only_reads() -> Reads { Reads { hover: .Some(text_hover) } }
+
+priv fn check(mut s: OfferProbe, cond: bool, tag: str) {
+    if !cond {
+        s.ok = false
+        s.step_events.push("FAIL:$tag")
+    }
+}
+
+// Portable test: runs on both native and Blood VM.
+test "offer_reads returns false on synchronous, in-memory and non-analyze callbacks" {
+    let handlers = Handlers<OfferProbe> {
+        did_open: .Some({ mut s, ctx, mut _c => s.did_open_offer.push(ctx.offer_reads()) })
+        did_change: .Some({ mut s, ctx, _ch, mut _c => s.did_change_offer.push(ctx.offer_reads()) })
+        analyze: .Some({ mut s, ctx, mut _c => s.results.push(ctx.offer_reads()) })
+        hover: .Some({ mut s, ctx, _at, mut _c => {
+            s.hover_offer.push(ctx.offer_reads())
+            .Value(Hover { text: ctx.document.text().to_owned() })
+        } })
+        removed: .Some({ mut s, w, uri, _r, mut _c => {
+            let offered = if w.context(uri) is .Some(c) { c.offer_reads() } else { false }
+            s.removed_offer.push(offered)
+        } })
+    }
+    let server = Server.new(move OfferProbe {}, move handlers)
+    let client = TestClient.new(move server)?
+    client.open("untitled:a", "x", "one")?
+    client.replace("untitled:a", "two")?
+    assert client.hover("untitled:a", pos(0, 0))?.get()?.contents.value == "two"
+    client.close("untitled:a")?
+    assert client.state().did_open_offer == [false]
+    assert client.state().did_change_offer == [false]
+    assert client.state().results == [false, false]
+    assert client.state().hover_offer == [false]
+    assert client.state().removed_offer == [false]
+    client.shutdown()?
+}
+
+priv fn drain_workers_once(x: Execution, table: Reads) -> u64 {
+    let done: u64 = 0
+    loop {
+        match take_read(x) {
+            .Run { slot, job, document } => {
+                let out = compute_read(x, table, slot, job, document)
+                finish_read(x, slot, move document, move out, 0, job.observe)
+                done += 1
+            },
+            .Idle | .Done => return done,
+        }
+    }
+}
+
+priv fn settle_offer(mut rig: Rig, mut server: Server<OfferProbe>) -> u64 fails { ProtocolError } {
+    let turns: u64 = 0
+    while advance(rig.x, mut server, mut rig.held)? is .Ran { turns += 1 }
+    turns
+}
+
+priv fn analyze_all_eight(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    let ok = ctx.offer_reads()
+    s.results.push(ok)
+    if !ok { return }
+    if hook_execution(ctx.workspace) is .Some(x) {
+        for wire in s.mid_bodies { check(mut s, accepted(x, wire), "accept_wire") }
+        check(mut s, x.load().queued == 0, "queued_zero")
+        check(mut s, x.read_load().waiting == 9, "waiting_nine")
+        check(mut s, x.read_load().snapshots == 1, "one_snapshot")
+        check(mut s, drain_workers_once(x, all_eight_reads()) == 9, "drain_nine")
+        s.step_events.push("answered_during_analyze")
+    }
+}
+
+@tag("native")
+test "offer_reads admits all eight read methods via intake during analyze and matches ordinary replies" {
+    let caps = r#"{"textDocument":{"hover":{"contentFormat":["markdown"]},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true},"definition":{"linkSupport":true},"typeDefinition":{"linkSupport":true}}}"#
+    let requests: Vec<str> = [
+        offer_hover_msg("1", "untitled:a"),
+        OUTLINE_READ,
+        offer_nav_msg("2", "textDocument/definition", "untitled:a"),
+        offer_nav_msg("3", "textDocument/references", "untitled:a", r#","context":{"includeDeclaration":false}"#),
+        offer_nav_msg("4", "textDocument/references", "untitled:a", r#","context":{"includeDeclaration":true}"#),
+        offer_nav_msg("5", "textDocument/documentHighlight", "untitled:a"),
+        offer_nav_msg("6", "textDocument/declaration", "untitled:a"),
+        offer_nav_msg("7", "textDocument/typeDefinition", "untitled:a"),
+        offer_nav_msg("8", "textDocument/implementation", "untitled:a"),
+    ]
+    let ordinary = Server.new(move OfferProbe {}, move all_eight_handlers())
+    let _ = ordinary.handle(START.replace("{}", caps))?
+    let _ = ordinary.handle(READY)?
+    let _ = ordinary.handle(offer_open_msg("untitled:a", "one"))?
+    let _ = ordinary.handle(offer_change_msg("untitled:a", 2, "two"))?
+    let expected: Vec<str> = []
+    for req in requests {
+        for bytes in ordinary.handle(req)? { expected.push(bytes.to_str()?) }
+    }
+    assert expected.len() == 9
+
+    let server = Server.checked_with_reads(move OfferProbe { mid_bodies: requests }, all_eight_reads,
+        analyze: .Some(analyze_all_eight))?
+    let _ = server.handle(START.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+    server.service.results.clear()
+    server.service.step_events.clear()
+
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 16 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+    assert settle_offer(mut rig, mut server)? == 1
+    assert server.service.ok && server.service.results == [true]
+    assert server.service.step_events == ["answered_during_analyze"]
+    assert bodies(rig.x) == expected
+    assert !offer_window_open(rig.x)
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+}
+
+priv fn analyze_prefix_drain(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    if ctx.document.text() != "two" { return }
+    let ok = ctx.offer_reads()
+    s.results.push(ok)
+    if hook_execution(ctx.workspace) is .Some(x) {
+        check(mut s, x.read_load().waiting == 2, "waiting_two")
+        check(mut s, x.load().queued == 2, "queued_two")
+        check(mut s, !offer_window_open(x), "window_closed_on_edit")
+        check(mut s, x.input_room.try_recv().is_ok(), "input_room_woken")
+        let expect_bytes = offer_change_msg("untitled:a", 3, "three").len() + offer_hover_msg("3", "untitled:a").len()
+        check(mut s, x.load().queued_bytes == expect_bytes, "bytes_adjusted")
+        check(mut s, drain_workers_once(x, text_reads()) == 2, "drain_two")
+        check(mut s, x.read_load().snapshots == 0, "released_immediately")
+        s.step_events.push("drained_prefix")
+    }
+}
+
+@tag("native")
+test "offer_reads drains an ordered eligible prefix and stops at an edit without overtaking it" {
+    let server = Server.checked_with_reads(move OfferProbe {}, text_reads, analyze: .Some(analyze_prefix_drain))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+    server.service.results.clear()
+
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 4 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+    assert accepted(rig.x, offer_hover_msg("1", "untitled:a"))
+    assert accepted(rig.x, OUTLINE_READ)
+    assert accepted(rig.x, offer_change_msg("untitled:a", 3, "three"))
+    assert accepted(rig.x, offer_hover_msg("3", "untitled:a"))
+    let _ = rig.x.input_room.try_recv()
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [true]
+    assert server.service.step_events == ["drained_prefix"]
+    let first_replies = bodies(rig.x)
+    assert first_replies.len() == 2
+    assert first_replies[0].contains("\"id\":1") && first_replies[0].contains("\"two\"")
+    assert first_replies[1].contains("\"outline\"") && first_replies[1].contains("\"two\"")
+
+    assert settle_offer(mut rig, mut server)? == 2
+    finish_all(mut rig)
+    let later_replies = bodies(rig.x)
+    assert later_replies.len() == 1
+    assert later_replies[0].contains("\"id\":3") && later_replies[0].contains("\"three\"")
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+}
+
+priv fn analyze_unused(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    if hook_execution(ctx.workspace) is .Some(x) {
+        check(mut s, accepted(x, offer_hover_msg("1", "untitled:a")), "accept_hover")
+        check(mut s, x.load().queued == 1, "stays_queued")
+        check(mut s, x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }, "zero_reads")
+        check(mut s, !offer_window_open(x), "flags_false")
+        s.step_events.push("untouched")
+    }
+}
+
+@tag("native")
+test "default analyze without offer_reads makes no extra copies and preserves queue order" {
+    let server = Server.checked_with_reads(move OfferProbe {}, text_reads, analyze: .Some(analyze_unused))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+    let rig = new_rig(ReadLimits { workers: 2 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.step_events == ["untouched"]
+    assert rig.x.load().queued == 1 && rig.x.read_load().waiting == 0
+    assert settle_offer(mut rig, mut server)? == 1
+    finish_all(mut rig)
+    let replies = bodies(rig.x)
+    assert replies.len() == 1 && replies[0].contains("\"two\"")
+    assert rig.x.read_load().snapshots == 0
+}
+
+priv fn analyze_expect_decline(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    let offered = ctx.offer_reads()
+    s.results.push(offered)
+    if hook_execution(ctx.workspace) is .Some(x) {
+        check(mut s, !offered, "declined")
+        check(mut s, x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }, "no_clone")
+        check(mut s, !offer_window_open(x), "no_intake")
+    }
+}
+
+@tag("native")
+test "offer_reads declines without cloning when a barrier is already at the queue head" {
+    let giant_params = r#"{"jsonrpc":"2.0","id":7,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0},"pad":"PAD"}}"#
+        .replace("PAD", "x".repeat(MAX_OFFER_PARAMS_BYTES))
+    let barriers: Vec<str> = [
+        offer_change_msg("untitled:a", 3, "three"),
+        r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:a"}}}"#,
+        STOP_NAMED,
+        r#"{"jsonrpc":"2.0","id":7,"method":"custom/unknown","params":{}}"#,
+        offer_hover_msg("7", "untitled:b"),
+        offer_hover_msg("7", "untitled:missing"),
+        offer_hover_msg("7", " "),
+        offer_hover_msg("7", "untitled:a", 9, 0),
+        offer_hover_msg("7", "untitled:a", 0, 1),
+        offer_hover_msg("7", "untitled:a").replace("\"textDocument\":", "\"workDoneToken\":false,\"textDocument\":"),
+        OUTLINE_READ.replace("\"textDocument\":", "\"partialResultToken\":false,\"textDocument\":"),
+        offer_hover_msg("null", "untitled:a"),
+        offer_hover_msg("1.5", "untitled:a"),
+        r#"{"jsonrpc":"2.0","id":7,"result":null}"#,
+        r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"t"}}"#,
+        "{bad json",
+        offer_hover_msg(std.json.encode("i".repeat(MAX_CLIENT_NAME_BYTES + 1)), "untitled:a"),
+        giant_params,
+    ]
+    for barrier in barriers {
+        let server = Server.checked_with_reads(move OfferProbe {}, text_reads, analyze: .Some(analyze_expect_decline))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "🔬"))?
+        let _ = server.handle(offer_open_msg("untitled:b", "other"))?
+        server.service.results.clear()
+        let rig = new_rig(ReadLimits { workers: 2 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "🔬"))
+        assert accepted(rig.x, barrier)
+        assert accepted(rig.x, offer_hover_msg("99", "untitled:a"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.ok && server.service.results == [false]
+        assert rig.x.load().queued == 2 && rig.x.read_load().waiting == 0
+    }
+}
+
+priv fn snap_offer_analyze(mut s: SnapProbe, ctx: Context, mut c: Client) {
+    if ctx.offer_reads() { s.hook_log.push("UNEXPECTED_OFFER") }
+    snap_probe_analyze(mut s, ctx, mut c)
+}
+
+@tag("native")
+test "offer_reads declines for no-worker execution, non-analyze hooks, wrong document, RequestHooks, Observer, snapshots and notebooks" {
+    // 1. Execution without read workers.
+    {
+        let server = Server.checked_with_reads(move OfferProbe {}, text_reads,
+            analyze: .Some({ mut s, ctx, mut _c => s.results.push(ctx.offer_reads()) }))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        let held: Option<Job> = .None
+        assert accepted(x, offer_open_msg("untitled:a", "one"))
+        assert advance(x, mut server, mut held)? is .Ran
+        assert server.service.results == [false]
+    }
+    // 2. did_open, did_change and wrong document context inside analyze.
+    {
+        let server = Server.checked_with_reads(move OfferProbe {}, text_reads,
+            did_open: .Some({ mut s, ctx, mut _c => s.did_open_offer.push(ctx.offer_reads()) }),
+            did_change: .Some({ mut s, ctx, _ch, mut _c => s.did_change_offer.push(ctx.offer_reads()) }),
+            analyze: .Some({ mut s, ctx, mut _c => {
+                if ctx.workspace.context("untitled:b") is .Some(other) {
+                    s.results.push(other.offer_reads())
+                }
+            } }))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:b", "other"))?
+        server.service = OfferProbe {}
+        let rig = new_rig(ReadLimits { workers: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_open_msg("untitled:a", "one"))
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        assert settle_offer(mut rig, mut server)? == 2
+        assert server.service.did_open_offer == [false]
+        assert server.service.did_change_offer == [false]
+        assert server.service.results == [false, false]
+        assert rig.x.read_load().snapshots == 0
+    }
+    // 3. RequestHooks (before only, after only).
+    for mode in ["before", "after"] {
+        let hooks = RequestHooks<OfferProbe> {
+            before: if mode == "before" { .Some({ mut s, _w, _i => { s.step_events.push("before"); .Ok(()) } }) } else { .None }
+            after: if mode == "after" { .Some({ mut s, _w, _i, _o => s.step_events.push("after") }) } else { .None }
+        }
+        let server = Server.checked_with_reads(move OfferProbe {}, text_reads,
+            analyze: .Some({ mut s, ctx, mut _c => s.results.push(ctx.offer_reads()) }),
+            requests: hooks)?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+        server.service = OfferProbe {}
+        let rig = new_rig(ReadLimits { workers: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        assert accepted(rig.x, offer_hover_msg("1", "untitled:a"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.results == [false]
+        assert rig.x.read_load().waiting == 0 && rig.x.load().queued == 1
+        assert settle_offer(mut rig, mut server)? == 1
+        assert server.service.step_events == [mode.clone()]
+        finish_all(mut rig)
+        assert sent(rig.x)? == ["1 ok"]
+    }
+    // 4. Observer (each of the 5 callbacks individually).
+    for kind in 0..5u64 {
+        let obs = Observer<OfferProbe> {
+            before_request: if kind == 0 { .Some({ mut s, _w, _i, mut _t => s.step_events.push("obs") }) } else { .None }
+            after_request: if kind == 1 { .Some({ mut s, _w, _i, _o, mut _t => s.step_events.push("obs") }) } else { .None }
+            before_notification: if kind == 2 { .Some({ mut s, _w, _i, mut _t => s.step_events.push("obs") }) } else { .None }
+            after_notification: if kind == 3 { .Some({ mut s, _w, _i, mut _t => s.step_events.push("obs") }) } else { .None }
+            after_handoff: if kind == 4 { .Some({ mut s, _w, _i, _o, mut _t => s.step_events.push("obs") }) } else { .None }
+        }
+        let server = Server.checked_with_reads(move OfferProbe {}, text_reads,
+            analyze: .Some({ mut s, ctx, mut _c => s.results.push(ctx.offer_reads()) }),
+            observer: obs)?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+        server.service = OfferProbe {}
+        let rig = new_rig(ReadLimits { workers: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        assert accepted(rig.x, offer_hover_msg("1", "untitled:a"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.results == [false]
+        assert rig.x.read_load().waiting == 0 && rig.x.load().queued == 1
+        assert settle_offer(mut rig, mut server)? == 1
+        finish_all(mut rig)
+        let _ = settle_offer(mut rig, mut server)?
+        assert !server.service.step_events.is_empty()
+        assert sent(rig.x)? == ["1 ok"]
+    }
+    // 5. Notebooks: analyze on notebookDocument/didOpen and didChange must decline.
+    {
+        let server = Server.checked_with_reads(move OfferProbe {}, text_reads,
+            notebooks: .{ selectors: [NotebookSelector.of_type("jupyter")] },
+            analyze: .Some({ mut s, ctx, mut _c => s.results.push(ctx.offer_reads()) }))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let rig = new_rig(ReadLimits { workers: 1 })
+        defer close_rig(move rig)
+        let nb_open = r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"untitled:nb","notebookType":"jupyter","version":1,"cells":[{"kind":2,"document":"untitled:cell1"}]},"cellTextDocuments":[{"uri":"untitled:cell1","languageId":"x","version":1,"text":"cell"}]}}"#
+        let nb_change = r#"{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{"notebookDocument":{"uri":"untitled:nb","version":2},"change":{"cells":{"textContent":[{"document":{"uri":"untitled:cell1","version":2},"changes":[{"text":"cell2"}]}]}}}}"#
+        assert accepted(rig.x, nb_open) && accepted(rig.x, nb_change)
+        assert settle_offer(mut rig, mut server)? == 2
+        assert server.service.results == [false, false]
+        assert rig.x.read_load().snapshots == 0
+    }
+    // 6. SnapshotExecution / ReadSnapshot<I>: analyze must decline.
+    {
+        let server = Server.checked_with_snapshot(move SnapProbe {}, analyze: .Some(snap_offer_analyze))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(open_msg("file:///a", "file:///a"))?
+        let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1 })
+        defer close_snap_rig(move rig)
+        assert snap_accept(rig, change_msg("file:///a", 2, "file:///a"))
+        assert snap_accept(rig, hover_msg("1", "file:///a"))
+        let held: Option<Job> = .None
+        assert advance_with(rig.x.execution, mut server, mut held, .None, 0) { mut session, job =>
+            route_snapshot_read(rig.x, mut session, job)
+        }? is .Ran
+        rig.held = move held
+        assert server.service.hook_log.is_empty()
+        assert rig.x.execution.read_load().waiting == 0 && rig.x.execution.load().queued == 1
+        assert settle_snap_service(mut rig, mut server)? == 1
+        assert begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        let replies = snap_bodies(rig)
+        assert replies.len() == 1 && replies[0].contains("e2:file:///a")
+    }
+}
+
+priv fn analyze_dynamic_unreg(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    let ok = ctx.offer_reads()
+    s.results.push(ok)
+    if !ok || s.mode != "unregister_mid" { return }
+    if hook_execution(ctx.workspace) is .Some(x) {
+        check(mut s, accepted(x, offer_hover_msg("20", "untitled:a")), "admit_active")
+        check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "waiting_1")
+        check(mut s, accepted(x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#), "accept_unreg_resp")
+        check(mut s, accepted(x, offer_hover_msg("21", "untitled:a")), "accept_after_resp")
+        check(mut s, x.read_load().waiting == 1 && x.load().queued == 2, "blocked_behind_resp")
+    }
+}
+
+priv fn analyze_dynamic_mixed(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    let ok = ctx.offer_reads()
+    s.results.push(ok)
+    if !ok { return }
+    if hook_execution(ctx.workspace) is .Some(x) {
+        check(mut s, accepted(x, OUTLINE_READ), "admit_outline")
+        check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "outline_waiting")
+        check(mut s, accepted(x, offer_hover_msg("30", "untitled:a")), "inactive_hover_queues")
+        check(mut s, accepted(x, OUTLINE_READ.replace("\"outline\"", "31")), "trail_outline_queues")
+        check(mut s, x.read_load().waiting == 1 && x.load().queued == 2, "inactive_hover_barrier")
+    }
+}
+
+@tag("native")
+test "offer_reads respects dynamic provider gates and stops behind registration responses" {
+    let server = Server.checked_with_reads(move OfferProbe {}, hover_only_reads,
+        dynamic_providers: [.Hover], analyze: .Some(analyze_dynamic_unreg))?
+    let _ = server.handle(START.replace("{}", CAN_HOVER))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+    let _ = server.client.register_provider("dyn.h", .Hover)?
+    let _ = drain_client(mut server.client)?
+    server.service.results.clear()
+
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+    assert accepted(rig.x, offer_hover_msg("10", "untitled:a"))
+    assert settle_offer(mut rig, mut server)? == 2
+    assert server.service.ok && server.service.results == [false]
+    assert sent(rig.x)? == ["10 -32601"]
+
+    assert accepted(rig.x, ALLOW_FIRST)
+    assert settle_offer(mut rig, mut server)? == 1
+    assert server.client.unregister_provider("dyn.h")? == 2
+    let _ = drain_client(mut server.client)?
+    server.service.mode = "unregister_mid"
+    assert accepted(rig.x, offer_change_msg("untitled:a", 3, "three"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [false, true]
+    assert begin(mut rig)
+    assert settle_offer(mut rig, mut server)? == 2
+    finish(mut rig, 0, 0, hover_only_reads())
+    let replies = bodies(rig.x)
+    assert replies.len() == 2
+    assert std.json.Cursor.new(replies[0]).field("id")?.as_i64()? == 21
+    assert std.json.Cursor.new(replies[0]).field("error")?.field("code")?.as_i64()? == -32601
+    assert std.json.Cursor.new(replies[1]).field("id")?.as_i64()? == 20
+    assert std.json.Cursor.new(replies[1]).field("result")?.field("contents")?.field("value")?.as_str()? == "three"
+
+    let mixed = Server.checked_with_reads(move OfferProbe {}, text_reads,
+        dynamic_providers: [.Hover], analyze: .Some(analyze_dynamic_mixed))?
+    let _ = mixed.handle(START.replace("{}", CAN_HOVER))?
+    let _ = mixed.handle(READY)?
+    let _ = mixed.handle(offer_open_msg("untitled:a", "one"))?
+    mixed.service.results.clear()
+    let rig2 = new_rig(ReadLimits { workers: 1, waiting: 4 })
+    defer close_rig(move rig2)
+    assert accepted(rig2.x, offer_change_msg("untitled:a", 2, "two"))
+    assert advance(rig2.x, mut mixed, mut rig2.held)? is .Ran
+    assert mixed.service.ok && mixed.service.results == [true]
+    assert settle_offer(mut rig2, mut mixed)? == 2
+    finish_all(mut rig2)
+    assert sent(rig2.x)? == ["30 -32601", "\"outline\" ok", "31 ok"]
+    assert rig2.x.read_load().snapshots == 0
+}
+
+priv fn analyze_awkward(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    if !ctx.offer_reads() { return }
+    if hook_execution(ctx.workspace) is .Some(x) {
+        let wire = s.mid_bodies[0]
+        check(mut s, accepted(x, wire), "accept_awkward")
+        let queued = x.load().queued
+        let waiting = x.read_load().waiting
+        check(mut s, queued + waiting == 1, "partition_one")
+        check(mut s, accepted(x, offer_hover_msg("99", "untitled:a")), "accept_trail")
+        if queued == 1 {
+            check(mut s, x.load().queued == 2 && x.read_load().waiting == 0, "barrier_holds_trail")
+        } else {
+            check(mut s, x.load().queued == 0 && x.read_load().waiting == 2, "admit_both")
+        }
+        s.results.push(waiting == 1)
+    }
+}
+
+@tag("native")
+test "offer_reads treats awkward and malformed requests as barriers with identical replies" {
+    let caps = r#"{"textDocument":{"hover":{"contentFormat":["markdown"]},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}}"#
+    let cases = awkward_requests()
+    cases.push(offer_hover_msg("7", "untitled:b"))
+    cases.push(r#"{"jsonrpc":"2.0","id":7,"method":"custom/unknown","params":{}}"#)
+
+    let ordinary = Server.new(move OfferProbe {}, move Handlers<OfferProbe> {
+        analyze: .Some({ mut _s, _ctx, mut _c => () })
+        hover: .Some({ mut _s, ctx, at, mut _c => rich_hover(ReadContext { document: ctx.document }, at) })
+        document_symbols: .Some({ mut _s, ctx, mut _c => text_symbols(ReadContext { document: ctx.document }) })
+    })
+    let _ = ordinary.handle(START.replace("{}", caps))?
+    let _ = ordinary.handle(READY)?
+    let _ = ordinary.handle(offer_open_msg("untitled:a", "🔬 two"))?
+    let _ = ordinary.handle(offer_open_msg("untitled:b", "other"))?
+
+    let pooled = Server.checked_with_reads(move OfferProbe {}, rich_reads, analyze: .Some(analyze_awkward))?
+    let _ = pooled.handle(START.replace("{}", caps))?
+    let _ = pooled.handle(READY)?
+    let _ = pooled.handle(offer_open_msg("untitled:a", "🔬 two"))?
+    let _ = pooled.handle(offer_open_msg("untitled:b", "other"))?
+
+    let admitted_count: u64 = 0
+    let barrier_count: u64 = 0
+    let ver: i32 = 2
+    for wire in cases {
+        let _ = ordinary.handle(offer_change_msg("untitled:a", ver, "🔬 two"))?
+        let want: Vec<str> = [b.to_str()? for b in ordinary.handle(wire)?]
+        let trail: Vec<str> = [b.to_str()? for b in ordinary.handle(offer_hover_msg("99", "untitled:a"))?]
+        pooled.service.mid_bodies = [wire.clone()]
+        pooled.service.results.clear()
+        pooled.service.ok = true
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 4 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", ver, "🔬 two"))
+        ver += 1
+        assert settle_offer(mut rig, mut pooled)? >= 1
+        while begin(mut rig) { finish(mut rig, 0, 0, rich_reads()) }
+        let got = bodies(rig.x)
+        let expect = want
+        for t in move trail { expect.push(move t) }
+        assert pooled.service.step_events == []
+        assert got == expect
+        assert rig.x.read_load().snapshots == 0
+        assert pooled.service.results.len() == 1
+        if pooled.service.results[0] { admitted_count += 1 } else { barrier_count += 1 }
+    }
+    assert admitted_count >= 4 && barrier_count >= 20
+}
+
+priv fn analyze_deadlines(mut s: OfferProbe, ctx: Context, mut client: Client) {
+    if s.mode == "pre_deadline" {
+        s.results.push(ctx.offer_reads())
+        return
+    }
+    if s.mode == "flush_before_offer" {
+        let id = client.send_request_no_params("test/check") ?? 0
+        let _ = client.set_timeout(id, 50)
+        ctx.flush(mut client)
+        s.results.push(ctx.offer_reads())
+        return
+    }
+    if s.mode == "flush_mid_offer" {
+        let first = ctx.offer_reads()
+        s.results.push(first)
+        if hook_execution(ctx.workspace) is .Some(x) {
+            check(mut s, accepted(x, offer_hover_msg("1", "untitled:a")), "admit_before_flush")
+            check(mut s, x.read_load().waiting == 1, "waiting_before_flush")
+            let id = client.send_request_no_params("test/mid") ?? 0
+            let _ = client.set_timeout(id, 50)
+            ctx.flush(mut client)
+            check(mut s, !offer_window_open(x), "revoked_on_flush")
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "queue_after_flush")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 1, "queued_after_flush")
+            s.results.push(ctx.offer_reads())
+        }
+        return
+    }
+    s.results.push(ctx.offer_reads())
+}
+
+@tag("native")
+test "offer_reads respects pre-existing and mid-callback flushed editor deadlines" {
+    let server = Server.checked_with_reads(move OfferProbe {}, text_reads, analyze: .Some(analyze_deadlines))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+
+    let call_id = server.client.send_request_no_params("test/pre")?
+    assert server.client.set_timeout(call_id, 50)
+    let _ = drain_client(mut server.client)?
+    start_limits(mut server.client, 100)
+    server.service = OfferProbe { mode: "pre_deadline" }
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 100)? is .Ran
+    assert server.service.ok && server.service.results == [false]
+    assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":1,"result":null}"#)
+    assert settle_offer(mut rig, mut server)? == 1
+
+    server.service = OfferProbe { mode: "flush_mid_offer" }
+    assert accepted(rig.x, offer_change_msg("untitled:a", 3, "three"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [true, false]
+    assert rig.x.read_load().waiting == 1 && rig.x.load().queued == 1
+    assert settle_offer(mut rig, mut server)? == 1
+    finish_all(mut rig)
+    assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+    assert settle_offer(mut rig, mut server)? == 1
+    let _ = bodies(rig.x)
+
+    server.service = OfferProbe { mode: "flush_before_offer" }
+    assert accepted(rig.x, offer_change_msg("untitled:a", 4, "four"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [false]
+    assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":3,"result":null}"#)
+    assert settle_offer(mut rig, mut server)? == 1
+    let _ = bodies(rig.x)
+
+    server.service = OfferProbe { mode: "normal" }
+    assert accepted(rig.x, offer_change_msg("untitled:a", 5, "five"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [true]
+    assert rig.x.read_load().snapshots == 0
+}
+
+priv fn analyze_cancel_and_dup(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    if s.mode == "cancel_and_dup" {
+        check(mut s, ctx.offer_reads(), "open_window")
+        if hook_execution(ctx.workspace) is .Some(x) {
+            check(mut s, accepted(x, offer_hover_msg("1", "untitled:a")), "admit_1")
+            check(mut s, x.read_load().waiting == 1 && x.read_load().snapshots == 1, "wait_1")
+            check(mut s, accepted(x, cancel_body("1")), "cancel_1")
+            check(mut s, x.read_load().waiting == 0 && x.read_load().snapshots == 1, "cancel_wait_1")
+            check(mut s, (sent(x) ?? []) == ["1 -32800"], "reply_cancel_1")
+
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "admit_2")
+            let running = take_read(x)
+            let .Run { slot, job, document } = move running else { check(mut s, false, "take_2"); return }
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "dup_2_queues")
+            check(mut s, x.load().queued == 1 && x.read_load().waiting == 0, "dup_2_barrier")
+            check(mut s, accepted(x, cancel_body("2")), "cancel_both_2")
+            check(mut s, x.load().queued == 0 && x.read_flags[slot].is_cancelled(), "both_2_cancelled")
+            check(mut s, (sent(x) ?? []) == ["2 -32800", "2 -32800"], "two_cancel_replies")
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "reuse_2")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "reuse_2_admitted")
+            let stale_out = compute_read(x, text_reads(), slot, job, document)
+            finish_read(x, slot, move document, move stale_out, 0, job.observe)
+            check(mut s, (sent(x) ?? []) == [], "stale_2_dropped")
+            check(mut s, drain_workers_once(x, text_reads()) == 1, "run_reused_2")
+            check(mut s, (sent(x) ?? []) == ["2 ok"], "reused_2_answered")
+
+            check(mut s, accepted(x, r#"{"jsonrpc":"2.0","id":9,"method":"custom/unknown","params":{}}"#), "barrier_9")
+            check(mut s, x.load().queued == 1, "barrier_9_queued")
+            check(mut s, accepted(x, cancel_body("9")), "cancel_9")
+            check(mut s, x.load().queued == 0 && (sent(x) ?? []) == ["9 -32800"], "barrier_9_gone")
+            check(mut s, accepted(x, offer_hover_msg("5", "untitled:a")), "admit_5")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "admit_5_ok")
+            check(mut s, drain_workers_once(x, text_reads()) == 1, "run_5")
+            check(mut s, (sent(x) ?? []) == ["5 ok"], "reply_5")
+            s.step_events.push("cancel_and_dup_ok")
+        }
+        return
+    }
+    if s.mode == "queued_dup" {
+        s.results.push(ctx.offer_reads())
+        return
+    }
+    if s.mode == "cleared_barrier_repoll" {
+        check(mut s, ctx.offer_reads(), "open_repoll")
+        if hook_execution(ctx.workspace) is .Some(x) {
+            check(mut s, accepted(x, r#"{"jsonrpc":"2.0","id":9,"method":"custom/unknown","params":{}}"#), "b9")
+            check(mut s, accepted(x, offer_hover_msg("6", "untitled:a")), "h6")
+            check(mut s, x.load().queued == 2 && x.read_load().waiting == 0, "b9_h6_queued")
+            check(mut s, accepted(x, cancel_body("9")), "c9")
+            check(mut s, x.load().queued == 1 && (sent(x) ?? []) == ["9 -32800"], "h6_exposed")
+            check(mut s, ctx.offer_reads(), "repoll_drain")
+            check(mut s, x.load().queued == 0 && x.read_load().waiting == 1, "h6_admitted")
+            check(mut s, drain_workers_once(x, text_reads()) == 1, "run_6")
+            check(mut s, (sent(x) ?? []) == ["6 ok"], "reply_6")
+            s.step_events.push("repoll_ok")
+        }
+    }
+}
+
+@tag("native")
+test "offer_reads preserves exact cancellation, duplicate IDs, ID reuse and cleared barriers" {
+    let server = Server.checked_with_reads(move OfferProbe { mode: "cancel_and_dup" }, text_reads,
+        analyze: .Some(analyze_cancel_and_dup))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+    server.service = OfferProbe { mode: "cancel_and_dup" }
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 2 })
+    defer close_rig(move rig)
+
+    assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.step_events == ["cancel_and_dup_ok"]
+    assert server.service.ok
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+
+    server.service.mode = "queued_dup"
+    assert accepted(rig.x, offer_change_msg("untitled:a", 3, "three"))
+    assert accepted(rig.x, offer_hover_msg("1", "untitled:a"))
+    assert accepted(rig.x, offer_hover_msg("1", "untitled:a"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.results == [false]
+    assert rig.x.read_load().snapshots == 0 && rig.x.load().queued == 2
+    assert accepted(rig.x, cancel_body("1"))
+    assert sent(rig.x)? == ["1 -32800", "1 -32800"]
+
+    server.service.mode = "cleared_barrier_repoll"
+    assert accepted(rig.x, offer_change_msg("untitled:a", 4, "four"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.step_events == ["cancel_and_dup_ok", "repoll_ok"]
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+}
+
+priv fn analyze_budget_tight(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    if hook_execution(ctx.workspace) is .Some(x) {
+        if s.mode == "tight_blocked" {
+            let ok = ctx.offer_reads()
+            check(mut s, !ok && x.read_load().snapshots == 1, "tight_declined")
+            s.results.push(ok)
+        } else if s.mode == "tight_alone" {
+            let ok = ctx.offer_reads()
+            check(mut s, ok, "alone_ok")
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "h2")
+            check(mut s, accepted(x, offer_hover_msg("3", "untitled:a")), "h3")
+            check(mut s, x.read_load().snapshots == 1 && x.read_load().waiting == 2, "shared_alone")
+            check(mut s, drain_workers_once(x, text_reads()) == 2, "drain_alone")
+            s.results.push(ok)
+        } else if s.mode == "caps_and_backpressure" {
+            check(mut s, ctx.offer_reads(), "open_caps")
+            check(mut s, accepted(x, offer_hover_msg("1", "untitled:a")), "c_h1")
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "c_h2")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 1, "wait_full_queues")
+            check(mut s, drain_workers_once(x, text_reads()) == 1, "c_drain1")
+            check(mut s, x.load().output_messages == 1, "out_full")
+            let _ = ctx.offer_reads()
+            check(mut s, x.read_load().waiting == 0 && x.load().queued == 1, "out_full_blocks_drain")
+            check(mut s, (sent(x) ?? []) == ["1 ok"], "c_sent1")
+            check(mut s, ctx.offer_reads(), "c_repoll")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "c_drained2")
+            check(mut s, drain_workers_once(x, text_reads()) == 1, "c_drain2")
+            check(mut s, x.load().output_messages == 1 && x.load().queued == 0, "c_out_full_empty_q")
+            check(mut s, accepted(x, offer_hover_msg("9", "untitled:a")), "c_h9")
+            check(mut s, x.read_load().waiting == 0 && x.load().queued == 1, "out_full_blocks_intake")
+            check(mut s, (sent(x) ?? []) == ["2 ok"], "c_sent2")
+            check(mut s, ctx.offer_reads(), "c_repoll2")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "c_drained9")
+            check(mut s, drain_workers_once(x, text_reads()) == 1, "c_drain9")
+            check(mut s, (sent(x) ?? []) == ["9 ok"], "c_sent9")
+            check(mut s, accepted(x, offer_change_msg("untitled:a", 3, "three")), "c_edit3")
+            check(mut s, ctx.has_pending_change(), "c_pending_change")
+            s.step_events.push("caps_ok")
+        } else if s.mode == "stop_queued" {
+            check(mut s, ctx.offer_reads(), "s_open")
+            check(mut s, accepted(x, offer_hover_msg("1", "untitled:a")), "s_h1")
+            check(mut s, accepted(x, STOP_NAMED), "s_stop")
+            check(mut s, accepted(x, offer_hover_msg("2", "untitled:a")), "s_h2")
+            check(mut s, x.read_load().waiting == 1 && x.load().queued == 2, "s_blocked")
+            s.step_events.push("stop_queued")
+        } else if s.mode == "abort" {
+            check(mut s, ctx.offer_reads(), "a_open")
+            check(mut s, x.read_load().snapshots == 1, "a_pinned")
+            x.abort()
+            check(mut s, x.read_load().snapshots == 0 && !offer_window_open(x), "a_freed")
+            check(mut s, ctx.is_cancelled(), "a_cancelled")
+            s.step_events.push("ended")
+        } else if s.mode == "stall" {
+            check(mut s, ctx.offer_reads(), "st_open")
+            check(mut s, x.read_load().snapshots == 1, "st_pinned")
+            check(mut s, offer_at(x, incoming(offer_change_msg("untitled:a", 3, "three")), 10).is_none(), "st_q1")
+            let refused_msg = offer_at(x, incoming(offer_change_msg("untitled:a", 4, "four")), 10)
+            let .Some(held_msg) = move refused_msg else { check(mut s, false, "st_refused"); return }
+            announce_at(x, held_msg, 10)
+            let started: u64 = x.traffic.with { mut t => t.callback ?? 0 }
+            let _ = relieve_at(x, started + 1000, 100)
+            check(mut s, ctx.is_cancelled(), "st_cancelled")
+            check(mut s, !ctx.offer_reads(), "st_declines_after_cancel")
+            s.step_events.push("ended")
+        }
+    }
+}
+
+@tag("native")
+test "offer_reads enforces snapshot_bytes, waiting, backpressure, stall, shutdown, abort and pending_change" {
+    // 1. Tight snapshot_bytes: blocked while old revision runs, succeeds alone once released.
+    {
+        let server = Server.checked_with_reads(move OfferProbe { mode: "tight_blocked" }, text_reads,
+            analyze: .Some(analyze_budget_tight))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 2, snapshot_bytes: 0 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_hover_msg("1", "untitled:a"))
+        assert settle_offer(mut rig, mut server)? == 1 && begin(mut rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.ok && server.service.results == [false]
+        finish(mut rig, 0)
+        assert sent(rig.x)? == ["1 ok"] && rig.x.read_load().snapshots == 0
+
+        server.service.mode = "tight_alone"
+        assert accepted(rig.x, offer_change_msg("untitled:a", 3, "three"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.ok && server.service.results == [false, true]
+        assert sent(rig.x)? == ["2 ok", "3 ok"]
+        assert rig.x.read_load().snapshots == 0
+    }
+
+    // 2. Waiting cap + output backpressure + has_pending_change.
+    {
+        let server = Server.checked_with_reads(move OfferProbe { mode: "caps_and_backpressure" }, text_reads,
+            analyze: .Some(analyze_budget_tight))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { output_messages: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.ok && server.service.step_events == ["caps_ok"]
+        assert rig.x.read_load().snapshots == 0
+    }
+
+    // 3. Shutdown waits for read admitted during analyze.
+    {
+        let server = Server.checked_with_reads(move OfferProbe { mode: "stop_queued" }, text_reads,
+            analyze: .Some(analyze_budget_tight))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 2 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        assert advance(rig.x, mut server, mut rig.held)? is .Ran
+        assert server.service.ok && server.service.step_events == ["stop_queued"]
+        assert settle_offer(mut rig, mut server)? == 0
+        assert begin(mut rig)
+        assert settle_offer(mut rig, mut server)? == 0
+        finish(mut rig, 0)
+        assert settle_offer(mut rig, mut server)? == 2
+        assert sent(rig.x)? == ["1 ok", "\"stop\" ok", "2 -32600"]
+        assert rig.x.read_load().snapshots == 0
+    }
+
+    // 4. Input stall relief and abort cleanly release active offer window.
+    for mode in ["stall", "abort"] {
+        let server = Server.checked_with_reads(move OfferProbe { mode: mode.clone() }, text_reads,
+            analyze: .Some(analyze_budget_tight))?
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, offer_change_msg("untitled:a", 2, "two"))
+        let _ = advance(rig.x, mut server, mut rig.held)?
+        assert server.service.ok && server.service.step_events == ["ended"]
+        assert rig.x.read_load().snapshots == 0 && !offer_window_open(rig.x)
+    }
+}
+
+priv fn analyze_open_and_recover(mut s: OfferProbe, ctx: Context, mut _c: Client) {
+    let ok = ctx.offer_reads()
+    s.results.push(ok)
+    if !ok { return }
+    if hook_execution(ctx.workspace) is .Some(x) {
+        let id = if ctx.document.version() == 1 { "1" } else { "2" }
+        check(mut s, accepted(x, offer_hover_msg(id, "untitled:a")), "open_or_recover_admit")
+        check(mut s, x.read_load().waiting == 1 && x.load().queued == 0, "open_or_recover_waiting")
+        check(mut s, drain_workers_once(x, text_reads()) == 1, "open_or_recover_drain")
+    }
+}
+
+@tag("native")
+test "offer_reads works during didOpen and full-replacement recovery after invalidation" {
+    let server = Server.checked_with_reads(move OfferProbe {}, text_reads,
+        analyze: .Some(analyze_open_and_recover))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 2 })
+    defer close_rig(move rig)
+
+    // 1. Fresh textDocument/didOpen offers reads of the newly opened document.
+    assert accepted(rig.x, offer_open_msg("untitled:a", "opened", 1))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [true]
+    let first = bodies(rig.x)
+    assert first.len() == 1 && first[0].contains("\"id\":1") && first[0].contains("\"opened\"")
+    assert rig.x.read_load().snapshots == 0 && !offer_window_open(rig.x)
+
+    // 2. Malformed change invalidates untitled:a; hover gets -32801; full recovery offers reads again.
+    let bad_change = offer_change_msg("untitled:a", 2, "x").replace(r#"[{"text":"x"}]"#, "7")
+    assert accepted(rig.x, bad_change)
+    assert accepted(rig.x, offer_hover_msg("9", "untitled:a"))
+    assert settle_offer(mut rig, mut server)? == 2
+    let inv_out = bodies(rig.x)
+    assert inv_out[inv_out.len() - 1].contains("-32801")
+
+    assert accepted(rig.x, offer_change_msg("untitled:a", 3, "recovered"))
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.ok && server.service.results == [true, true]
+    let second = bodies(rig.x)
+    assert second.len() == 1 && second[0].contains("\"id\":2") && second[0].contains("\"recovered\"")
+    assert rig.x.read_load().snapshots == 0 && !offer_window_open(rig.x)
+}

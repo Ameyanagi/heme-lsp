@@ -1,0 +1,359 @@
+namespace heme
+
+// Bounded limits for opt-in read admission during a slow analyze callback.
+priv const MAX_OFFER_DRAIN: u64 = 64
+priv const MAX_OFFER_PARAMS_BYTES: u64 = 8192
+
+priv struct ReadOfferPolicy {
+    revision: u64
+    methods: ReadMethods
+    support: ReadSupport
+    completion: CompletionPolicy
+    cancel: bool
+    retry: ReadMethods
+}
+
+priv struct HeadCandidate {
+    seq: u64
+    method: ReadMethod
+    request: jsonrpc.Request
+}
+
+priv enum OfferPrep {
+    Decline
+    AlreadyOpen { limit: u64 }
+    Ready { existing: Option<Shared<Document>>, head: Option<HeadCandidate>, limit: u64 }
+}
+
+priv enum IntakeCandidate {
+    Skip
+    Check { offer: ReadOfferPolicy, method: ReadMethod, document: Shared<Document> }
+}
+
+priv struct PrevalidatedRead {
+    seq: u64
+    job: ReadJob
+}
+
+@derive(Copy)
+priv enum PrefixStep {
+    Admitted
+    Stale
+    Opened
+    Stop
+}
+
+/// Let parallel workers answer reads of this document while a text open or
+/// change analyzer runs. Returns true if a read was admitted or the offer
+/// is open. An open offer pins a snapshot until the analyzer returns, even
+/// if no requests arrive.
+///
+/// Only eligible reads at the front of the queue can run. Other documents,
+/// edits and editor deadlines stop admission. The usual provider, position,
+/// cancellation and resource checks still apply. Synchronous hosts, notebook
+/// cells, snapshot providers, request hooks and observers disable this path.
+pub fn Context.offer_reads(ctx: Context) -> bool {
+    if ctx.workspace.runtime is .Some(host) && host.execution is .Some(x) &&
+        host.offer_reads is .Some(offer) && host.read_offer is .Some(policy) {
+        return offer(x, ctx.document, policy)
+    }
+    false
+}
+
+priv fn select_reads(base: ReadMethods, keep: |str| -> bool) -> ReadMethods {
+    ReadMethods {
+        completion: base.completion && keep("textDocument/completion")
+        hover: base.hover && keep("textDocument/hover")
+        document_symbols: base.document_symbols && keep("textDocument/documentSymbol")
+        definition: base.definition && keep("textDocument/definition")
+        references: base.references && keep("textDocument/references")
+        document_highlight: base.document_highlight && keep("textDocument/documentHighlight")
+        declaration: base.declaration && keep("textDocument/declaration")
+        type_definition: base.type_definition && keep("textDocument/typeDefinition")
+        implementation: base.implementation && keep("textDocument/implementation")
+    }
+}
+
+priv fn read_offer_policy<S: std.Storable>(server: Server<S>, client: Client, doc: Document)
+    -> Option<ReadOfferPolicy> {
+    if !(server.phase is .Ready) || !(client.phase is .Ready) { return .None }
+    if server.snapshot_reads.inline.is_some() { return .None }
+    if server.handlers.requests.enabled() || server.handlers.observer.enabled() { return .None }
+    if server.documents.notebooks.owners.contains(doc.uri) { return .None }
+    if next_limit(client).is_some() { return .None }
+    let base = read_methods(server.reads)
+    if base.completion && completion_needs_service(client.read_completion) { base.completion = false }
+    if !has_any_read(base) { return .None }
+    let methods = if client.providers.is_empty() { base } else {
+        select_reads(base) { name => provider_enabled(client, name) }
+    }
+    if !has_any_read(methods) { return .None }
+    let retry = if client.stale.retry.is_empty() { ReadMethods {} } else {
+        select_reads(methods) { name => client.stale.retry.contains(name) }
+    }
+    .Some(ReadOfferPolicy {
+        revision: doc.revision, methods, support: server.presentation.reads
+        completion: client.read_completion, cancel: client.stale.cancel, retry
+    })
+}
+
+priv fn with_read_offer(host: CallbackRuntime, policy: ReadOfferPolicy) -> CallbackRuntime from { host, policy } {
+    CallbackRuntime {
+        flag: host.flag, stopped: host.stopped, execution: host.execution
+        write: host.write, progress_stopped: host.progress_stopped
+        pending_change: host.pending_change
+        offer_reads: host.offer_reads, revoke_reads: host.revoke_reads
+        read_offer: .Some(policy)
+        suspend: host.suspend, resume: host.resume
+    }
+}
+
+priv fn open_offered_locked(mut t: Traffic, execution: Execution, policy: ReadOfferPolicy, bytes: u64,
+    document: Shared<Document>) {
+    pin_read_document(mut t.reads, policy.revision, bytes, document)
+    t.reads.offered = .Some(policy.clone())
+    execution.intake_offered.store(true, .Release)
+}
+
+priv fn revoke_offered_locked(mut t: Traffic, execution: Execution) -> Option<Snapshot> {
+    let .Some(offer) = std.mem.take(mut t.reads.offered) else { return .None }
+    execution.intake_offered.store(false, .Release)
+    unpin_read_document(mut t.reads, offer.revision)
+}
+
+// A deadline activated by a flush is an ordering barrier for the rest of
+// this notification. complete_at clears the flag for the next service turn.
+priv fn flush_during_offer(execution: Execution, mut client: Client) {
+    flush_pending(execution, mut client)
+    if next_limit(client).is_none() { return }
+    let dropped: Option<Snapshot> = execution.traffic.with { mut t => {
+        t.reads.offer_disabled = true
+        revoke_offered_locked(mut t, execution)
+    } }
+    if move dropped is .Some(snapshot) { release_snapshot(move snapshot) }
+}
+
+priv fn offer_window_open(execution: Execution) -> bool { execution.intake_offered.load(.Acquire) }
+
+// Called by defer when text-document analyze returns. Zero locks when unused.
+priv fn revoke_read_offer(execution: Execution) {
+    if !offer_window_open(execution) { return }
+    let dropped: Option<Snapshot> = execution.traffic.with { mut t => {
+        revoke_offered_locked(mut t, execution)
+    } }
+    if move dropped is .Some(snapshot) { release_snapshot(move snapshot) }
+}
+
+priv fn offer_allowed_locked(t: Traffic, execution: Execution) -> bool {
+    !t.ended && !t.closed && !t.expired && !t.departed && !t.aborted &&
+        t.stopping.is_none() && !t.reads.offer_disabled && !execution.current.is_cancelled()
+}
+
+priv fn is_outstanding_elsewhere(t: Traffic, target: jsonrpc.Id, skip_queue_index: u64) -> bool {
+    if same_id(t.running, target) { return true }
+    for slot in t.suspended { if slot.id == target { return true } }
+    if read_outstanding(t.reads, target) { return true }
+    for i in 0..t.queue.len() {
+        if i != skip_queue_index && same_id(t.queue[i].id, target) { return true }
+    }
+    false
+}
+
+priv fn offer_fits_locked(t: Traffic, revision: u64, bytes: u64) -> bool {
+    !output_full(t) && read_snapshot_fits(t.reads, revision, bytes)
+}
+
+priv fn intake_ready_locked(t: Traffic, execution: Execution, id: jsonrpc.Id) -> bool {
+    if !offer_allowed_locked(t, execution) { return false }
+    if !t.queue.is_empty() { return false }
+    if output_full(t) { return false }
+    if t.reads.waiting.len() >= t.reads.limits.waiting { return false }
+    if is_outstanding(t, id) { return false }
+    true
+}
+
+// Only the short, ordinary cases are copied under the traffic lock. A
+// longer string ID is still a valid request and waits for serial admission.
+priv fn within_offer_limits(req: jsonrpc.Request) -> bool {
+    if !valid_id(req.id) { return false }
+    if req.id is .Str(id) && id.len() > MAX_CLIENT_NAME_BYTES { return false }
+    if req.params is .Some(raw) { raw.len() <= MAX_OFFER_PARAMS_BYTES } else { true }
+}
+
+priv fn peek_head_candidate(t: Traffic, methods: ReadMethods) -> Option<HeadCandidate> {
+    if t.queue.is_empty() || output_full(t) || t.reads.waiting.len() >= t.reads.limits.waiting { return .None }
+    let job = t.queue[0]
+    let .Some(id) = job.id else { return .None }
+    let .Message(.Request(req)) = job.work else { return .None }
+    if !within_offer_limits(req) { return .None }
+    let .Some(method) = read_method(methods, req.method) else { return .None }
+    if is_outstanding_elsewhere(t, id, 0) { return .None }
+    let request = jsonrpc.Request { id: id.clone(), method: req.method.clone(), params: req.params.clone() }
+    .Some(HeadCandidate { seq: job.seq, method, request: move request })
+}
+
+priv fn validate_offered_read(doc: Document, policy: ReadOfferPolicy, method: ReadMethod, req: jsonrpc.Request)
+    -> Option<ReadJob> from {} {
+    if (try request_tokens(req)).is_err() { return .None }
+    let stale = StaleRequestSupport {
+        cancel: policy.cancel, retry_on_content_modified: read_method(policy.retry, req.method).is_some()
+    }
+    let unused = std.bytes.Bytes.new()
+    let targets = TargetDocs.Single(doc)
+    let .Ok(result) = try plan_read_in(targets, method, req, policy.completion, stale, mut unused) else { return .None }
+    let .Some(plan) = move result else { return .None }
+    .Some(ReadJob {
+        id: req.id.clone(), call: move plan.call, revision: policy.revision, support: policy.support, stale: plan.stale
+    })
+}
+
+priv fn try_admit_prefix_head(execution: Execution, doc_share: Shared<Document>, policy: ReadOfferPolicy, bytes: u64,
+    move item: PrevalidatedRead, open_if_empty: bool, now: u64) -> PrefixStep {
+    execution.traffic.with { mut t => {
+        if !offer_allowed_locked(t, execution) { return PrefixStep.Stop }
+        if t.queue.is_empty() || t.queue[0].seq != item.seq { return PrefixStep.Stale }
+        if !offer_fits_locked(t, policy.revision, bytes) || t.reads.waiting.len() >= t.reads.limits.waiting {
+            return PrefixStep.Stop
+        }
+        if is_outstanding_elsewhere(t, item.job.id, 0) { return PrefixStep.Stop }
+        let .Ok(old) = try t.queue.remove(0) else { return PrefixStep.Stale }
+        t.bytes -= old.size
+        note_progress(mut t, now)
+        pin_read_document(mut t.reads, policy.revision, bytes, doc_share)
+        t.reads.waiting.push(move item.job)
+        if open_if_empty && t.queue.is_empty() && t.reads.offered.is_none() {
+            open_offered_locked(mut t, execution, policy, bytes, doc_share)
+            return PrefixStep.Opened
+        }
+        PrefixStep.Admitted
+    } }
+}
+
+priv fn drain_and_open_reads(execution: Execution, doc: Document, move doc_share: Shared<Document>,
+    policy: ReadOfferPolicy, bytes: u64, limit: u64, move initial: Option<PrevalidatedRead>) -> bool {
+    let prevalidated: Option<PrevalidatedRead> = move initial
+    let admitted: u64 = 0
+    let opened = false
+    let attempts: u64 = 0
+    let max_attempts = limit.saturating_mul(2).saturating_add(1)
+    while attempts < max_attempts {
+        attempts += 1
+        let ready: Option<PrevalidatedRead> = std.mem.replace(mut prevalidated, move Option<PrevalidatedRead>.None)
+        if move ready is .Some(item) {
+            if admitted >= limit { break }
+            let last = admitted + 1 == limit
+            match try_admit_prefix_head(execution, doc_share, policy, bytes, move item, last, std.perf.now_ns()) {
+                .Admitted => { admitted += 1 },
+                .Opened => { admitted += 1; opened = true; break },
+                .Stale => (),
+                .Stop => break,
+            }
+            continue
+        }
+        let next_cand: Option<HeadCandidate> = execution.traffic.with { mut t => {
+            if !offer_allowed_locked(t, execution) { return Option<HeadCandidate>.None }
+            if t.queue.is_empty() {
+                if t.reads.offered.is_none() && offer_fits_locked(t, policy.revision, bytes) {
+                    open_offered_locked(mut t, execution, policy, bytes, doc_share)
+                }
+                opened = t.reads.offered is .Some(live) && live.revision == policy.revision
+                return Option<HeadCandidate>.None
+            }
+            if admitted >= limit { return Option<HeadCandidate>.None }
+            peek_head_candidate(t, policy.methods)
+        } }
+        let .Some(cand) = move next_cand else { break }
+        let .Some(job) = validate_offered_read(doc, policy, cand.method, cand.request) else { break }
+        prevalidated = .Some(PrevalidatedRead { seq: cand.seq, job: move job })
+    }
+    Shared.release(move doc_share)
+    if admitted > 0 {
+        wake(execution.reads)
+        wake(execution.input_room)
+    }
+    opened || admitted > 0
+}
+
+priv fn activate_read_offer(execution: Execution, doc: Document, policy: ReadOfferPolicy) -> bool {
+    if doc.revision != policy.revision { return false }
+    let bytes = snapshot_size(doc)
+    let prep: OfferPrep = execution.traffic.with { mut t => {
+        if !offer_allowed_locked(t, execution) { return OfferPrep.Decline }
+        let limit = std.num.min(t.reads.limits.waiting, MAX_OFFER_DRAIN)
+        if t.reads.offered is .Some(live) {
+            return if live.revision == policy.revision { OfferPrep.AlreadyOpen(limit) } else { OfferPrep.Decline }
+        }
+        if !offer_fits_locked(t, policy.revision, bytes) { return OfferPrep.Decline }
+        let head: Option<HeadCandidate> = if t.queue.is_empty() {
+            .None
+        } else {
+            let .Some(cand) = peek_head_candidate(t, policy.methods) else { return OfferPrep.Decline }
+            .Some(move cand)
+        }
+        let idx = find_read_snapshot(t.reads, policy.revision)
+        let existing: Option<Shared<Document>> = if idx < t.reads.snapshots.len() {
+            .Some(t.reads.snapshots[idx].document.share())
+        } else { .None }
+        OfferPrep.Ready { existing: move existing, head: move head, limit }
+    } }
+    match move prep {
+        .Decline => false,
+        .AlreadyOpen(limit) => {
+            let share: Option<Shared<Document>> = execution.traffic.with { mut t => {
+                if !offer_allowed_locked(t, execution) { return Option<Shared<Document>>.None }
+                let idx = find_read_snapshot(t.reads, policy.revision)
+                if idx < t.reads.snapshots.len() { .Some(t.reads.snapshots[idx].document.share()) } else { .None }
+            } }
+            let .Some(doc_share) = move share else { return false }
+            drain_and_open_reads(execution, doc, move doc_share, policy, bytes, limit, .None)
+        },
+        .Ready { existing, head, limit } => {
+            let initial: Option<PrevalidatedRead> = if move head is .Some(cand) {
+                let .Some(job) = validate_offered_read(doc, policy, cand.method, cand.request) else {
+                    if move existing is .Some(held) { Shared.release(move held) }
+                    return false
+                }
+                .Some(PrevalidatedRead { seq: cand.seq, job: move job })
+            } else { .None }
+            let doc_share: Shared<Document> = match move existing {
+                .Some(held) => move held,
+                .None => Shared.new(doc.clone()),
+            }
+            drain_and_open_reads(execution, doc, move doc_share, policy, bytes, limit, move initial)
+        },
+    }
+}
+
+// Fast intake path when an analyze callback opted into ctx.offer_reads().
+// Never overtakes any queued message, never bypasses barriers, and validates
+// outside the traffic lock using the exact same rules as worker_plan.
+priv fn try_offered_intake(execution: Execution, incoming: Incoming, now: u64) -> bool {
+    let .Some(id) = incoming.id else { return false }
+    let .Message(.Request(req)) = incoming.work else { return false }
+    if !within_offer_limits(req) { return false }
+    let step: IntakeCandidate = execution.traffic.with { mut t => {
+        let .Some(offer) = t.reads.offered else { return IntakeCandidate.Skip }
+        if !intake_ready_locked(t, execution, id) { return IntakeCandidate.Skip }
+        let .Some(method) = read_method(offer.methods, req.method) else { return IntakeCandidate.Skip }
+        let idx = find_read_snapshot(t.reads, offer.revision)
+        if idx >= t.reads.snapshots.len() { return IntakeCandidate.Skip }
+        IntakeCandidate.Check { offer: offer.clone(), method, document: t.reads.snapshots[idx].document.share() }
+    } }
+    let .Check { offer, method, document } = move step else { return false }
+    let ready: Option<ReadJob> = document.with { doc => validate_offered_read(doc, offer, method, req) }
+    let admitted: bool = if move ready is .Some(job) {
+        execution.traffic.with { mut t => {
+            if !(t.reads.offered is .Some(live) && live.revision == offer.revision) { return false }
+            if !intake_ready_locked(t, execution, id) { return false }
+            let idx = find_read_snapshot(t.reads, offer.revision)
+            if idx >= t.reads.snapshots.len() { return false }
+            t.reads.snapshots[idx].readers += 1
+            t.reads.waiting.push(move job)
+            t.blocked = .None
+            track_output(mut t, now)
+            true
+        } }
+    } else { false }
+    Shared.release(move document)
+    admitted
+}
