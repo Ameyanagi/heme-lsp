@@ -2,8 +2,23 @@
 # Run a pinned downstream analyzer against the current Heme sources. Pass a
 # local heme-python-lsp clone to reuse its objects without touching its files.
 set -euo pipefail
-if (( $# > 1 )); then
-    echo "Usage: $0 [HEME_PYTHON_LSP_CHECKOUT]" >&2
+usage="Usage: $0 [--save-binaries NEW_DIR] [HEME_PYTHON_LSP_CHECKOUT]"
+save=
+case ${1:-} in
+    --help) echo "$usage"; exit 0 ;;
+    --save-binaries)
+        if [[ -z ${2:-} ]]; then echo "$usage" >&2; exit 2; fi
+        save=$2
+        if [[ $save != /* ]]; then save=$PWD/$save; fi
+        if [[ -e $save || -L $save ]]; then
+            echo "Choose a new directory for the workload executables: $save" >&2
+            exit 2
+        fi
+        shift 2
+        ;;
+esac
+if (( $# > 1 )) || [[ ${1:-} == --* ]]; then
+    echo "$usage" >&2
     exit 2
 fi
 revision=bcfa2280fa78525006e5081ff891602979141709
@@ -41,3 +56,8 @@ BLOOD
     echo "Using heme-python-lsp $revision"
 } >&2
 "$work/checks" workload "$work/python" "$work/cancel"
+if [[ -n $save ]]; then
+    mkdir "$save"
+    cp "$work/checks" "$work/python" "$work/cancel" "$save/"
+    echo "Saved workload executables in $save" >&2
+fi

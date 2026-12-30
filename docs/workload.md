@@ -39,6 +39,39 @@ line makes stale locations observable. Index maintenance is included in all
 three edit measurements. The navigation rows query the index built by the
 preceding edit. They measure a single open module and exclude editor rendering.
 
+## Investigate a timing change
+
+Keep the analyzer revision, Blood version and release flags fixed. For a
+closer look, save the executables from a successful run. Pass a new
+directory. Existing directories are left untouched.
+
+```sh
+scripts/bench-workload.sh --save-binaries ../before ../heme-python-lsp > first.json
+```
+
+After building the other revision into `../after`, run both pairs with
+one copy of the [peer](../checks/workload.blood). Alternate which server
+goes first and check the exit status of every run.
+
+```sh
+../after/checks workload ../before/python ../before/cancel > before.json
+../after/checks workload ../after/python ../after/cancel > after.json
+```
+
+A library change can affect which analyzer helpers the release compiler
+inlines. Compare the [snapshot and provider benchmarks](verification.md#benchmarks)
+with the whole-process measurements. If the two disagree, inspect both
+the analyzer and Heme. On Linux, setting `BLOOD_KEEP_SYMS=1` when building
+with Blood 0.0.26 retains names for profiling. To check whether your
+profiled executable still contains the same instructions, compare the
+`.text` sections before interpreting the counts.
+
+```sh
+objcopy -O binary --only-section=.text ./python python.code
+objcopy -O binary --only-section=.text ./python-with-names names.code
+cmp python.code names.code
+```
+
 ## Threaded cancellation
 
 Heme Python uses synchronous stdio. The two `threaded-` rows exercise the
