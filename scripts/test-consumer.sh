@@ -90,16 +90,28 @@ blood new greeting
 cd greeting
 blood pkg add "file://$work/repo" --name heme --branch main --path heme --caps Stdio
 extract_example() {
-  awk -v wanted="$1" '
+  awk -v wanted="$2" '
     /^```blood$/ { block++; next }
     /^```$/ && block == wanted { exit }
     block == wanted { print }
-  ' "$readme" > "$2"
-  test -s "$2"
+  ' "$1" > "$3"
+  test -s "$3"
 }
-extract_example 1 main.blood
-extract_example 2 main_tests.blood
+extract_example "$readme" 1 main.blood
+extract_example "$readme" 2 main_tests.blood
 blood check --frozen
 blood test --frozen
 blood test --frozen --engine vm
 blood build --frozen --release greeting.main -o greeting-lsp
+
+# Both sides of the updated navigation API in the migration guide must work
+# outside the workspace, including with the published archive.
+cd "$work"
+blood new migrated
+cd migrated
+blood pkg add "file://$work/repo" --name heme --branch main --path heme --caps Stdio
+extract_example "$(dirname "$readme")/docs/migration.md" 1 index.blood
+extract_example "$(dirname "$readme")/docs/migration.md" 2 main_tests.blood
+blood check --frozen
+blood test --frozen
+blood test --frozen --engine vm
