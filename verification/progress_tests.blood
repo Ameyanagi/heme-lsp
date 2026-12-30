@@ -1,0 +1,354 @@
+namespace conformance
+
+// One string token, two creation generations. Finite bounds and exclusions
+// are recorded in docs/progress-verification.md.
+priv const WORK_GENERATIONS: i64 = 2
+
+@derive(Copy, Eq, std.Hash)
+priv enum WorkStage { New, Idle, Creating, Ready, Active, Unrecognized }
+
+// Refused covers a request's error reply and the report notification's log.
+// work_effect accepts only the form that suits the event. Closed is Heme's
+// own bare end, Done a successful reply and Declined the raw log.
+@derive(Copy, Eq, std.Hash)
+priv enum WorkEffect {
+    Silent, Create { id: i64 }, Begin, Report, End, Closed, Acknowledged, Rejected, Cancelled, ClosedAndCancelled,
+    Withdrawn, Declined, Done, Refused, Waiting, Unexpected
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct WorkModelState {
+    stage: WorkStage = .New
+    generation: i64 = 0
+    last: WorkEffect = .Silent
+}
+
+@derive(Copy, Eq, Show)
+priv enum WorkEvent {
+    Initialized, Create, Begin, Report, End, Cancel, CancelOther, Withdraw, Accept1, Reject1, Accept2, Reject2
+}
+
+@derive(Copy)
+priv struct WorkModel {}
+
+impl verify.Named<WorkEvent> for WorkModel {
+    fn action_name(_m: Self, event: WorkEvent) -> str { "$event" }
+}
+
+impl verify.Model<WorkModelState, WorkEvent> for WorkModel {
+    fn init(_m: Self, mut out: Vec<WorkModelState>) { out.push(WorkModelState {}) }
+
+    fn actions(_m: Self, s: WorkModelState, mut out: Vec<WorkEvent>) {
+        for event in [WorkEvent.Initialized, WorkEvent.Create, WorkEvent.Begin, WorkEvent.Report, WorkEvent.End,
+            WorkEvent.Cancel, WorkEvent.CancelOther, WorkEvent.Withdraw, WorkEvent.Accept1, WorkEvent.Reject1,
+            WorkEvent.Accept2, WorkEvent.Reject2] {
+            // IDs never repeat, so a third creation would leave the finite model.
+            if event is .Create && s.stage is .Idle && s.generation == WORK_GENERATIONS { continue }
+            out.push(event)
+        }
+    }
+
+    fn step(_m: Self, s: WorkModelState, event: WorkEvent) -> Option<WorkModelState> {
+        let same = WorkModelState { stage: s.stage, generation: s.generation }
+        if s.stage is .New {
+            if event is .Initialized {
+                return .Some(WorkModelState { stage: .Creating, generation: 1, last: .Create(1) })
+            }
+            return .Some(WorkModelState { last: if work_request(event) { .Waiting } else { .Silent } })
+        }
+        let (stage, last) = match event {
+            .Initialized | .CancelOther => return .Some(same),
+            .Create => {
+                if s.stage is .Idle {
+                    let id = s.generation + 1
+                    return .Some(WorkModelState { stage: .Creating, generation: id, last: .Create(id) })
+                }
+                (s.stage, WorkEffect.Refused)
+            },
+            .Begin => if s.stage is .Ready { (WorkStage.Active, WorkEffect.Begin) } else { (s.stage, WorkEffect.Refused) },
+            .Report => (s.stage, if s.stage is .Active { WorkEffect.Report } else { WorkEffect.Refused }),
+            .End => if s.stage is .Active { (WorkStage.Idle, WorkEffect.End) } else { (s.stage, WorkEffect.Refused) },
+            .Withdraw => {
+                if s.stage is .Creating { (WorkStage.Idle, WorkEffect.Withdrawn) } else { (s.stage, WorkEffect.Refused) }
+            },
+            .Cancel => match s.stage {
+                .Creating | .Ready => (WorkStage.Idle, WorkEffect.Cancelled),
+                .Active => (WorkStage.Idle, WorkEffect.ClosedAndCancelled),
+                _ => return .Some(same),
+            },
+            .Accept1 | .Reject1 | .Accept2 | .Reject2 => {
+                let id: i64 = if event is .Accept1 | .Reject1 { 1 } else { 2 }
+                // Late, early and repeated replies have no effect.
+                if !(s.stage is .Creating) || s.generation != id { return .Some(same) }
+                match event {
+                    .Accept1 => (WorkStage.Active, WorkEffect.Begin),
+                    .Accept2 => (WorkStage.Ready, WorkEffect.Acknowledged),
+                    _ => (WorkStage.Idle, WorkEffect.Rejected),
+                }
+            },
+        }
+        .Some(WorkModelState { stage, generation: s.generation, last })
+    }
+}
+
+priv fn work_request(event: WorkEvent) -> bool { event is .Create | .Begin | .End | .Withdraw }
+
+priv fn work_token() -> heme.ProgressToken { .String("7") }
+
+priv fn work_begin(mut client: heme.Client) fails { heme.ClientError } {
+    client.progress_begin(work_token(),
+        heme.WorkDoneProgressBegin { title: "Index", percentage: .Some(0), cancellable: true })?
+}
+
+priv fn work_reply(result: Result<(), heme.ClientError>) -> heme.CustomReply {
+    match result {
+        .Ok(_) => heme.CustomReply.null(),
+        .Err(error) => heme.CustomReply.error(if error is .InvalidProgress { -32050 } else { -32051 }, "refused"),
+    }
+}
+
+priv fn work_initialized(mut _s: Empty, _workspace: heme.Workspace, mut client: heme.Client) {
+    let _ = client.create_work_done_progress(work_token()) ?? 0
+}
+
+priv fn work_create(mut _s: Empty, _workspace: heme.Workspace, _params: heme.CustomParams, mut client: heme.Client)
+    -> heme.CustomReply {
+    work_reply(try { let _ = client.create_work_done_progress(work_token())? })
+}
+
+priv fn work_start(mut _s: Empty, _workspace: heme.Workspace, _params: heme.CustomParams, mut client: heme.Client)
+    -> heme.CustomReply {
+    work_reply(try work_begin(mut client))
+}
+
+priv fn work_end(mut _s: Empty, _workspace: heme.Workspace, _params: heme.CustomParams, mut client: heme.Client)
+    -> heme.CustomReply {
+    work_reply(try client.progress_end(work_token(), .Some("Done")))
+}
+
+priv fn work_withdraw(mut _s: Empty, _workspace: heme.Workspace, _params: heme.CustomParams, mut client: heme.Client)
+    -> heme.CustomReply {
+    for id in [1i64, 2i64] {
+        if client.cancel_request(id) ?? false { return heme.CustomReply.null() }
+    }
+    work_reply(.Err(.InvalidProgress))
+}
+
+priv fn work_report(mut _s: Empty, _workspace: heme.Workspace, _params: heme.CustomParams, mut client: heme.Client) {
+    let report = heme.WorkDoneProgressReport { percentage: .Some(50), message: .Some("Half") }
+    if (try client.progress_report(work_token(), report)) is .Err(.InvalidProgress) { client.log_message(.Info, "declined") }
+}
+
+// The first generation begins inside its response callback. The second waits
+// for a separate custom request, which makes the acknowledged stage reachable.
+priv fn work_response(mut _s: Empty, _workspace: heme.Workspace, reply: heme.ClientResponse, mut client: heme.Client) {
+    if reply.method != "window/workDoneProgress/create" || reply.progress_token != .Some(work_token()) {
+        client.log_message(.Error, "wrong call")
+    } else if reply.is_null() {
+        if reply.id == 1 { let _ = try work_begin(mut client) } else { client.log_message(.Info, "acknowledged") }
+    } else if reply.error is .Some(error) && error.code == -32001 {
+        // A successful begin here would add an unexpected wire message.
+        if (try work_begin(mut client)) is .Err(.InvalidProgress) { client.log_message(.Info, "rejected") }
+    } else { client.log_message(.Error, "wrong reply") }
+}
+
+priv fn work_cancelled(mut _s: Empty, _workspace: heme.Workspace, token: heme.ProgressToken, mut client: heme.Client) {
+    // Heme retires the token first, so the service cannot end it twice.
+    if token == work_token() && (try client.progress_end(token, .None)) is .Err(.InvalidProgress) {
+        client.log_message(.Info, "cancelled")
+    } else { client.log_message(.Error, "wrong cancellation") }
+}
+
+priv fn work_input(event: WorkEvent) -> str {
+    match event {
+        .Initialized => payload(.Initialized),
+        .Create => r#"{"jsonrpc":"2.0","id":9,"method":"test/create"}"#,
+        .Begin => r#"{"jsonrpc":"2.0","id":9,"method":"test/begin"}"#,
+        .Report => r#"{"jsonrpc":"2.0","method":"test/report"}"#,
+        .End => r#"{"jsonrpc":"2.0","id":9,"method":"test/end"}"#,
+        .Withdraw => r#"{"jsonrpc":"2.0","id":9,"method":"test/withdraw"}"#,
+        .Cancel => r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"7"}}"#,
+        .CancelOther => r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":7}}"#,
+        .Accept1 => r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+        .Accept2 => r#"{"jsonrpc":"2.0","id":2,"result":null}"#,
+        .Reject1 => r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"no"}}"#,
+        .Reject2 => r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"no"}}"#,
+    }
+}
+
+priv fn work_message(raw: std.bytes.Bytes) -> WorkEffect fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    if root.field("jsonrpc")?.as_str()? != "2.0" { return .Unexpected }
+    let .Some(name) = root.get_field("method")? else {
+        if root.field("id")?.as_i64()? != 9 { return .Unexpected }
+        if root.get_field("error")? is .Some(error) {
+            if root.get_field("result")?.is_some() { return .Unexpected }
+            return match error.field("code")?.as_i64()? { -32050 => .Refused, -32002 => .Waiting, _ => .Unexpected }
+        }
+        root.field("result")?.as_null()?
+        return .Done
+    }
+    let method = name.as_str()?
+    let params = root.field("params")?
+    if method == "window/workDoneProgress/create" {
+        if params.field("token")?.as_str()? != "7" { return .Unexpected }
+        return .Create(root.field("id")?.as_i64()?)
+    }
+    if root.get_field("id")?.is_some() { return .Unexpected }
+    match method {
+        "$$/cancelRequest" => if params.field("id")?.as_i64()? is 1 | 2 { .Withdrawn } else { .Unexpected },
+        "window/logMessage" => match params.field("message")?.as_str()? {
+            "acknowledged" => .Acknowledged, "rejected" => .Rejected, "cancelled" => .Cancelled,
+            "declined" => .Declined, _ => .Unexpected,
+        },
+        "$$/progress" => {
+            // as_str also rejects the distinct integer token 7.
+            if params.field("token")?.as_str()? != "7" { return .Unexpected }
+            let value = params.field("value")?
+            match value.field("kind")?.as_str()? {
+                "begin" => {
+                    let exact = value.field("title")?.as_str()? == "Index" && value.field("percentage")?.as_i64()? == 0 &&
+                        value.field("cancellable")?.as_bool()?
+                    if exact { .Begin } else { .Unexpected }
+                },
+                "report" => {
+                    let exact = value.field("percentage")?.as_i64()? == 50 && value.field("message")?.as_str()? == "Half"
+                    if exact { .Report } else { .Unexpected }
+                },
+                "end" => match value.get_field("message")? {
+                    .None => .Closed,
+                    .Some(message) => if message.as_str()? == "Done" { .End } else { .Unexpected },
+                },
+                _ => .Unexpected,
+            }
+        },
+        _ => .Unexpected,
+    }
+}
+
+// Count and order are part of the effect. A request must end in its reply.
+priv fn work_effect(out: Vec<std.bytes.Bytes>, event: WorkEvent) -> WorkEffect fails { std.json.Bad } {
+    if out.len() > 2 { return .Unexpected }
+    if out.is_empty() { return if work_request(event) { .Unexpected } else { .Silent } }
+    let first = work_message(out[0])?
+    if work_request(event) {
+        if out.len() == 1 { return if first is .Refused | .Waiting { first } else { .Unexpected } }
+        return if work_message(out[1])? is .Done { first } else { .Unexpected }
+    }
+    if out.len() == 1 {
+        if first is .Declined { return if event is .Report { .Refused } else { .Unexpected } }
+        return if first is .Done | .Refused | .Waiting { .Unexpected } else { first }
+    }
+    if first is .Closed && work_message(out[1])? is .Cancelled { .ClosedAndCancelled } else { .Unexpected }
+}
+
+priv fn run_work_event(mut server: heme.Server<Empty>, event: WorkEvent) -> WorkEffect {
+    let .Ok(out) = try server.handle(work_input(event)) else { return .Unexpected }
+    work_effect(out, event) ?? WorkEffect.Unexpected
+}
+
+@derive(Copy, Eq)
+priv enum WorkFault { None, ReplyByToken, LostClose }
+
+priv struct WorkConnection {
+    initial: heme.Server<Empty>
+    server: heme.Server<Empty>
+    last: WorkEffect = .Silent
+    issued: i64 = 0
+    fault: WorkFault = .None
+}
+
+impl verify.Sut<WorkModelState, WorkEvent> for WorkConnection {
+    fn reset(mut c: Self) {
+        c.server = c.initial.clone()
+        c.last = .Silent
+        c.issued = 0
+    }
+
+    fn apply(mut c: Self, event: WorkEvent) fails { verify.Refused } {
+        // This fault matches a reply to the reused token instead of its ID.
+        let stale = c.fault is .ReplyByToken && event is .Accept1 && c.issued == 2
+        c.last = run_work_event(mut c.server, if stale { .Accept2 } else { event })
+        if c.last is .Create(id) { c.issued = id }
+        if c.fault is .LostClose && c.last is .ClosedAndCancelled { c.last = .Cancelled }
+        if c.last is .Unexpected { fail verify.Refused {} }
+    }
+
+    // Probe a disposable copy through wire effects and the public pending
+    // count, never Heme's private token map.
+    fn observe(c: Self) -> WorkModelState {
+        let pending = c.server.pending_client_requests()
+        let probe = c.server.clone()
+        let stage = WorkStage.Unrecognized
+        // Begin and Report are themselves model events in the creating stage,
+        // so only a stage with no pending call needs them as probes.
+        if pending == 1 { stage = .Creating }
+        else if pending == 0 {
+            match run_work_event(mut probe, .Begin) {
+                .Waiting => return WorkModelState { last: c.last },
+                .Begin => stage = .Ready,
+                .Refused => {
+                    let active = run_work_event(mut probe, .Report) is .Report
+                    stage = if active { WorkStage.Active } else { WorkStage.Idle }
+                },
+                _ => (),
+            }
+        }
+        // Cancellation must free the token in every stage. The next ID then
+        // reveals how many creations this connection has issued.
+        let .Ok(_) = try probe.handle(work_input(.Cancel)) else { return WorkModelState { stage: .Unrecognized } }
+        let .Create(next) = run_work_event(mut probe, .Create) else {
+            return WorkModelState { stage: .Unrecognized, last: c.last }
+        }
+        WorkModelState { stage, generation: next - 1, last: c.last }
+    }
+}
+
+priv fn work_server() -> heme.Server<Empty> fails { heme.CustomRouteError, heme.ProtocolError } {
+    let handlers = heme.Handlers<Empty> {
+        initialized: .Some(work_initialized), response: .Some(work_response)
+        work_done_progress_cancel: .Some(work_cancelled)
+    }
+    handlers.custom_request("test/create", work_create)?
+    handlers.custom_request("test/begin", work_start)?
+    handlers.custom_request("test/end", work_end)?
+    handlers.custom_request("test/withdraw", work_withdraw)?
+    handlers.custom_notification("test/report", work_report)?
+    let server = heme.Server.new(move Empty {}, move handlers)
+    let capabilities = r#"{"capabilities":{"window":{"workDoneProgress":true}}}"#
+    let _ = server.handle(payload(.Initialize).replace(r#"{"capabilities":{}}"#, capabilities))?
+    server
+}
+
+// Conformance and its controls are separate tests because together they
+// exceed the VM's step budget for a single test.
+test "server initiated progress conforms through creation, cancellation, late replies and token reuse" {
+    let spec = verify.spec<WorkModel, WorkModelState, WorkEvent>(WorkModel {})
+    let space = spec.explore(.{ name: "work done progress", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 33
+    assert space.generated_edges() == 389
+    let server = work_server()?
+    let connection = WorkConnection { initial: server.clone(), server }
+    spec.conform(space, mut connection, .{ name: "work done progress" })
+}
+
+test "server initiated progress faults produce exact counterexamples" {
+    let spec = verify.spec<WorkModel, WorkModelState, WorkEvent>(WorkModel {})
+    let space = spec.explore(.{ name: "work done progress", deadlock: true })
+    let server = work_server()?
+    let stale = WorkConnection { initial: server.clone(), server: server.clone(), fault: .ReplyByToken }
+    let .Violated { witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut stale, .{ name: "late reply authorizes reused token" }) else {
+        std.test.fail_msg("Expected a late reply counterexample")
+        return
+    }
+    assert steps == [WorkEvent.Initialized, WorkEvent.Cancel, WorkEvent.Create, WorkEvent.Accept1]
+    let lost = WorkConnection { initial: server.clone(), server, fault: .LostClose }
+    let .Violated { witness: verify.Witness.Edge { steps: closing, .. }, .. } =
+        spec.try_conform(space, mut lost, .{ name: "lost end after cancellation" }) else {
+        std.test.fail_msg("Expected a lost end counterexample")
+        return
+    }
+    assert closing == [WorkEvent.Initialized, WorkEvent.Accept1, WorkEvent.Cancel]
+}

@@ -40,7 +40,7 @@ The model has 20 reachable combinations of phase and last output, with 200 direc
 
 Two more runs enable initialization and shutdown hooks. Each adds an initialization refusal, reaching 21 states and 231 transitions. One hook configuration succeeds at cleanup and the other returns an error. Both enter the stopping phase. Removing a hook or swallowing an error must cause a mismatch.
 
-Run the public protocol models with `blood test --frozen -k conform -k 'prepared multi-document rename'`. The lifecycle test lives in [verification/lifecycle_tests.blood](../verification/lifecycle_tests.blood). Read `step` for the rules, `apply` for what goes through the server and `observe` for the checks visible to an editor.
+Run the public protocol models with `blood test --frozen -k conform -k 'prepared multi-document rename' -k 'server initiated progress'`. The lifecycle test lives in [verification/lifecycle_tests.blood](../verification/lifecycle_tests.blood). Read `step` for the rules, `apply` for what goes through the server and `observe` for the checks visible to an editor.
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
 
@@ -55,6 +55,10 @@ The lifecycle model uses a hover-only service and no open documents. The overlay
 The [edit model](../verification/rename_tests.blood) proposes a two-file rename, then accepts it, writes either file, reopens a file with the original text and version, or writes an unrelated file. A proposal remains available for a second attempt. The model tracks content and freshness without consulting version numbers or implementation revision counters. It has 22 reachable states and 154 directed transitions. Every edge runs through the public test client and checks both target contents. A failed acceptance must leave both version numbers unchanged.
 
 The model covers the effects of these seven editor operations on two named targets and a third independent buffer. The client tests also exercise arbitrary positions, encodings, fallback edits and refusal cases. Each mutation test explicitly sets `BLOOD_NO_VERDICT_CACHE=1` for both executions so a reused baseline cannot count as a new run.
+
+## Server-initiated progress
+
+The [work-done progress model](progress-verification.md) covers 33 states and 389 transitions, including cancellation, token reuse and replies to an earlier creation. The verification checks the exact counterexamples for two deliberately faulty adapters. Progress delivered during a running callback is covered separately by native execution tests.
 
 ## Cancellation and execution
 
