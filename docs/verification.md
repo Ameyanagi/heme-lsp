@@ -92,9 +92,12 @@ The multiline document ends with a single `TODO` marker after mixed Japanese and
 
 When the requested batch size is at least two, the peer also measures two single-line workloads. Each uses at most 11,650 edits and collects 20 samples. Before each measurement, the peer resets the document to a 1 MiB line of 349,524 copies of `猫` followed by `TODO`. `mixed-line` replaces one character every 30 columns in forward order, ending with a newline that moves the marker to the next line. `mixed-reverse` inserts `TODO` at column 2,147,483,647, which clamps to the line end, then replaces the old marker with `DONE`. Only the inserted marker can produce the expected diagnostic. The remaining edits replace evenly spaced characters from right to left with `abc`, preserving the byte length and shifting the marker two UTF-16 units to the right per edit. This isolates the cost of resolving earlier columns from the cost of moving the document suffix.
 
+The [column benchmarks](../verification/coordinates_tests.blood) query a point and an offset near the end of a 30-byte, 5,000-byte or 1,000,000-byte line. Each line repeats ASCII, accented Latin, Japanese and an emoji. The timed loop excludes snapshot construction, transport and analysis. A separate test walks scalars across all alignments to check both conversions. The seeded test in [coordinates_tests.blood](../heme/text/coordinates_tests.blood) also compares backward scans with the lengths of individual input scalars.
+
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
 ```sh
+blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --release --seeds 16384 -k 'ordered inserts'
 blood test --release --seeds 65536 -k 'mixed edits'

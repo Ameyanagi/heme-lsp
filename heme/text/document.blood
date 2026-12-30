@@ -140,6 +140,27 @@ priv fn resolve_point(doc: Document, pos: Position) -> Option<ResolvedPoint> {
     .Some(ResolvedPoint { position, offset: doc.starts[pos.line] + bytes })
 }
 
+// Count units at scalar starts. In valid UTF-8 each non-continuation
+// byte starts one scalar. A four-byte scalar spans two UTF-16 units.
+// The caller supplies 32 complete bytes, which may split a scalar.
+@inline(always)
+priv fn block_units(line: [u8], at: u64, encoding: Encoding) -> u64 {
+    let block = std.simd.u8x32.load(line, at)
+    let continuation = (block & std.simd.u8x32.splat(0xc0u8)) == std.simd.u8x32.splat(0x80u8)
+    let count = 32u64 - continuation.bitmask().popcount().to_u64()
+    if encoding is .Utf32 { return count }
+    let astral = block >= std.simd.u8x32.splat(0xf0u8)
+    count + astral.bitmask().popcount().to_u64()
+}
+
+// When a skipped block splits a scalar, the next scalar starts after
+// the last continuation byte. Forward and backward scans use this rule.
+priv fn next_boundary(line: [u8], byte: u64) -> u64 {
+    let at = byte
+    while at < line.len() && (line[at] & 0xc0u8) == 0x80u8 { at += 1 }
+    at
+}
+
 // Compute the clamped position and its byte offset with a single scan.
 priv fn resolve_column(line: [u8], column: u64, encoding: Encoding) -> Option<(u64, u64)> {
     let bound = std.num.min(line.len(), column)
@@ -149,6 +170,15 @@ priv fn resolve_column(line: [u8], column: u64, encoding: Encoding) -> Option<(u
     }
     let i = std.bytes.find_non_ascii(line, 0, bound)
     let units = i
+    // Skip only blocks that fit. A final scalar straddling a block
+    // boundary was counted at its lead, so skip its trailing bytes too.
+    while i + 32 <= line.len() && column - units >= 8 {
+        let width = block_units(line, i, encoding)
+        if width > column - units { break }
+        units += width
+        i += 32
+    }
+    i = next_boundary(line, i)
     while units < column && i < line.len() {
         let .Ok(scalar) = try std.bytes.decode_utf8_at(line, i) else { return .None }
         units += if encoding is .Utf16 && scalar.c > 0xffff { 2 } else { 1 }
@@ -185,7 +215,17 @@ pub fn Document.range(doc: Document, start: u64, end: u64) -> Option<Range> {
 /// Count UTF-16 units in a UTF-8 line prefix.
 pub fn utf16_len(text: str) -> u64 {
     if text.is_ascii() { return text.len() }
-    let units: u64 = 0
-    for c in text.chars() { units += if c > 0xffff { 2 } else { 1 } }
+    let units = 0u64
+    let i = 0u64
+    while i + 32 <= text.len() {
+        units += block_units(text, i, .Utf16)
+        i += 32
+    }
+    // The remainder can start with a continuation of the previous block.
+    while i < text.len() {
+        let byte = text.byte(i)
+        if (byte & 0xc0u8) != 0x80u8 { units += if byte >= 0xf0u8 { 2 } else { 1 } }
+        i += 1
+    }
     units
 }
