@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const vscode = require('vscode')
 const { clientOptions } = require('./extension.cjs')
+const { testCompletion } = require('./completion.cjs')
 
 async function testLateActions() {
   const provide = clientOptions.middleware.provideCodeActions
@@ -155,5 +156,6 @@ exports.run = async function () {
   }
   await testUnsaved(doc)
   await testSelection()
+  await testCompletion(waitFor)
   console.log('Heme Notes passed VS Code hover, UTF-16 diagnostics, Quick Fix, selection, undo, unsaved buffers and late peer edits')
 }

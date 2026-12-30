@@ -13,6 +13,7 @@ cleanup_profile() {
 }
 trap cleanup_profile EXIT
 export HEME_SERVER="$PWD/notes-lsp"
+export HEME_COMPLETION_SERVER="$PWD/completion-fixture"
 export HEME_TEST_NOTES="$profile/sample.notes"
 cp example/sample.notes "$HEME_TEST_NOTES"
 mkdir -p "$profile/vscode/User"
@@ -20,6 +21,7 @@ printf '%s\n' '{"chat.disableAIFeatures":true,"extensions.autoUpdate": "off","up
 export XDG_STATE_HOME="$profile/state"
 export XDG_CACHE_HOME="$profile/cache"
 timeout 30s "${NVIM_BIN:-nvim}" --headless -u NONE -i NONE -n -l tests/editors/neovim.lua
+timeout 30s "${NVIM_BIN:-nvim}" --headless -u NONE -i NONE -n -l tests/editors/neovim-completion.lua
 npm ci --prefix editors/vscode --no-audit --no-fund --ignore-scripts
 # A terminal launched by VS Code inherits CLI hooks. Keep this test in its
 # own profile, and run the Electron executable so Xvfb lives until exit.

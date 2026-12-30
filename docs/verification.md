@@ -175,6 +175,8 @@ The [stdio suite](../checks/protocol.blood) sends both a single oversized string
 
 The [Quick Fix probe](../checks/actions.blood) negotiates edit support over stdio, inspects the diagnostic, URI, version, UTF-16 endpoints and filtered reply, applies the change, then checks for a clean publication. The [Neovim probe](../tests/editors/neovim.lua) explicitly advertises versioned document edits. The [VS Code probe](../editors/vscode/test.cjs) checks native application and undo on saved and untitled documents. It also delays a reply across a language switch and a companion-document edit. The [VS Code provider command](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/api/common/extHostApiCommands.ts#L304-L330) omits associated diagnostics from returned actions, so the wire check covers those fields.
 
+Both editors also accept an entry from the [completion fixture](../tests/completion/main.blood) in an unsaved buffer, next to an emoji and with text after the cursor. The [Neovim test](../tests/editors/neovim-completion.lua) types into an embedded instance, and the [VS Code test](../editors/vscode/completion.cjs) drives the suggest widget. They check the final text, the documentation and the [list defaults](completion.md#large-lists) in the reply. VS Code resolves an entry when it gets focus. Neovim resolves only after it has inserted the selected word, so Heme answers `-32801` and Neovim drops lazy additional edits. The Neovim test records this known gap.
+
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
 The [benchmark](../checks/benchmark.blood) times one pre-encoded request at a time through the complete response. It includes Notes analysis and pipe I/O and excludes JSON response validation and editor rendering. The peer checks the diagnostic version, count and exact marker range after each change. It drops ten warm-ups and reports p50, p95, p99 and maximum latency in nanoseconds as a JSON array. For a paired comparison, run the same client once per server executable with the same final batch size argument (default 1,000).
@@ -223,6 +225,7 @@ The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version
 scripts/verify.sh
 scripts/test-memory.sh
 scripts/verify.sh mutations
+blood build --release completion_fixture.main -o completion-fixture
 scripts/test-editors.sh
 scripts/package.sh
 ```
