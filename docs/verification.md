@@ -78,6 +78,14 @@ covers a skipped case.
 jq '.matrices[] | select(.name == "Completion promises") | .goals[] | select(.each)' dist/capability-coverage.json
 ```
 
+The [checked reads matrix](../verification/checked_reads_tests.blood) tries 256
+ways to register hover and document symbols across `Handlers` and `Reads`,
+including missing providers, duplicate registrations, labels, batching and
+progress. It checks validation and construction against independent rules
+on every input. For all 17 valid combinations it inspects the initialization
+reply and exercises the registered providers through a serial test client.
+The [parallel fixture](../tests/cancellation/parallel.blood) exercises actual workers.
+
 The **Completion promises** matrix checks all 15 nonempty subsets of
 detail, documentation, imports and commands against the 16 subsets an
 editor can resolve. Its 240 cases check what appears on all three offered
