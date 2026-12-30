@@ -1,0 +1,158 @@
+namespace heme
+
+/// All ranges in one change refer to the same version of the original text.
+pub struct VersionedDocument {
+    pub uri: str
+    pub version: i32
+    priv revision: u64 = 0
+}
+
+// Document revisions belong to a connection. They must never come from
+// JSON or appear on the wire, even when a consumer encodes a prepared edit.
+@derive(std.Json)
+priv struct WireTarget { uri: str, version: i32 }
+
+impl std.Json for VersionedDocument {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"uri\":")
+        std.json.put_str(mut out, mut at, x.uri)
+        std.json.put(mut out, mut at, ",\"version\":")
+        std.Json.to_json(x.version, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> VersionedDocument fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> VersionedDocument fails { std.json.Bad } {
+        let target: WireTarget = std.Json.from_json_at(bytes, mut at, depth)?
+        VersionedDocument { uri: move target.uri, version: target.version }
+    }
+
+    fn absent() -> VersionedDocument fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "VersionedDocument", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct TextDocumentEdit {
+    @std.Json(rename: "textDocument") pub document: VersionedDocument
+    pub edits: Vec<TextEdit>
+}
+
+/// Checked wire form. Only text edits against open, versioned documents
+/// are supported. No unversioned map or implicit filesystem operations.
+@derive(std.Json)
+pub struct PreparedEdit {
+    @std.Json(rename: "documentChanges") pub changes: Vec<TextDocumentEdit>
+}
+
+/// Gather edits from the borrowed snapshots used to compute them. Heme
+/// checks all target documents again when preparing a response.
+pub struct WorkspaceEdit {
+    priv proposals: Vec<TextDocumentEdit> = []
+}
+
+pub fn WorkspaceEdit.new() -> WorkspaceEdit { WorkspaceEdit {} }
+
+pub fn WorkspaceEdit.add(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>) {
+    let document = VersionedDocument { uri: doc.uri.clone(), version: doc.version, revision: doc.revision }
+    edit.proposals.push(TextDocumentEdit { document, edits })
+}
+
+pub fn Document.edits(doc: Document, move edits: Vec<TextEdit>) -> WorkspaceEdit from {} {
+    let edit = WorkspaceEdit.new()
+    edit.add(doc, move edits)
+    edit
+}
+
+pub fn Document.edit(doc: Document, range: Range, move new_text: str) -> WorkspaceEdit from {} {
+    doc.edits(move [TextEdit { range, new_text }])
+}
+
+@derive(Copy, Eq, Show)
+pub enum EditError { Stale, DuplicateDocument, Empty, InvalidRange, Overlap, TooLarge }
+
+// After a stable sort, all endpoints are monotone. Only scan the new part
+// of each line, even for thousands of references on one Unicode line.
+@derive(Copy)
+priv struct EditCursor {
+    point: Position = Position { line: 0, character: 0 }
+    byte_in_line: u64 = 0
+}
+
+priv fn advance_endpoint(mut cursor: EditCursor, doc: Document, pos: Position) -> u64 fails { EditError } {
+    let .Some(line) = doc.line(pos.line) else { fail EditError.InvalidRange }
+    let first = doc.starts[pos.line]
+    let units = pos.character
+    if cursor.point.line == pos.line {
+        units -= cursor.point.character
+    } else {
+        cursor.byte_in_line = 0
+    }
+    let .Some((used, resolved)) = resolve_column(line[cursor.byte_in_line..], units, doc.encoding)
+        else { fail EditError.InvalidRange }
+    if resolved != units { fail EditError.InvalidRange }
+    cursor.byte_in_line += used
+    cursor.point = pos
+    first + cursor.byte_in_line
+}
+
+// Inserts at the same point retain their input order. A replacement can
+// follow such inserts, but an insert cannot come after a replacement there.
+priv fn process_edits(doc: Document, mut edits: Vec<TextEdit>, render: bool) -> str from {} fails { EditError } {
+    if edits.is_empty() { fail EditError.Empty }
+    edits.sort_by(|a: TextEdit, b: TextEdit| -> std.Ordering {
+        if a.range.start.line == b.range.start.line {
+            a.range.start.character.cmp(b.range.start.character)
+        } else { a.range.start.line.cmp(b.range.start.line) }
+    })
+    let cursor = EditCursor {}
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let size: u64 = 0
+    for edit in edits {
+        if !edit.range.valid() { fail EditError.InvalidRange }
+        if !cursor.point.at_or_before(edit.range.start) { fail EditError.Overlap }
+        let start = advance_endpoint(mut cursor, doc, edit.range.start)?
+        let end = advance_endpoint(mut cursor, doc, edit.range.end)?
+        size += start - at + edit.new_text.len()
+        if size > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
+        if render {
+            out.push_bytes(doc.text[at..start])
+            out.push_str(edit.new_text)
+        }
+        at = end
+    }
+    if size + (doc.text.len() - at) > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
+    if !render { return "" }
+    out.push_bytes(doc.text[at..])
+    let .Ok(text) = try std.bytes.Bytes.into_str(move out) else { fail EditError.InvalidRange }
+    text
+}
+
+/// Preview a list of simultaneous edits, without modifying the document.
+pub fn Document.apply_edits(doc: Document, move edits: Vec<TextEdit>) -> str from {} fails { EditError } {
+    process_edits(doc, mut edits, true)?
+}
+
+pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit)
+    -> PreparedEdit from {} fails { EditError } {
+    if edit.proposals.is_empty() { fail EditError.Empty }
+    let seen = Map.new<str, bool>()
+    let multiple = edit.proposals.len() > 1
+    let result = PreparedEdit { changes: [] }
+    for change in move edit.proposals {
+        let uri = change.document.uri
+        let .Some(doc) = workspace.documents.get(uri) else { fail EditError.Stale }
+        if doc.version != change.document.version || doc.revision != change.document.revision { fail EditError.Stale }
+        if multiple {
+            if seen.contains(uri) { fail EditError.DuplicateDocument }
+            seen.insert(uri.clone(), true)
+        }
+        let _ = process_edits(doc, mut change.edits, false)?
+        result.changes.push(move change)
+    }
+    result
+}

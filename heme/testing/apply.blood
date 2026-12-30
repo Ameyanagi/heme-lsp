@@ -1,0 +1,76 @@
+namespace heme
+
+// Test the client side separately from provider output validation. Reject a
+// stale or impossible workspace edit before syncing any of its documents.
+priv struct PlannedChange {
+    uri: str
+    version: i32
+    wire: std.bytes.Bytes
+}
+
+priv fn plan_change<S: std.Storable>(c: TestClient<S>, move change: TextDocumentEdit)
+    -> PlannedChange from {} fails { TestError } {
+    let uri = move change.document.uri
+    let current = change.document.version
+    let .Some(doc) = c.workspace().documents.get(uri) else { fail TestError.Unexpected("Missing edit target") }
+    if c.versions.lookup(uri) != .Some(current) || current != doc.version() ||
+        (change.document.revision != 0 && change.document.revision != doc.revision) {
+        fail TestError.Unexpected("Stale workspace edit")
+    }
+    if current == 2147483647 { fail TestError.Unexpected("Version exhausted") }
+    let .Ok(text) = try doc.apply_edits(move change.edits) else {
+        fail TestError.Unexpected("Invalid workspace edit")
+    }
+    let version = current + 1
+    let params = TestChange {
+        doc: TestVersion { uri: uri.clone(), version }
+        changes: [TestEdit { text: move text }]
+    }
+    let wire = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_notification_typed_into("textDocument/didChange", params, mut wire)).is_err()
+        || wire.len() > MAX_MESSAGE_BYTES {
+        fail TestError.Unexpected("Cannot encode workspace edit as a full change")
+    }
+    PlannedChange { uri, version, wire }
+}
+
+// Version numbers may restart on reopen. Remember the editor's document
+// lifetime as well, just as an editor can retain its original buffer handle.
+priv fn remember_targets(workspace: Workspace, mut edit: PreparedEdit) fails { TestError } {
+    for i in 0..edit.changes.len() {
+        let uri = edit.changes[i].document.uri
+        let .Some(doc) = workspace.documents.get(uri) else { fail TestError.Unexpected("Missing edit target") }
+        edit.changes[i].document.revision = doc.revision
+    }
+}
+
+/// Simulate an editor applying versioned changes. Send one full update per
+/// changed document and collect the notifications for the whole operation.
+pub fn TestClient.apply<S: std.Storable>(mut c: TestClient<S>, move edit: PreparedEdit) fails { TestError } {
+    c.messages.clear()
+    if edit.changes.is_empty() { fail TestError.Unexpected("Empty workspace edit") }
+    let seen = Map.new<str, bool>()
+    let planned: Vec<PlannedChange> = []
+    for change in move edit.changes {
+        let item = plan_change(c, move change)?
+        if seen.contains(item.uri) { fail TestError.Unexpected("Duplicate edit target") }
+        seen.insert(item.uri.clone(), true)
+        planned.push(move item)
+    }
+    for step in move planned {
+        let messages: Vec<TestMessage> = []
+        let _ = test_exchange(mut c.server, mut messages, step.wire, .None)?
+        c.versions.insert(move step.uri, step.version)
+        for message in move messages { c.messages.push(move message) }
+    }
+}
+
+/// Apply simultaneous provider edits against the original snapshot. Use
+/// change() instead to replay the sequential edits of a didChange batch.
+pub fn TestClient.apply_edits<S: std.Storable>(mut c: TestClient<S>, uri: str, move edits: Vec<TextEdit>)
+    fails { TestError } {
+    c.messages.clear()
+    let .Some(version) = c.versions.lookup(uri) else { fail TestError.Unexpected("Document is not open") }
+    let document = VersionedDocument { uri: uri.clone(), version }
+    c.apply(move PreparedEdit { changes: [TextDocumentEdit { document, edits }] })?
+}

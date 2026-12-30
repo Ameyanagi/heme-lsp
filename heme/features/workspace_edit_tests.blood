@@ -1,0 +1,119 @@
+namespace heme
+
+priv fn replacement(a: u64, b: u64, move text: str) -> TextEdit {
+    TextEdit { range: Range { start: pos(0, a), end: pos(0, b) }, new_text: move text }
+}
+
+test "workspace changes use the original text and stable insertion order" {
+    let client = TestClient.new(echo_server())?
+    let uri = "untitled:work"
+    client.open(uri, "test", "ab")?
+    let edits: Vec<TextEdit> = [replacement(1, 2, ""), replacement(0, 0, "X")]
+    let doc = client.workspace().documents.get(uri).get()?
+    let patch = doc.edits(move edits)
+    let result = client.workspace().prepare_edit(move patch)?
+    assert result.changes.len() == 1
+    let first = result.changes[0]
+    assert first.document.uri == uri && first.document.version == 1
+    assert first.edits[0].new_text == "X"
+    assert doc.apply_edits(move first.edits.clone())? == "Xa"
+    assert doc.apply_edits(move [
+        replacement(0, 0, "first"), replacement(0, 0, "second"), replacement(0, 1, "A")
+    ])? == "firstsecondAb"
+    assert doc.text() == "ab"
+    client.shutdown()?
+}
+
+test "edits reject overlaps, reversed and out of bounds ranges, and split characters" {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = Document.new("untitled:work", "test", 1, "a🍵b\r\n日本", enc)
+        let end = enc.units("a🍵")
+        let edit = TextEdit { range: Range { start: pos(0, end), end: pos(1, enc.units("日")) }, new_text: "X" }
+        assert doc.apply_edits(move [move edit, replacement(0, 1, "A")])? == "A🍵X本"
+        assert (try doc.apply_edits(move [replacement(0, end, "X"), replacement(1, end, "Y")])) is .Err(.Overlap)
+        assert (try doc.apply_edits(move [replacement(0, 1, "X"), replacement(0, 0, "Y")])) is .Err(.Overlap)
+        assert (try doc.apply_edits(move [replacement(1, 0, "")])) is .Err(.InvalidRange)
+        assert (try doc.apply_edits(move [replacement(0, end + 2, "")])) is .Err(.InvalidRange)
+        if !(enc is .Utf32) {
+            assert (try doc.apply_edits(move [replacement(0, 2, "")])) is .Err(.InvalidRange)
+        }
+    }
+}
+
+test "a workspace edit belongs to its exact snapshot even after reopening at the same version" {
+    let c = TestClient.new(echo_server())?
+    let uri = "untitled:draft"
+    c.open(uri, "test", "0123")?
+    c.open("untitled:other", "test", "abcd")?
+    let doc = c.workspace().documents.get(uri).get()?
+    let span = doc.range(1, 2).get()?
+    let saved = doc.edit(span, "A")
+    let stale = doc.edit(span, "B")
+    let both = doc.edit(span, "C")
+    let other = c.workspace().documents.get("untitled:other").get()?
+    both.add(other, move [replacement(0, 1, "Y")])
+    assert c.workspace().prepare_edit(move both)?.changes.len() == 2
+    let duplicate = doc.edit(span, "X")
+    duplicate.add(doc, move [replacement(2, 3, "!")])
+    assert (try c.workspace().prepare_edit(move duplicate)) is .Err(.DuplicateDocument)
+    c.replace(uri, "changed")?
+    assert (try c.workspace().prepare_edit(move stale)) is .Err(.Stale)
+    c.close(uri)?
+    c.open(uri, "test", "0123")?
+    assert (try c.workspace().prepare_edit(move saved)) is .Err(.Stale)
+    c.shutdown()?
+}
+
+
+priv struct EditSample {
+    byte_start: u64
+    byte_end: u64
+    first: str
+    second: str
+    replacement: str
+}
+
+// Construct the expected text by concatenating retained pieces and new
+// text. The actual provider sends groups in reverse order and uses original
+// positions. No application or sorting code is shared with the oracle.
+@tag("property")
+test "simultaneous edits preserve insert order and untouched bytes" (seed: u64, mut t: std.Tape) {
+    let atoms = ["é", "猫", "🔬", "a", "🧑‍⚖️", "é", "\r\n", "\n", "z\rQ", "\u{0}"]
+    let original = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    let samples: Vec<EditSample> = []
+    for _ in 0..(1 + t.pick(12)) {
+        for _ in 0..t.pick(4) {
+            let kept = atoms[t.pick(atoms.len())]
+            original.push_str(kept)
+            expected.push_str(kept)
+        }
+        let byte_start = original.len()
+        for _ in 0..(1 + t.pick(3)) { original.push_str(atoms[t.pick(atoms.len())]) }
+        let first = atoms[t.pick(atoms.len())].clone()
+        let second = atoms[t.pick(atoms.len())].clone()
+        let replacement = if t.pick(2) == 0 { "" } else { atoms[t.pick(atoms.len())].clone() }
+        expected.push_str(first)
+        expected.push_str(second)
+        expected.push_str(replacement)
+        samples.push(EditSample { byte_start, byte_end: original.len(), first, second, replacement })
+    }
+    let tail = atoms[t.pick(atoms.len())]
+    original.push_str(tail)
+    expected.push_str(tail)
+    let text = original.to_str()?
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture(text.clone(), enc)
+        let edits: Vec<TextEdit> = []
+        for n in 0..samples.len() {
+            let part = samples[samples.len() - n - 1]
+            let range = doc.range(part.byte_start, part.byte_end).get()?
+            let point = Range { start: range.start, end: range.start }
+            edits.push(TextEdit { range: point, new_text: part.first.clone() })
+            edits.push(TextEdit { range: point, new_text: part.second.clone() })
+            edits.push(TextEdit { range, new_text: part.replacement.clone() })
+        }
+        assert doc.apply_edits(move edits)? == expected.to_str()?
+        assert doc.text() == text
+    }
+}

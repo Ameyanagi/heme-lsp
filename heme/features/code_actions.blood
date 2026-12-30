@@ -1,0 +1,133 @@
+namespace heme
+
+/// An explicitly selectable, versioned edit. A preferred action may be run
+/// automatically by an editor, so leave it false for any ambiguous choice.
+pub struct CodeAction {
+    pub title: str
+    pub kind: str = "quickfix"
+    pub edit: WorkspaceEdit
+    pub diagnostics: Vec<Diagnostic> = []
+    pub is_preferred: bool = false
+    pub disabled_reason: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CodeActionOptions {
+    @std.Json(rename: "codeActionKinds") pub kinds: Vec<str>
+}
+
+@derive(std.Json)
+pub struct DisabledAction { pub reason: str }
+
+@derive(std.Json)
+pub struct CodeActionResult {
+    pub title: str
+    pub kind: str
+    pub edit: PreparedEdit
+    @std.Json(omit_empty: true) pub diagnostics: Vec<Diagnostic> = []
+    @std.Json(rename: "isPreferred", omit_empty: true) pub is_preferred: Option<bool> = .None
+    @std.Json(omit_empty: true) pub disabled: Option<DisabledAction> = .None
+}
+
+priv fn advertised_kind(kinds: Vec<str>, kind: str) -> bool {
+    if kinds.is_empty() { return action_kind_matches("quickfix", kind) }
+    for family in kinds {
+        if action_kind_matches(family, kind) { return true }
+    }
+    false
+}
+
+priv fn reject_edit(id: jsonrpc.Id, reason: EditError, mut out: std.bytes.Bytes) {
+    if reason is .Stale {
+        reject(id, CONTENT_MODIFIED, "An edit target changed or closed", mut out)
+    } else {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid workspace edit ($reason)", mut out)
+    }
+}
+
+priv fn encode_actions(id: jsonrpc.Id, mut answer: Answer<Vec<CodeAction>>, context: CodeActionContext,
+    workspace: Workspace, kinds: Vec<str>, prefs: Presentation, mut out: std.bytes.Bytes) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+        .Value(actions) => {
+            let results: Vec<CodeActionResult> = []
+            for action in move actions {
+                if !context.allows(action.kind) { continue }
+                if action.disabled_reason.is_some() && !prefs.actions.disabled { continue }
+                if action.title.trim().is_empty() || action.title.contains("\n") || action.title.contains("\r") ||
+                    action.kind.is_empty() || !advertised_kind(kinds, action.kind) {
+                    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Expected a short action title and an advertised kind", mut out)
+                    return
+                }
+                let disabled: Option<DisabledAction> = .None
+                if action.disabled_reason is .Some(reason) {
+                    if reason.trim().is_empty() {
+                        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Missing disabled action reason", mut out)
+                        return
+                    }
+                    disabled = .Some(DisabledAction { reason: reason.clone() })
+                }
+                let edit = try workspace.prepare_edit(move action.edit)
+                match move edit {
+                    .Err(error) => {
+                        reject_edit(id, error, mut out)
+                        return
+                    },
+                    .Ok(prepared) => {
+                        let preferred = action.is_preferred && prefs.actions.preferred && disabled.is_none()
+                        let diagnostics = move action.diagnostics
+                        adapt_diagnostics(mut diagnostics, prefs.diagnostics)
+                        results.push(CodeActionResult {
+                            title: move action.title, kind: move action.kind, diagnostics, edit: move prepared
+                            is_preferred: if preferred { .Some(true) } else { .None }
+                            disabled
+                        })
+                    },
+                }
+            }
+            jsonrpc.encode_result_into(id, results, mut out)
+        },
+    }
+}
+
+priv struct ActionCall {
+    document: view Document
+    start: ResolvedPoint
+    range: Range
+    context: CodeActionContext
+}
+
+priv fn action_call(documents: Documents, kinds: Vec<str>, id: jsonrpc.Id, uri: str, params: std.json.Cursor,
+    mut out: std.bytes.Bytes) -> Option<ActionCall> from { documents } fails { std.json.Bad } {
+    let span = params.field("range")?.decode<Range>()?
+    let .Some(context) = action_context(params.field("context")?)? else {
+        reject(id, INVALID_PARAMS, "Invalid code action trigger", mut out)
+        return .None
+    }
+    if !span.valid() {
+        reject(id, INVALID_PARAMS, "Invalid code action range", mut out)
+        return .None
+    }
+    let .Some(doc) = query_target(documents, uri, id, mut out) else { return .None }
+    let .Some(a) = resolve_point(doc, span.start) else {
+        reject(id, INVALID_PARAMS, "Invalid range start", mut out)
+        return .None
+    }
+    let end = a.position
+    if span.end != span.start {
+        let .Some(b) = resolve_point(doc, span.end) else {
+            reject(id, INVALID_PARAMS, "Invalid range end", mut out)
+            return .None
+        }
+        end = b.position
+    }
+    if !wants_actions(context, kinds) {
+        let none: Vec<CodeActionResult> = []
+        jsonrpc.encode_result_into(id, none, mut out)
+        return .None
+    }
+    .Some(ActionCall { document: doc, start: a, range: Range { start: a.position, end }, context })
+}

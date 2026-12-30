@@ -6,8 +6,13 @@ local function run()
   vim.bo[buf].filetype = "notes"
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {"Article 1", "測定 🔬 TODO review"})
   local exit_status
+  -- The Neovim workspace edit helper accepts documentChanges. Explicitly
+  -- offer this format as some versions omit it from the default handshake.
+  local capabilities = vim.lsp.protocol.make_client_capabilities()
+  capabilities.workspace.workspaceEdit.documentChanges = true
   local id = assert(vim.lsp.start({
     name = 'heme-probe', cmd = { exe }, root_dir = vim.fn.getcwd(),
+    capabilities = capabilities,
     on_exit=function(code,signal) exit_status = {code, signal} end,
   },{bufnr=buf}))
   local client = assert(vim.lsp.get_client_by_id(id))
@@ -28,7 +33,17 @@ local function run()
   end
   local hover = at(1,diag.col)
   assert(hover and hover.contents.value:match("unfinished"))
-  vim.api.nvim_buf_set_text(buf, 1, diag.col, 1, diag.end_col, {"DONE"})
+  assert(client.server_capabilities.codeActionProvider.codeActionKinds[1] == "quickfix")
+  local line = vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1]
+  local point = {line=1, character=vim.str_utfindex(line,client.offset_encoding,diag.col,false)}
+  local fixes = assert(client:request_sync("textDocument/codeAction", {
+    textDocument={uri=vim.uri_from_bufnr(buf)}, range={start=point,["end"]=point},
+    context={diagnostics={},only={"quickfix"}},
+  },3000,buf))
+  assert(not fixes.err and #fixes.result == 1, vim.inspect(fixes))
+  assert(fixes.result[1].title == "Mark task as done")
+  vim.lsp.util.apply_workspace_edit(fixes.result[1].edit, client.offset_encoding)
+  assert(vim.api.nvim_buf_get_lines(buf, 1, 2, false)[1] == "測定 🔬 DONE review")
   wait("edit diagnostics",function() return #vim.diagnostic.get(buf)==0 end)
   local empty = at(1,diag.col)
   assert(empty == nil or empty == vim.NIL)

@@ -23,10 +23,32 @@ exports.run = async function () {
   await waitFor(() => diagnostics().length === 1, 'Expected a TODO diagnostic')
   const warning = diagnostics()[0]
   assert.equal(warning.severity, vscode.DiagnosticSeverity.Warning)
+  assert.equal(warning.code, 'unfinished-task')
   assert.equal(doc.getText(warning.range), 'TODO')
   const hovers = await vscode.commands.executeCommand('vscode.executeHoverProvider', doc.uri, warning.range.start)
   assert.ok(hovers.some(hover => hover.contents.some(item => item.value.includes('unfinished') && item.value.includes('TODO'))))
   try {
+    const original = doc.getText()
+    const actions = await vscode.commands.executeCommand(
+      'vscode.executeCodeActionProvider', doc.uri, warning.range, 'quickfix'
+    )
+    const task = actions.find(action => action.title === 'Mark task as done')
+    assert.ok(task?.edit && task.kind?.value === 'quickfix', 'Expected a task Quick Fix')
+    assert.ok(!task.isPreferred && !task.disabled)
+    // The provider command exposes the edit but omits linked diagnostics.
+    // The independent stdio test checks the diagnostic on the wire.
+    const replacements = task.edit.get(doc.uri)
+    assert.equal(task.edit.size, 1)
+    assert.equal(replacements.length, 1)
+    assert.ok(replacements[0].range.isEqual(warning.range))
+    assert.equal(replacements[0].newText, 'DONE')
+    assert.ok(await vscode.workspace.applyEdit(task.edit))
+    assert.equal(doc.getText(), original.replace('TODO', 'DONE'))
+    await waitFor(() => diagnostics().length === 0, 'Expected a clean document after the Quick Fix')
+    await vscode.commands.executeCommand('undo')
+    assert.equal(doc.getText(), original)
+    await waitFor(() => diagnostics().some(d => d.range.isEqual(warning.range)), 'Undo did not restore the warning')
+
     // Programmatic editor edits can produce lone UTF-16 code units. Exercise
     // the real language client, including edits after the invalid unit.
     const start = warning.range.start
@@ -47,5 +69,5 @@ exports.run = async function () {
   } finally {
     await vscode.commands.executeCommand('workbench.action.files.revert')
   }
-  console.log('Heme Notes passed VS Code hover, UTF-16 diagnostic and edit tests')
+  console.log('Heme Notes passed VS Code hover, UTF-16 diagnostics, Quick Fix, undo and edit tests')
 }

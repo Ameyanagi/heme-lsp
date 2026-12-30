@@ -67,6 +67,14 @@ Providers can choose to compare the two texts using `doc.changes_since(old)`. Eq
 
 Changing one line can affect later lexical state, references elsewhere or diagnostics in another file. Each analyzer decides how far it needs to propagate a change. When caching byte ranges, account for shifts in the unchanged suffix. For ordered ranges on long lines, `doc.positions()` retains the last byte coordinate and only counts units in the intervening text.
 
+## Provider edits
+
+An editor reports sequential changes through `didChange`. A [text document edit](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocumentEdit) travels in the other direction. All of its ranges refer to the same original snapshot. The framework keeps these two operations separate.
+
+A handler builds a `WorkspaceEdit` from one or more open documents. Each proposal retains a connection-local revision as well as the editor's version. The revision changes on a new open, committed content change or full recovery. Before serialization, `Workspace.prepare_edit` checks every target and rejects duplicate document groups. It sorts each group stably by start position and walks the sorted endpoints once. A second insert at the same point preserves its order. A replacement may follow these inserts. Any overlap with an earlier replacement fails. Endpoints must be exact scalar boundaries within the line. The output limit applies to the edited document as well.
+
+The [code action handler](actions.md) returns eager edit literals. A prepared response contains only standard `documentChanges` with URI and version. Neither document lifetimes nor the application of an action can be enforced on a remote client by a server after it replies. A client should discard actions when their target closes or changes. The test client retains revisions for actions it obtains and checks all versions before applying the first change. The VS Code Notes example also drops late provider responses.
+
 ## Lessons from other servers
 
 - [Tower LSP Server](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/) separates the application, client and transport. Keep the small first-server experience. Blood can express this separation with a service value and typed methods.

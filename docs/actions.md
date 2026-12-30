@@ -1,0 +1,34 @@
+# Offer a Quick Fix
+
+Run the [Notes example](../README.md#try-the-included-vs-code-example) and put the caret on `TODO`. Choose **Quick Fix → Mark task as done**. The server offers a change to `DONE`. The editor applies the edit, sends the new text and clears the warning after analysis. One Undo restores the marker and the warning.
+
+## Implement a handler
+
+The [complete Notes service](../example/main.blood) registers `code_actions: .Some(quick_fixes)` on `heme.Handlers<Notes>`. The function receives service state, a `heme.Context`, a selection and a `heme.CodeActionContext`. A caret has an empty selection. Return `heme.Answer<Vec<heme.CodeAction>>`.
+
+1. Check `request.allows("quickfix")` before computing expensive choices. A request for `quickfix` includes `quickfix.spelling`. A request for `quick` does not.
+2. Locate the problem in `ctx.document`. Match the selection to the actual token. Recheck all assumptions even when a diagnostic includes data returned from your own server.
+3. Construct a `heme.CodeAction` with a short `title` and `edit: ctx.document.edit(range, "DONE")`. Attach the current diagnostics the choice resolves. Leave `is_preferred` false when the user must decide.
+4. Return `.Value([])` when no choice is appropriate. Applying an action is the editor's decision. Wait for the next `analyze` call before updating any index.
+
+The default advertised kind is `quickfix`. To implement other kinds, list the families in `Handlers.code_action_kinds` and set each action's `kind`. Heme filters responses by `context.only`. File-wide `source` and `notebook` actions need an explicit filter. A client may ask automatically as the caret moves. Check `request.trigger` and avoid expensive analysis for speculative requests.
+
+## Build and verify edits
+
+| Operation | Use |
+| --- | --- |
+| `doc.edit(range, "text")` | Replace one range. Use an empty range to insert, or empty text to delete. |
+| `doc.edits(move replacements)` | Replace several spans of one original snapshot using `heme.TextEdit` values. |
+| `workspace_edit.add(other, move replacements)` | Add another open document once. See the [two-document example](../tests/consumer/actions_tests.blood). |
+| `doc.apply_edits(move replacements)?` | Preview simultaneous edits as a new string. The source snapshot stays unchanged. |
+| `ctx.workspace.prepare_edit(move edit)?` | Check targets, versions, ranges and overlap explicitly. The server does this for every action it returns. |
+
+Use an exact range from `doc.range` or `doc.line_range`. Each range uses the negotiated position encoding. Keep all coordinates relative to the original document. Multiple inserts at the same point retain their original order. Put a replacement at that point after any inserts. See the [edit contract](architecture.md#provider-edits) for ordering and limits.
+
+Read `request.diagnostics` as optional hints. Other extensions can supply a numeric or string code, an earlier range or unrelated data. Use `d.data<T>()` with a type that implements `std.Json`, and handle absent or invalid data. A malformed individual hint is skipped. When testing, convert your own `Diagnostic` with `reported()`.
+
+## Check the workflow
+
+Use the [executable service test](../example/main_tests.blood) as a template. Open text that includes an emoji and two identical markers. Request actions at the second one with a diagnostic hint for the first one. Check the replacement, call `editor.apply_action(actions[0])?` and inspect both the document and the remaining warning. Also test a changed or reopened document between selecting and applying the fix.
+
+Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with eager, versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). The editor must advertise `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. Missing support leaves other providers available. Disabled choices are omitted for editors without `disabledSupport`. Commands, lazy resolution, edits to closed files and file creation, deletion or renaming are outside this API.

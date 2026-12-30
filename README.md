@@ -80,7 +80,7 @@ npm ci --prefix editors/vscode --ignore-scripts
 code --extensionDevelopmentPath="$PWD/editors/vscode" "$PWD/example/sample.notes"
 ```
 
-Hover over `TODO` on the second line. Remove the marker to clear its warning. See the [server](example/main.blood), [client](editors/vscode/extension.cjs) and [editor test](editors/vscode/test.cjs). The example activates on `.notes` files. The extension itself uses the VS Code JavaScript API.
+Hover over `TODO` on the second line. Run **Quick Fix** (`Ctrl+.` on Linux) and choose **Mark task as done**. The warning clears and one Undo restores it. See the [server](example/main.blood), [client](editors/vscode/extension.cjs) and [editor test](editors/vscode/test.cjs). The example activates on `.notes` files. The extension itself uses the VS Code JavaScript API.
 
 ## Add providers
 
@@ -94,6 +94,7 @@ Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each 
 | `hover` | Plain text with optional Markdown and a highlight range |
 | `definition` and `references` | Locations in the current or another document. References receive the include-declaration flag |
 | `document_symbols` | Names, ranges and optional child symbols for Outline. Heme flattens the result when required |
+| `code_actions` | A caret or selected range, optional kind filters and diagnostic hints. Return [versioned fixes](docs/actions.md) for the user to choose |
 | `completion` | Trigger information and a completion list. A text edit can replace the exact prefix under the cursor |
 
 The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.

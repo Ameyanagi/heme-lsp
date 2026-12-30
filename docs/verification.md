@@ -18,6 +18,7 @@ Use `heme.TestClient` in sibling tests when the behavior is visible to an editor
 - Start the client from the real server constructor. Inspect `capabilities()` and `server_info()` to check registration.
 - Use `open`, `change`, `replace` and `close`. The client maintains its own per-document versions. Each change range uses the text produced by the previous change in the batch.
 - Read `messages()` before sending another message. `diagnostics(uri)` returns the last publication for that URI from this one action. An empty list clears existing diagnostics. No publication means the editor should keep the old ones.
+- Use `code_actions` at a span or `code_actions_with` for a specific kind, trigger and set of diagnostic hints. Check the offered titles and use `apply_action` on the selected item. The [consumer test](../tests/consumer/actions_tests.blood) exercises a stale edit across two documents. Use `apply_edits` to replay simultaneous replacements with original coordinates.
 - Use `options.set_capabilities(value)` to supply a complete alternative capability object. Use `flat_symbols` when that editor lacks hierarchical symbols. Decode a log or popup via `client.messages()[i].params<heme.WindowMessage>()?`.
 - Check the difference between a missing result, a list with zero matches and `TestError.Rejected`. Use `shutdown()` to check both the shutdown reply and the exit code.
 - For custom methods, pass a `std.Json` type to `request` or `notify`. For malformed envelopes or lifecycle violations use `Server.handle` directly.
@@ -26,7 +27,7 @@ The in-process client uses Heme's JSON shapes and dispatcher. A separate std-onl
 
 ## Layers and evidence
 
-1. Sibling `*_tests.blood` files exercise each package boundary and include small regression examples. Seeded `std.Tape` tests check frame fragmentation, Unicode coordinate conversions and reconstruction from changed lines. Retain a deterministic example for any defect found during shrinking.
+1. Sibling `*_tests.blood` files exercise each package boundary and include small regression examples. Seeded `std.Tape` tests check frame fragmentation, Unicode coordinate conversions, reconstruction from changed lines and simultaneous edits in all three encodings. Retain a deterministic example for any defect found during shrinking.
 2. The [lifecycle model](../verification/lifecycle_tests.blood) lives in a separate package. It drives only the public API and probes a disposable copy of the server. Blood's `verify` package explores the finite model and replays every reachable edge on a fresh implementation.
 3. Native integration tests exercise process exit, framing, invalid payload recovery, Unicode edit traces and real editor behavior. A clean consumer must type-check, build and run outside the original workspace.
 4. Release measurements report quantiles and input sizes. Correctness checks remain deterministic. Changes to algorithms should include matched measurements and an account of any regressions.
@@ -55,6 +56,8 @@ blood build --release checks.main -o heme-checks
 scripts/test-consumer.sh
 ./heme-checks bench ./notes-lsp
 ```
+
+The [Quick Fix probe](../checks/actions.blood) negotiates edit support over stdio, inspects the diagnostic, URI, version, UTF-16 endpoints and filtered reply, applies the change, then checks for a clean publication. The [Neovim probe](../tests/editors/neovim.lua) explicitly advertises versioned document edits. The [VS Code probe](../editors/vscode/test.cjs) checks native application and undo. The [VS Code provider command](https://github.com/microsoft/vscode/blob/main/src/vs/workbench/api/common/extHostApiCommands.ts#L304-L330) omits associated diagnostics from returned actions, so the wire check covers those fields.
 
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 

@@ -1,0 +1,148 @@
+namespace heme
+
+/// Clients may return diagnostic codes from other extensions. Retain the
+/// distinction between integer 42 and string "42".
+@derive(Eq, Show)
+pub enum DiagnosticCode { Integer { value: i32 }, Text { value: str } }
+
+impl std.Json for DiagnosticCode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Integer(n) => std.Json.to_json(n, mut out, mut at),
+            .Text(s) => std.Json.to_json(s, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DiagnosticCode fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DiagnosticCode fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Text(move text)
+        }
+        let n: i32 = std.Json.from_json_at(bytes, mut at, depth)?
+        .Integer(n)
+    }
+
+    fn absent() -> DiagnosticCode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "DiagnosticCode", found: .Missing }
+    }
+}
+
+/// A client hint. It may be stale, incomplete or from another service.
+/// Recheck the current document before deciding what to change.
+@derive(std.Json)
+pub struct ReportedDiagnostic {
+    pub range: Range
+    pub message: str
+    @std.Json(omit_empty: true) pub severity: Option<Severity> = .None
+    @std.Json(omit_empty: true) pub source: Option<str> = .None
+    @std.Json(omit_empty: true) pub code: Option<DiagnosticCode> = .None
+    @std.Json(rename: "data", raw: true, omit_empty: true) pub data_json: str = ""
+}
+
+pub fn ReportedDiagnostic.data<T: std.Json>(d: ReportedDiagnostic) -> Option<T> fails { std.json.Bad } {
+    if d.data_json.is_empty() { return .None }
+    .Some(std.json.Cursor.new(d.data_json).decode<T>()?)
+}
+
+pub fn Diagnostic.reported(d: Diagnostic) -> ReportedDiagnostic from {} {
+    let code: Option<DiagnosticCode> = if d.code is .Some(c) { .Some(.Text(c.clone())) } else { .None }
+    ReportedDiagnostic {
+        range: d.range, message: d.message.clone(), severity: .Some(d.severity)
+        source: d.source.clone(), code, data_json: d.data_json.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodeActionTrigger { Invoked, Automatic }
+
+pub struct CodeActionContext {
+    pub diagnostics: Vec<ReportedDiagnostic> = []
+    pub only: Option<Vec<str>> = .None
+    pub trigger: CodeActionTrigger = .Invoked
+}
+
+priv fn action_kind_matches(parent: str, kind: str) -> bool {
+    parent.is_empty() || kind == parent ||
+        (kind.len() > parent.len() && kind.starts_with(parent) && kind.byte(parent.len()) == '.')
+}
+
+/// Check hierarchical kind filters before doing expensive work. Actions
+/// affecting a whole file or notebook are available only on explicit request.
+pub fn CodeActionContext.allows(ctx: CodeActionContext, kind: str) -> bool {
+    if ctx.only is .Some(only) {
+        for requested in only {
+            if action_kind_matches(requested, kind) { return true }
+        }
+        return false
+    }
+    !action_kind_matches("source", kind) && !action_kind_matches("notebook", kind)
+}
+
+// A provider may advertise a family and implement more specific children.
+// A request for either an ancestor or a descendant can therefore match.
+priv fn may_request(ctx: CodeActionContext, family: str) -> bool {
+    if ctx.only is .Some(only) {
+        for requested in only {
+            if action_kind_matches(requested, family) || action_kind_matches(family, requested) { return true }
+        }
+        return false
+    }
+    ctx.allows(family)
+}
+
+priv fn wants_actions(ctx: CodeActionContext, kinds: Vec<str>) -> bool {
+    if kinds.is_empty() { return may_request(ctx, "quickfix") }
+    for family in kinds {
+        if may_request(ctx, family) { return true }
+    }
+    false
+}
+
+priv fn action_context(input: std.json.Cursor) -> Option<CodeActionContext> fails { std.json.Bad } {
+    let result = CodeActionContext {}
+    if input.get_field("triggerKind")? is .Some(value) {
+        match value.as_u64()? {
+            1 => (),
+            2 => { result.trigger = .Automatic },
+            _ => return .None,
+        }
+    }
+    if input.get_field("only")? is .Some(kinds) {
+        result.only = .Some(kinds.decode<Vec<str>>()?)
+    }
+    let diagnostics = input.field("diagnostics")?
+    while diagnostics.next_elem()? is .Some(item) {
+        // One malformed foreign finding should not suppress other fixes.
+        if (try item.decode<ReportedDiagnostic>()) is .Ok(d) && d.range.valid() {
+            result.diagnostics.push(move d)
+        }
+    }
+    .Some(move result)
+}
+
+@derive(Copy)
+priv struct ActionSupport {
+    enabled: bool = false
+    preferred: bool = false
+    disabled: bool = false
+}
+
+priv fn supports_document_changes(caps: std.json.Cursor) -> bool fails { std.json.Bad } {
+    caps.field("workspace")?.field("workspaceEdit")?.field("documentChanges")?.as_bool()?
+}
+
+priv fn action_support(options: std.json.Cursor) -> ActionSupport fails { std.json.Bad } {
+    let kinds = options.field("codeActionLiteralSupport")?.field("codeActionKind")?.field("valueSet")?
+    while kinds.next_elem()? is .Some(kind) {
+        if !(kind.kind()? is .Str) { return ActionSupport {} }
+    }
+    let support = ActionSupport { enabled: true }
+    if (options.opt_field("isPreferredSupport") ?? .None) is .Some(v) { support.preferred = v.as_bool() ?? false }
+    if (options.opt_field("disabledSupport") ?? .None) is .Some(v) { support.disabled = v.as_bool() ?? false }
+    support
+}

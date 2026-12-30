@@ -1,0 +1,239 @@
+namespace heme
+
+priv const ACTION_REQUEST: str = r#"{"jsonrpc":"2.0","id":"act","method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///a"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"context":{"diagnostics":[]}}}"#
+
+priv const ACTION_CAPS: str = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}}}}}"#
+
+priv fn fix_word(mut index: Index, ctx: Context, selection: Range, actions: CodeActionContext)
+    -> Answer<Vec<CodeAction>> {
+    index.visited.push(ctx.document.uri().to_owned())
+    if actions.trigger is .Automatic { index.visited.push("automatic") }
+    for d in actions.diagnostics {
+        if d.code is .Some(.Integer(n)) { index.visited.push("number $n") }
+        if d.code is .Some(.Text(code)) { index.visited.push(move code.clone()) }
+        if (try d.data<Options>()) is .Ok(opt) && opt is .Some(settings) {
+            index.visited.push(settings.mode.clone())
+        }
+        index.visited.push(d.message.clone())
+    }
+    .Value([
+        CodeAction {
+            title: "Replace selection", kind: "quickfix.sample", is_preferred: true
+            edit: ctx.document.edit(selection, "X")
+        },
+        CodeAction {
+            title: "Uppercase", kind: "refactor.rewrite.uppercase"
+            edit: ctx.document.edit(selection, "HELLO")
+        },
+        CodeAction {
+            title: "Explicit only", kind: "source.fixAll.sample"
+            edit: ctx.document.edit(selection, "all")
+        }
+    ])
+}
+
+priv fn action_server() -> Server<Index> {
+    Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some(fix_word)
+        code_action_kinds: ["quickfix", "refactor", "source.fixAll.sample"]
+    })
+}
+
+test "code actions require registration, literal support and versioned workspace edits" {
+    for caps in ["{}", ACTION_CAPS.replace("true", "false"), ACTION_CAPS.replace("codeActionLiteralSupport", "old"),
+        ACTION_CAPS.replace(r#"["quickfix"]"#, r#"["quickfix",3]"#)] {
+        let server = action_server()
+        let hello = server.handle(INIT.replace("{}", caps))?
+        let result = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert result.get_field("codeActionProvider")?.is_none()
+        let _ = server.handle(READY)?
+        assert error_code(server.handle(ACTION_REQUEST)?)? == -32601
+    }
+    let off = echo_server()
+    let _ = off.handle(INIT.replace("{}", ACTION_CAPS))?
+    let _ = off.handle(READY)?
+    assert error_code(off.handle(ACTION_REQUEST)?)? == -32601
+}
+
+test "a code action sends versioned edits and filters kinds, notifications and trigger metadata" {
+    let s = action_server()
+    let hello = s.handle(INIT.replace("{}", ACTION_CAPS))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let kinds = caps.field("codeActionProvider")?.field("codeActionKinds")?.decode<Vec<str>>()?
+    assert kinds == ["quickfix", "refactor", "source.fixAll.sample"]
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    assert s.handle(ACTION_REQUEST.replace(r#""id":"act","#, ""))?.is_empty()
+    assert s.service.visited.is_empty()
+    let req = ACTION_REQUEST.replace(r#""diagnostics":[]"#, r#""diagnostics":[],"only":["quickfix"],"triggerKind":2"#)
+    let reply = s.handle(req)?
+    assert reply.len() == 1 && s.service.visited == ["file:///a", "automatic"]
+    let packet = std.json.Cursor.new(reply[0])
+    assert packet.field("id")?.as_str()? == "act"
+    let list = packet.field("result")?
+    let first = list.index(0)?
+    assert first.get_field("isPreferred")?.is_none()
+    assert first.field("kind")?.as_str()? == "quickfix.sample"
+    let edit = first.field("edit")?
+    assert edit.get_field("changes")?.is_none()
+    let group = edit.field("documentChanges")?.index(0)?
+    assert group.field("textDocument")?.field("version")?.as_i64()? == 1
+    assert group.field("textDocument")?.field("uri")?.as_str()? == "file:///a"
+    assert group.field("textDocument")?.get_field("revision")?.is_none()
+    assert group.field("edits")?.index(0)?.field("newText")?.as_str()? == "X"
+    assert list.decode<Vec<CodeActionResult>>()?.len() == 1
+}
+
+test "one foreign diagnostic does not hide actions from this language service" {
+    let s = action_server()
+    let _ = s.handle(INIT.replace("{}", ACTION_CAPS))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let batch = r#"[
+        {"message":"bad \ud83d","range":R,"code":2304,"tags":[3],"data":{"mode":"fast"}},
+        {"range":R,"code":false,"message":"malformed"},
+        {"message":"another","range":R,"code":"2304"}
+    ]"#
+    let r = Range { start: pos(0, 0), end: pos(0, 1) }
+    let req = ACTION_REQUEST.replace("[]", batch.replace(":R", ":SPAN").replace("SPAN", std.json.encode(r)))
+    let outputs = s.handle(req)?
+    assert outputs.len() == 1
+    assert s.service.visited == ["file:///a", "number 2304", "fast", "bad �", "2304", "another"]
+    assert std.json.Cursor.new(outputs[0]).field("result")?.decode<Vec<CodeActionResult>>()?.len() == 2
+}
+
+test "bad action ranges, contexts and triggers never enter the provider" {
+    let s = action_server()
+    let _ = s.handle(INIT.replace("{}", ACTION_CAPS))?
+    let _ = s.handle(READY)?
+    let missing = s.handle(ACTION_REQUEST)?
+    std.json.Cursor.new(missing[0]).field("result")?.as_null()?
+    assert error_code(s.handle(ACTION_REQUEST.replace("context", "wrong"))?)? == -32602
+    assert error_code(s.handle(ACTION_REQUEST.replace("range", "wrong"))?)? == -32602
+    let _ = s.handle(OPEN.replace("hello", "🍵a"))?
+    for req in [
+        ACTION_REQUEST,
+        ACTION_REQUEST.replace(r#""character":0"#, r#""character":3"#),
+        ACTION_REQUEST.replace(r#""line":0"#, r#""line":2"#),
+        ACTION_REQUEST.replace(r#""character":1"#, r#""character":2"#).replace("diagnostics", "miss"),
+        ACTION_REQUEST.replace(r#""character":1"#, r#""character":2"#).replace("[]", "3"),
+        ACTION_REQUEST.replace(r#""character":1"#, r#""character":2"#).replace("[]", r#"[],"triggerKind":3"#),
+        ACTION_REQUEST.replace(r#""character":1"#, r#""character":2"#).replace("[]", r#"[],"only":[2]"#)
+    ] {
+        let replies = s.handle(req)?
+        assert error_code(replies)? == -32602
+        assert std.json.Cursor.new(replies[0]).field("id")?.as_str()? == "act"
+    }
+    assert s.service.visited.is_empty()
+}
+
+test "typed code action clients can filter subkinds and apply a preferred fix" {
+    let c = TestClient.new(action_server())?
+    let uri = "untitled:draft"
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    c.open(uri, "text", "abc")?
+    let diagnostic = c.diagnostics(uri)
+    assert diagnostic.is_none()
+    let actions = c.code_actions(uri, span)?.get()?
+    assert actions.len() == 2 && actions[0].is_preferred == .Some(true)
+    assert actions[1].is_preferred.is_none()
+    let filter = CodeActionContext { only: .Some(["source.fixAll"]) }
+    let bulk = c.code_actions_with(uri, span, move filter)?.get()?
+    assert bulk.len() == 1 && bulk[0].title == "Explicit only"
+    let none = CodeActionContext { only: .Some(["quick", "refactory"]) }
+    let visits = c.state().visited.len()
+    assert c.code_actions_with(uri, span, move none)?.get()?.is_empty()
+    assert c.state().visited.len() == visits
+    let partial = CodeActionContext { only: .Some(["refactor.re"]) }
+    assert c.code_actions_with(uri, span, move partial)?.get()?.is_empty()
+    assert c.state().visited.len() == visits + 1
+    let d = Diagnostic { range: span, message: "One", code: .Some("local") }
+    d.set_data(Options { mode: "choice" })
+    let specific = CodeActionContext { diagnostics: [d.reported()], only: .Some(["quickfix.sample"]) }
+    let fixes = c.code_actions_with(uri, span, move specific)?.get()?
+    assert fixes.len() == 1
+    assert c.state().visited.contains("choice") && c.state().visited.contains("local")
+    c.apply_action(fixes[0])?
+    assert c.workspace().documents.get(uri).get()?.text() == "Xbc"
+    assert (try c.apply_action(fixes[0])) is .Err(.Unexpected)
+    c.shutdown()?
+}
+
+test "an action from a closed document cannot modify a reopened version one" {
+    let c = TestClient.new(action_server())?
+    let uri = "untitled:draft"
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    c.open(uri, "text", "old")?
+    let actions = c.code_actions(uri, span)?.get()?
+    let doc = c.workspace().documents.get(uri).get()?
+    let ready = c.workspace().prepare_edit(move doc.edit(span, "bad"))?
+    c.close(uri)?
+    c.open(uri, "text", "new")?
+    assert (try c.apply_action(actions[0])) is .Err(.Unexpected)
+    assert (try c.apply(move ready)) is .Err(.Unexpected)
+    assert c.workspace().documents.get(uri).get()?.text() == "new"
+    let fresh = c.code_actions(uri, span)?.get()?
+    c.apply_action(fresh[0])?
+    assert c.workspace().documents.get(uri).get()?.text() == "Xew"
+    c.shutdown()?
+}
+
+priv fn guarded_action(mut _state: Index, ctx: Context, range: Range, _actions: CodeActionContext)
+    -> Answer<Vec<CodeAction>> {
+    let action = CodeAction {
+        title: "Change one word", edit: ctx.document.edit(range, "done"), is_preferred: true
+    }
+    match ctx.document.text() {
+        "disabled" => { action.disabled_reason = .Some("Read-only draft") },
+        "missing" => { action.disabled_reason = .Some(" ") },
+        "unregistered" => { action.kind = "refactor" },
+        "outside" => { action.edit = ctx.document.edit(Range { start: pos(1, 1), end: pos(1, 2) }, "") },
+        "empty" => { action.edit = WorkspaceEdit.new() },
+        "overlap" => { action.edit = ctx.document.edits(move [replacement(0, 2, "a"), replacement(1, 3, "b")]) },
+        "stale" => { return .Error { code: CONTENT_MODIFIED, message: "Try again" } },
+        "null" => return .Empty,
+        _ => { action.title = "one\ntwo" },
+    }
+    .Value([move action])
+}
+
+priv fn guarded_server() -> Server<Index> {
+    Server.new(move Index {}, move Handlers<Index> { code_actions: .Some(guarded_action) })
+}
+
+test "disabled actions stay unavailable on both modern and minimal clients" {
+    let c = TestClient.new(guarded_server())?
+    let uri = "untitled:disabled"
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    c.open(uri, "text", "disabled")?
+    let only = c.code_actions(uri, span)?.get()?
+    assert only.len() == 1 && only[0].disabled is .Some(off) && off.reason == "Read-only draft"
+    assert only[0].is_preferred.is_none()
+    assert (try c.apply_action(only[0])) is .Err(.Unexpected)
+    assert c.workspace().documents.get(uri).get()?.text() == "disabled"
+    c.shutdown()?
+    let s = guarded_server()
+    let _ = s.handle(INIT.replace("{}", ACTION_CAPS))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "disabled"))?
+    let replies = s.handle(ACTION_REQUEST)?
+    assert std.json.Cursor.new(replies[0]).field("result")?.decode<Vec<CodeActionResult>>()?.is_empty()
+}
+
+test "malformed code action results are rejected without breaking the connection" {
+    let c = TestClient.new(guarded_server())?
+    let uri = "untitled:invalid"
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    c.open(uri, "text", "example")?
+    for mode in ["title", "missing", "unregistered", "outside", "empty", "overlap"] {
+        c.replace(uri, mode)?
+        let result = try c.code_actions(uri, span)
+        assert result is .Err(.Rejected { code, message }) && code == -32603 && !message.is_empty()
+    }
+    c.replace(uri, "stale")?
+    let rejected = try c.code_actions(uri, span)
+    assert rejected is .Err(.Rejected { code, message }) && code == CONTENT_MODIFIED && message == "Try again"
+    c.replace(uri, "null")?
+    assert c.code_actions(uri, span)?.is_none()
+    c.shutdown()?
+}
