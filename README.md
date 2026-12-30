@@ -102,6 +102,8 @@ Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each 
 | `resolve_completion` | A selected item with typed data. Return its [deferred detail, documentation or extra edits](docs/resolution.md) |
 | `resolve_code_action` | A selected action with typed data. Return its [deferred edit](docs/resolution.md#defer-an-actions-edit) |
 
+Register [custom requests and notifications](docs/custom.md) on the same handler table. Their parameter and result types can use Blood’s `std.Json` derive.
+
 The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
 
 - Set `Handlers.language_ids` to the exact modes the server handles, for example `["uslaw"]`. An empty list accepts all modes. An excluded document stays outside the workspace even if a client sends it. Match the editor's language ID so unsaved documents work without a filename.

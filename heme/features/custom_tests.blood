@@ -1,0 +1,570 @@
+namespace heme
+
+@derive(std.Json)
+priv struct StatsParams {
+    uri: str
+    include_text: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+priv struct StatsResult {
+    uri: str
+    open_count: u64
+    calls: u64
+    encoding: str
+    locale: Option<str> = .None
+    text: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TagParams {
+    tag: str
+}
+
+@derive(std.Json)
+priv struct OptionalFilter {
+    prefix: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ErrorDetail {
+    reason: str
+    limit: u64
+}
+
+priv struct CustomService {
+    request_calls: u64 = 0
+    notification_calls: u64 = 0
+    tags: Vec<str> = []
+    ping_count: u64 = 0
+}
+
+priv fn custom_stats(mut s: CustomService, workspace: Workspace, params: CustomParams, mut client: Client) -> CustomReply {
+    params.reply<StatsParams> { req =>
+        s.request_calls += 1
+        let text: Option<str> = if req.include_text {
+            if workspace.documents.get(req.uri) is .Some(doc) { .Some(doc.text().to_owned()) } else { .None }
+        } else { .None }
+        client.log_message(.Info, "stats:${req.uri}")
+        if workspace.documents.get(req.uri) is .Some(doc) {
+            client.publish_diagnostics(doc, move [])
+        }
+        CustomReply.value(StatsResult {
+            uri: req.uri.clone()
+            open_count: workspace.documents.len()
+            calls: s.request_calls
+            encoding: workspace.encoding.name()
+            locale: workspace.settings.locale.clone()
+            text
+        })
+    }
+}
+
+priv fn custom_sum(mut s: CustomService, _workspace: Workspace, params: CustomParams, mut _client: Client) -> CustomReply {
+    let values = params.decode<Vec<i64>>() catch { e => return CustomReply.from_invalid(move e) }
+    s.request_calls += 1
+    let total: i64 = 0
+    for n in values { total += n }
+    CustomReply.value(total)
+}
+
+priv fn custom_ping(mut s: CustomService, _workspace: Workspace, params: CustomParams, mut _client: Client) -> CustomReply {
+    params.reply_empty { =>
+        s.ping_count += 1
+        CustomReply.null()
+    }
+}
+
+priv fn custom_filter(mut s: CustomService, workspace: Workspace, params: CustomParams, mut _client: Client) -> CustomReply {
+    params.reply_optional<OptionalFilter> { filter =>
+        s.request_calls += 1
+        let prefix = if filter is .Some(f) { f.prefix.clone() } else { "" }
+        let matched: Vec<str> = []
+        for uri in workspace.documents.uris() {
+            if prefix.is_empty() || uri.starts_with(prefix) { matched.push(uri.clone()) }
+        }
+        CustomReply.value(matched)
+    }
+}
+
+priv fn custom_fail_answer(mut s: CustomService, _workspace: Workspace, params: CustomParams, mut _client: Client) -> CustomReply {
+    params.reply<TagParams> { req =>
+        s.request_calls += 1
+        match req.tag {
+            "ok" => CustomReply.answer(Answer.Value(42u64)),
+            "empty" => CustomReply.answer(Answer<u64>.Empty),
+            "answer_err" => CustomReply.answer(Answer<u64>.Error { code: REQUEST_FAILED, message: "Rejected by answer" }),
+            "data_err" => CustomReply.error_with_data(-32050, "Quota exceeded", ErrorDetail { reason: "limit", limit: 3 }),
+            "blank_err" => CustomReply.error(-32051, ""),
+            _ => CustomReply.invalid_params("Unknown tag mode"),
+        }
+    }
+}
+
+priv fn custom_oversize(mut _s: CustomService, _workspace: Workspace, params: CustomParams, mut _client: Client) -> CustomReply {
+    params.reply_empty { =>
+        CustomReply.value("a".repeat(MAX_MESSAGE_BYTES + 1))
+    }
+}
+
+priv fn custom_tag_note(mut s: CustomService, workspace: Workspace, params: CustomParams, mut client: Client) {
+    params.handle<TagParams> { req =>
+        s.notification_calls += 1
+        s.tags.push(req.tag.clone())
+        if req.tag == "announce" {
+            client.show_message(.Info, "open:${workspace.documents.len()}")
+        }
+    }
+}
+
+priv fn custom_clear_note(mut s: CustomService, _workspace: Workspace, params: CustomParams, mut _client: Client) {
+    params.handle_empty { =>
+        s.notification_calls += 1
+        s.tags.clear()
+    }
+}
+
+priv fn custom_opt_note(mut s: CustomService, _workspace: Workspace, params: CustomParams, mut _client: Client) {
+    params.handle_optional<OptionalFilter> { filter =>
+        s.notification_calls += 1
+        let label = if filter is .Some(f) { f.prefix.clone() } else { "*" }
+        s.tags.push(move label)
+    }
+}
+
+priv fn custom_hover(mut _s: CustomService, ctx: Context, _pos: Position) -> Answer<Hover> {
+    .Value(Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn custom_analyze(mut _s: CustomService, ctx: Context, mut client: Client) {
+    client.publish_diagnostics(ctx.document, move [])
+}
+
+priv fn custom_server(with_standard: bool) -> Server<CustomService> fails { CustomRouteError } {
+    let handlers = Handlers<CustomService> {}
+    if with_standard {
+        handlers.analyze = .Some(custom_analyze)
+        handlers.hover = .Some(custom_hover)
+    }
+    handlers.custom_request("acme/stats", custom_stats)?
+    handlers.custom_request("acme/sum", custom_sum)?
+    handlers.custom_request("acme/ping", custom_ping)?
+    handlers.custom_request("acme/filter", custom_filter)?
+    handlers.custom_request("acme/fail", custom_fail_answer)?
+    handlers.custom_request("textDocument/switchSourceHeader", custom_ping)?
+    handlers.custom_notification("acme/tag", custom_tag_note)?
+    handlers.custom_notification("acme/clear", custom_clear_note)?
+    handlers.custom_notification("acme/opt", custom_opt_note)?
+    Server.new(move CustomService {}, move handlers)
+}
+
+test "custom registration rejects invalid, reserved, built-in, duplicate and unbounded routes" {
+    let handlers = Handlers<CustomService> {}
+    assert handlers.custom.is_empty() && handlers.custom.len() == 0
+
+    // Invalid names
+    let long_name = "a".repeat(MAX_CUSTOM_METHOD_BYTES + 1)
+    for bad in [
+        "", "/", "/acme/ping", "acme/ping/", "acme//ping",
+        "acme/ ping", " acme/ping", "acme/ping\n", "acme/\tping",
+        "acme/ping\u{0000}", "acme/ping\u{001f}", "acme/ping\u{007f}",
+        "acme/ping\u{2028}", "acme/ping\u{2029}", long_name
+    ] {
+        assert (try handlers.custom_request(bad, custom_ping)) == .Err(.InvalidName)
+        assert (try handlers.custom_notification(bad, custom_clear_note)) == .Err(.InvalidName)
+    }
+
+    // Reserved prefixes ($/ and rpc.)
+    for reserved in ["$/", "$/cancelRequest", "$/progress", "$/custom", "rpc.", "rpc.discover", "rpc.custom"] {
+        assert (try handlers.custom_request(reserved, custom_ping)) == .Err(.ReservedMethod)
+        assert (try handlers.custom_notification(reserved, custom_clear_note)) == .Err(.ReservedMethod)
+    }
+
+    // Core and built-in LSP methods cannot be shadowed (even when opt-in slots are None)
+    for builtin in [
+        "initialize", "initialized", "shutdown", "exit",
+        "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose", "textDocument/didSave",
+        "textDocument/hover", "textDocument/definition", "textDocument/references",
+        "textDocument/documentSymbol", "textDocument/codeAction", "textDocument/completion",
+        "textDocument/formatting", "textDocument/rename", "textDocument/prepareRename",
+        "completionItem/resolve", "codeAction/resolve",
+        "workspace/symbol", "workspace/executeCommand", "notebookDocument/didOpen",
+        "window/showMessage", "client/registerCapability", "telemetry/event"
+    ] {
+        assert (try handlers.custom_request(builtin, custom_ping)) == .Err(.BuiltinMethod)
+        assert (try handlers.custom_notification(builtin, custom_clear_note)) == .Err(.BuiltinMethod)
+    }
+    assert handlers.custom.is_empty()
+
+    // Valid registrations and duplicate/ambiguous rejections
+    let exact_max = "x".repeat(MAX_CUSTOM_METHOD_BYTES)
+    handlers.custom_request("acme/ping", custom_ping)?
+    handlers.custom_request("textDocument/switchSourceHeader", custom_ping)?
+    handlers.custom_request(exact_max, custom_ping)?
+    handlers.custom_notification("acme/clear", custom_clear_note)?
+    assert handlers.custom.len() == 4
+    assert handlers.custom.has_request("acme/ping") && !handlers.custom.has_notification("acme/ping")
+    assert handlers.custom.has_notification("acme/clear") && !handlers.custom.has_request("acme/clear")
+    assert !handlers.custom.has_request("acme/missing")
+
+    // Duplicate request, duplicate notification and cross-kind ambiguity
+    assert (try handlers.custom_request("acme/ping", custom_stats)) == .Err(.DuplicateMethod)
+    assert (try handlers.custom_notification("acme/ping", custom_clear_note)) == .Err(.DuplicateMethod)
+    assert (try handlers.custom_notification("acme/clear", custom_tag_note)) == .Err(.DuplicateMethod)
+    assert (try handlers.custom_request("acme/clear", custom_ping)) == .Err(.DuplicateMethod)
+    assert handlers.custom.len() == 4
+
+    // Bounded capacity prevents accidental unbounded growth
+    let bounded = CustomMethods.new<CustomService>()
+    for i in 0..MAX_CUSTOM_METHODS {
+        let name = "acme/m$i"
+        if i % 2 == 0 {
+            bounded.request(name, custom_ping)?
+        } else {
+            bounded.notification(name, custom_clear_note)?
+        }
+    }
+    assert bounded.len() == MAX_CUSTOM_METHODS
+    assert (try bounded.request("acme/overflow", custom_ping)) == .Err(.TooManyMethods)
+    assert (try bounded.notification("acme/overflow", custom_clear_note)) == .Err(.TooManyMethods)
+    assert bounded.len() == MAX_CUSTOM_METHODS
+}
+
+test "direct custom parameter decoding, reply builders and handler calls work without raw JSON" {
+    let empty = CustomParams.empty()
+    assert !empty.is_present()
+    empty.expect_empty()?
+    assert empty.decode_optional<TagParams>()?.is_none()
+    assert (try empty.decode<TagParams>()) is .Err(InvalidParams { .. })
+
+    // Scalar JSON values cannot be used as JSON-RPC parameter containers
+    assert (try CustomParams.with(42u64) { p => p.is_present() }) is .Err(InvalidParams { .. })
+    assert (try CustomParams.with("scalar") { p => p.is_present() }) is .Err(InvalidParams { .. })
+
+    // Direct typed handler call using Workspace, mut state and mut Client
+    let docs = Documents.new()
+    docs.open.insert("untitled:direct", Document.new("untitled:direct", "notes", 1, "hello", .Utf8))
+    let settings = Settings { locale: .Some("en-US") }
+    let workspace = workspace_view(docs, settings, .Utf8)
+    let state = CustomService {}
+    let client = Client {}
+
+    let reply = CustomParams.with(StatsParams { uri: "untitled:direct", include_text: true }) { p =>
+        assert p.is_present()
+        custom_stats(mut state, workspace, p, mut client)
+    }?
+    assert !reply.is_null() && reply.error_code().is_none() && reply.error_message().is_none()
+    let decoded = reply.decode<StatsResult>()?
+    assert decoded.uri == "untitled:direct" && decoded.open_count == 1 && decoded.calls == 1
+    assert decoded.encoding == "utf-8" && decoded.locale == .Some("en-US") && decoded.text == .Some("hello")
+    assert state.request_calls == 1
+    assert finish_client(move client)?.len() == 2
+
+    // Reply helpers: null, error, error_with_data, answer
+    let null_reply = custom_ping(mut state, workspace, CustomParams.empty(), mut Client {})
+    assert null_reply.is_null() && null_reply.decode<Option<u64>>()?.is_none()
+
+    let err_reply = CustomParams.with(TagParams { tag: "data_err" }) { p =>
+        custom_fail_answer(mut state, workspace, p, mut Client {})
+    }?
+    assert err_reply.error_code() == .Some(-32050)
+    assert err_reply.error_message() == .Some("Quota exceeded")
+    assert err_reply.error_data<ErrorDetail>()? == .Some(ErrorDetail { reason: "limit", limit: 3 })
+    assert (try err_reply.decode<u64>()).is_err()
+
+    let blank = CustomParams.with(TagParams { tag: "blank_err" }) { p =>
+        custom_fail_answer(mut state, workspace, p, mut Client {})
+    }?
+    assert blank.error_code() == .Some(-32051) && blank.error_message() == .Some("Custom request failed")
+}
+
+test "standalone CustomMethods registry and Server.clone keep routes and state independent" {
+    let routes = CustomMethods.new<CustomService>()
+    routes.request("acme/ping", custom_ping)?
+    routes.notification("acme/tag", custom_tag_note)?
+    let base = Server.new(move CustomService {}, move Handlers<CustomService> { custom: move routes })
+    let _ = base.handle(INIT)?
+    let _ = base.handle(READY)?
+    let copy = base.clone()
+    let _ = base.handle(r#"{"jsonrpc":"2.0","id":1,"method":"acme/ping"}"#)?
+    let _ = copy.handle(r#"{"jsonrpc":"2.0","method":"acme/tag","params":{"tag":"cloned"}}"#)?
+    assert base.service.ping_count == 1 && base.service.tags.is_empty()
+    assert copy.service.ping_count == 0 && copy.service.tags == ["cloned"]
+}
+
+test "typed TestClient drives custom requests, notifications, client side effects and mixed standard calls" {
+    let options = TestOptions { encoding: .Utf8, locale: .Some("ja-JP") }
+    let c = TestClient.with_options(custom_server(true)?, move options)?
+    // Custom routes do not pollute standard ServerCapabilities
+    assert c.capabilities().hover == .Some(true)
+    assert c.capabilities().definition.is_none()
+    assert c.capabilities().completion.is_none()
+
+    c.open("untitled:a", "notes", "alpha")?
+    c.open("untitled:b", "notes", "beta")?
+    assert c.hover("untitled:a", pos(0, 0))?.get()?.contents.value == "alpha"
+
+    // Custom request with object params, Workspace access and mut Client notifications
+    let stats = c.request("acme/stats", StatsParams { uri: "untitled:a", include_text: true })?.decode<StatsResult>()?
+    assert stats.uri == "untitled:a" && stats.open_count == 2 && stats.calls == 1
+    assert stats.encoding == "utf-8" && stats.locale == .Some("ja-JP") && stats.text == .Some("alpha")
+    assert c.messages().len() == 2
+    assert c.messages()[0].method == "window/logMessage"
+    assert c.messages()[0].params<WindowMessage>()?.message == "stats:untitled:a"
+    assert c.messages()[1].method == "textDocument/publishDiagnostics"
+
+    // Custom request with positional array params
+    let nums: Vec<i64> = [10, -3, 5]
+    let sum = c.request("acme/sum", nums)?.decode<i64>()?
+    assert sum == 12
+
+    // Parameterless custom request using empty object
+    let ping = c.request("acme/ping", EmptyParams {})?.decode<Option<u64>>()?
+    assert ping.is_none() && c.state().ping_count == 1
+    let switch_res = c.request("textDocument/switchSourceHeader", EmptyParams {})?.decode<Option<u64>>()?
+    assert switch_res.is_none() && c.state().ping_count == 2
+
+    // Optional params present
+    let filtered = c.request("acme/filter", OptionalFilter { prefix: "untitled:b" })?.decode<Vec<str>>()?
+    assert filtered == ["untitled:b"]
+
+    // Custom notification mutates state and emits show_message silently (no response)
+    c.notify("acme/tag", TagParams { tag: "first" })?
+    assert c.messages().is_empty() && c.state().tags == ["first"]
+    c.notify("acme/tag", TagParams { tag: "announce" })?
+    assert c.messages().len() == 1
+    assert c.messages()[0].method == "window/showMessage"
+    assert c.messages()[0].params<WindowMessage>()?.message == "open:2"
+    assert c.state().tags == ["first", "announce"]
+
+    // Parameterless custom notification
+    c.notify("acme/clear", EmptyParams {})?
+    assert c.messages().is_empty() && c.state().tags.is_empty()
+
+    // Mixed standard edit + custom query sees updated overlay
+    c.replace("untitled:a", "updated")?
+    let after_edit = c.request("acme/stats", StatsParams { uri: "untitled:a", include_text: true })?.decode<StatsResult>()?
+    assert after_edit.text == .Some("updated")
+    assert c.hover("untitled:a", pos(0, 0))?.get()?.contents.value == "updated"
+
+    // Answer variants and typed errors
+    assert c.request("acme/fail", TagParams { tag: "ok" })?.decode<u64>()? == 42
+    assert c.request("acme/fail", TagParams { tag: "empty" })?.decode<Option<u64>>()?.is_none()
+    assert (try c.request("acme/fail", TagParams { tag: "answer_err" }))
+        is .Err(.Rejected { code, message }) && code == REQUEST_FAILED && message == "Rejected by answer"
+    assert (try c.request("acme/fail", TagParams { tag: "other" }))
+        is .Err(.Rejected { code, message }) && code == INVALID_PARAMS && message == "Unknown tag mode"
+
+    // Invalid params and unknown / wrong-kind methods
+    assert (try c.request("acme/stats", EmptyParams {})) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+    assert (try c.request("acme/ping", TagParams { tag: "extra" })) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+    assert (try c.request("acme/missing", EmptyParams {})) is .Err(.Rejected { code, .. }) && code == -32601
+    assert (try c.request("acme/tag", TagParams { tag: "wrong_kind" })) is .Err(.Rejected { code, .. }) && code == -32601
+
+    // Sending a request route as a notification is silent and never invokes the request handler
+    let before = c.state().ping_count
+    c.notify("acme/ping", EmptyParams {})?
+    assert c.messages().is_empty() && c.state().ping_count == before
+
+    // Invalid notification params stay silent and do not mutate state
+    let before_notes = c.state().notification_calls
+    c.notify("acme/tag", EmptyParams {})?
+    c.notify("acme/clear", TagParams { tag: "unexpected" })?
+    c.notify("acme/unknown", TagParams { tag: "ignored" })?
+    assert c.messages().is_empty() && c.state().notification_calls == before_notes
+
+    c.close("untitled:a")?
+    let after_close = c.request("acme/stats", StatsParams { uri: "untitled:a", include_text: true })?.decode<StatsResult>()?
+    assert after_close.open_count == 1 && after_close.text.is_none()
+    c.shutdown()?
+    assert c.exit_code() == .Some(0)
+}
+
+test "wire-level lifecycle, exact response IDs, omitted params, duplicates, errors and notification silence" {
+    let s = custom_server(false)?
+    let req_ping = r#"{"jsonrpc":"2.0","id":"req-1","method":"acme/ping"}"#
+    let note_tag = r#"{"jsonrpc":"2.0","method":"acme/tag","params":{"tag":"early"}}"#
+
+    // Phase: New
+    let pre_init = s.handle(req_ping)?
+    assert pre_init.len() == 1 && error_code(pre_init)? == -32002
+    assert std.json.Cursor.new(pre_init[0]).field("id")?.as_str()? == "req-1"
+    assert s.handle(note_tag)?.is_empty()
+    assert s.service.ping_count == 0 && s.service.notification_calls == 0
+
+    // Phase: Initializing (after initialize, before initialized)
+    let init = s.handle(INIT)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert caps.get_field("hoverProvider")?.is_none()
+    let waiting = s.handle(r#"{"jsonrpc":"2.0","id":-2147483648,"method":"acme/ping"}"#)?
+    assert waiting.len() == 1 && error_code(waiting)? == -32002
+    assert std.json.Cursor.new(waiting[0]).field("id")?.as_i64()? == -2147483648i64
+    assert s.handle(note_tag)?.is_empty()
+    assert s.service.ping_count == 0 && s.service.notification_calls == 0
+
+    // Phase: Ready
+    assert s.handle(READY)?.is_empty()
+
+    // Omitted params, empty array params, optional params and escaped method name
+    let r1 = s.handle(req_ping)?
+    assert r1.len() == 1 && std.json.Cursor.new(r1[0]).field("id")?.as_str()? == "req-1"
+    std.json.Cursor.new(r1[0]).field("result")?.as_null()?
+
+    let r2 = s.handle(r#"{"jsonrpc":"2.0","id":2147483647,"method":"acme\u002fping","params":[ ]}"#)?
+    assert r2.len() == 1 && std.json.Cursor.new(r2[0]).field("id")?.as_i64()? == 2147483647i64
+    std.json.Cursor.new(r2[0]).field("result")?.as_null()?
+
+    let r2b = s.handle(r#"{"jsonrpc":"2.0","id":11,"method":"acme/ping","params":{ }}"#)?
+    assert r2b.len() == 1 && std.json.Cursor.new(r2b[0]).field("id")?.as_i64()? == 11
+    std.json.Cursor.new(r2b[0]).field("result")?.as_null()?
+
+    // Reserved $/ and rpc. methods are never dispatched as custom routes
+    let reserved_req = s.handle(r#"{"jsonrpc":"2.0","id":"r1","method":"$/custom","params":{}}"#)?
+    assert reserved_req.len() == 1 && error_code(reserved_req)? == -32601
+    assert std.json.Cursor.new(reserved_req[0]).field("id")?.as_str()? == "r1"
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"$/custom","params":{}}"#)?.is_empty()
+
+    let rpc_req = s.handle(r#"{"jsonrpc":"2.0","id":"r2","method":"rpc.discover","params":{}}"#)?
+    assert rpc_req.len() == 1 && error_code(rpc_req)? == -32601
+    assert std.json.Cursor.new(rpc_req[0]).field("id")?.as_str()? == "r2"
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"rpc.discover","params":{}}"#)?.is_empty()
+
+    // Wrong container shape and wrong field type report -32602 without echoing secret raw values
+    let wrong_shape = s.handle(r#"{"jsonrpc":"2.0","id":"ws","method":"acme/stats","params":["secret-token"]}"#)?
+    assert wrong_shape.len() == 1 && error_code(wrong_shape)? == -32602
+    assert !wrong_shape[0].to_str()?.contains("secret-token")
+    let wrong_field = s.handle(r#"{"jsonrpc":"2.0","id":"wf","method":"acme/stats","params":{"uri":12345}}"#)?
+    assert wrong_field.len() == 1 && error_code(wrong_field)? == -32602
+    let wf_msg = std.json.Cursor.new(wrong_field[0]).field("error")?.field("message")?.as_str()?
+    assert wf_msg.contains("uri") && !wf_msg.contains("12345")
+
+    let r3 = s.handle(r#"{"jsonrpc":"2.0","id":"日本語-id","method":"acme/filter"}"#)?
+    assert r3.len() == 1 && std.json.Cursor.new(r3[0]).field("id")?.as_str()? == "日本語-id"
+    assert std.json.Cursor.new(r3[0]).field("result")?.decode<Vec<str>>()?.is_empty()
+
+    // Parameterless and optional custom notifications without "params"
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"acme/opt"}"#)?.is_empty()
+    assert s.service.tags == ["*"]
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"acme/clear"}"#)?.is_empty()
+    assert s.service.tags.is_empty()
+
+    // Error with structured data preserves exact ID and data payload
+    let err_data = s.handle(r#"{"jsonrpc":"2.0","id":0,"method":"acme/fail","params":{"tag":"data_err"}}"#)?
+    assert err_data.len() == 1
+    let err_root = std.json.Cursor.new(err_data[0])
+    assert err_root.field("id")?.as_i64()? == 0
+    let err_obj = err_root.field("error")?
+    assert err_obj.field("code")?.as_i64()? == -32050
+    assert err_obj.field("message")?.as_str()? == "Quota exceeded"
+    assert err_obj.field("data")?.decode<ErrorDetail>()? == ErrorDetail { reason: "limit", limit: 3 }
+
+    // Duplicate parameter fields (literal and escaped) return -32602 with exact ID
+    let dup_lit = s.handle(r#"{"jsonrpc":"2.0","id":"dup1","method":"acme/stats","params":{"uri":"a","uri":"b"}}"#)?
+    assert dup_lit.len() == 1 && error_code(dup_lit)? == -32602
+    assert std.json.Cursor.new(dup_lit[0]).field("id")?.as_str()? == "dup1"
+
+    let dup_esc = s.handle(r#"{"jsonrpc":"2.0","id":"dup2","method":"acme/stats","params":{"uri":"a","\u0075ri":"b"}}"#)?
+    assert dup_esc.len() == 1 && error_code(dup_esc)? == -32602
+    assert std.json.Cursor.new(dup_esc[0]).field("id")?.as_str()? == "dup2"
+
+    // Duplicate parameter fields on a custom notification stay silent
+    let before_notes = s.service.notification_calls
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"acme/tag","params":{"tag":"a","\u0074ag":"b"}}"#)?.is_empty()
+    assert s.service.notification_calls == before_notes
+
+    // Envelope errors (params: null, lone surrogate, bad ID) preserve protocol semantics
+    let null_params = s.handle(r#"{"jsonrpc":"2.0","id":9,"method":"acme/ping","params":null}"#)?
+    assert null_params.len() == 1 && error_code(null_params)? == -32600
+    assert std.json.Cursor.new(null_params[0]).field("id")?.as_i64()? == 9
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"acme/clear","params":null}"#)?.is_empty()
+
+    let lone_surrogate = s.handle(r#"{"jsonrpc":"2.0","id":"sur","method":"acme/stats","params":{"uri":"\ud83d"}}"#)?
+    assert lone_surrogate.len() == 1 && error_code(lone_surrogate)? == -32602
+    assert std.json.Cursor.new(lone_surrogate[0]).field("id")?.as_str()? == "sur"
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"acme/tag","params":{"tag":"\ud83d"}}"#)?.is_empty()
+
+    // Phase: Shutdown rejects custom requests with -32600 and ignores custom notifications
+    let pings_before_stop = s.service.ping_count
+    let notes_before_stop = s.service.notification_calls
+    assert s.handle(STOP)?.len() == 1
+    let post_stop = s.handle(req_ping)?
+    assert post_stop.len() == 1 && error_code(post_stop)? == -32600
+    assert std.json.Cursor.new(post_stop[0]).field("id")?.as_str()? == "req-1"
+    assert s.handle(note_tag)?.is_empty()
+    assert s.service.ping_count == pings_before_stop && s.service.notification_calls == notes_before_stop
+
+    // Phase: Exited produces no output and calls no handlers
+    assert s.handle(EXIT)?.is_empty()
+    assert s.exit_code() == .Some(0)
+    assert s.handle(req_ping)?.is_empty()
+    assert s.handle(note_tag)?.is_empty()
+    assert s.service.ping_count == pings_before_stop && s.service.notification_calls == notes_before_stop
+}
+
+@tag("native")
+test "oversized custom replies and oversized custom requests/notifications stay bounded" {
+    let handlers = Handlers<CustomService> {}
+    handlers.custom_request("acme/huge", custom_oversize)?
+    handlers.custom_request("acme/ping", custom_ping)?
+    handlers.custom_notification("acme/tag", custom_tag_note)?
+    let s = Server.new(move CustomService {}, move handlers)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+
+    // Handler producing a reply > MAX_MESSAGE_BYTES is rejected with -32603 and exact ID
+    let huge_reply = s.handle(r#"{"jsonrpc":"2.0","id":"big-out","method":"acme/huge"}"#)?
+    assert huge_reply.len() == 1 && error_code(huge_reply)? == -32603
+    assert std.json.Cursor.new(huge_reply[0]).field("id")?.as_str()? == "big-out"
+
+    // Incoming custom request > MAX_MESSAGE_BYTES is rejected with -32602 and never invokes handler
+    let pad = "x".repeat(MAX_MESSAGE_BYTES)
+    let huge_req = r#"{"jsonrpc":"2.0","id":"big-in","method":"acme/ping","params":{"p":"PAD"}}"#.replace("PAD", pad)
+    let rejected = s.handle(huge_req)?
+    assert rejected.len() == 1 && error_code(rejected)? == -32602
+    assert std.json.Cursor.new(rejected[0]).field("id")?.as_str()? == "big-in"
+    assert s.service.ping_count == 0
+
+    // Incoming custom notification > MAX_MESSAGE_BYTES stays silent and never invokes handler
+    let huge_note = r#"{"jsonrpc":"2.0","method":"acme/tag","params":{"tag":"PAD"}}"#.replace("PAD", pad)
+    assert s.handle(huge_note)?.is_empty()
+    assert s.service.notification_calls == 0
+}
+
+@tag("native")
+test "stdio frames exchange custom notifications and custom requests in order" {
+    provide { std.sys.Stdio.Capture } {
+        let payloads = [
+            INIT,
+            READY,
+            OPEN,
+            r#"{"jsonrpc":"2.0","method":"acme/tag","params":{"tag":"announce"}}"#,
+            r#"{"jsonrpc":"2.0","id":"c1","method":"acme/stats","params":{"uri":"file:///a"}}"#,
+            STOP,
+            EXIT
+        ]
+        for body in payloads { std.sys.Stdio.Capture.feed(frame(body)) }
+        let s = custom_server(true)?
+        assert s.serve_stdio()? == 0
+        let d = Decoder.new()
+        d.push(std.sys.Stdio.Capture.stdout_bytes())
+        let m0 = d.next()?.get()? // initialize result
+        let m1 = d.next()?.get()? // didOpen publishDiagnostics
+        let m2 = d.next()?.get()? // acme/tag -> window/showMessage
+        let m3 = d.next()?.get()? // acme/stats -> window/logMessage
+        let m4 = d.next()?.get()? // acme/stats -> publishDiagnostics
+        let m5 = d.next()?.get()? // acme/stats -> result
+        let m6 = d.next()?.get()? // shutdown -> null
+        assert d.next()?.is_none()
+        d.finish()?
+        assert std.json.Cursor.new(m0).field("id")?.as_str()? == "1"
+        assert std.json.Cursor.new(m1).field("method")?.as_str()? == "textDocument/publishDiagnostics"
+        assert std.json.Cursor.new(m2).field("method")?.as_str()? == "window/showMessage"
+        assert std.json.Cursor.new(m3).field("method")?.as_str()? == "window/logMessage"
+        assert std.json.Cursor.new(m4).field("method")?.as_str()? == "textDocument/publishDiagnostics"
+        let stats_msg = std.json.Cursor.new(m5)
+        assert stats_msg.field("id")?.as_str()? == "c1"
+        let stats = stats_msg.field("result")?.decode<StatsResult>()?
+        assert stats.uri == "file:///a" && stats.open_count == 1 && stats.calls == 1
+        assert std.json.Cursor.new(m6).field("id")?.as_i64()? == 2
+    }
+}
