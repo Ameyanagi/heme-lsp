@@ -64,6 +64,12 @@ The whole edit is refused when it is sent if:
 
 ## Read a prepared edit
 
+The decoder preserves step order. An insertion at the start of a new file
+can supply its initial contents only when it immediately follows the create.
+An intervening edit makes that sequence invalid. A single file cannot be
+both a versioned and an external target, including through an alias. Each
+external target must have at least one text edit.
+
 `PreparedEdit.external` holds these edits. They never appear in `changes`, so code that applies `changes` with a version check cannot mistake one for a checked edit. `is_text_only()` is false. `after_changes` and `after_resources` give the position between the other entries. On the wire each is a text document edit with `"version": null`.
 
 `TestClient.apply` and `apply_reviewed` refuse such an edit. Supply the files to `apply_external`, which returns their new contents by URI:

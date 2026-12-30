@@ -1,0 +1,57 @@
+namespace heme
+
+priv fn decoded_changes(items: Vec<str>) -> Option<PreparedEdit> {
+    let body = r#"{"documentChanges":[ITEMS]}"#.replace("ITEMS", std.text.join(items, ","))
+    let .Ok(edit) = try std.json.Cursor.new(body).decode<PreparedEdit>() else { return .None }
+    .Some(move edit)
+}
+
+priv const CREATE_FILE: str = r#"{"kind":"create","uri":"file:///a"}"#
+priv const INSERT_CLOSED: str = r#"{"textDocument":{"uri":"file:///a","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"A"}]}"#
+
+test "only a directly adjacent insertion may become create file contents" {
+    let other = INSERT_CLOSED.replace("file:///a", "file:///b")
+    // Moving the insertion across another file changes the operation order.
+    assert decoded_changes([CREATE_FILE, other.clone(), INSERT_CLOSED]).is_none()
+    let first = decoded_changes([CREATE_FILE, INSERT_CLOSED, other.clone()]).get()?
+    let last = decoded_changes([other, CREATE_FILE, INSERT_CLOSED]).get()?
+    for result in [first.clone(), last.clone()] {
+        assert result.resources.len() == 1 && result.external.len() == 1
+        assert result.resources[0].operation is .Create { uri: "file:///a", contents: "A", .. }
+        let encoded = std.json.encode(result)
+        assert std.json.encode(std.json.Cursor.new(encoded).decode<PreparedEdit>()?) == encoded
+    }
+    assert first.external[0].after_resources == 1 && last.external[0].after_resources == 0
+}
+
+test "one file cannot be both a versioned and an external target in either order" {
+    let versioned = INSERT_CLOSED.replace("null", "3")
+    for alias in ["file:///a", "file://localhost/%61", "file:///A"] {
+        let closed = INSERT_CLOSED.replace("file:///a", alias)
+        assert decoded_changes([closed.clone(), versioned.clone()]).is_none()
+        assert decoded_changes([versioned.clone(), closed.clone()]).is_none()
+        let other = versioned.replace("file:///a", "file:///b")
+        assert decoded_changes([closed.clone(), other.clone()]).is_some()
+        assert decoded_changes([other, closed]).is_some()
+    }
+    assert decoded_changes([INSERT_CLOSED, INSERT_CLOSED.replace("file:///a", "file:///A")]).is_none()
+}
+
+test "a closed target needs at least one text edit" {
+    let empty = r#"{"textDocument":{"uri":"file:///a","version":null},"edits":[]}"#
+    assert decoded_changes([empty]).is_none()
+    assert decoded_changes([INSERT_CLOSED.replace("null", "  null ")]).is_some()
+}
+
+test "a missing confirmation capability cannot hide empty or stale closed edits" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let closed = s.workspace().closed_document("file:///b", "abc")?
+    let broken = WorkspaceEdit.new()
+    broken.add_closed_annotated(closed, move [], ask("Empty"))
+    assert (try s.workspace().prepare_edit(move broken, .CodeAction)) is .Err(.Empty)
+    let valid = WorkspaceEdit.new()
+    valid.add_closed_annotated(closed, move [replacement(0, 1, "X")], ask("Replace"))
+    assert (try s.workspace().prepare_edit(move valid.clone(), .CodeAction)) is .Err(.ConfirmationUnsupported)
+    let _ = s.handle(OPEN.replace("file:///a", "file:///b"))?
+    assert (try s.workspace().prepare_edit(move valid, .CodeAction)) is .Err(.Stale)
+}
