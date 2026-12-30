@@ -44,6 +44,16 @@ A second test plants three editor mistakes and requires the shortest counterexam
 | Retired contents are silently declared again | `Propose`, `WriteOther`, `AcceptOld` |
 | `PreparedEdit.external` is ignored | `Propose`, `Accept` |
 
+## Approval of a project rename
+
+The [review matrix](../heme/testing/review_matrix_tests.blood) takes a rename through the provider, wire response and test editor. One open buffer and two closed files share four decisions. Two groups have the same label and different descriptions. The editor can approve either one.
+
+The matrix checks all 16 subsets of approvals with and without an unconditional insertion, in UTF-8, UTF-16 and UTF-32. Each of the 96 cases checks text after an emoji, insertion order, the open version, and the exact set of closed files returned. The eight default Blood seeds run all cases on the VM. The [capability report](verification.md#measure-model-coverage) lists the cases separately from the state graph.
+
+```sh
+blood test --frozen --engine vm -k 'a rename across buffers'
+```
+
 ## Limits
 
 - One closed file, one open target, UTF-16 and an editor with `documentChanges`. The [feature tests](../heme/features/closed_edit_tests.blood) cover other encodings, missing capabilities, file operations, annotations, notebooks and damaged messages.

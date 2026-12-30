@@ -1,0 +1,110 @@
+namespace heme
+
+// The first two choices have identical labels. Their descriptions distinguish
+// them. Each occurs on both sides of a documentChanges response.
+priv fn review_rename(mut _s: Echo, ctx: Context, _at: Position, name: str, mut _client: Client)
+    -> Answer<WorkspaceEdit> {
+    let files = ctx.workspace.closed_files()
+    let .Ok(b) = try files.document("file:///b", "😀.") else { return .Empty }
+    let .Ok(d) = try files.document("file:///d", "😀.") else { return .Empty }
+    let .Some(point) = ctx.document.range(4, 4) else { return .Empty }
+    let .Some(last) = ctx.document.range(4, 5) else { return .Empty }
+    let first = ChangeAnnotation { label: "Names", description: .Some("Prose"), needs_confirmation: true }
+    let second = ChangeAnnotation { label: "Names", description: .Some("Code"), needs_confirmation: true }
+    let edit = WorkspaceEdit.new()
+    edit.add_annotated(ctx.document, move [TextEdit { range: point, new_text: "A" }], first)
+    edit.add_closed_annotated(b, move [TextEdit { range: point, new_text: "a" }], first)
+    if name == "separator" {
+        edit.add(ctx.document, move [TextEdit { range: point, new_text: ":" }])
+        edit.add_closed(b, move [TextEdit { range: point, new_text: ":" }])
+    }
+    edit.add_closed_annotated(d, move [TextEdit { range: last, new_text: "?" }], ask("Index"))
+    edit.add_closed_annotated(b, move [TextEdit { range: point, new_text: "b" }], second)
+    edit.add_annotated(ctx.document, move [TextEdit { range: point, new_text: "B" }], second)
+    edit.add_annotated(ctx.document, move [TextEdit { range: last, new_text: "!" }], ask("Title"))
+    .Value(edit)
+}
+
+priv fn accept_review(note: ChangeAnnotation, mask: u64) -> bool {
+    if note.label == "Names" && note.description == .Some("Prose") { return mask & 1 != 0 }
+    if note.label == "Names" && note.description == .Some("Code") { return mask & 2 != 0 }
+    if note.label == "Title" { return mask & 4 != 0 }
+    note.label == "Index" && mask & 8 != 0
+}
+
+priv fn review_goals() -> heme_verify.Matrix {
+    let m = heme_verify.Matrix.new()
+    for goal in ["all declined", "all accepted", "different answers under one label", "only closed text", "only open text"] {
+        m.expect(.Reachable, goal)
+    }
+    for goal in ["open text and order", "one version per changed buffer", "closed text and order", "independent file",
+        "only changed files returned", "no extra buffers"] {
+        m.expect(.Always, goal)
+    }
+    m
+}
+
+// Check twelve cases per seed to stay within the VM's per-test step budget.
+// The eight default seeds span all 32 masks in each of the three encodings.
+priv fn review_cases(mut m: heme_verify.Matrix, start: u64) needs { std.test.Asserts }
+    fails { TestError, EditError } {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        for mask in start..(start + 4) {
+            let server = Server.new(move Echo {}, move Handlers<Echo> { rename: .Some(review_rename) })
+            let c = TestClient.with_options(move server, move TestOptions { profile: .Modern, encoding })?
+            c.open("file:///a", "test", "😀.")?
+            let w = c.workspace().closed_files()
+            let b = w.document("file:///b", "😀.")?
+            let d = w.document("file:///d", "😀.")?
+            let use_sep = mask & 16 != 0
+            let key = if use_sep { "separator" } else { "plain" }
+            let .Some(edit) = c.rename("file:///a", pos(0, 0), key)? else {
+                fail TestError.Unexpected("Missing project rename")
+            }
+            let output = c.apply_external_reviewed(move edit, [d, b], |n: ChangeAnnotation| -> bool { accept_review(n, mask) })?
+            let .Some(doc) = c.workspace().documents.get("file:///a") else {
+                fail TestError.Unexpected("Lost source after rename")
+            }
+            let prose = mask & 1 != 0
+            let code = mask & 2 != 0
+            let title = mask & 4 != 0
+            let index = mask & 8 != 0
+            let shared = prose || code || use_sep
+            let open_first = if prose { "A" } else { "" }
+            let closed_first = if prose { "a" } else { "" }
+            let open_second = if code { "B" } else { "" }
+            let closed_second = if code { "b" } else { "" }
+            let sep = if use_sep { ":" } else { "" }
+            let end = if title { "!" } else { "." }
+            assert m.always("open text and order", doc.text() == "😀${open_first}${sep}${open_second}${end}")
+            assert m.always("one version per changed buffer", doc.version() == (if shared || title { 2 } else { 1 }))
+            let b_out: Option<str> = if shared { .Some("😀${closed_first}${sep}${closed_second}.") } else { .None }
+            let d_out: Option<str> = if index { .Some("😀?") } else { .None }
+            assert m.always("closed text and order", output.lookup("file:///b") == b_out)
+            assert m.always("independent file", output.lookup("file:///d") == d_out)
+            let expected = (if shared { 1u64 } else { 0 }) + (if index { 1u64 } else { 0 })
+            assert m.always("only changed files returned", output.len() == expected)
+            assert m.always("no extra buffers", c.workspace().documents.len() == 1)
+            if mask == 0 { m.reachable("all declined") }
+            if mask == 15 { m.reachable("all accepted") }
+            if prose != code { m.reachable("different answers under one label") }
+            if mask == 8 { m.reachable("only closed text") }
+            if mask == 4 { m.reachable("only open text") }
+            c.shutdown()?
+            m.case_checked()
+        }
+    }
+}
+
+@tag("model")
+test "a rename across buffers and files honors every subset of four confirmations" (seed: u64) {
+    let m = review_goals()
+    review_cases(mut m, (seed % 8) * 4)?
+}
+
+pub fn project_review_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { TestError, EditError } {
+    let m = review_goals()
+    for batch in 0..8u64 { review_cases(mut m, batch * 4)? }
+    m.finish("Project rename review decisions", 96)
+}
