@@ -1,0 +1,201 @@
+namespace heme
+
+// A file known by construction: its volume and the names on the way to it,
+// each in one of two letter cases. Heme only ever sees one of the many
+// spellings, so these rules share nothing with the paths it compares.
+@derive(Copy, Eq)
+priv struct BuiltName { word: u64, upper: bool }
+
+@derive(Eq)
+priv struct BuiltFile { volume: u64, names: Vec<BuiltName> }
+
+// Some names begin with another one, followed by a byte on either side of a
+// slash. Each word has a plain and an escaped spelling in both cases.
+priv const FILE_WORDS: [[str; 4]; 5] = [
+    ["d", "%64", "D", "%44"], ["b", "%62", "B", "%42"], ["b-c", "b%2Dc", "B-C", "%42-C"],
+    ["bc", "%62c", "BC", "B%43"], ["é", "%C3%a9", "É", "%c3%89"]
+]
+priv const FILE_VOLUMES: [[str; 4]; 3] = [
+    ["file:///", "file://localhost/", "FILE:/", "file://%6cocalhost//"],
+    ["file:///c:/", "file:///C%3A/", "file://LOCALHOST/c%3a/", "file:/C:/"],
+    ["file://host/share/", "file://HOST/share//", "file://h%6fst/share/", "File://Host/%73hare/"]
+]
+priv const FILE_SEPARATORS: [str; 4] = ["/", "//", "%2F", "%5c"]
+
+priv fn draw_name(mut t: std.Tape) -> BuiltName { BuiltName { word: t.pick(FILE_WORDS.len()), upper: t.pick(3) == 0 } }
+
+// Mostly a file near one of these, so that a few of them overlap in every
+// way: the same one, a folder above it, a path below it or a neighbor.
+priv fn draw_file(files: Vec<BuiltFile>, mut t: std.Tape) -> BuiltFile from {} {
+    if files.is_empty() || t.pick(4) == 0 {
+        let names: Vec<BuiltName> = []
+        for _ in 0..(1 + t.pick(3)) { names.push(draw_name(mut t)) }
+        return BuiltFile { volume: t.pick(FILE_VOLUMES.len()), names }
+    }
+    let file = files[t.pick(files.len())].clone()
+    let last = file.names.len() - 1
+    match t.pick(4) {
+        0 => { file.names[last].upper = t.pick(2) == 0 },
+        1 => if last > 0 { file.names.truncate(1 + t.pick(last)) },
+        2 => for _ in 0..(1 + t.pick(2)) { file.names.push(draw_name(mut t)) },
+        _ => { file.names[last] = draw_name(mut t) },
+    }
+    file
+}
+
+priv fn spell_file(file: BuiltFile, mut t: std.Tape) -> str from {} {
+    let uri = FILE_VOLUMES[file.volume][t.pick(4)].clone()
+    for i in 0..file.names.len() {
+        if i > 0 { uri.push(FILE_SEPARATORS[t.pick(4)]) }
+        let name = file.names[i]
+        uri.push(FILE_WORDS[name.word][t.pick(2) + (if name.upper { 2 } else { 0 })])
+    }
+    uri
+}
+
+// Whether the file is this folder or below it.
+priv fn file_holds(folder: BuiltFile, file: BuiltFile, exact: bool) -> bool {
+    if folder.volume != file.volume || folder.names.len() > file.names.len() { return false }
+    for i in 0..folder.names.len() {
+        let (a, b) = (folder.names[i], file.names[i])
+        if a.word != b.word || (exact && a.upper != b.upper) { return false }
+    }
+    true
+}
+
+priv fn any_holds(folders: Vec<BuiltFile>, file: BuiltFile, exact: bool) -> bool {
+    for folder in folders { if file_holds(folder, file, exact) { return true } }
+    false
+}
+
+priv fn overlaps_any(files: Vec<BuiltFile>, file: BuiltFile) -> bool {
+    if any_holds(files, file, false) { return true }
+    for other in files { if file_holds(file, other, false) { return true } }
+    false
+}
+
+priv const CLOSED_STEP: str = r#"{"textDocument":{"uri":"URI","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"X"}]}"#
+
+@tag("property")
+test "a closed file is edited late exactly when an earlier operation shares its path" (seed: u64, mut t: std.Tape) {
+    let docs = Documents.new()
+    let settings = Settings { capabilities: CLOSED_CAPS }
+    let w = workspace_view(docs, settings, .Utf16)
+    // An ordinary run has eight seeds, so each one checks a few edits.
+    for _ in 0..3 {
+        let edit = WorkspaceEdit.new()
+        let wire: Vec<str> = []
+        let used: Vec<BuiltFile> = []
+        let edited: Vec<BuiltFile> = []
+        let want: Option<EditError> = .None
+        for i in 0..(2 + t.pick(8)) {
+            let file = draw_file(used, mut t)
+            let uri = spell_file(file, mut t)
+            if t.pick(2) == 0 {
+                if want.is_none() {
+                    if overlaps_any(used, file) { want = .Some(.LateTextEdit) }
+                    else {
+                        for other in edited {
+                            if other.names.len() == file.names.len() && file_holds(other, file, false) {
+                                want = .Some(.DuplicateDocument)
+                            }
+                        }
+                    }
+                }
+                edit.add_closed(w.closed_document(uri, "abc")?, move [replacement(0, 1, "X")])
+                wire.push(CLOSED_STEP.replace("URI", uri))
+                edited.push(move file)
+                continue
+            }
+            // None of these can fail on its own. A file that may be gone is
+            // not renamed again, and no other file has a name like moved-1.
+            let kind = t.pick(4)
+            if kind == 3 && overlaps_any(used, file) { kind = 0 }
+            let other = "file:///moved-$i"
+            if kind == 0 {
+                edit.create_file(uri, if_exists: .Ignore)
+                wire.push(r#"{"kind":"create","uri":"URI","options":{"ignoreIfExists":true}}"#.replace("URI", uri))
+            } else if kind == 1 {
+                edit.delete_file(uri, ignore_missing: true)
+                wire.push(r#"{"kind":"delete","uri":"URI","options":{"ignoreIfNotExists":true}}"#.replace("URI", uri))
+            } else {
+                let (from, to) = if kind == 2 { (other.clone(), uri.clone()) } else { (uri.clone(), other.clone()) }
+                edit.rename_file(from, to, if_exists: .Ignore)
+                wire.push(r#"{"kind":"rename","oldUri":"OLD","newUri":"NEW","options":{"ignoreIfExists":true}}"#
+                    .replace("OLD", from).replace("NEW", to))
+            }
+            used.push(move file)
+        }
+        // A decoder has only the wire form and must refuse the same edits.
+        assert decoded_changes(wire).is_none() == want.is_some()
+        match try w.prepare_edit(move edit) {
+            .Ok(sent) => {
+                assert want.is_none()
+                assert std.json.encode(sent) == r#"{"documentChanges":[STEPS]}"#.replace("STEPS", std.text.join(wire, ","))
+            },
+            .Err(error) => assert want == .Some(error),
+        }
+    }
+}
+
+@tag("property")
+test "a closed file is refused exactly when it is at or below a pending target" (seed: u64, mut t: std.Tape) {
+    let s = resource_ready(CLOSED_CAPS)?
+    for method in ["willCreateFiles", "willRenameFiles", "willDeleteFiles"] {
+        let sources: Vec<BuiltFile> = []
+        let targets: Vec<BuiltFile> = []
+        let files: Vec<str> = []
+        for _ in 0..(1 + t.pick(3)) {
+            let file = draw_file(sources, mut t)
+            let uri = spell_file(file, mut t)
+            if method == "willRenameFiles" {
+                // The target can also be near its source, or the same file
+                // in another letter case.
+                let next = draw_file([file.clone()], mut t)
+                files.push(r#"{"oldUri":"OLD","newUri":"NEW"}"#.replace("OLD", uri).replace("NEW", spell_file(next, mut t)))
+                targets.push(move next)
+                sources.push(move file)
+                continue
+            }
+            files.push(r#"{"uri":"URI"}"#.replace("URI", uri))
+            if method == "willCreateFiles" { targets.push(move file) } else { sources.push(move file) }
+        }
+        let edit = WorkspaceEdit.new()
+        let edited: Vec<BuiltFile> = []
+        let refused = false
+        for _ in 0..(1 + t.pick(3)) {
+            let file = draw_file(if targets.is_empty() || t.pick(3) == 0 { sources } else { targets }, mut t)
+            if overlaps_any(edited, file) { continue }
+            let moves = any_holds(sources, file, true)
+            refused = refused || any_holds(targets, file, true) || (!moves && any_holds(targets, file, false))
+            edit.add_closed(s.workspace().closed_document(spell_file(file, mut t), "abc")?, move [replacement(0, 1, "X")])
+            edited.push(move file)
+        }
+        s.service.edit = move edit
+        let params = r#"{"files":[FILES]}"#.replace("FILES", std.text.join(files, ","))
+        let reply = s.handle(project_test_request("workspace/$method", params))?
+        if refused {
+            assert project_test_error(reply)? == -32603
+            assert reply[0].to_str()?.contains("Cannot edit a closed file at a pending target")
+        } else { assert project_test_result(reply)?.decode<PreparedEdit>()?.external.len() == edited.len() }
+    }
+}
+
+// The decoder accepts operations that prepare_edit would refuse, so these
+// cannot come from Heme. They still must not turn into a late edit.
+test "an operation without a file path never touches a closed file" {
+    let closed = CLOSED_STEP.replace("URI", "file:///d/b")
+    for uri in ["file:///", "file:///%2f", "file://host/", "file:///d/..", "untitled:/d/b", "mem:/d", "d/b", ""] {
+        for step in [
+            r#"{"kind":"create","uri":"URI"}"#, r#"{"kind":"delete","uri":"URI"}"#
+            r#"{"kind":"rename","oldUri":"URI","newUri":"file:///z"}"#
+            r#"{"kind":"rename","oldUri":"file:///z","newUri":"URI"}"#
+        ] {
+            assert decoded_changes([step.replace("URI", uri), closed.clone()]).is_some()
+        }
+    }
+    for uri in ["file:///d", "file:///D/%62", "file:///d/b/c/child", "file:///x/../d", "vscode-notebook-cell:/d/b#W0"] {
+        assert decoded_changes([r#"{"kind":"delete","uri":"URI"}"#.replace("URI", uri), closed.clone()]).is_none()
+        assert decoded_changes([closed.clone(), r#"{"kind":"delete","uri":"URI"}"#.replace("URI", uri)]).is_some()
+    }
+}

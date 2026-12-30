@@ -387,8 +387,12 @@ Run `blood bench --frozen -k bench_project_closed_` to measure preparation
 of one, 32 or 128 closed-file edits with the same number of open files.
 The loop covers batch indexing, construction and validation. Opening
 the buffers, reading from disk and sending the result are outside the
-measurement. A [native allocation test](../verification/closed_performance_tests.blood)
-guards against scanning every open path for every closed file.
+measurement. Three more cases combine 128 closed files with 128 renames.
+`moves` prepares the edit, `decode` reads it from the wire, and `request`
+answers `willRenameFiles` through the test client.
+Two [native allocation tests](../verification/closed_performance_tests.blood)
+guard against scanning every open path or every moved file for every
+closed file.
 
 ## Choosing a Blood test
 

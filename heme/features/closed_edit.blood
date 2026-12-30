@@ -319,6 +319,7 @@ priv struct ClosedPlan {
     supported: bool
     targets: Vec<ClosedTarget> = []
     index: Map<str, u64> = Map.new<str, u64>()
+    touched: TouchedFiles = TouchedFiles {}
 }
 
 priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: PreparedEdit, source: ClosedDocument,
@@ -332,7 +333,7 @@ priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: Prepar
     // Revision counters are local. A snapshot from another connection or
     // another branch of a cloned server can have the same counter.
     if maybe_open(plan.open, key) { fail EditError.Stale }
-    for item in prepared.resources { if operation_touches(item.operation, key) { fail EditError.LateTextEdit } }
+    if touched_before(mut plan.touched, prepared.resources, key) { fail EditError.LateTextEdit }
     if edits.is_empty() { fail EditError.Empty }
     let at = plan.targets.len()
     if plan.index.lookup(key) is .Some(found) {
@@ -372,39 +373,67 @@ priv fn finish_closed(move plan: ClosedPlan) -> Vec<ExternalTextEdit> from {} fa
     result
 }
 
-priv fn operation_touches(operation: ResourceOperation, key: str) -> bool {
-    match operation {
-        .Create { uri, .. } | .Delete { uri, .. } => key_overlaps(uri, key),
-        .Rename { old_uri, new_uri, .. } => key_overlaps(old_uri, key) || key_overlaps(new_uri, key),
+// What the operations of one edit create, move or delete, by file_key. The
+// check of a closed file only visits its own parents, however many operations
+// come before it.
+priv struct TouchedFiles {
+    paths: PathSet = PathSet {}
+    // Every folder above one of the paths.
+    folders: Set<str> = Set.new<str>()
+    // The number of operations already included.
+    operations: u64 = 0
+}
+
+priv fn touch_file(mut touched: TouchedFiles, uri: str) {
+    // A root or a URI without a file path has no key and touches no file.
+    let .Some(key) = file_key(uri) else { return }
+    let end = resource_parent(key, key.len())
+    // The parents of a known folder are known as well.
+    while end is .Some(n) && !touched.folders.contains(key[..n]) {
+        let _ = touched.folders.insert(key[..n].clone())
+        end = resource_parent(key, n)
     }
+    path_set_add(mut touched.paths, move key)
 }
 
-priv fn key_covers(parent: str, key: str) -> bool {
-    let .Some(folder) = file_key(parent) else { return false }
-    resource_covers(folder, key)
+// Whether one of these operations uses this file, a folder above it or a path
+// below it. The list can only grow from one call to the next.
+priv fn touched_before(mut touched: TouchedFiles, resources: Vec<PreparedResource>, key: str) -> bool {
+    while touched.operations < resources.len() {
+        match resources[touched.operations].operation {
+            .Create { uri, .. } | .Delete { uri, .. } => touch_file(mut touched, uri),
+            .Rename { old_uri, new_uri, .. } => {
+                touch_file(mut touched, old_uri)
+                touch_file(mut touched, new_uri)
+            },
+        }
+        touched.operations += 1
+    }
+    path_set_covers(touched.paths, key) || touched.folders.contains(key)
 }
 
-priv fn key_overlaps(other: str, key: str) -> bool {
-    let .Some(target) = file_key(other) else { return false }
-    resource_covers(target, key) || resource_covers(key, target)
-}
-
-priv fn exact_key_covers(parent: str, exact: str) -> bool {
-    let .Some(folder) = exact_file_key(parent) else { return false }
-    resource_covers(folder, exact)
+priv fn file_keys(uris: Vec<str>, lower_path: bool) -> PathSet {
+    let keys = PathSet {}
+    for uri in uris {
+        let .Some(id) = file_identity(uri, lower_path) else { continue }
+        if move id.key is .Some(key) { path_set_add(mut keys, move key) }
+    }
+    keys
 }
 
 // The pending operation has yet to put a file at its target, so contents
 // claimed for that place cannot be the ones the editor will find.
 priv fn closed_at_pending(prepared: PreparedEdit, pending: PendingFiles) -> bool {
+    if prepared.external.is_empty() { return false }
+    let sources = file_keys(pending.sources, false)
+    let targets = file_keys(pending.targets, false)
+    let folded = file_keys(pending.targets, true)
     for item in prepared.external {
         let .Some(key) = file_key(item.uri) else { return true }
         let .Some(exact) = exact_file_key(item.uri) else { return true }
-        let source = false
-        for uri in pending.sources { if exact_key_covers(uri, exact) { source = true } }
-        for uri in pending.targets {
-            if exact_key_covers(uri, exact) || (!source && key_covers(uri, key)) { return true }
-        }
+        if path_set_covers(targets, exact) { return true }
+        // Only a file about to move can differ from a target in letter case.
+        if path_set_covers(folded, key) && !path_set_covers(sources, exact) { return true }
     }
     false
 }
@@ -433,11 +462,10 @@ priv fn put_externals(mut out: [u8], mut at: u64, mut next: u64, mut first: bool
 // Accept a null version only for a file no earlier operation touched. Unlike
 // a versioned change, it never enters PreparedEdit.changes.
 priv fn receive_external(mut result: PreparedEdit, uri: str, move edits: Vec<WireTextEdit>,
-    mut received: ReceivedAnnotations, mut external: Set<str>, at: u64) fails { std.json.Bad } {
+    mut received: ReceivedAnnotations, mut external: Set<str>, mut touched: TouchedFiles, at: u64)
+    fails { std.json.Bad } {
     let .Some(key) = closed_key(uri) else { fail bad_step(at, "a document version") }
-    for item in result.resources {
-        if operation_touches(item.operation, key) { fail bad_step(at, "a document version") }
-    }
+    if touched_before(mut touched, result.resources, key) { fail bad_step(at, "a document version") }
     if edits.is_empty() { fail bad_step(at, "one or more edits of a closed file") }
     if !external.insert(move key) { fail bad_step(at, "one edit for each closed file") }
     let change = receive_edits(move VersionedDocument { uri: uri.clone(), version: 0 }, move edits, mut received, at)?

@@ -3,46 +3,103 @@ namespace conformance
 @derive(Copy)
 priv struct IndexBench {}
 
+priv const PROJECT: str = "file:///workspace/project%20one"
+
 // Build the open buffers outside the timed region. Each timed operation
 // supplies fresh text for a separate set of files and checks the prepared
 // edit against the actual workspace. No filesystem I/O is included.
 priv fn indexed_editor(n: u64) -> heme.TestClient<IndexBench> from {} fails { heme.TestError } {
     let handlers = heme.Handlers<IndexBench> {}
+    handlers.project.will_rename_files = .Some(heme.FileRequest {
+        filters: [heme.FileOperationFilter.files("**/*")]
+        run: { mut _s, workspace, params, mut _client =>
+            match try draft_edits(workspace, 0, params.files.len()) {
+                .Ok(edit) => .Value(move edit),
+                .Err(_) => .Empty,
+            }
+        }
+    })
     let c = heme.TestClient.new(heme.Server.new(move IndexBench {}, move handlers))?
     for i in 0..n {
-        c.open("file:///workspace/project%20one/src/module-$i.txt", "text", "draft 🔬")?
+        c.open("$PROJECT/src/module-$i.txt", "text", "draft 🔬")?
     }
     c
 }
 
-priv fn build_project_edit(workspace: heme.Workspace, n: u64) -> u64 fails { heme.EditError } {
+// Move some of the open files, then edit closed ones that refer to them.
+priv fn draft_edits(workspace: heme.Workspace, moved: u64, closed: u64) -> heme.WorkspaceEdit
+    fails { heme.EditError } {
     let edit = heme.WorkspaceEdit.new()
+    for i in 0..moved { edit.rename_file("$PROJECT/src/module-$i.txt", "$PROJECT/lib/module-$i.txt") }
     let sources = workspace.closed_files()
-    for i in 0..n {
-        let d = sources.document("file:///workspace/project%20one/docs/draft-$i.txt", "draft 🔬")?
-        let .Some(range) = d.document().range(0, 5) else { return 0 }
+    for i in 0..closed {
+        let d = sources.document("$PROJECT/docs/draft-$i.txt", "draft 🔬")?
+        let .Some(range) = d.document().range(0, 5) else { fail heme.EditError.InvalidRange }
         edit.add_closed(d, move [heme.TextEdit { range, new_text: "final" }])
     }
-    workspace.prepare_edit(move edit)?.external.len()
+    edit
 }
 
-priv fn file_cost(mut b: std.perf.Bencher, opened: u64, closed: u64) -> u64 {
+priv fn build_project_edit(workspace: heme.Workspace, moved: u64, closed: u64) -> heme.PreparedEdit
+    fails { heme.EditError } {
+    workspace.prepare_edit(draft_edits(workspace, moved, closed)?)?
+}
+
+priv fn moved_files(n: u64) -> heme.RenameFilesParams {
+    heme.RenameFilesParams {
+        files: [heme.FileRename {
+            old_uri: "$PROJECT/src/module-$i.txt", new_uri: "$PROJECT/lib/module-$i.txt"
+        } for i in 0..n]
+    }
+}
+
+priv fn file_cost(mut b: std.perf.Bencher, opened: u64, moved: u64, closed: u64) -> u64 {
     let .Ok(client) = try indexed_editor(opened) else { return 0 }
     let total = 0u64
     while b.step() {
-        let .Ok(count) = try build_project_edit(client.workspace(), closed) else { return 0 }
-        total += count
+        let .Ok(edit) = try build_project_edit(client.workspace(), moved, closed) else { return 0 }
+        total += edit.external.len()
     }
     total
 }
 
-pub fn bench_project_closed_1(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 1, 1) }
-pub fn bench_project_closed_32(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 32, 32) }
-pub fn bench_project_closed_128(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 128, 128) }
+pub fn bench_project_closed_1(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 1, 0, 1) }
+pub fn bench_project_closed_32(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 32, 0, 32) }
+pub fn bench_project_closed_128(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 128, 0, 128) }
+pub fn bench_project_closed_moves_128(mut b: std.perf.Bencher) -> u64 { file_cost(mut b, 128, 128, 128) }
+
+// Read back the wire form of 128 renames and 128 edits of closed files.
+pub fn bench_project_closed_decode_128(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(client) = try indexed_editor(128) else { return 0 }
+    let .Ok(edit) = try build_project_edit(client.workspace(), 128, 128) else { return 0 }
+    let wire = std.json.encode(edit)
+    let total = 0u64
+    while b.step() {
+        let .Ok(read) = try std.json.Cursor.new(wire).decode<heme.PreparedEdit>() else { return 0 }
+        total += read.external.len()
+    }
+    total
+}
+
+// Ask for the edits of 128 closed files before the editor moves 128 others.
+pub fn bench_project_closed_request_128(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(client) = try indexed_editor(128) else { return 0 }
+    let files = moved_files(128)
+    let total = 0u64
+    while b.step() {
+        let .Ok(.Some(edit)) = try client.will_rename_files(files) else { return 0 }
+        total += edit.external.len()
+    }
+    total
+}
 
 test "project benchmarks exercise the requested number of closed edits" {
     let c = indexed_editor(16)?
-    assert build_project_edit(c.workspace(), 16)? == 16
+    assert build_project_edit(c.workspace(), 0, 16)?.external.len() == 16
+    let edit = build_project_edit(c.workspace(), 16, 16)?
+    let read = std.json.Cursor.new(std.json.encode(edit)).decode<heme.PreparedEdit>()?
+    for each in [edit, read] { assert each.resources.len() == 16 && each.external.len() == 16 }
+    assert c.will_rename_files(moved_files(16))?.get()?.external.len() == 16
     c.shutdown()?
 }
 
@@ -50,11 +107,41 @@ test "project benchmarks exercise the requested number of closed edits" {
 test "preparing many closed files does not rebuild the path index for each file" {
     let c = indexed_editor(128)?
     let before = std.perf.heap_bytes()
-    let changed = build_project_edit(c.workspace(), 128)?
+    let changed = build_project_edit(c.workspace(), 0, 128)?.external.len()
     let bytes = std.perf.heap_bytes() - before
     assert changed == 128
     // Two linear passes need about one MiB on x86-64. Rechecking every
     // open path for every file took more than twenty MiB on the same input.
     assert bytes < 4 * 1024 * 1024
+    c.shutdown()?
+}
+
+// Allocations to prepare n moves and n closed files, to read that edit from
+// the wire, and to answer a request about n files that are going to move.
+priv fn move_allocations(mut c: heme.TestClient<IndexBench>, n: u64) -> [u64; 3]
+    fails { heme.TestError, heme.EditError, std.json.Bad, std.NotFound } {
+    let start = std.perf.heap_allocs()
+    let edit = build_project_edit(c.workspace(), n, n)?
+    let prepared = std.perf.heap_allocs() - start
+    let wire = std.json.encode(edit)
+    let files = moved_files(n)
+    start = std.perf.heap_allocs()
+    let read = std.json.Cursor.new(wire).decode<heme.PreparedEdit>()?
+    let decoded = std.perf.heap_allocs() - start
+    start = std.perf.heap_allocs()
+    let answer = c.will_rename_files(files)?.get()?
+    let requested = std.perf.heap_allocs() - start
+    for each in [edit, read, answer] { assert each.external.len() == n }
+    [prepared, decoded, requested]
+}
+
+@tag("native")
+test "the cost of a closed edit does not depend on the number of files that move" {
+    let c = indexed_editor(256)?
+    let few = move_allocations(mut c, 128)?
+    let many = move_allocations(mut c, 256)?
+    // Twice the files need about twice the allocations. Comparing each closed
+    // file with every moved one took almost four times as many.
+    for i in 0..3 { assert many[i] < 3 * few[i] }
     c.shutdown()?
 }

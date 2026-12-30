@@ -54,6 +54,17 @@ The matrix checks all 16 subsets of approvals with and without an unconditional 
 blood test --frozen --engine vm -k 'a rename across buffers'
 ```
 
+## Overlapping files
+
+The [overlap tests](../heme/features/closed_overlap_tests.blood) build each file from a volume and a list of names. Every use picks another spelling, with different letter case, escapes, separators and hosts. The names, not the URIs, decide which files overlap. The tests compare that with two answers from Heme:
+
+- Whether a closed file is edited after an operation on the file, its folder or something below it. Random edits mix closed files with creates, renames and deletes. The provider and the decoder must refuse the same ones.
+- Whether a before callback edits a closed file at or below a pending target. A file that only changes letter case can still be edited under its old name.
+
+```sh
+blood test --frozen --engine vm --tag property --fuzz 256 heme/features/closed_overlap_tests.blood
+```
+
 ## Limits
 
 - One closed file, one open target, UTF-16 and an editor with `documentChanges`. The [feature tests](../heme/features/closed_edit_tests.blood) cover other encodings, missing capabilities, file operations, annotations, notebooks and damaged messages.
