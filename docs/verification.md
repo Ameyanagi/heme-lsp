@@ -343,7 +343,9 @@ The [dispatch benchmarks](../verification/dispatch_performance_tests.blood) meas
 
 The [semantic token benchmarks](../heme/features/semantic_performance_tests.blood) separate range conversion, validation, filtering, delta replay and reply encoding. The `full_request` cases exercise an initialized server, including the provider's copy of its results. The `send_partial` case sends 10,000 tokens in 20 batches. Check allocated bytes alongside the elapsed times. The [reference tests](../heme/features/semantic_tokens_tests.blood) compare absolute positions and relative data across all three encodings, including overlapping tokens and CRLF boundaries.
 
-The [list benchmarks](../heme/features/partial_items_performance_tests.blood) send 10,000 references as one reply, in batches and as [pages of a running search](partial-results.md). Each case includes the provider's copy of the list. A native test limits the bytes allocated for the parts to little more than their size on the wire. A portable budget keeps the check that an ordinary reply makes free of allocations and independent of the length of its list.
+The [list benchmarks](../heme/features/partial_items_performance_tests.blood) send 10,000 references as one reply, in batches and as [pages of a running search](partial-results.md). Each case includes the provider's copy of the list. The fold and document link cases stream 200 pages after negotiating with an editor that supplies 32 KiB of unrelated settings. A native test checks that the server decodes the supported fold kinds only once. A portable budget checks that an ordinary reply skips partial encoding without visiting the list.
+
+The [range benchmarks](../heme/features/structure_cost_tests.blood) check 1,024 folds or location links on one UTF-16 line in both directions. The timed portion excludes constructing the list and sending the response. Ordered runs need no scratch allocation. For unsorted input Heme sorts just the positions that went backwards, keeping the provider's result in its original order. A [separate check](../heme/features/structure_sweep_tests.blood) compares the result with a scan of every character boundary across all three encodings, open, external and invalidated documents.
 
 The [completion benchmarks](../heme/features/completion_performance_tests.blood) measure lists of five and 1,000 items, including the cost of copying cached items. A separate allocation test checks that items with deferred details share scratch space and that eager items need none for sealing. The [hover benchmarks](../heme/features/reply_performance_tests.blood) include small text, a 64 KiB reply and frequent JSON escapes. Tests compare the complete replies with the standard JSON-RPC encoder, including underestimated sizes and escaped request IDs.
 
@@ -357,6 +359,7 @@ blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-
 blood bench --frozen --json -k bench_dispatch_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_structure_line_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_completion_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_diagnostic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_reply_ --samples 7 --warmup-ms 50 --min-ms 50

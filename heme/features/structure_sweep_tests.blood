@@ -1,0 +1,208 @@
+namespace heme
+
+// A sequence through several URI runs, with independently missing origins and
+// folding columns. Use valid spans often enough to check errors late in a run.
+@derive(Copy, Show)
+priv struct RangeSample { line: u64, start: u64, end: u64, mask: u64, target: u64 }
+
+@derive(Show)
+priv struct SweepTrial { encoding: Encoding, items: Vec<RangeSample>, mistake: u64 }
+
+priv const SWEEP_TEXT: str = "a🔬水\r\na🔬水\ra🔬水\na🔬水"
+priv const SWEEP_OTHER: str = "abcd\nabcd\nabcd\nabcd"
+
+priv fn draw_sweep(mut t: std.Tape) -> SweepTrial from {} {
+    let encoding = [Encoding.Utf8, .Utf16, .Utf32][t.pick(3)]
+    let items: Vec<RangeSample> = []
+    let columns = [0u64, 1, encoding.units("a🔬"), encoding.units("a🔬水")]
+    for _ in 0..(2 + t.pick(8)) {
+        let start = t.pick(3)
+        let end = start + 1 + t.pick(3 - start)
+        items.push(RangeSample {
+            line: t.pick(4), start: columns[start], end: columns[end], mask: t.pick(16), target: t.pick(3)
+        })
+    }
+    SweepTrial { encoding, items, mistake: t.pick(14) }
+}
+
+priv fn sample_folds(trial: SweepTrial) -> Vec<FoldingRange> from {} {
+    let folds: Vec<FoldingRange> = []
+    for sample in trial.items {
+        let end_line = if sample.mask & 1 == 0 { sample.line } else { std.num.min(3, sample.line + 1) }
+        let fold = FoldingRange.lines(sample.line, end_line)
+        if sample.mask & 2 == 0 || end_line == sample.line { fold.start_character = .Some(sample.start) }
+        if sample.mask & 4 == 0 { fold.end_character = .Some(sample.end) }
+        folds.push(move fold)
+    }
+    let last = folds.len() - 1
+    let at = folds[last].start_line
+    match trial.mistake {
+        0 => { folds[last].end_line = 4 },
+        1 => { folds[last].end_line = at; folds[last].start_character = .None },
+        2 => {
+            folds[last].end_line = at
+            folds[last].start_character = .Some(trial.encoding.units("a🔬水"))
+            folds[last].end_character = .None
+        },
+        3 => { folds[last].start_character = .Some(2) },
+        4 => { folds[last].end_character = .Some(2) },
+        5 => { folds[last].end_character = .Some(std.u64.MAX) },
+        6 => { folds[last].start_line = 2; folds[last].end_line = 1 },
+        7 => { folds[last].end_line = at; folds[last].end_character = folds[last].start_character },
+        _ => (),
+    }
+    folds
+}
+
+priv fn sample_links(trial: SweepTrial, doc: Document) -> Vec<LocationLink> from {} {
+    let links: Vec<LocationLink> = []
+    for item in trial.items {
+        let range = Range { start: pos(item.line, item.start), end: pos(item.line, item.end) }
+        let inner = if item.mask & 1 == 0 { range } else { Range { start: range.end, end: range.end } }
+        let link = doc.location_link(range, inner)
+        if item.mask & 8 != 0 { link.origin_selection_range = .Some(range) }
+        if item.target == 1 { link.target_uri = "file:///other" }
+        if item.target == 2 { link.target_uri = "file:///outside" }
+        links.push(move link)
+    }
+    let last = links.len() - 1
+    let split = Range { start: pos(0, 2), end: pos(0, 2) }
+    match trial.mistake {
+        0 => { links[last].origin_selection_range = .Some(split) },
+        1 => { links[last].target_uri = "" },
+        2 => { links[last].target_uri = "file:///missing" },
+        3 => { links[last].target_selection_range = Range { start: pos(99, 0), end: pos(99, 0) } },
+        4 => { links[last].target_range.end = pos(9, 9) },
+        5 => { links[last].target_selection_range = split },
+        6 => { links[last].target_range.end = pos(0, 0) },
+        7 => { links[last].origin_selection_range = .Some(Range { start: pos(2, 1), end: pos(0, 1) }) },
+        _ => (),
+    }
+    links
+}
+
+// Invert one position at a time by listing the byte boundaries of that line.
+// No advancing cursor, clamping, sorting or reuse between two checks.
+priv fn simple_column(doc: Document, line: u64, column: Option<u64>) -> Option<u64> {
+    let text = doc.line(line)?
+    let .Some(unit) = column else { return .Some(doc.starts[line] + text.len()) }
+    for n in 0..text.len() + 1 {
+        if text.is_char_boundary(n) && doc.encoding.units(text[..n]) == unit { return .Some(doc.starts[line] + n) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum SweepFault { None, EmptyFold, IgnoreOrigin, IgnoreSelection, IgnoreLost, AllowOuter }
+
+priv fn simple_folds(doc: Document, folds: Vec<FoldingRange>, fault: SweepFault) -> bool {
+    for fold in folds {
+        let .Some(first) = simple_column(doc, fold.start_line, fold.start_character) else { return false }
+        let .Some(last) = simple_column(doc, fold.end_line, fold.end_character) else { return false }
+        if first > last || (first == last && fault != .EmptyFold) { return false }
+    }
+    true
+}
+
+priv fn simple_span(doc: Document, span: Range) -> bool {
+    let .Some(first) = simple_column(doc, span.start.line, .Some(span.start.character)) else { return false }
+    let .Some(last) = simple_column(doc, span.end.line, .Some(span.end.character)) else { return false }
+    first <= last
+}
+
+priv fn simple_links(doc: Document, other: Document, links: Vec<LocationLink>, single: bool, fault: SweepFault) -> bool {
+    for link in links {
+        if link.target_uri.is_empty() { return false }
+        if !single && link.target_uri == "file:///missing" && fault != .IgnoreLost { return false }
+        if fault != .IgnoreOrigin && link.origin_selection_range is .Some(origin) && !simple_span(doc, origin) { return false }
+        if !link.target_range.valid() || !link.target_selection_range.valid() { return false }
+        if fault != .IgnoreSelection && (!link.target_range.start.at_or_before(link.target_selection_range.start) ||
+            !link.target_selection_range.end.at_or_before(link.target_range.end)) { return false }
+        if link.target_uri != doc.uri && (single || link.target_uri != other.uri) { continue }
+        let target = if link.target_uri == doc.uri { doc } else { other }
+        if fault != .AllowOuter && !simple_span(target, link.target_range) { return false }
+        if fault != .IgnoreSelection && !simple_span(target, link.target_selection_range) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq, Show)
+priv struct SweepResult { folds: bool, links: bool, worker: bool }
+
+priv fn sweep_oracle(trial: SweepTrial, fault: SweepFault) -> SweepResult {
+    let doc = fixture(SWEEP_TEXT.clone(), trial.encoding)
+    let other = Document.new("file:///other", "x", 1, SWEEP_OTHER.clone(), trial.encoding)
+    let links = sample_links(trial, doc)
+    SweepResult {
+        folds: simple_folds(doc, sample_folds(trial), fault)
+        links: simple_links(doc, other, links, false, fault)
+        worker: simple_links(doc, other, links, true, fault)
+    }
+}
+
+priv fn sweep_subject(trial: SweepTrial) -> SweepResult {
+    let doc = fixture(SWEEP_TEXT.clone(), trial.encoding)
+    let docs = Documents.new()
+    let _ = overlay_commit(mut docs, doc.clone())
+    let _ = overlay_commit(mut docs, Document.new("file:///other", "x", 1, SWEEP_OTHER.clone(), trial.encoding))
+    docs.invalid.insert("file:///missing", Missing { language_id: "x", version: 3, encoding: trial.encoding })
+    let links = sample_links(trial, doc)
+    let folds = sample_folds(trial)
+    SweepResult {
+        folds: fit_folds(mut folds, doc, FoldingSupport { range_limit: .Some(1) })
+        links: valid_links_in(doc, .Workspace(docs), links)
+        worker: valid_links_in(doc, .Single(doc), links)
+    }
+}
+
+test "ordered and deferred endpoints agree with a boundary scan across encodings and documents" {
+    let options = verify.TrialOptions { name: "fold and link boundaries", seed: 8429, trials: 512 }
+    let check = verify.check_compare<SweepTrial, SweepResult>(options, draw_sweep, sweep_subject,
+        { sample: SweepTrial => sweep_oracle(sample, .None) })
+    check.assert_ok()
+    assert check is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [SweepFault.EmptyFold, .IgnoreOrigin, .IgnoreSelection, .IgnoreLost, .AllowOuter] {
+        let wrong = verify.check_compare<SweepTrial, SweepResult>(options, draw_sweep, sweep_subject,
+            { sample: SweepTrial => sweep_oracle(sample, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}
+
+test "deferred endpoints include invalid origins, target selections and implicit line ends" {
+    let doc = fixture(SWEEP_TEXT.clone(), .Utf16)
+    let links: Vec<LocationLink> = []
+    let folds: Vec<FoldingRange> = []
+    for n in [0u64, 2, 1, 3] {
+        let outer = Range { start: pos(n, 0), end: pos(n, 4) }
+        let selection = Range { start: pos(n, 1), end: pos(n, 3) }
+        let link = doc.location_link(outer, selection)
+        link.origin_selection_range = .Some(selection)
+        links.push(move link)
+        folds.push(FoldingRange { start_line: n, start_character: .Some(1), end_line: n })
+    }
+    let single = TargetDocs.Single(doc)
+    assert valid_links_in(doc, single, links)
+    assert fit_folds(mut folds, doc, FoldingSupport {})
+    for i in 0..4 {
+        assert links[i].target_range.start.line == folds[i].start_line
+    }
+    assert folds[2].start_line == 1 && links[2].target_selection_range.start == pos(1, 1)
+    let split = Range { start: pos(1, 2), end: pos(1, 3) }
+    links[2].origin_selection_range = .Some(split)
+    assert !valid_links_in(doc, single, links)
+    links[2].origin_selection_range = .None
+    links[2].target_selection_range = split
+    assert !valid_links_in(doc, single, links)
+    links[2].target_uri = "file:///external"
+    assert valid_links_in(doc, single, links)
+    links[2].target_uri = doc.uri.clone()
+    links[2].target_selection_range = Range { start: pos(1, 1), end: pos(1, 3) }
+    links[2].target_range.end = pos(1, 5)
+    assert !valid_links_in(doc, single, links)
+    folds[2].start_character = .Some(4)
+    assert !fit_folds(mut folds, doc, FoldingSupport { range_limit: .Some(1) })
+    folds[2].start_character = .Some(3)
+    assert fit_folds(mut folds, doc, FoldingSupport {})
+}
