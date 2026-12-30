@@ -78,6 +78,8 @@ The [dynamic provider matrix](../verification/registration_options_tests.blood) 
 
 The [registration model](../verification/registration_tests.blood) checks two independent registration IDs through installation, removal, cancellation, late replies and shutdown. Its 17 states and 241 transitions include cases where only one ID remains active. A negative control treats a refusal as an acceptance and must produce a counterexample.
 
+The [document opening model](../verification/open_fields_tests.blood) explores 7 states and 245 transitions. From every state it tries all 24 field orders and 11 other inputs, including a filtered language, duplicate fields, a damaged UTF-16 unit, a second target and a close. It observes both the readable snapshot and which files are eligible for closed-file edits. Accepting a duplicate version must produce a one-step counterexample.
+
 ```sh
 jq '.matrices[] | select(.name == "Completion promises") | .goals[] | select(.each)' dist/capability-coverage.json
 ```
@@ -299,7 +301,7 @@ jq '.detections[] | select(.fault.file == "heme/execution/execution.blood") |
 
 Choose a regression, such as accepting a reply after its deadline. Find a small test that observes the consequence and add a unique replacement and test selector to the [catalog](../checks/mutations.blood). Heme runs the selected test twice with verdict caching disabled. The [report validator](../checks/mutation_report.blood) requires a completed baseline and a failure in the same test on the changed source. A surviving fault, compiler error, stale replacement, cached result, timeout, crash or skipped test fails the check. The report includes the actual source replacements and both observations. Detection applies only to the faults in the catalog.
 
-CI divides the catalog among six workers. After building `heme-checks`, use `./heme-checks mutations 2 6 > shard-2.json` to replay worker two. Worker numbers start at one. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
+CI divides the catalog among six workers. After building `heme-checks`, use `./heme-checks mutations 2 6 > shard-2.json` to replay worker two. Worker numbers start at one. Each worker first checks that every source fragment in its shard occurs exactly once and reports any stale sites together. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
 
 ## CI and releases
 
