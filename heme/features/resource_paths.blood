@@ -1,11 +1,82 @@
 namespace heme
 
+// A single file move needs just the parent counts. Only a batch visiting
+// many small subtrees pays to index each directory's immediate children.
+priv const INDEX_AFTER_SCANS: u64 = 24
+priv const MIN_INDEXED_PATHS: u64 = 128
+
+@derive(Copy)
+priv struct ProtectedPrefix {
+    count: u64 = 1
+    // Slot in the parent's child list once the child lists have been built.
+    position: u64 = 0
+}
+
 // Paths that hold text the user could lose, with the number of them at or
 // below every folder. Adding, dropping and testing one path only visits its
 // parents, however many buffers are open.
 priv struct PathIndex {
     paths: Set<str> = Set.new<str>()
-    below: Map<str, u64> = Map.new<str, u64>()
+    below: Map<str, ProtectedPrefix> = Map.new<str, ProtectedPrefix>()
+    // Saturates at INDEX_AFTER_SCANS. From that point maintain children
+    // even as the number of protected paths shrinks.
+    scans: u64 = 0
+    children: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+}
+
+priv fn add_child(mut children: Map<str, Vec<str>>, path: str, n: u64) -> u64 {
+    let .Some(end) = resource_parent(path, n) else { return 0 }
+    let pos: u64 = 0
+    let _ = children.update_or_insert_str(path[..end], { => [path[..n].clone()] },
+        { mut names => { pos = names.len(); names.push(path[..n].clone()) } })
+    pos
+}
+
+priv fn index_children(mut index: PathIndex) {
+    index.scans = INDEX_AFTER_SCANS
+    let children = Map.new<str, Vec<str>>()
+    for path in index.below.keys_view() { let _ = add_child(mut children, path, path.len()) }
+    // The first child of every folder already has position zero.
+    for names in children.values_view() {
+        for i in 1..names.len() {
+            let _ = index.below.modify(names[i], { mut node => node.position = i })
+        }
+    }
+    index.children = move children
+}
+
+// Moving the last sibling into a vacated slot keeps removal constant time.
+// Correct that sibling's back pointer so its own later move removes it.
+priv fn drop_child(mut children: Map<str, Vec<str>>, mut below: Map<str, ProtectedPrefix>,
+    path: str, n: u64, position: u64) {
+    let .Some(end) = resource_parent(path, n) else { return }
+    let empty = false
+    let _ = children.modify(path[..end], { mut names => {
+        let .Ok(_) = try names.swap_remove(position) else { return }
+        empty = names.is_empty()
+        if position < names.len() {
+            let _ = below.modify(names[position], { mut node => node.position = position })
+        }
+    } })
+    if empty { let _ = children.remove(path[..end]) }
+}
+
+// Use an explicit stack of borrowed names. Only the matching paths that
+// leave this function need copies. A protected path may itself have children.
+priv fn indexed_children(index: PathIndex, folder: str, count: u64) -> Vec<str> from {} {
+    let out = Vec.with_capacity<str>(count)
+    let pending: Vec<view str> = [folder]
+    while !pending.is_empty() {
+        let .Ok(path) = try pending.pop() else { break }
+        if index.children.get_view(path) is .Some(names) {
+            for name in names {
+                let child: view str = name
+                pending.push(move child)
+            }
+        }
+        if index.paths.contains(path) { out.push(path.to_owned()) }
+    }
+    out
 }
 
 priv fn index_add(mut index: PathIndex, path: str) {
@@ -13,7 +84,12 @@ priv fn index_add(mut index: PathIndex, path: str) {
     let end: Option<u64> = .Some(path.len())
     while end is .Some(n) {
         // Most paths share their parents, so only a new one needs a copy.
-        let _ = index.below.update_or_insert_str(path[..n], { => 1u64 }, { mut count => count += 1 })
+        let old_size = index.below.len()
+        let _ = index.below.update_or_insert_str(path[..n], { => ProtectedPrefix {} }, { mut p => p.count += 1 })
+        if index.scans == INDEX_AFTER_SCANS && index.below.len() > old_size {
+            let pos = add_child(mut index.children, path, n)
+            let _ = index.below.modify(path[..n], { mut node => node.position = pos })
+        }
         end = resource_parent(path, n)
     }
 }
@@ -22,17 +98,30 @@ priv fn index_drop(mut index: PathIndex, path: str) {
     if !index.paths.remove(path) { return }
     let end: Option<u64> = .Some(path.len())
     while end is .Some(n) {
-        let count = index.below.lookup(path[..n]) ?? 1
-        if count > 1 { let _ = index.below.modify(path[..n], { mut left => left -= 1 }) }
-        else { let _ = index.below.remove(path[..n]) }
+        let node = index.below.lookup(path[..n]) ?? ProtectedPrefix {}
+        if node.count > 1 { let _ = index.below.modify(path[..n], { mut p => p.count -= 1 }) }
+        else {
+            if index.scans == INDEX_AFTER_SCANS {
+                drop_child(mut index.children, mut index.below, path, n, node.position)
+            }
+            let _ = index.below.remove(path[..n])
+        }
         end = resource_parent(path, n)
     }
 }
 
-priv fn index_under(index: PathIndex, folder: str) -> Vec<str> from {} {
-    let .Some(count) = index.below.lookup(folder) else { return [] }
+priv fn index_under(mut index: PathIndex, folder: str) -> Vec<str> from {} {
+    let .Some(node) = index.below.lookup(folder) else { return [] }
+    let count = node.count
     // Moving one file is by far the most common case.
     if count == 1 && index.paths.contains(folder) { return [folder.clone()] }
+    // A flat scan is cheaper for the occasional folder or when a single
+    // operation already has to copy a large fraction of the open paths.
+    if index.paths.len() >= MIN_INDEXED_PATHS && count <= index.paths.len() / 4 {
+        if index.scans + 1 == INDEX_AFTER_SCANS { index_children(mut index) }
+        if index.scans == INDEX_AFTER_SCANS { return indexed_children(index, folder, count) }
+        index.scans += 1
+    }
     [path.clone() for path in index.paths.items_view() if resource_covers(folder, path)]
 }
 
@@ -144,7 +233,7 @@ priv fn delete_path(mut disk: ResourceDisk, uri: str, may_decline: bool) {
         mark_resource(mut disk, key, .Unknown)
         return
     }
-    for path in index_under(disk.live, key) {
+    for path in index_under(mut disk.live, key) {
         index_drop(mut disk.live, path)
         index_add(mut disk.past, path)
     }
@@ -164,7 +253,7 @@ priv fn move_path(mut disk: ResourceDisk, old_uri: str, new_uri: str, policy: If
     // Only an ignored rename to a known target is certain to be skipped.
     // An overwrite awaiting confirmation can still move the buffer there.
     if source != target && !(policy is .Ignore && known is .Some(.Present)) {
-        let moved = index_under(disk.live, source)
+        let moved = index_under(mut disk.live, source)
         if certain {
             for path in moved {
                 index_drop(mut disk.live, path)

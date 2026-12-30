@@ -1,0 +1,133 @@
+namespace heme
+
+// A protected file can also be a parent of another possible location
+// after a conditional move. Include siblings with a common spelling.
+priv const TREE_PATHS: [str; 5] = ["/d/a", "/d/b", "/d/c", "/d/c/x", "/d/cx"]
+
+@derive(Eq, std.Hash, Show)
+priv struct ProtectedPaths {
+    held: Vec<u64> = []
+    indexed: bool = false
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum FolderStep { Add(u64), Drop(u64), Build }
+
+@derive(Copy)
+priv struct FolderModel {}
+
+impl verify.Named<FolderStep> for FolderModel {
+    fn action_name(_m: Self, op: FolderStep) -> str { "$op" }
+}
+
+// The reference keeps just the set of paths. Enumerating children is
+// an optimization and must never change which paths a proposal protects.
+impl verify.Model<ProtectedPaths, FolderStep> for FolderModel {
+    fn init(_m: Self, mut out: Vec<ProtectedPaths>) { out.push(ProtectedPaths {}) }
+
+    fn actions(_m: Self, s: ProtectedPaths, mut out: Vec<FolderStep>) {
+        if !s.indexed { out.push(.Build) }
+        for i in 0..TREE_PATHS.len() {
+            out.push(.Add(i))
+            out.push(.Drop(i))
+        }
+    }
+
+    fn step(_m: Self, s: ProtectedPaths, op: FolderStep) -> Option<ProtectedPaths> {
+        let next = s.clone()
+        match op {
+            .Add(i) => if !s.held.contains(i) { next.held.push(i); next.held.sort() },
+            .Drop(i) => next.held.retain({ n => n != i }),
+            .Build => next.indexed = true,
+        }
+        .Some(move next)
+    }
+}
+
+@derive(Copy, Show)
+priv enum FolderFault { None, ForgetAtBuild, KeepDeleted, MatchSibling }
+
+priv struct FolderTrace {
+    index: PathIndex = PathIndex {}
+    fault: FolderFault = .None
+}
+
+// Check every query against a plain scan. Also verify the slot needed by
+// the *next* deletion after a sibling filled the hole in a child list.
+priv fn valid_folder_index(index: PathIndex, indexed: bool) -> bool {
+    let paths = index.paths.items_view()
+    for folder in ["", "/d", "/d/a", "/d/b", "/d/c", "/d/c/x", "/d/cx", "/d/no"] {
+        let expected = [p.clone() for p in paths if p == folder || p.starts_with("$folder/")]
+        let entry = index.below.lookup(folder)
+        if entry.is_some() != !expected.is_empty() { return false }
+        if entry is .Some(node) && node.count != expected.len() { return false }
+        if indexed {
+            let actual = indexed_children(index, folder, expected.len())
+            expected.sort()
+            actual.sort()
+            if actual != expected { return false }
+        }
+    }
+    for names in index.children.values_view() {
+        if names.is_empty() { return false }
+        for i in 0..names.len() {
+            let .Some(child) = index.below.lookup(names[i]) else { return false }
+            if child.position != i { return false }
+        }
+    }
+    true
+}
+
+impl verify.Sut<ProtectedPaths, FolderStep> for FolderTrace {
+    fn reset(mut trace: Self) { trace.index = PathIndex {} }
+    fn apply(mut trace: Self, op: FolderStep) fails { verify.Refused } {
+        match op {
+            .Build => {
+                index_children(mut trace.index)
+                if trace.fault is .ForgetAtBuild { index_drop(mut trace.index, TREE_PATHS[0]) }
+            },
+            .Add(i) => index_add(mut trace.index, TREE_PATHS[i]),
+            .Drop(i) => {
+                if trace.fault is .KeepDeleted && trace.index.scans == INDEX_AFTER_SCANS { return }
+                index_drop(mut trace.index, TREE_PATHS[i])
+                if trace.fault is .MatchSibling && i == 2 { index_drop(mut trace.index, TREE_PATHS[4]) }
+            },
+        }
+    }
+    fn observe(trace: Self) -> ProtectedPaths {
+        let held = [i for i in 0..TREE_PATHS.len() if trace.index.paths.contains(TREE_PATHS[i])]
+        let indexed = trace.index.scans == INDEX_AFTER_SCANS
+        let broken = !valid_folder_index(trace.index, indexed)
+        ProtectedPaths { held, indexed, broken }
+    }
+}
+
+pub fn folder_index_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<FolderModel, ProtectedPaths, FolderStep>(FolderModel {})
+    let space = spec.explore(.{ name: "protected paths", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 64 && space.generated_edges() == 672
+    let trace = FolderTrace {}
+    let report = heme_verify.replay_graph("protected paths", spec, space, mut trace, [
+        ("build after all paths are present", { s, a, _t => a is .Build && s.held.len() == 5 }),
+        ("insert below a protected file", { s, a, t => s.indexed && a == .Add(3) &&
+            s.held.contains(2) && s.held.len() < t.held.len() }),
+        ("a repeated addition leaves counts unchanged", { s, a, t => s.indexed && a is .Add(_) && s == t }),
+        ("remove a parent while retaining its child", { s, a, t => s.indexed && a == .Drop(2) &&
+            s.held.contains(2) && t.held.contains(3) }),
+        ("a prefix sibling survives", { s, a, t => s.indexed && a == .Drop(2) &&
+            s.held.contains(2) && t.held.contains(4) }),
+        ("empty the indexed tree", { s, a, t => s.indexed && a is .Drop(_) && s.held.len() == 1 && t.held.is_empty() }),
+    ])
+    for fault in [FolderFault.ForgetAtBuild, .KeepDeleted, .MatchSibling] {
+        trace.fault = fault
+        let wrong = spec.try_conform(space, mut trace, .{ name: "$fault" })
+        verify.breaks("$fault", wrong, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    report
+}
+
+@tag("model")
+test "the directory index preserves every protected path across additions and removals" {
+    let _ = folder_index_coverage()
+}

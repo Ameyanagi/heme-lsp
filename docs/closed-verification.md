@@ -65,6 +65,22 @@ The [overlap tests](../heme/features/closed_overlap_tests.blood) build each file
 blood test --frozen --engine vm --tag property --fuzz 256 heme/features/closed_overlap_tests.blood
 ```
 
+## Moving a folder of open files
+
+Heme counts protected files under each parent. A single-file move can
+use those counts directly. For repeated small folder moves in a larger
+workspace, Heme also records each folder's immediate children. Removing
+a child swaps its last sibling into the vacated slot.
+
+The [directory model](../heme/features/resource_tree_model_tests.blood)
+replays 672 transitions among 64 states. It checks every subset of five
+paths before and after building the child lists. A path may itself have
+children, and two names may share a prefix. A flat scan checks the counts,
+enumerations and each sibling's slot. Three negative controls lose a
+path during indexing, retain a deleted path or confuse prefix siblings.
+[Longer randomized histories](../heme/features/resource_paths_tests.blood)
+vary insertion order and the point where indexing starts.
+
 ## Limits
 
 - One closed file, one open target, UTF-16 and an editor with `documentChanges`. The [feature tests](../heme/features/closed_edit_tests.blood) cover other encodings, missing capabilities, file operations, annotations, notebooks and damaged messages.

@@ -383,7 +383,7 @@ Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are o
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
 
-Run `blood bench --frozen -k bench_project_closed_` to measure preparation
+Run `blood bench --frozen -k bench_project_` to measure preparation
 of one, 32 or 128 closed-file edits with the same number of open files.
 The loop covers batch indexing, construction and validation. Opening
 the buffers, reading from disk and sending the result are outside the
@@ -392,7 +392,9 @@ measurement. Three more cases combine 128 closed files with 128 renames.
 answers `willRenameFiles` through the test client.
 Two [native allocation tests](../verification/closed_performance_tests.blood)
 guard against scanning every open path or every moved file for every
-closed file.
+closed file. The two `folder` cases move 512 folders with one or four
+open buffers per folder. They time proposal construction and validation
+with the buffers already open.
 
 ## Choosing a Blood test
 
