@@ -2,7 +2,11 @@
 
 [![Heme checks](https://github.com/Ameyanagi/heme-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/Ameyanagi/heme-lsp/actions/workflows/ci.yml)
 
-Build a Language Server Protocol server in Blood. Write a handler against a document, return a typed answer, and let Heme handle editor messages, Unicode positions, incremental edits and connection state. The library treats a programming language, a patent claim and a statute as text with a URI. Your service decides what that text means.
+Build and test a language server in Blood. Write a typed handler and let Heme manage editor messages, Unicode positions, incremental edits and connection state.
+
+- **[Write your first handler](#build-your-first-server)** and run it over standard I/O.
+- **[Test it without launching an editor](docs/test-client.md)**. Put a caret in `水🔬|unit`, apply an edit and check the next hover with `TestClient`.
+- **[Verify an editing workflow](docs/verify-provider.md)**. Describe how the document can change and let Blood check every reachable transition in your model.
 
 **Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. The [migration notes](docs/migration.md) cover changes since the prototype. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
 
@@ -71,7 +75,7 @@ test "hover counts Unicode scalars after a change" {
 
 The test editor removes `|` before opening the document. It converts the caret and the matching word to the negotiated position encoding. Use `marker: "🔎"` as a fourth argument to `open_at` if the text already contains a pipe. `find` expects one literal match. To select the second occurrence, use `client.find_nth(uri, "unit", 1)?`.
 
-Use `client.change` for sequential ranged edits. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
+Use `client.change` for sequential ranged edits or [`client.apply_edits`](docs/test-client.md#replace-two-occurrences-in-one-edit) for edits against one snapshot. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
 
 To check the same behavior across several editor configurations, add the optional [verification package](docs/verify-provider.md) to your tests. It counts the inputs that met each requirement. You can also [describe an editing workflow as a table](docs/verify-provider.md#check-edits-over-time) and have Blood replay each reachable transition against your server.
 

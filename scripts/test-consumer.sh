@@ -99,7 +99,19 @@ extract_example() {
 }
 extract_example "$readme" 1 main.blood
 extract_example "$readme" 2 main_tests.blood
+guide="$(dirname "$readme")/docs/test-client.md"
+extract_example "$guide" 1 edit_tests.blood
 blood check --frozen
+# Resolve the method table against the installed dependency as a reader would.
+mapfile -t methods < <(awk -F '|' '
+  /^\| \[/ {
+    gsub(/[,`]/, "", $3)
+    n = split($3, names, " ")
+    for (i = 1; i <= n; i++) print "heme.TestClient." names[i]
+  }
+' "$guide")
+test "${#methods[@]}" -gt 0
+blood show --sig --frozen "${methods[@]}" >/dev/null
 blood test --frozen
 blood test --frozen --engine vm
 blood build --frozen --release greeting.main -o greeting-lsp
