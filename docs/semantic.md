@@ -132,6 +132,9 @@ test "an inserted line changes the first relative token integer" {
   Heme keeps indices stable while skipping unsupported types and clearing
   unsupported modifier bits. `SemanticTokens { data: [] }` explicitly
   clears highlighting. `.Empty` returns `null`.
+- Set `SemanticHandlers.send_custom_tokens` to `true` to
+  [send language-specific names](#send-language-specific-names) that the
+  editor did not list. The default is `false`.
 - Read `ctx.workspace.settings.semantic_tokens_support()` to check whether
   the editor accepts multiline or overlapping tokens, whether it augments
   syntax highlighting and whether it retries server cancellations. Return
@@ -149,6 +152,36 @@ test "an inserted line changes the first relative token integer" {
   result before queuing `$/progress` batches of whole tokens or delta edits
   and a final `null` response. Empty arrays and answers carrying `resultId`
   stay in one response. The partial shapes have no result ID field.
+
+## Send language-specific names
+
+A legend can contain names outside the
+[LSP 3.18 set](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/language/semanticTokens.md).
+An editor announces the names it supports, and Heme filters the others by
+default. `vscode-languageclient` 12.0.0 always announces a fixed list of
+standard names, even when the extension contributes its own through
+`semanticTokenTypes` or `semanticTokenModifiers` in `package.json`. Opt in to
+send your custom names to such an editor:
+
+```blood
+semantic: heme.SemanticHandlers {
+    legend: heme.SemanticTokensLegend { token_types: ["todo", "variable"] }
+    send_custom_tokens: true
+    semantic_tokens_full: .Some(full)
+}
+```
+
+- This applies to custom types and custom modifiers in full, range and delta
+  results. The legend, its indices and the 31 modifier limit stay the same.
+- A standard name that the editor did not list is still filtered. For example,
+  `vscode-languageclient` omits `modifier`, and clients written for LSP 3.17
+  omit `label`.
+- The choice applies to every editor that connects. An editor without a style
+  for a custom name decides how to show it. In VS Code, give each contributed
+  type a standard `superType` so that themes have a fallback color.
+- To keep the server's default and opt in from one editor, add the custom names
+  to `textDocument.semanticTokens.tokenTypes` and `tokenModifiers` in the
+  capabilities that the editor sends.
 
 ## Debugger values and hints
 
