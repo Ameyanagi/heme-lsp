@@ -66,14 +66,16 @@ Reads and handlers can serve different methods of one server. Heme advertises bo
 
 ## Test without threads
 
-Every host other than the two parallel entry points runs reads inline and in order. An ordinary portable test can use the same `server()` as `main`:
+Every host other than the two parallel entry points runs reads inline and in order. An ordinary portable test can use the same `server()` as `main`. Save this as `main_tests.blood` next to the provider.
 
 ```blood
+namespace outline
+
 test "hover counts the characters before the cursor" {
     let editor = heme.TestClient.new(move server()?)?
-    editor.open("untitled:a", "text", "hello")?
-    let hover = editor.hover("untitled:a", heme.Position { line: 0, character: 2 })?
-    assert hover.is_some()
+    let at = editor.open_at("untitled:a", "text", "水🔬|unit")?
+    let hover = editor.hover("untitled:a", at)?.get()?
+    assert hover.contents.value == "2 characters before the cursor"
 }
 ```
 

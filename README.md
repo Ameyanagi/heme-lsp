@@ -195,7 +195,7 @@ pub fn main() -> u8 {
 
 After a cancellation the editor gets its error at once and Heme discards whatever the callback returns.
 
-**Both `serve_stdio` entry points run one service callback at a time.** If a slow hover or outline would hold up typing, move it to [`serve_parallel`](docs/parallel.md). Those workers read immutable snapshots while the service thread continues to apply edits in order.
+**Both `serve_stdio` entry points run one service callback at a time.** If a slow hover or outline would hold up typing, use [parallel reads](docs/parallel.md). Build one server with `Server.checked_with_reads` for both `TestClient` and `heme_concurrent.serve_registered`. Workers read immutable snapshots while the service thread applies edits in order.
 
 Long callbacks should check `ctx.is_cancelled()` or `workspace.is_cancelled()` regularly. A callback that ignores its flag can still delay shutdown. If a full input queue makes no progress for 30 seconds, the concurrent runner signals one blocking callback to stop. Tune `input_stall_ms` for slower workloads. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
 
@@ -226,7 +226,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
 | Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
-| Run read-only hovers and outlines on workers | `heme.Reads`, `serve_parallel` | [Parallel reads](docs/parallel.md) |
+| Run read-only hovers and outlines on workers | `Server.checked_with_reads`, `serve_registered` | [Parallel reads](docs/parallel.md) |
 | Limit the wait for a specific reply | `client.set_timeout`, `reply.timed_out` | [Editor timeouts](docs/editor-timeouts.md) |
 | Advertise progress per provider | `work_done_progress` | [Work-done progress](docs/work-done.md) |
 | Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |

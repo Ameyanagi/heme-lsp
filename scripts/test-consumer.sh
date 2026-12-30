@@ -4,6 +4,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+extract_example() {
+  awk -v wanted="$2" '
+    /^```blood$/ { block++; next }
+    /^```$/ && block == wanted { exit }
+    block == wanted { print }
+  ' "$1" > "$3"
+  test -s "$3"
+}
+
 readme="$PWD/README.md"
 mkdir "$work/repo" "$work/app"
 blood build --release --frozen checks.main -o "$work/checks"
@@ -81,6 +90,15 @@ blood pkg fetch --frozen
 blood check --frozen
 blood build --release --frozen threaded.main -o mirror
 "$work/checks" mirror ./mirror
+# Compile the same checked read provider in a portable test and a threaded host.
+parallel="$(dirname "$readme")/docs/parallel.md"
+extract_example "$parallel" 1 "$work/provider"
+extract_example "$parallel" 2 "$work/hover-test"
+sed 's/^namespace outline$/namespace threaded/' "$work/provider" >main.blood
+sed 's/^namespace outline$/namespace threaded/' "$work/hover-test" >main_tests.blood
+blood test --frozen
+blood test --frozen --engine vm
+blood build --release --frozen threaded.main -o outline
 unset BLOOD_PKG_ALLOW_LOCAL
 
 # Keep the first-server walkthrough executable even before this revision has
@@ -89,14 +107,6 @@ cd "$work"
 blood new greeting
 cd greeting
 blood pkg add "file://$work/repo" --name heme --branch main --path heme --caps Stdio
-extract_example() {
-  awk -v wanted="$2" '
-    /^```blood$/ { block++; next }
-    /^```$/ && block == wanted { exit }
-    block == wanted { print }
-  ' "$1" > "$3"
-  test -s "$3"
-}
 extract_example "$(dirname "$readme")/docs/verify-provider.md" 3 rebuild_tests.blood
 extract_example "$readme" 1 main.blood
 extract_example "$readme" 2 main_tests.blood
