@@ -7,7 +7,7 @@ namespace sample
 
 priv struct State {}
 
-priv fn hover(mut _s: State, ctx: heme.Context, _at: heme.Position) -> heme.Answer<heme.Hover> {
+priv fn hover(mut _s: State, ctx: heme.Context, _at: heme.Position, mut _client: heme.Client) -> heme.Answer<heme.Hover> {
     .Value(heme.Hover { text: ctx.document.text().to_owned() })
 }
 

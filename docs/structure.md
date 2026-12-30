@@ -15,7 +15,7 @@ namespace outline
 
 priv struct State {}
 
-priv fn expand(mut _state: State, ctx: heme.Context, points: [heme.Position])
+priv fn expand(mut _state: State, ctx: heme.Context, points: [heme.Position], mut _client: heme.Client)
     -> heme.Answer<Vec<heme.SelectionRange>> {
     let doc = ctx.document
     let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
@@ -58,9 +58,9 @@ test "expand the second line" {
 
 ## Provider signatures
 
-The first argument is always `mut S`. The table shows the remaining parameters and the type inside `Answer`. The [handler group](../heme/features/structure.blood) defaults every callback to `.None`.
+The first argument is always `mut S` and the last is `mut Client`. The table shows the parameters between them and the type inside `Answer`. The [handler group](../heme/features/structure.blood) defaults every callback to `.None`.
 
-| Provider and test client method | Callback arguments after state | Value |
+| Provider and test client method | Callback arguments between state and client | Value |
 | --- | --- | --- |
 | `declaration`, `type_definition`, `implementation` | `Context, Position` | `GotoResult` |
 | `document_highlight` | `Context, Position` | `Vec<DocumentHighlight>` |

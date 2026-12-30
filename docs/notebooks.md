@@ -12,7 +12,8 @@ namespace notebook_example
 @derive(Copy)
 priv struct State {}
 
-priv fn hover(mut _s: State, ctx: heme.Context, _point: heme.Position) -> heme.Answer<heme.Hover> {
+priv fn hover(mut _s: State, ctx: heme.Context, _point: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
     let uri = ctx.document.uri()
     let .Some(book) = ctx.workspace.notebooks().for_cell(uri) else { return .Empty }
     let .Some(index) = book.index_of(uri) else { return .Empty }
