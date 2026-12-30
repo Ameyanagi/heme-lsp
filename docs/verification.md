@@ -279,6 +279,8 @@ The [dispatch benchmarks](../verification/dispatch_performance_tests.blood) meas
 
 The [semantic token benchmarks](../heme/features/semantic_performance_tests.blood) separate range conversion, validation, filtering, delta replay and reply encoding. The `full_request` cases exercise an initialized server, including the provider's copy of its results. The `send_partial` case sends 10,000 tokens in 20 batches. Check allocated bytes alongside the elapsed times. The [reference tests](../heme/features/semantic_tokens_tests.blood) compare absolute positions and relative data across all three encodings, including overlapping tokens and CRLF boundaries.
 
+The [completion benchmarks](../heme/features/completion_performance_tests.blood) measure lists of five and 1,000 items, including the cost of copying cached items. A separate allocation test checks that items with deferred details share scratch space and that eager items need none for sealing. The [hover benchmarks](../heme/features/reply_performance_tests.blood) include small text, a 64 KiB reply and frequent JSON escapes. Tests compare the complete replies with the standard JSON-RPC encoder, including underestimated sizes and escaped request IDs.
+
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
 ```sh
@@ -286,6 +288,8 @@ blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-m
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_dispatch_open --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_completion_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_reply_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --release --seeds 16384 -k 'ordered inserts'
 blood test --release --seeds 65536 -k 'mixed edits'

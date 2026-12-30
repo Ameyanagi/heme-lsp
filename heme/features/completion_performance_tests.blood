@@ -1,0 +1,117 @@
+namespace heme
+
+// Independent per-item encoders for checking the list encoder and for the
+// tests that deliberately forge an editor response.
+priv fn sealed_data(doc: Document, move check: str, item: CompletionItem) -> str from {} {
+    std.json.encode(SealedData {
+        revision: doc.revision, version: doc.version, check, value: item.data_json.clone(), fields: sealed_fields(item)
+    })
+}
+
+@derive(std.Json)
+priv struct StampedData {
+    check: str
+    value: str
+    @std.Json(omit_empty: true) fields: Option<u64> = .None
+}
+
+@tag("property")
+test "reusing completion buffers preserves each item and its share of the defaults" (seed: u64, mut t: std.Tape) {
+    let documents = Documents.new()
+    let settings = Settings {}
+    let doc = Document.new("file:///山.b", "blood", -1, "code", .Utf16)
+    let ctx = Context {
+        document: doc
+        workspace: workspace_view(documents, settings, .Utf16)
+        resolution: ResolutionSupport { detail: true, documentation: true, additional_edits: true, command: true }
+    }
+    let names = ["", "item", "山🔬", "a\"\\\tb", "long".repeat(160)]
+    let count = t.pick(16)
+    let same = t.pick(2) == 0
+    let fields = expected_fields(1 + t.pick(15))
+    let offered = Vec.with_capacity<CompletionItem>(count)
+    for i in 0..count {
+        let item = CompletionItem { label: "item_$i", sort_text: .Some(names[t.pick(names.len())].clone()) }
+        let promise = if same { fields } else { expected_fields(1 + t.pick(15)) }
+        item.resolve_with(names[t.pick(names.len())], promise)
+        offered.push(move item)
+    }
+    for merge in [false, true] {
+        let items = offered.clone()
+        let lists = ListSupport { data: true, apply_kind: merge }
+        let stamp = seal_items(mut items, ctx, CompletionSupport { lists })
+        assert stamp.is_some() == (merge && count >= 4)
+        for i in 0..count {
+            let item = offered[i]
+            let check = item_check(doc, item, item.data_json)
+            let expected = if stamp is .Some(shared) {
+                let own = sealed_fields(item)
+                std.json.encode(StampedData {
+                    check, value: item.data_json.clone(), fields: if own == shared.fields { .None } else { own }
+                })
+            } else { sealed_data(doc, move check, item) }
+            assert items[i].data_json == expected
+        }
+    }
+}
+
+// The timed part starts at an initialized server. The provider clones the
+// offered list just as a service with a cached index would do.
+priv fn completion_fixture(count: u64, lazy: bool) -> Server<Later> fails { ProtocolError } {
+    let items = Vec.with_capacity<CompletionItem>(count)
+    for i in 0..count {
+        let item = CompletionItem { label: "name_$i" }
+        if lazy { item.resolve_with(i, DeferredCompletion { detail: true }) }
+        items.push(move item)
+    }
+    later_server(r#"["detail"]"#, move items)?
+}
+
+priv fn completion_cost(mut b: std.perf.Bencher, count: u64, lazy: bool) -> u64 {
+    let .Ok(server) = try completion_fixture(count, lazy) else { return 0 }
+    let total = 0u64
+    while b.step() {
+        let .Ok(reply) = try server.handle(ITEMS) else { return 0 }
+        total += reply[0].len()
+    }
+    total
+}
+
+pub fn bench_completion_resolve_1000(mut b: std.perf.Bencher) -> u64 {
+    completion_cost(mut b, 1000, true)
+}
+
+pub fn bench_completion_eager_1000(mut b: std.perf.Bencher) -> u64 {
+    completion_cost(mut b, 1000, false)
+}
+
+pub fn bench_completion_small(mut b: std.perf.Bencher) -> u64 {
+    completion_cost(mut b, 5, true)
+}
+
+@tag("native")
+test "a completion list reuses its scratch space for every deferred item" {
+    let count = 1000u64
+    for lazy in [false, true] {
+        let server = completion_fixture(count, lazy)?
+        let doc = server.documents.get("file:///a").get()?
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        let ctx = Context { document: doc, workspace, resolution: server.presentation.resolution }
+        let items = server.service.items.clone()
+        let before = std.perf.heap_allocs()
+        let stamp = seal_items(mut items, ctx, server.presentation.completion)
+        let used = std.perf.heap_allocs() - before
+        assert items.len() == count
+        if lazy {
+            assert stamp.is_some() && !items[count - 1].data_json.is_empty()
+            // One final string per item and bounded scratch space per list.
+            assert used <= count + 8
+        } else {
+            assert stamp.is_none() && items[count - 1].data_json.is_empty()
+            assert used == 0
+        }
+        let result = server.handle(ITEMS)?
+        let list = std.json.Cursor.new(result[0]).field("result")?.decode<CompletionList>()?
+        assert list.items.len() == count && list.items[count - 1].label == "name_999"
+    }
+}

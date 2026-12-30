@@ -1,0 +1,105 @@
+namespace heme
+
+priv fn hover_reply_cost(mut b: std.perf.Bencher, text: str) -> u64 {
+    let doc = Document.new("file:///test", "notes", 1, "one", .Utf16)
+    let total = 0u64
+    while b.step() {
+        let out = std.bytes.Bytes.new()
+        encode_hover(.Int(9), .Value(Hover { text: text.clone() }), doc, false, mut out)
+        total += out.len()
+    }
+    total
+}
+
+pub fn bench_reply_small_hover(mut b: std.perf.Bencher) -> u64 {
+    hover_reply_cost(mut b, "type Point")
+}
+
+pub fn bench_reply_hover_64k(mut b: std.perf.Bencher) -> u64 {
+    hover_reply_cost(mut b, "a".repeat(65536))
+}
+
+pub fn bench_reply_hover_escaped(mut b: std.perf.Bencher) -> u64 {
+    hover_reply_cost(mut b, "水\\\"\n".repeat(8192))
+}
+
+test "sized replies match the JSON-RPC encoder across buffer boundaries and escaped IDs" {
+    let ids: Vec<jsonrpc.Id> = [.Int(-2147483648), .Str("r/\"\\\t🔬".repeat(48)), .Null]
+    let values = ["", "abc".repeat(230), "\n\\水\"".repeat(1130)]
+    for id in ids {
+        for value in values {
+            let markup = Markup { kind: "markdown", value: value.clone() }
+            let hover = HoverResult { contents: move markup }
+            let size = std.json.encode(hover).len()
+            let reference = std.bytes.Bytes.new()
+            reference.push_str("prefix")
+            jsonrpc.encode_result_into(id, hover, mut reference)
+            for hint in [0u64, 511, 512, size - 1, size, size + 1, 8192] {
+                let wire = std.bytes.Bytes.new()
+                wire.push_str("prefix")
+                sized_result(id, hover, hint, mut wire)
+                assert wire.to_str()? == reference.to_str()?
+            }
+        }
+    }
+}
+
+test "both hover formats preserve every escaped character, optional range and request ID" {
+    let doc = Document.new("file:///notes", "notes", 1, "🔬a", .Utf16)
+    let ranges: Vec<Option<Range>> = [
+        .None, .Some(Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 2 } })
+    ]
+    let id = jsonrpc.Id.Str("name\\\"🔬\n")
+    for range in ranges {
+        for accepts in [false, true] {
+            for offers in [false, true] {
+                let text = "plain: \"山\"\\\n".repeat(70)
+                let rich = "**bold**\t🐇"
+                let value = Hover { text: text.clone(), range }
+                if offers { value.markdown = .Some(rich.clone()) }
+                let wire = std.bytes.Bytes.new()
+                encode_hover(id, .Value(move value), doc, accepts, mut wire)
+                let expected = if accepts && offers {
+                    Markup { kind: "markdown", value: rich }
+                } else { Markup { kind: "plaintext", value: text } }
+                let reference = std.bytes.Bytes.new()
+                jsonrpc.encode_result_into(id, HoverResult { contents: expected, range }, mut reference)
+                assert wire.to_str()? == reference.to_str()?
+            }
+        }
+    }
+}
+
+test "a completion estimate can be short when the editor requests documentation" {
+    let items = Vec.with_capacity<CompletionItem>(32)
+    for i in 0..32 {
+        let item = CompletionItem { label: "label_$i" }
+        if i == 17 { item.documentation = .Some("a\nb\"水".repeat(2048)) }
+        items.push(move item)
+    }
+    let hint = completion_estimate(items)
+    let list = CompletionReply { list: CompletionList { items }, defaults: ListDefaults {} }
+    let reference = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(.Str("r"), list, mut reference)
+    assert hint >= 512 && hint < reference.len() / 2
+    let wire = std.bytes.Bytes.new()
+    sized_result(.Str("r"), list, hint, mut wire)
+    assert wire.to_str()? == reference.to_str()?
+}
+
+@tag("native")
+test "a large hover writes its chosen markup without copying the text again" {
+    let doc = Document.new("file:///test", "notes", 1, "one", .Utf16)
+    for markdown in [false, true] {
+        let size = 256u64 * 1024
+        let answer = Answer.Value(Hover { text: "a".repeat(size), markdown: .Some("b".repeat(size)) })
+        let out = std.bytes.Bytes.new()
+        let before = std.perf.heap_bytes()
+        encode_hover(.Int(7), std.mem.replace(mut answer, .Empty), doc, markdown, mut out)
+        let used = std.perf.heap_bytes() - before
+        assert used < size + 4096
+        let reply = std.json.Cursor.new(out).field("result")?.decode<HoverResult>()?
+        assert reply.contents.kind == (if markdown { "markdown" } else { "plaintext" })
+        assert reply.contents.value == (if markdown { "b".repeat(size) } else { "a".repeat(size) })
+    }
+}

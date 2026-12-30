@@ -339,30 +339,48 @@ priv fn encode_completion<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<Co
             let stamp = seal_items(mut list.items, ctx, prefs.completion)
             let server_wide = !handlers.completion_commit_characters.is_empty()
             let defaults = list_defaults(list.items, prefs.completion.lists, server_wide, stamp)
-            jsonrpc.encode_result_into(id, CompletionReply { list, defaults }, mut out)
+            let estimate = completion_estimate(list.items)
+            sized_result(id, CompletionReply { list, defaults }, estimate, mut out)
         },
         .Empty => jsonrpc.encode_result_null_into(id, mut out),
         .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
     }
 }
 
+// Count the common label, kind and deferred data fields. Optional markup,
+// edits and JSON escaping can still require a second pass.
+priv fn completion_estimate(items: Vec<CompletionItem>) -> u64 {
+    if items.len() < 16 { return 0 }
+    let size = 256u64
+    for item in items {
+        size += 22 + item.label.len()
+        if !item.data_json.is_empty() { size += 8 + item.data_json.len() }
+    }
+    size
+}
+
 // Reduce each item to what the editor supports and seal its data. An item
 // with nothing left to resolve has no data. Return what the seals share.
 priv fn seal_items(mut items: Vec<CompletionItem>, ctx: Context, support: CompletionSupport) -> Option<DataStamp> {
+    let pending = false
     for i in 0..items.len() {
         adapt_item(mut items[i], support)
-        if field_bits(lazy_fields(declared_fields(items[i]), ctx.resolution)) == 0 { items[i].data_json = "" }
+        if items[i].data_json.is_empty() { continue }
+        if field_bits(lazy_fields(declared_fields(items[i]), ctx.resolution)) == 0 {
+            items[i].data_json = ""
+        } else { pending = true }
     }
+    if !pending { return .None }
     let stamp: Option<DataStamp> = if shares_stamp(items, support.lists) { .Some(data_stamp(ctx.document, items)) } else { .None }
+    // Reuse the document identity and checksum storage across the list.
+    let buffer = check_prefix("completion", ctx.document)
+    let prefix = buffer.len()
     for i in 0..items.len() {
         if items[i].data_json.is_empty() { continue }
-        let check = item_check(ctx.document, items[i], items[i].data_json)
-        let data = if stamp is .Some(shared) {
-            let own = sealed_fields(items[i])
-            std.json.encode(StampedData {
-                check, value: items[i].data_json.clone(), fields: if own == shared.fields { .None } else { own }
-            })
-        } else { sealed_data(ctx.document, move check, items[i]) }
+        buffer.truncate(prefix)
+        seal_text(mut buffer, items[i].data_json)
+        append_item_fields(mut buffer, items[i])
+        let data = completion_data(ctx.document, stamp, items[i], std.hash.xxh64(buffer, 0))
         items[i].data_json = move data
     }
     stamp
