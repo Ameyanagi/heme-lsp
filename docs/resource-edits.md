@@ -35,7 +35,7 @@ Check `ctx.workspace.resource_support()` to offer an alternative. It returns a `
 
 One invalid step rejects the entire edit. `workspace.prepare_edit(move edit)` runs the same checks and fails with an `EditError`.
 
-- Text edits need a current snapshot of an open document, and each document appears once. Add them **before** any file operation that affects the document. A later one fails with `LateTextEdit`.
+- Text edits need a current snapshot of an open document, and each document appears once, apart from [annotated groups](change-annotations.md). Add them **before** any file operation that affects the document. A later one fails with `LateTextEdit`.
 - A file operation needs an absolute URI that names something below the root. Dot segments such as `/../` are refused (`InvalidUri`).
 - A rename cannot target itself, its parent or its own child (`InvalidRename`).
 - A step cannot use a file that an earlier step deleted or renamed (`TargetMissing`). It cannot create a file twice (`TargetExists`).
@@ -50,7 +50,7 @@ A before callback has one more rule. Its edit runs before the operation the user
 
 ## Read a prepared edit
 
-`PreparedEdit.changes` still holds the text edits. `PreparedEdit.resources` holds the file operations. Each has an `after` field, the number of text changes that come before it. Code that only handles text must check `edit.is_text_only()` first. Encoding always writes both in order.
+`PreparedEdit.changes` still holds the text edits. `PreparedEdit.resources` holds the file operations. Each has an `after` field, the number of text changes that come before it. Code that only handles plain text edits must check `edit.is_text_only()` first. Encoding always writes both in order.
 
 `TestClient` advertises all three operations by default. Inspect `resources` in a test. `TestClient.apply` has no file tree, so it refuses an edit with file operations before it sends any change.
 
@@ -65,4 +65,4 @@ assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "fil
 - LSP has no version on a delete or rename. A document can change after Heme replies and before the editor acts.
 - URIs are compared as text, apart from trailing slashes. Two spellings of the same file, such as different case or percent encoding, are treated as separate files.
 - An editor may leave the inserted `contents` unsaved.
-- Change annotations are not supported. Decoding a file operation that has one fails.
+- To describe an operation or ask for approval, use a [change annotation](change-annotations.md).

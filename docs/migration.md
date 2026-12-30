@@ -25,7 +25,7 @@ Review the lock file diff and work through the table. Run `blood test` once the 
 | `capabilities().symbols` contains a boolean | Test `.is_some()` for availability and read the optional `label` from `DocumentSymbolProvider`. See [symbol options](symbols.md) |
 | `FormattingOptions` could be copied implicitly | Most callbacks still borrow the options. Use `options.clone()` to put the same options into two owned `RangesFormattingParams`. See [custom formatting options](editing.md) |
 | `capabilities().notebooks` compares `selector[0].notebook` with a string | Compare with `.Some(.Type("lab"))`. The field also holds [notebook filters](notebooks.md#select-by-scheme-pattern-or-cell-language). |
-| A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
+| A `match` lists every `EditError` | Handle `InvalidAnnotation`, `ConfirmationUnsupported` and the file operation errors or add a `_` case |
 
 `analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.26 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.
 
@@ -98,6 +98,12 @@ test "navigation works after the migration" {
 ```
 
 The `.get()?` above requires an answer. Test `.is_none()` if no definition is expected. `.locations()` consumes the result and returns each link’s selection range. To check the original shape, match `.Location`, `.Locations` or `.Links`. To use a binding across several assertions, write `let .Locations(targets) = client.definition(uri, point)?.get()? else { assert false; return }`. A binding made in an `assert` lasts only for that expression.
+
+## Review annotated workspace edits
+
+Existing `add` calls still work. When reading a `PreparedEdit`, handle `change.annotated` as well as `change.edits`. An annotated edit no longer qualifies for `is_text_only()`. Decoding rejects missing or unknown annotation definitions. Known annotations on file operations now decode.
+
+The `Modern` test profile advertises [change annotations](change-annotations.md). Use `editor.apply_reviewed(edit, |note| ...)` to test confirmation and rejection. Ordinary `apply` refuses a change requiring approval. Check `ctx.workspace.annotation_support().can_confirm(.Rename)` before offering a rename that depends on confirmation.
 
 ## Optional changes
 

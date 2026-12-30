@@ -1,0 +1,349 @@
+namespace heme
+
+/// Describes a change to the user before it is applied. Pass the same value to
+/// several edits to group them. Heme assigns the protocol identifiers.
+///
+/// An edit that needs a confirmation the editor cannot give is refused as a
+/// whole. Any other annotation is only a description, and Heme leaves it out
+/// for an editor without annotation support.
+@derive(Eq, std.Hash, Show)
+pub struct ChangeAnnotation {
+    /// Shown prominently. A single visible line.
+    pub label: str
+    /// Shown less prominently. A single visible line.
+    pub description: Option<str> = .None
+    /// The editor must ask the user before it applies the change.
+    pub needs_confirmation: bool = false
+}
+
+/// How an edit reaches the editor. Editors promise separately to honor the
+/// annotations of renames and code actions.
+@derive(Copy, Eq, Show)
+pub enum EditRoute {
+    Rename
+    CodeAction
+    /// The will-create, will-rename and will-delete callbacks.
+    FileOperation
+    /// Client.apply_edit.
+    ApplyEdit
+}
+
+/// Change annotations the connected editor accepts in a workspace edit.
+@derive(Copy, Eq, Show)
+pub struct AnnotationSupport {
+    pub annotations: bool = false
+    /// Edits with equal labels appear under one tree node.
+    pub groups_on_label: bool = false
+    pub honored_in_renames: bool = false
+    pub honored_in_code_actions: bool = false
+}
+
+pub fn Workspace.annotation_support(workspace: Workspace) -> AnnotationSupport {
+    let caps = std.json.Cursor.new(workspace.settings.capabilities)
+    let edits = project_section(project_section(caps, "workspace"), "workspaceEdit")
+    // Annotated edits can only be written in documentChanges.
+    if !project_flag(edits, "documentChanges") { return AnnotationSupport {} }
+    let .Some(options) = optional_member(edits, "changeAnnotationSupport") ?? .None else { return AnnotationSupport {} }
+    // The capability is an object, so true is malformed and not an opt-in.
+    if !((options.kind() ?? .Null) is .Object) { return AnnotationSupport {} }
+    let text = project_section(caps, "textDocument")
+    AnnotationSupport {
+        annotations: true
+        groups_on_label: project_flag(options, "groupsOnLabel")
+        honored_in_renames: project_flag(project_section(text, "rename"), "honorsChangeAnnotations")
+        honored_in_code_actions: project_flag(project_section(text, "codeAction"), "honorsChangeAnnotations")
+    }
+}
+
+/// Whether an edit on this route can require confirmation. Check this to offer
+/// an alternative. LSP has no separate promise for file operations and
+/// apply_edit, so for those the general annotation support decides.
+pub fn AnnotationSupport.can_confirm(support: AnnotationSupport, route: EditRoute) -> bool {
+    support.annotations && match route {
+        .Rename => support.honored_in_renames,
+        .CodeAction => support.honored_in_code_actions,
+        .FileOperation | .ApplyEdit => true,
+    }
+}
+
+/// Add text edits with an annotation. A document takes one plain `add` and any
+/// number of annotated groups. Heme combines them, so no range can overlap and
+/// inserts at the same point keep the order in which they were added.
+pub fn WorkspaceEdit.add_annotated(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>,
+    annotation: ChangeAnnotation) {
+    let document = VersionedDocument { uri: doc.uri.clone(), version: doc.version, revision: doc.revision }
+    edit.steps.push(.Text { change: TextDocumentEdit { document, edits }, note: .Some(annotation.clone()) })
+}
+
+/// Like create_file. The annotation also covers the initial contents.
+pub fn WorkspaceEdit.create_file_annotated(mut edit: WorkspaceEdit, uri: view str, annotation: ChangeAnnotation,
+    move options: CreateFileOptions = CreateFileOptions {}) {
+    edit.create_file(uri, move options)
+    annotate_last(mut edit, annotation)
+}
+
+/// Like rename_file, with an annotation.
+pub fn WorkspaceEdit.rename_file_annotated(mut edit: WorkspaceEdit, old_uri: view str, new_uri: view str,
+    annotation: ChangeAnnotation, options: RenameFileOptions = RenameFileOptions {}) {
+    edit.rename_file(old_uri, new_uri, options)
+    annotate_last(mut edit, annotation)
+}
+
+/// Like delete_file, with an annotation.
+pub fn WorkspaceEdit.delete_file_annotated(mut edit: WorkspaceEdit, uri: view str, annotation: ChangeAnnotation,
+    options: DeleteFileOptions = DeleteFileOptions {}) {
+    edit.delete_file(uri, options)
+    annotate_last(mut edit, annotation)
+}
+
+priv fn annotate_last(mut edit: WorkspaceEdit, annotation: ChangeAnnotation) {
+    let last = edit.steps.len() - 1
+    if edit.steps[last] is .Resource { operation, .. } {
+        edit.steps[last] = .Resource { operation: operation.clone(), note: .Some(annotation.clone()) }
+    }
+}
+
+/// A text edit in a prepared change. It comes after that many of the plain
+/// edits, and after any earlier entry in the list.
+pub struct AnnotatedTextEdit {
+    pub after: u64
+    pub edit: TextEdit
+    pub annotation: ChangeAnnotation
+}
+
+/// Whether the user has to approve any part of this edit. Never apply such an
+/// edit, or its file operations, without asking.
+pub fn PreparedEdit.needs_confirmation(edit: PreparedEdit) -> bool {
+    for change in edit.changes {
+        for item in change.annotated { if item.annotation.needs_confirmation { return true } }
+    }
+    for item in edit.resources {
+        if item.annotation is .Some(note) && note.needs_confirmation { return true }
+    }
+    false
+}
+
+// The kept annotation. An informational one disappears for an editor that
+// would not understand it. A required confirmation never does.
+priv fn settle_annotation(move note: Option<ChangeAnnotation>, support: AnnotationSupport, route: EditRoute)
+    -> Option<ChangeAnnotation> fails { EditError } {
+    let .Some(annotation) = move note else { return .None }
+    if !action_label(annotation.label) { fail EditError.InvalidAnnotation }
+    if annotation.description is .Some(text) && !action_label(text) { fail EditError.InvalidAnnotation }
+    if annotation.needs_confirmation && !support.can_confirm(route) { fail EditError.ConfirmationUnsupported }
+    if !support.annotations { return .None }
+    .Some(move annotation)
+}
+
+priv struct MixedEdit { edit: TextEdit, note: Option<ChangeAnnotation> }
+
+// Validate all groups of one document together, then separate the annotated
+// edits. notes has one entry per edit, in input order.
+priv fn separate_edits(doc: Document, mut change: TextDocumentEdit, move notes: Vec<Option<ChangeAnnotation>>)
+    fails { EditError } {
+    let mixed: Vec<MixedEdit> = []
+    let edits = std.mem.take(mut change.edits)
+    for i in 0..edits.len() {
+        mixed.push(MixedEdit { edit: edits[i].clone(), note: std.mem.replace(mut notes[i], .None) })
+    }
+    mixed.sort_by(|a: MixedEdit, b: MixedEdit| -> std.Ordering { edit_order(a.edit, b.edit) })
+    let sorted: Vec<TextEdit> = []
+    for item in mixed { sorted.push(item.edit.clone()) }
+    let _ = process_edits(doc, mut sorted, false)?
+    for item in move mixed {
+        if move item.note is .Some(annotation) {
+            change.annotated.push(AnnotatedTextEdit { after: change.edits.len(), edit: move item.edit, annotation })
+        } else { change.edits.push(move item.edit) }
+    }
+}
+
+// The complete list in protocol order. A caller can shorten the plain edits.
+// The remaining annotated ones still follow.
+priv fn joined_edits(change: TextDocumentEdit) -> Vec<TextEdit> {
+    let all: Vec<TextEdit> = []
+    let next: u64 = 0
+    for i in 0..(change.edits.len() + 1) {
+        while next < change.annotated.len() && (change.annotated[next].after <= i || i == change.edits.len()) {
+            all.push(change.annotated[next].edit.clone())
+            next += 1
+        }
+        if i < change.edits.len() { all.push(change.edits[i].clone()) }
+    }
+    all
+}
+
+// Wire identifiers. Equal annotations share one, so an editor can group them.
+priv struct AnnotationTable {
+    ids: Map<ChangeAnnotation, u64> = Map.new<ChangeAnnotation, u64>()
+    notes: Vec<ChangeAnnotation> = []
+}
+
+priv fn register_annotation(mut table: AnnotationTable, note: ChangeAnnotation) {
+    if table.ids.contains(note) { return }
+    table.notes.push(note.clone())
+    table.ids.insert(note.clone(), table.notes.len())
+}
+
+priv fn annotation_table(edit: PreparedEdit) -> AnnotationTable {
+    let table = AnnotationTable {}
+    for change in edit.changes {
+        for item in change.annotated { register_annotation(mut table, item.annotation) }
+    }
+    for item in edit.resources {
+        if item.annotation is .Some(note) { register_annotation(mut table, note) }
+    }
+    table
+}
+
+priv fn put_annotation_id(mut out: [u8], mut at: u64, table: AnnotationTable, note: ChangeAnnotation) {
+    // A TextDocumentEdit encoded on its own has no table. The label is then an
+    // unknown identifier, which a receiver refuses instead of applying.
+    let id = if table.ids.lookup(note) is .Some(n) { "$n" } else { note.label.clone() }
+    put_member(mut out, mut at, r#","annotationId":"#, id)
+}
+
+priv fn put_annotations(mut out: [u8], mut at: u64, table: AnnotationTable) {
+    if table.notes.is_empty() { return }
+    std.json.put(mut out, mut at, r#","changeAnnotations":{"#)
+    for i in 0..table.notes.len() {
+        let note = table.notes[i]
+        put_member(mut out, mut at, if i == 0 { "" } else { "," }, "${i + 1}")
+        put_member(mut out, mut at, r#":{"label":"#, note.label)
+        if note.needs_confirmation { std.json.put(mut out, mut at, r#","needsConfirmation":true"#) }
+        if note.description is .Some(text) { put_member(mut out, mut at, r#","description":"#, text) }
+        std.json.put(mut out, mut at, "}")
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+priv fn put_text_change(mut out: [u8], mut at: u64, change: TextDocumentEdit, table: AnnotationTable) {
+    put_member(mut out, mut at, r#"{"textDocument":"#, change.document)
+    if change.annotated.is_empty() {
+        put_member(mut out, mut at, r#","edits":"#, change.edits)
+        std.json.put(mut out, mut at, "}")
+        return
+    }
+    std.json.put(mut out, mut at, r#","edits":["#)
+    let first = true
+    let next: u64 = 0
+    for i in 0..(change.edits.len() + 1) {
+        while next < change.annotated.len() && (change.annotated[next].after <= i || i == change.edits.len()) {
+            let item = change.annotated[next]
+            put_member(mut out, mut at, if first { r#"{"range":"# } else { r#",{"range":"# }, item.edit.range)
+            put_member(mut out, mut at, r#","newText":"#, item.edit.new_text)
+            put_annotation_id(mut out, mut at, table, item.annotation)
+            std.json.put(mut out, mut at, "}")
+            first = false
+            next += 1
+        }
+        if i < change.edits.len() {
+            put_member(mut out, mut at, if first { "" } else { "," }, change.edits[i])
+            first = false
+        }
+    }
+    std.json.put(mut out, mut at, "]}")
+}
+
+// Raw values keep null apart from an absent member. A damaged identifier or
+// flag must not look like an edit that needs no confirmation.
+@derive(std.Json)
+priv struct WireTextEdit {
+    range: Range
+    @std.Json(rename: "newText") new_text: str
+    @std.Json(rename: "annotationId", raw: true, omit_empty: true) annotation: str = ""
+}
+
+@derive(std.Json)
+priv struct WireAnnotation {
+    label: str
+    @std.Json(rename: "needsConfirmation", raw: true, omit_empty: true) confirm: str = ""
+    @std.Json(omit_empty: true) description: Option<str> = .None
+}
+
+priv struct ReceivedAnnotations {
+    notes: Map<str, ChangeAnnotation> = Map.new<str, ChangeAnnotation>()
+    used: Set<str> = Set.new<str>()
+}
+
+priv fn bad_annotation(at: u64, move expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .Some("changeAnnotations"), expected, found: .Open }
+}
+
+priv fn receive_annotations(raw: str, at: u64) -> ReceivedAnnotations fails { std.json.Bad } {
+    let received = ReceivedAnnotations {}
+    if raw.is_empty() { return received }
+    let fields = std.json.Cursor.new(raw)
+    while fields.next_field()? is .Some(member) {
+        let id = member.key_str()?
+        if received.notes.contains(id) { fail bad_annotation(at, "unique annotation identifiers") }
+        let wire = member.value.decode<WireAnnotation>()?
+        let confirm = if wire.confirm.is_empty() { false } else { std.json.Cursor.new(wire.confirm).as_bool()? }
+        received.notes.insert(move id, ChangeAnnotation {
+            label: move wire.label, description: move wire.description, needs_confirmation: confirm
+        })
+    }
+    received
+}
+
+priv fn find_annotation(mut received: ReceivedAnnotations, raw: str, at: u64) -> Option<ChangeAnnotation>
+    fails { std.json.Bad } {
+    if raw.is_empty() { return .None }
+    let id = std.json.Cursor.new(raw).as_str()?
+    let .Some(note) = received.notes.get_view(id) else { fail bad_annotation(at, "a known annotation identifier") }
+    let _ = received.used.insert(move id)
+    .Some(note.to_owned())
+}
+
+// An unused confirmation means that some edit lost its reference.
+priv fn check_unused(received: ReceivedAnnotations, at: u64) fails { std.json.Bad } {
+    for id in received.notes.keys_view() {
+        if received.used.contains(id) { continue }
+        if received.notes.get_view(id) is .Some(note) && note.needs_confirmation {
+            fail bad_annotation(at, "an edit for each required confirmation")
+        }
+    }
+}
+
+priv fn receive_edits(move document: VersionedDocument, move edits: Vec<WireTextEdit>, mut received: ReceivedAnnotations,
+    at: u64) -> TextDocumentEdit fails { std.json.Bad } {
+    let change = TextDocumentEdit { document, edits: [] }
+    for item in move edits {
+        let note = find_annotation(mut received, item.annotation, at)?
+        let edit = TextEdit { range: item.range, new_text: move item.new_text }
+        if move note is .Some(annotation) {
+            change.annotated.push(AnnotatedTextEdit { after: change.edits.len(), edit, annotation })
+        } else { change.edits.push(move edit) }
+    }
+    change
+}
+
+@derive(std.Json)
+priv struct WireTextChange {
+    @std.Json(rename: "textDocument") document: VersionedDocument
+    edits: Vec<WireTextEdit>
+}
+
+impl std.Json for TextDocumentEdit {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        put_text_change(mut out, mut at, x, AnnotationTable {})
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> TextDocumentEdit fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    // Annotations belong to the surrounding workspace edit. Alone, any
+    // identifier is unknown.
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TextDocumentEdit fails { std.json.Bad } {
+        let start = at
+        let wire: WireTextChange = std.Json.from_json_at(bytes, mut at, depth)?
+        let none = ReceivedAnnotations {}
+        receive_edits(move wire.document, move wire.edits, mut none, start)?
+    }
+
+    fn absent() -> TextDocumentEdit fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "TextDocumentEdit", found: .Missing }
+    }
+}
+
+priv const UNSUPPORTED_CONFIRMATION: str = "The editor cannot ask for a confirmation this edit requires"

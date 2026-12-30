@@ -1,0 +1,270 @@
+namespace heme
+
+priv const NOTE_CAPS: str = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true,"changeAnnotationSupport":{},"resourceOperations":["create","rename","delete"]}}}"#
+
+priv fn ask(label: str) -> ChangeAnnotation { ChangeAnnotation { label: label.clone(), needs_confirmation: true } }
+
+priv fn tell(label: str) -> ChangeAnnotation { ChangeAnnotation { label: label.clone() } }
+
+test "annotated groups share one ordered document edit and one identifier per annotation" {
+    let s = resource_ready(NOTE_CAPS)?
+    let doc = s.documents().get("file:///a").get()?
+    let edit = WorkspaceEdit.new()
+    edit.add_annotated(doc, move [replacement(4, 5, "O"), replacement(1, 1, "1")], ask("Ask"))
+    edit.add(doc, move [replacement(1, 1, "2"), replacement(0, 1, "H")])
+    edit.add_annotated(doc, move [replacement(1, 1, "3"), replacement(1, 2, "E")], tell("Tell"))
+    edit.create_file_annotated("file:///n", ask("Ask"), contents: "x")
+    edit.rename_file_annotated("file:///p", "file:///q", tell("Tell"), if_exists: .Overwrite)
+    edit.delete_file_annotated("file:///r", ask("Other"), recursive: true)
+    edit.delete_file("file:///s")
+    let prepared = s.workspace().prepare_edit(move edit)?
+    assert prepared.changes.len() == 1 && prepared.needs_confirmation() && !prepared.is_text_only()
+    // Plain consumers see only what needs no annotation.
+    let change = prepared.changes[0]
+    assert change.edits.len() == 2 && change.edits[0].new_text == "H" && change.edits[1].new_text == "2"
+    assert change.annotated.len() == 4 && change.annotated[0].after == 1 && change.annotated[1].after == 2
+    let texts: Vec<str> = []
+    for item in joined_edits(change) { texts.push(item.new_text.clone()) }
+    assert std.text.join(texts, ",") == "H,1,2,3,E,O"
+    assert doc.apply_edits(joined_edits(change))? == "H123EllO"
+    let wire = std.json.encode(prepared)
+    let expected = r#"{"documentChanges":[{"textDocument":{"uri":"file:///a","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"H"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"newText":"1","annotationId":"1"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"newText":"2"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"newText":"3","annotationId":"2"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"newText":"E","annotationId":"2"},{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":5}},"newText":"O","annotationId":"1"}]},{"kind":"create","uri":"file:///n","annotationId":"1"},{"textDocument":{"uri":"file:///n","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"x","annotationId":"1"}]},{"kind":"rename","oldUri":"file:///p","newUri":"file:///q","options":{"overwrite":true},"annotationId":"2"},{"kind":"delete","uri":"file:///r","options":{"recursive":true},"annotationId":"3"},{"kind":"delete","uri":"file:///s"}],"changeAnnotations":{"1":{"label":"Ask","needsConfirmation":true},"2":{"label":"Tell"},"3":{"label":"Other","needsConfirmation":true}}}"#
+    assert wire == expected
+    let decoded = std.json.Cursor.new(wire).decode<PreparedEdit>()?
+    assert std.json.encode(decoded) == wire && decoded.changes[0].annotated[1].annotation == tell("Tell")
+    assert decoded.resources[0].operation is .Create { contents, .. } && contents == "x"
+    assert decoded.resources[0].annotation == .Some(ask("Ask")) && decoded.resources[3].annotation.is_none()
+    // A shortened list of plain edits cannot lose an annotated one.
+    decoded.changes[0].edits.clear()
+    let rest = std.json.Cursor.new(std.json.encode(decoded)).decode<PreparedEdit>()?
+    assert rest.changes[0].edits.is_empty() && rest.changes[0].annotated.len() == 4
+}
+
+test "annotated groups obey the ordinary edit rules" {
+    let s = resource_ready(NOTE_CAPS)?
+    let w = s.workspace()
+    let doc = s.documents().get("file:///a").get()?
+    let overlap = doc.edit(replacement(0, 2, "").range, "x")
+    overlap.add_annotated(doc, move [replacement(1, 3, "y")], tell("T"))
+    assert prepare_error(w, overlap) == .Some(.Overlap)
+    let between = WorkspaceEdit.new()
+    between.add_annotated(doc, move [replacement(0, 2, "x")], tell("T"))
+    between.add_annotated(doc, move [replacement(1, 3, "y")], tell("U"))
+    assert prepare_error(w, between) == .Some(.Overlap)
+    let outside = WorkspaceEdit.new()
+    outside.add_annotated(doc, move [replacement(0, 9, "x")], tell("T"))
+    assert prepare_error(w, outside) == .Some(.InvalidRange)
+    let empty = doc.edit(replacement(0, 1, "").range, "x")
+    empty.add_annotated(doc, move [], tell("T"))
+    assert prepare_error(w, empty) == .Some(.Empty)
+    // Two plain groups stay an error, also around an annotated one.
+    let twice = doc.edit(replacement(0, 1, "").range, "x")
+    twice.add_annotated(doc, move [replacement(1, 2, "y")], tell("T"))
+    assert prepare_error(w, twice).is_none()
+    twice.add(doc, move [replacement(2, 3, "z")])
+    assert prepare_error(w, twice) == .Some(.DuplicateDocument)
+    let after = WorkspaceEdit.new()
+    after.add_annotated(doc, move [replacement(1, 2, "y")], tell("T"))
+    after.add(doc, move [replacement(2, 3, "z")])
+    assert prepare_error(w, after).is_none()
+    after.add(doc, move [replacement(3, 4, "z")])
+    assert prepare_error(w, after) == .Some(.DuplicateDocument)
+    let late = doc.edit(replacement(0, 1, "").range, "x")
+    late.rename_file("file:///a", "file:///b")
+    late.add_annotated(doc, move [replacement(1, 2, "y")], tell("T"))
+    assert prepare_error(w, late) == .Some(.LateTextEdit)
+    let stale = WorkspaceEdit.new()
+    stale.add_annotated(doc, move [replacement(1, 2, "y")], ask("T"))
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(OPEN)?
+    assert prepare_error(s.workspace(), stale) == .Some(.Stale)
+}
+
+test "labels and descriptions need visible single-line text whatever the editor supports" {
+    for caps in [NOTE_CAPS, "{}"] {
+        let s = resource_ready(caps)?
+        let doc = s.documents().get("file:///a").get()?
+        for bad in ["", " ", "a\nb", "a\u{0}", "\u{2028}x"] {
+            for note in [tell(bad), ask(bad), ChangeAnnotation { label: "Fine", description: .Some(bad.clone()) }] {
+                let edit = WorkspaceEdit.new()
+                edit.add_annotated(doc, move [replacement(0, 1, "x")], note)
+                assert prepare_error(s.workspace(), edit) == .Some(.InvalidAnnotation)
+            }
+        }
+        let edit = WorkspaceEdit.new()
+        edit.add_annotated(doc, move [replacement(0, 1, "x")], ChangeAnnotation { label: "名前 \"x\"", description: .Some("説明") })
+        assert prepare_error(s.workspace(), edit).is_none()
+    }
+}
+
+test "an editor without annotations gets plain edits unless one needs confirmation" {
+    let s = resource_ready(NOTE_CAPS.replace(r#""changeAnnotationSupport":{},"#, ""))?
+    let doc = s.documents().get("file:///a").get()?
+    let edit = doc.edit(replacement(0, 1, "").range, "H")
+    edit.add_annotated(doc, move [replacement(1, 2, "E")], tell("Tell"))
+    edit.delete_file_annotated("file:///x", tell("Tell"))
+    let prepared = s.workspace().prepare_edit(move edit.clone())?
+    assert prepared.changes[0].annotated.is_empty() && prepared.changes[0].edits.len() == 2
+    assert prepared.resources[0].annotation.is_none() && !prepared.needs_confirmation()
+    assert !std.json.encode(prepared).contains("nnotation")
+    let text = edit.clone()
+    text.add_annotated(doc, move [replacement(2, 3, "L")], ask("Ask"))
+    // Even one confirmation among other changes refuses the entire proposal.
+    assert prepare_error(s.workspace(), text) == .Some(.ConfirmationUnsupported)
+    let file = edit.clone()
+    file.create_file_annotated("file:///y", ask("Ask"))
+    assert prepare_error(s.workspace(), file) == .Some(.ConfirmationUnsupported)
+    let renamed = edit.clone()
+    renamed.rename_file_annotated("file:///z", "file:///w", ask("Ask"))
+    assert prepare_error(s.workspace(), renamed) == .Some(.ConfirmationUnsupported)
+}
+
+test "a route needs its own promise to honor annotations" {
+    let rename = r#","textDocument":{"rename":{"honorsChangeAnnotations":true}}}"#
+    let action = r#","textDocument":{"codeAction":{"honorsChangeAnnotations":true}}}"#
+    for (caps, honors_rename, honors_action) in [(NOTE_CAPS, false, false),
+        ("${NOTE_CAPS[..NOTE_CAPS.len() - 1]}$rename", true, false), ("${NOTE_CAPS[..NOTE_CAPS.len() - 1]}$action", false, true)] {
+        let s = resource_ready(caps)?
+        let doc = s.documents().get("file:///a").get()?
+        for (route, allowed) in [(EditRoute.Rename, honors_rename), (.CodeAction, honors_action),
+            (.FileOperation, true), (.ApplyEdit, true)] {
+            assert s.workspace().annotation_support().can_confirm(route) == allowed
+            let edit = WorkspaceEdit.new()
+            edit.add_annotated(doc, move [replacement(0, 1, "x")], ask("Ask"))
+            let result = try s.workspace().prepare_edit(move edit, route)
+            assert if allowed { result.is_ok() } else { result is .Err(.ConfirmationUnsupported) }
+            // A description alone needs no promise.
+            let described = WorkspaceEdit.new()
+            described.add_annotated(doc, move [replacement(0, 1, "x")], tell("Tell"))
+            assert s.workspace().prepare_edit(move described, route)?.changes[0].annotated.len() == 1
+        }
+    }
+}
+
+priv const KNOWN_NOTE: str = r#"{"a":{"label":"A","needsConfirmation":true}}"#
+
+test "decoding refuses every damaged, unknown or lost annotation" {
+    let edit = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"x"NOTE}"#
+    let text = r#"{"textDocument":{"uri":"file:///x","version":1},"edits":[EDIT]}"#.replace("EDIT", edit)
+    let file = r#"{"kind":"delete","uri":"file:///x"NOTE}"#
+    for step in [text.clone(), file.clone()] {
+        for (note, notes, valid) in [
+            (r#","annotationId":"a""#, KNOWN_NOTE, true),
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","needsConfirmation":false,"description":null}}"#, true),
+            ("", r#"{"a":{"label":"A"}}"#, true), ("", "{}", true),
+            // A confirmation without its edit, and a reference without its text.
+            ("", KNOWN_NOTE, false), (r#","annotationId":"b""#, KNOWN_NOTE, false), (r#","annotationId":"A""#, KNOWN_NOTE, false),
+            (r#","annotationId":"a""#, "{}", false), (r#","annotationId":"a""#, "null", false),
+            (r#","annotationId":"a""#, "[]", false), (r#","annotationId":"a""#, "", false),
+            (r#","annotationId":null"#, r#"{"a":{"label":"A"}}"#, false), (r#","annotationId":1"#, r#"{"1":{"label":"A"}}"#, false),
+            (r#","annotationId":["a"]"#, KNOWN_NOTE, false), (r#","annotationId":"a","annotationId":"a""#, KNOWN_NOTE, false),
+            (r#","annotationId":"a","\u0061nnotationId":"a""#, KNOWN_NOTE, false),
+            // Conflicting definitions, also through an escaped name.
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","needsConfirmation":true},"a":{"label":"A"}}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","needsConfirmation":true},"\u0061":{"label":"A"}}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","needsConfirmation":true,"needsConfirmation":false}}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","needsConfirmation":null}}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","needsConfirmation":"true"}}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"needsConfirmation":true}}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"label":1}}"#, false), (r#","annotationId":"a""#, r#"{"a":"A"}"#, false),
+            (r#","annotationId":"a""#, r#"{"a":{"label":"A","description":2}}"#, false),
+        ] {
+            let tail = if notes.is_empty() { "" } else { r#","changeAnnotations":NOTES"#.replace("NOTES", notes) }
+            let json = r#"{"documentChanges":[STEP]TAIL}"#.replace("STEP", step.replace("NOTE", note)).replace("TAIL", tail)
+            assert (try std.json.Cursor.new(json).decode<PreparedEdit>()).is_ok() == valid
+        }
+    }
+    // The document group itself cannot have an annotation.
+    let group = r#"{"documentChanges":[STEP],"changeAnnotations":NOTES}"#.replace("NOTES", KNOWN_NOTE)
+        .replace("STEP", text.replace("NOTE", "").replace(r#"{"textDocument""#, r#"{"annotationId":"a","textDocument""#))
+    assert (try std.json.Cursor.new(group).decode<PreparedEdit>()).is_err()
+    // Both halves of a new file must agree.
+    let insert = text.replace(r#""version":1"#, r#""version":null"#)
+    let create = file.replace("delete", "create")
+    for (first, second, valid) in [("a", "a", true), ("a", "b", false), ("a", "", false), ("", "a", false), ("", "", true)] {
+        let one = if first.is_empty() { "" } else { r#","annotationId":"ID""#.replace("ID", first) }
+        let two = if second.is_empty() { "" } else { r#","annotationId":"ID""#.replace("ID", second) }
+        let json = r#"{"documentChanges":[ONE,TWO],"changeAnnotations":{"a":{"label":"A"},"b":{"label":"B"}}}"#
+            .replace("ONE", create.replace("NOTE", one)).replace("TWO", insert.replace("NOTE", two))
+        assert (try std.json.Cursor.new(json).decode<PreparedEdit>()).is_ok() == valid
+    }
+    // Taken out of its workspace edit, an annotated change is refused as well.
+    let whole = r#"{"documentChanges":[STEP],"changeAnnotations":NOTES}"#.replace("NOTES", KNOWN_NOTE)
+        .replace("STEP", text.replace("NOTE", r#","annotationId":"a""#))
+    let alone = std.json.encode(std.json.Cursor.new(whole).decode<PreparedEdit>()?.changes[0])
+    assert alone.contains("annotationId") && (try std.json.Cursor.new(alone).decode<TextDocumentEdit>()).is_err()
+    let plain = text.replace("NOTE", "")
+    assert std.json.encode(std.json.Cursor.new(plain).decode<TextDocumentEdit>()?) == plain
+}
+
+test "the test editor applies a confirmation only after an explicit review" {
+    let c = TestClient.with_options(echo_server(), move TestOptions { profile: .Modern })?
+    c.open("file:///a", "test", "hello")?
+    let doc = c.workspace().documents.get("file:///a").get()?
+    let edit = doc.edit(replacement(0, 1, "").range, "H")
+    edit.add_annotated(doc, move [replacement(1, 2, "E"), replacement(4, 5, "O")], ask("Vowels"))
+    edit.add_annotated(doc, move [replacement(2, 3, "L")], ask("Consonants"))
+    edit.add_annotated(doc, move [replacement(3, 4, "1")], tell("Digits"))
+    let prepared = c.workspace().prepare_edit(move edit)?
+    assert (try c.apply(move prepared.clone())) is .Err(.Unexpected { message }) && message.contains("apply_reviewed")
+    let action = CodeActionResult { title: "Fix", kind: "quickfix", edit: prepared.clone() }
+    assert (try c.apply_action(action)) is .Err(.Unexpected { message }) && message.contains("apply_reviewed")
+    let kept = c.workspace().documents.get("file:///a").get()?
+    assert c.messages().is_empty() && kept.version() == 1 && kept.text() == "hello"
+    let files = prepared.clone()
+    files.resources.push(PreparedResource { after: 1, operation: .Delete { uri: "file:///x", recursive: false, ignore_missing: false } })
+    assert (try c.apply_reviewed(move files, |_n: ChangeAnnotation| -> bool { true })).is_err()
+    assert c.workspace().documents.get("file:///a").get()?.version() == 1
+    // Each decision covers one distinct annotation, not one edit.
+    let wanted = "Vowels"
+    c.apply_reviewed(move prepared.clone(), |note: ChangeAnnotation| -> bool { note.label == wanted })?
+    assert c.workspace().documents.get("file:///a").get()?.text() == "HEl1O"
+    // The version moved, so an old review cannot apply twice.
+    assert (try c.apply_reviewed(move prepared, |_n: ChangeAnnotation| -> bool { true })).is_err()
+    let now = c.workspace().documents.get("file:///a").get()?
+    let only = WorkspaceEdit.new()
+    only.add_annotated(now, move [replacement(0, 1, "J")], ask("Ask"))
+    let last = c.workspace().prepare_edit(move only)?
+    c.apply_reviewed(move last.clone(), |_n: ChangeAnnotation| -> bool { false })?
+    assert c.workspace().documents.get("file:///a").get()?.text() == "HEl1O" && c.messages().is_empty()
+    assert (try c.apply_reviewed(move PreparedEdit { changes: [] }, |_n: ChangeAnnotation| -> bool { true })).is_err()
+    c.apply_reviewed(move last, |_n: ChangeAnnotation| -> bool { true })?
+    assert c.workspace().documents.get("file:///a").get()?.text() == "JEl1O"
+    // A description alone needs no review.
+    let current = c.workspace().documents.get("file:///a").get()?
+    let described = WorkspaceEdit.new()
+    described.add_annotated(current, move [replacement(0, 1, "K")], tell("Tell"))
+    c.apply(move c.workspace().prepare_edit(move described)?)?
+    assert c.workspace().documents.get("file:///a").get()?.text() == "KEl1O"
+    c.shutdown()?
+}
+
+test "only the Modern test profile promises to honor annotations" {
+    for profile in [TestProfile.Minimal, .Standard, .Modern] {
+        let c = TestClient.with_options(echo_server(), move TestOptions { profile })?
+        let support = c.workspace().annotation_support()
+        let all = AnnotationSupport { annotations: true, groups_on_label: true, honored_in_renames: true, honored_in_code_actions: true }
+        assert support == if profile is .Modern { all } else { AnnotationSupport {} }
+        c.shutdown()?
+    }
+}
+
+test "many annotated edits keep one shared annotation" {
+    let size: u64 = 2000
+    let text = std.bytes.Bytes.new()
+    for _ in 0..size { text.push_str("ab") }
+    let c = TestClient.with_options(echo_server(), move TestOptions { profile: .Modern })?
+    c.open("file:///a", "test", text.to_str()?)?
+    let doc = c.workspace().documents.get("file:///a").get()?
+    let edit = WorkspaceEdit.new()
+    // One call per edit, in reverse. Each group is small, but all share a note.
+    for i in 0..size {
+        let at = (size - i - 1) * 2
+        edit.add_annotated(doc, move [replacement(at, at + 1, "x")], ask("Ask"))
+    }
+    let wire = std.json.encode(c.workspace().prepare_edit(move edit)?)
+    let decoded = std.json.Cursor.new(wire).decode<PreparedEdit>()?
+    assert decoded.changes.len() == 1 && decoded.changes[0].annotated.len() == size
+    assert wire.ends_with(r#""changeAnnotations":{"1":{"label":"Ask","needsConfirmation":true}}}"#)
+    c.shutdown()?
+}

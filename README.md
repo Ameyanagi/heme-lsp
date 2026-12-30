@@ -202,6 +202,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Show inline suggestions | `inline_completion` | [Inline completion](docs/inline-and-ranges.md) |
 | Rename and format | `rename`, `formatting` and related fields | [Editing](docs/editing.md) and [multi-range formatting](docs/inline-and-ranges.md#multi-range-formatting) |
 | Create, rename or delete files in an edit | `WorkspaceEdit` | [File operations](docs/resource-edits.md) |
+| Describe changes or ask before applying them | `ChangeAnnotation` | [Change annotations](docs/change-annotations.md) |
 | Navigate, outline and fold | `definition`, `references`, `document_symbols`, `structure` | [Navigation and structure](docs/structure.md) |
 | Color tokens and show inlay hints or debugger values | `semantic` | [Semantic features](docs/semantic.md) |
 | Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |

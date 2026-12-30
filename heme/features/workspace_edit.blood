@@ -35,10 +35,12 @@ impl std.Json for VersionedDocument {
     }
 }
 
-@derive(std.Json)
+/// The plain edits of one document. Annotated edits are kept apart, so code
+/// that reads only edits can never apply one without its confirmation.
 pub struct TextDocumentEdit {
-    @std.Json(rename: "textDocument") pub document: VersionedDocument
+    pub document: VersionedDocument
     pub edits: Vec<TextEdit>
+    pub annotated: Vec<AnnotatedTextEdit> = []
 }
 
 /// Checked wire form. Text changes only target open, versioned documents.
@@ -51,10 +53,18 @@ pub struct PreparedEdit {
 
 pub fn PreparedEdit.is_empty(edit: PreparedEdit) -> bool { edit.changes.is_empty() && edit.resources.is_empty() }
 
-/// Whether changes describes the entire edit.
-pub fn PreparedEdit.is_text_only(edit: PreparedEdit) -> bool { edit.resources.is_empty() }
+/// Whether the plain edits in changes describe the entire edit. False if it
+/// has a file operation or an annotated text edit.
+pub fn PreparedEdit.is_text_only(edit: PreparedEdit) -> bool {
+    if !edit.resources.is_empty() { return false }
+    for change in edit.changes { if !change.annotated.is_empty() { return false } }
+    true
+}
 
-priv enum EditStep { Text { change: TextDocumentEdit }, Resource { operation: ResourceOperation } }
+priv enum EditStep {
+    Text { change: TextDocumentEdit, note: Option<ChangeAnnotation> }
+    Resource { operation: ResourceOperation, note: Option<ChangeAnnotation> }
+}
 
 /// Gather steps in the order the editor should apply them. Text edits come
 /// from the borrowed snapshots used to compute them. Heme checks all steps
@@ -67,7 +77,7 @@ pub fn WorkspaceEdit.new() -> WorkspaceEdit { WorkspaceEdit {} }
 
 pub fn WorkspaceEdit.add(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>) {
     let document = VersionedDocument { uri: doc.uri.clone(), version: doc.version, revision: doc.revision }
-    edit.steps.push(.Text(TextDocumentEdit { document, edits }))
+    edit.steps.push(.Text { change: TextDocumentEdit { document, edits }, note: .None })
 }
 
 pub fn Document.edits(doc: Document, move edits: Vec<TextEdit>) -> WorkspaceEdit from {} {
@@ -97,17 +107,23 @@ pub enum EditError {
     TargetMissing
     /// Text edits must precede file operations on the same document.
     LateTextEdit
+    /// An annotation needs a visible label and description, each on one line.
+    InvalidAnnotation
+    /// The editor cannot ask for a confirmation this edit requires.
+    ConfirmationUnsupported
+}
+
+priv fn edit_order(a: TextEdit, b: TextEdit) -> std.Ordering {
+    if a.range.start.line == b.range.start.line {
+        a.range.start.character.cmp(b.range.start.character)
+    } else { a.range.start.line.cmp(b.range.start.line) }
 }
 
 // Inserts at the same point retain their input order. A replacement can
 // follow such inserts, but an insert cannot come after a replacement there.
 priv fn process_edits(doc: Document, mut edits: Vec<TextEdit>, render: bool) -> str from {} fails { EditError } {
     if edits.is_empty() { fail EditError.Empty }
-    edits.sort_by(|a: TextEdit, b: TextEdit| -> std.Ordering {
-        if a.range.start.line == b.range.start.line {
-            a.range.start.character.cmp(b.range.start.character)
-        } else { a.range.start.line.cmp(b.range.start.line) }
-    })
+    edits.sort_by(|a: TextEdit, b: TextEdit| -> std.Ordering { edit_order(a, b) })
     let cursor = EditCursor {}
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
@@ -137,37 +153,78 @@ pub fn Document.apply_edits(doc: Document, move edits: Vec<TextEdit>) -> str fro
     process_edits(doc, mut edits, true)?
 }
 
+// The groups collected so far for one entry of PreparedEdit.changes.
+priv struct TextTarget {
+    plain: bool
+    // One entry per edit once the document has an annotated group.
+    notes: Vec<Option<ChangeAnnotation>> = []
+}
+
 /// Check every step without side effects. One invalid step rejects them all.
-pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit)
+/// The route decides whether the editor can confirm annotated changes. Heme
+/// uses the matching route for each reply.
+pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, route: EditRoute = .ApplyEdit)
     -> PreparedEdit from {} fails { EditError } {
     if edit.steps.is_empty() { fail EditError.Empty }
-    let seen = Map.new<str, bool>()
+    let seen = Map.new<str, u64>()
     let multiple = edit.steps.len() > 1
     let result = PreparedEdit { changes: [] }
+    let targets: Vec<TextTarget> = []
     let plan: Option<ResourcePlan> = .None
+    let support: Option<AnnotationSupport> = .None
     for step in move edit.steps {
         match move step {
-            .Text(change) => {
+            .Text { change, note } => {
                 let uri = change.document.uri
                 if plan is .Some(files) && resource_state(files, resource_key(uri)).is_some() {
                     fail EditError.LateTextEdit
                 }
                 let .Some(doc) = workspace.documents.get(uri) else { fail EditError.Stale }
                 if doc.version != change.document.version || doc.revision != change.document.revision { fail EditError.Stale }
+                let plain = note.is_none()
+                let index = result.changes.len()
                 if multiple {
-                    if seen.contains(uri) { fail EditError.DuplicateDocument }
-                    seen.insert(uri.clone(), true)
+                    if seen.lookup(uri) is .Some(found) {
+                        if plain && targets[found].plain { fail EditError.DuplicateDocument }
+                        index = found
+                    } else { seen.insert(uri.clone(), index) }
                 }
-                let _ = process_edits(doc, mut change.edits, false)?
-                result.changes.push(move change)
+                if plain && index == targets.len() {
+                    let _ = process_edits(doc, mut change.edits, false)?
+                    targets.push(TextTarget { plain: true })
+                    result.changes.push(move change)
+                    continue
+                }
+                // Other groups of this document can follow. Check it at the end.
+                if change.edits.is_empty() { fail EditError.Empty }
+                if !plain && support.is_none() { support = .Some(workspace.annotation_support()) }
+                let kept = settle_annotation(move note, support ?? AnnotationSupport {}, route)?
+                let edits = std.mem.take(mut change.edits)
+                if index == targets.len() {
+                    targets.push(TextTarget { plain: false })
+                    result.changes.push(move change)
+                }
+                while targets[index].notes.len() < result.changes[index].edits.len() { targets[index].notes.push(.None) }
+                if plain { targets[index].plain = true }
+                for item in move edits {
+                    result.changes[index].edits.push(move item)
+                    targets[index].notes.push(kept.clone())
+                }
             },
-            .Resource(operation) => {
+            .Resource { operation, note } => {
                 let files = std.mem.replace(mut plan, .None) ?? ResourcePlan { support: workspace.resource_support() }
                 plan_resource(mut files, workspace.documents, operation)?
                 plan = .Some(move files)
-                result.resources.push(PreparedResource { after: result.changes.len(), operation })
+                if note.is_some() && support.is_none() { support = .Some(workspace.annotation_support()) }
+                let annotation = settle_annotation(move note, support ?? AnnotationSupport {}, route)?
+                result.resources.push(PreparedResource { after: result.changes.len(), operation, annotation })
             },
         }
+    }
+    for i in 0..targets.len() {
+        if targets[i].notes.is_empty() { continue }
+        let .Some(doc) = workspace.documents.get(result.changes[i].document.uri) else { fail EditError.Stale }
+        separate_edits(doc, mut result.changes[i], std.mem.take(mut targets[i].notes))?
     }
     result
 }

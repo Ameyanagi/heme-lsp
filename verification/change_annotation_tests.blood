@@ -1,0 +1,265 @@
+namespace conformance
+
+// Every way an editor can declare annotation support, crossed with each route
+// an edit takes to the editor. The expected bytes are written out here, apart
+// from Heme's own negotiation and encoder.
+@derive(Copy, Eq, Show)
+priv enum NoteFlag { Absent, No, Yes, WrongType, Repeated }
+
+@derive(Copy, Eq, Show)
+priv enum NoteSupport { Absent, Null, Empty, Groups, WrongType, Repeated }
+
+@derive(Copy)
+priv struct NoteProbe { confirm: bool, files: bool }
+
+priv const NOTE_ROUTES: [str; 6] = ["rename", "action", "resolved action", "eager action", "file request", "apply_edit"]
+
+priv fn note_flag_json(flag: NoteFlag) -> str {
+    match flag {
+        .Absent => "",
+        .No => r#","honorsChangeAnnotations":false"#,
+        .Yes => r#","honorsChangeAnnotations":true"#,
+        .WrongType => r#","honorsChangeAnnotations":"true""#,
+        .Repeated => r#","honorsChangeAnnotations":true,"honorsChangeAnnotations":true"#,
+    }
+}
+
+priv fn note_support_json(support: NoteSupport) -> str {
+    match support {
+        .Absent => "",
+        .Null => r#","changeAnnotationSupport":null"#,
+        .Empty => r#","changeAnnotationSupport":{}"#,
+        .Groups => r#","changeAnnotationSupport":{"groupsOnLabel":true}"#,
+        .WrongType => r#","changeAnnotationSupport":true"#,
+        .Repeated => r#","changeAnnotationSupport":{},"changeAnnotationSupport":{}"#,
+    }
+}
+
+priv fn note_caps(versioned: bool, support: NoteSupport, rename: NoteFlag, action: NoteFlag, lazy: bool) -> str {
+    let resolve = if lazy { r#","dataSupport":true,"resolveSupport":{"properties":["edit"]}"# } else { "" }
+    r#"{"workspace":{"applyEdit":true,"fileOperations":{"willCreate":true},"workspaceEdit":{"documentChanges":VERSIONED,"resourceOperations":["delete"]SUPPORT}},"textDocument":{"rename":{"prepareSupport":true RENAME},"codeAction":{"isPreferredSupport":true,"codeActionLiteralSupport":{"codeActionKind":{"valueSet":[]}}RESOLVE ACTION}}}"#
+        .replace("VERSIONED", if versioned { "true" } else { "false" }).replace("SUPPORT}", "${note_support_json(support)}}")
+        .replace(" RENAME", note_flag_json(rename)).replace("RESOLVE", resolve).replace(" ACTION", note_flag_json(action))
+}
+
+priv fn note_edit(probe: NoteProbe, workspace: heme.Workspace) -> heme.WorkspaceEdit {
+    let edit = heme.WorkspaceEdit.new()
+    let .Some(ctx) = workspace.context(S2C_DOC_URI) else { return edit }
+    let note = heme.ChangeAnnotation {
+        label: "Review", description: .Some("Other text"), needs_confirmation: probe.confirm
+    }
+    if ctx.document.range(2, 3) is .Some(late) {
+        edit.add_annotated(ctx.document, move [heme.TextEdit { range: late, new_text: "R" }], note)
+    }
+    if ctx.document.range(0, 1) is .Some(first) {
+        edit.add(ctx.document, move [heme.TextEdit { range: first, new_text: "W" }])
+    }
+    if probe.files { edit.delete_file_annotated("file:///old", note) }
+    edit
+}
+
+priv fn note_service(probe: NoteProbe) -> heme.Server<NoteProbe> fails { heme.CustomRouteError } {
+    let handlers = heme.Handlers<NoteProbe> {
+        rename: .Some({ mut s, ctx, _at, _name, mut _client => .Value(note_edit(s, ctx.workspace)) })
+        code_action_kinds: ["quickfix", "refactor"]
+        code_actions: .Some({ mut s, ctx, _range, request, mut _client =>
+            let action = if request.allows("refactor") { heme.CodeAction.deferred_for("refactor", "Later", 1u64) }
+                else { heme.CodeAction.quick_fix("Now", note_edit(s, ctx.workspace)) }
+            action.is_preferred = true
+            .Value([move action])
+        })
+        resolve_code_action: .Some({ mut s, ctx, _action, mut _client => .Value(.Edit(note_edit(s, ctx.workspace))) })
+    }
+    handlers.project.will_create_files = .Some(heme.FileRequest {
+        filters: [heme.FileOperationFilter.files("**/*")]
+        run: { mut s, workspace, _params, mut _client => .Value(note_edit(s, workspace)) }
+    })
+    handlers.custom_request("note/apply", { mut s, workspace, _params, mut client =>
+        heme.CustomReply.value(match try client.apply_edit(workspace, note_edit(s, workspace)) {
+            .Ok(_) => "sent",
+            .Err(problem) => s2c_client_err_name(problem),
+        })
+    })?
+    heme.Server.new(move probe, move handlers)
+}
+
+priv fn note_ready(probe: NoteProbe, caps: str) -> heme.Server<NoteProbe>
+    fails { heme.CustomRouteError, heme.ProtocolError } {
+    let server = note_service(probe)?
+    let _ = server.handle(s2c_init_payload(caps))?
+    let _ = server.handle(s2c_initialized_payload())?
+    let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
+    server
+}
+
+// What an edit becomes on the wire, or why there is none.
+@derive(Copy, Eq, Show)
+priv enum NoteOutcome { Annotated, Plain, Legacy, Refused, NotOffered }
+
+priv fn note_wire(probe: NoteProbe, outcome: NoteOutcome) -> str {
+    let id = if outcome is .Annotated { r#","annotationId":"1""# } else { "" }
+    let edits = r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"W"},{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"newText":"R"ID}]"#.replace("ID", id)
+    if outcome is .Legacy { return r#"{"changes":{"file:///s2c.txt":EDITS}}"#.replace("EDITS", edits) }
+    let file = if probe.files { r#",{"kind":"delete","uri":"file:///old"ID}"#.replace("ID", id) } else { "" }
+    let confirm = if probe.confirm { r#","needsConfirmation":true"# } else { "" }
+    let notes = if outcome is .Annotated {
+        r#","changeAnnotations":{"1":{"label":"Review"CONFIRM,"description":"Other text"}}"#.replace("CONFIRM", confirm)
+    } else { "" }
+    r#"{"documentChanges":[{"textDocument":{"uri":"file:///s2c.txt","version":1},"edits":EDITSFILE]NOTES}"#
+        .replace("EDITSFILE", "$edits}$file").replace("NOTES", notes)
+}
+
+// The specification's rules, stated without Heme's own types.
+priv fn note_expected(route: str, probe: NoteProbe, versioned: bool, support: NoteSupport, honors: NoteFlag) -> NoteOutcome {
+    let known = support is .Empty | .Groups
+    if !versioned {
+        // Files need documentChanges, and only a rename has an older form.
+        if route == "resolved action" || route == "eager action" || route == "file request" { return .NotOffered }
+        if probe.confirm || probe.files || route == "apply_edit" { return .Refused }
+        return if route == "rename" { .Legacy } else { .NotOffered }
+    }
+    let promised = route == "file request" || route == "apply_edit" || honors is .Yes
+    if probe.confirm && !(known && promised) { return .Refused }
+    if known { .Annotated } else { .Plain }
+}
+
+priv fn note_action_request(kind: str) -> str {
+    r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///s2c.txt"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[],"only":["KIND"]}}}"#.replace("KIND", kind)
+}
+
+// Run one route and return the raw edit, or None if the reply has no edit.
+priv fn note_reply(route: str, mut server: heme.Server<NoteProbe>, mut lazy: heme.Server<NoteProbe>)
+    -> (std.bytes.Bytes, Option<str>) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad } {
+    let path = "result"
+    let out: Vec<std.bytes.Bytes> = if route == "rename" {
+        server.handle(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///s2c.txt"},"position":{"line":0,"character":0},"newName":"x"}}"#)?
+    } else if route == "file request" {
+        server.handle(r#"{"jsonrpc":"2.0","id":2,"method":"workspace/willCreateFiles","params":{"files":[{"uri":"file:///new"}]}}"#)?
+    } else if route == "apply_edit" {
+        path = "params.edit"
+        server.handle(s2c_custom_req(2, "note/apply"))?
+    } else if route == "resolved action" {
+        let offered = lazy.handle(note_action_request("refactor"))?
+        let first = s2c_at(s2c_parse(offered[0])?, "result.0")
+        if first is .Some(action) {
+            assert !s2c_has(action, "edit") && s2c_bool(action, "isPreferred") == .Some(true)
+            path = "result.edit"
+            lazy.handle(r#"{"jsonrpc":"2.0","id":4,"method":"codeAction/resolve","params":ACTION}"#.replace("ACTION", action.encode()))?
+        } else { move offered }
+    } else {
+        path = "result.0.edit"
+        server.handle(note_action_request(if route == "action" { "quickfix" } else { "refactor" }))?
+    }
+    let found = s2c_at(s2c_parse(out[0])?, path)
+    let edit: Option<str> = .None
+    if found is .Some(value) && value.is_object() { edit = .Some(value.encode()) }
+    (out[0].clone(), move edit)
+}
+
+// Check one editor and one edit on all routes.
+priv fn check_note_case(mut matrix: heme.Matrix, versioned: bool, support: NoteSupport, flag: NoteFlag, probe: NoteProbe)
+    needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed } {
+    // The other method always promises the opposite, so a mix-up shows.
+    let other: NoteFlag = if flag is .Yes { .No } else { .Yes }
+    let renames = note_ready(probe, note_caps(versioned, support, flag, other, false))?
+    let actions = note_ready(probe, note_caps(versioned, support, other, flag, false))?
+    let lazy = note_ready(probe, note_caps(versioned, support, other, flag, true))?
+    let known = versioned && support is .Empty | .Groups
+    let seen = renames.workspace().annotation_support()
+    let _ = matrix.always("Workspace.annotation_support agrees", seen == heme.AnnotationSupport {
+        annotations: known, groups_on_label: known && support is .Groups
+        honored_in_renames: known && flag is .Yes, honored_in_code_actions: known && other is .Yes
+    })
+    for route in NOTE_ROUTES {
+        let expected = note_expected(route, probe, versioned, support, flag)
+        let (reply, edit) = if route.contains("action") { note_reply(route, mut actions, mut lazy)? }
+            else { note_reply(route, mut renames, mut lazy)? }
+        let text = reply.to_str()?
+        match expected {
+            .Annotated | .Plain | .Legacy => {
+                let want = std.json.Value.parse(note_wire(probe, expected))?.encode()
+                assert edit == .Some(want)
+                // Exact bytes, including the order of members.
+                assert text.contains(note_wire(probe, expected))
+                matrix.reachable(match expected {
+                    .Annotated => "$route: annotated",
+                    .Plain => "$route: plain",
+                    _ => "rename: single-document fallback",
+                })
+            },
+            .Refused => {
+                if route == "apply_edit" {
+                    let reason = if versioned { "InvalidEdit:EditError.ConfirmationUnsupported" } else { "Unsupported" }
+                    assert text.contains(reason)
+                } else { assert s2c_error_code(reply)? == .Some(-32803) }
+                matrix.reachable("$route: refused")
+            },
+            .NotOffered => {
+                if route == "file request" { assert s2c_error_code(reply)? == .Some(-32601) }
+                else {
+                    assert text.contains(r#""result":[]"#)
+                    matrix.reachable("actions: not offered without versioned edits")
+                }
+            },
+        }
+        if expected is .Refused | .NotOffered {
+            assert edit.is_none()
+            let _ = matrix.always("a refusal carries no edit", !text.contains("newText") && !text.contains("delete"))
+        }
+        if probe.confirm && route.contains("action") && edit.is_some() {
+            let _ = matrix.always("a confirmation is never preferred", !text.contains("isPreferred"))
+        }
+    }
+    matrix.case_checked()
+}
+
+priv const NOTE_PROBES: [NoteProbe; 4] = [
+    NoteProbe { confirm: false, files: false }, NoteProbe { confirm: false, files: true },
+    NoteProbe { confirm: true, files: false }, NoteProbe { confirm: true, files: true }
+]
+
+priv fn change_annotation_matrix() -> heme.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed } {
+    let matrix = heme.Matrix.new()
+    for route in NOTE_ROUTES {
+        for goal in ["annotated", "plain", "refused"] { matrix.expect(.Reachable, "$route: $goal") }
+    }
+    for goal in ["rename: single-document fallback", "actions: not offered without versioned edits"] {
+        matrix.expect(.Reachable, goal)
+    }
+    for goal in ["a refusal carries no edit", "a confirmation is never preferred", "Workspace.annotation_support agrees"] {
+        matrix.expect(.Always, goal)
+    }
+    for versioned in [true, false] {
+        for support in [NoteSupport.Absent, .Null, .Empty, .Groups, .WrongType, .Repeated] {
+            for flag in [NoteFlag.Absent, .No, .Yes, .WrongType, .Repeated] {
+                for probe in NOTE_PROBES { check_note_case(mut matrix, versioned, support, flag, probe)? }
+            }
+        }
+    }
+    assert matrix.sites_len() == 23
+    matrix.finish("Change annotations", 240)
+}
+
+// These 240 cases exceed the step budget of the VM.
+@tag("model", "native")
+test "annotated edits reach only editors that can honor them, on every route" {
+    let _ = change_annotation_matrix()?
+}
+
+@tag("model")
+test "representative editors honor or refuse annotated edits" {
+    let matrix = heme.Matrix.new()
+    for (support, flag) in [(NoteSupport.Groups, NoteFlag.Yes), (.Empty, .No), (.WrongType, .Yes)] {
+        for probe in [NOTE_PROBES[1], NOTE_PROBES[3]] { check_note_case(mut matrix, true, support, flag, probe)? }
+    }
+    check_note_case(mut matrix, false, .Empty, .Yes, NOTE_PROBES[0])?
+}
+
+// One row per matrix above, for the concrete-case coverage report.
+priv fn change_annotation_matrices() -> Vec<heme.MatrixCoverage> needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed } {
+    [change_annotation_matrix()?]
+}
