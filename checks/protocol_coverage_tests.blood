@@ -8,11 +8,15 @@ priv const SMALL_MODEL: str = r#"{"metaData":{"version":"3.18.0"},"requests":[
 {"method":"test/open","messageDirection":"clientToServer"},
 {"method":"$/both","messageDirection":"both"}],"structures":[{"name":"Skipped"}]}"#
 
-priv fn wire_row(method: str, direction: str, kind: str, suite: str) -> WireRow {
+priv fn wire_row_cap(method: str, direction: str, kind: str, suite: str, capability: Option<str>) -> WireRow {
     WireRow {
         method: method.clone(), direction: direction.clone(), kind: kind.clone(), suite: suite.clone()
-        capability: .None, observed: "seen"
+        capability: capability.clone(), observed: "seen"
     }
+}
+
+priv fn wire_row(method: str, direction: str, kind: str, suite: str) -> WireRow {
+    wire_row_cap(method, direction, kind, suite, .None)
 }
 
 priv fn small_report() -> WireReport {
@@ -39,7 +43,7 @@ priv fn rejection(model: str, report: str) -> str {
 
 test "protocol coverage accepts exactly the model in any row order" {
     let report = small_report()
-    let summary = "Protocol coverage matches LSP 3.18.0: 4 methods, 5 directional rows"
+    let summary = "Protocol coverage matches LSP 3.18.0: 4 methods, 5 directional rows, 0 capability paths compared (5 capability-free, 0 model-omitted, 0 non-gating)"
     assert compare_coverage(SMALL_MODEL, std.json.encode(report))? == summary
     let last = report.methods.remove(4)?
     report.methods.insert(0, move last)?
@@ -155,4 +159,235 @@ test "protocol coverage reads both files and reports an unreadable one" {
             std.sys.IoError { .. } => false,
         })
     }
+}
+
+// A model exercising capability matching across incoming, outgoing and both
+// directions, including more-specific dotted paths, `+`-joined outgoing paths,
+// and capability-free rows (with and without an opposite-side capability).
+priv const CAPABILITY_MODEL: str = r#"{"metaData":{"version":"3.18.0"},"requests":[
+{"method":"test/ask","messageDirection":"clientToServer","serverCapability":"askProvider","clientCapability":"textDocument.ask"},
+{"method":"test/sub","messageDirection":"clientToServer","serverCapability":"askProvider.sub","clientCapability":"textDocument.ask.sub"},
+{"method":"test/tokens","messageDirection":"clientToServer","serverCapability":"semanticTokensProvider","clientCapability":"textDocument.semanticTokens"},
+{"method":"test/apply","messageDirection":"serverToClient","clientCapability":"workspace.applyEdit"},
+{"method":"test/refresh","messageDirection":"serverToClient","serverCapability":"serverRefresh","clientCapability":"workspace.codeLens"},
+{"method":"test/init","messageDirection":"clientToServer","serverCapability":null,"clientCapability":null}
+],"notifications":[
+{"method":"test/change","messageDirection":"clientToServer","serverCapability":"textDocumentSync","clientCapability":"textDocument.synchronization"},
+{"method":"test/config","messageDirection":"clientToServer","clientCapability":"workspace.didChangeConfiguration"},
+{"method":"$/duplex","messageDirection":"both","serverCapability":"duplexServer","clientCapability":"duplexClient"},
+{"method":"test/log","messageDirection":"serverToClient"}
+]}"#
+
+priv fn capability_report() -> WireReport {
+    WireReport {
+        schema_version: 1, directional: 11, distinct: 10, tower: 6, incoming: 1, outgoing: 4
+        methods: [
+            wire_row_cap("test/ask", "incoming", "request", "tower", .Some("askProvider")),
+            wire_row_cap("test/sub", "incoming", "request", "tower", .Some("askProvider.sub")),
+            wire_row_cap("test/tokens", "incoming", "request", "tower", .Some("semanticTokensProvider.full")),
+            wire_row_cap("test/init", "incoming", "request", "tower", .None),
+            wire_row_cap("test/change", "incoming", "notification", "tower", .Some("textDocumentSync.change")),
+            wire_row_cap("test/config", "incoming", "notification", "tower", .None),
+            wire_row_cap("$/duplex", "incoming", "notification", "incoming", .Some("duplexServer")),
+            wire_row_cap("$/duplex", "outgoing", "notification", "outgoing", .Some("duplexClient")),
+            wire_row_cap("test/apply", "outgoing", "request", "outgoing",
+                .Some("workspace.applyEdit+workspace.workspaceEdit.documentChanges")),
+            wire_row_cap("test/refresh", "outgoing", "request", "outgoing", .Some("workspace.codeLens.refreshSupport")),
+            wire_row_cap("test/log", "outgoing", "notification", "outgoing", .None),
+        ]
+    }
+}
+
+test "protocol coverage compares capability paths and counts only comparable rows" {
+    let report = capability_report()
+    let summary = "Protocol coverage matches LSP 3.18.0: 10 methods, 11 directional rows, 8 capability paths compared (3 capability-free, 0 model-omitted, 0 non-gating)"
+    assert compare_coverage(CAPABILITY_MODEL, std.json.encode(report))? == summary
+
+    // Order inside `+`-joined outgoing paths and more-specific segments within `+` also match.
+    report.methods[8].capability = .Some("workspace.workspaceEdit.documentChanges+workspace.applyEdit")
+    assert compare_coverage(CAPABILITY_MODEL, std.json.encode(report))? == summary
+    report.methods[8].capability = .Some("workspace.workspaceEdit.documentChanges+workspace.applyEdit.strict")
+    assert compare_coverage(CAPABILITY_MODEL, std.json.encode(report))? == summary
+}
+
+test "protocol coverage catches swapped, opposite-side, less-specific and missing capability paths" {
+    // Swapping two incoming capability paths fails both rows.
+    let swapped_in = capability_report()
+    swapped_in.methods[0].capability = .Some("semanticTokensProvider.full")
+    swapped_in.methods[2].capability = .Some("askProvider")
+    assert small_problems(CAPABILITY_MODEL, swapped_in)? == [
+        "wrong capability for incoming request \"test/ask\": expected serverCapability \"askProvider\", found \"semanticTokensProvider.full\"",
+        "wrong capability for incoming request \"test/tokens\": expected serverCapability \"semanticTokensProvider\", found \"askProvider\"",
+    ]
+
+    // Swapping parent and child capabilities rejects the less-specific path on the child.
+    let swapped_sub = capability_report()
+    swapped_sub.methods[0].capability = .Some("askProvider.sub")
+    swapped_sub.methods[1].capability = .Some("askProvider")
+    assert small_problems(CAPABILITY_MODEL, swapped_sub)? == [
+        "wrong capability for incoming request \"test/sub\": expected serverCapability \"askProvider.sub\", found \"askProvider\"",
+    ]
+
+    // Swapping outgoing capability paths fails both rows.
+    let swapped_out = capability_report()
+    swapped_out.methods[8].capability = .Some("workspace.codeLens.refreshSupport")
+    swapped_out.methods[9].capability = .Some("workspace.applyEdit+workspace.workspaceEdit.documentChanges")
+    assert small_problems(CAPABILITY_MODEL, swapped_out)? == [
+        "wrong capability for outgoing request \"test/apply\": expected clientCapability \"workspace.applyEdit\", found \"workspace.codeLens.refreshSupport\"",
+        "wrong capability for outgoing request \"test/refresh\": expected clientCapability \"workspace.codeLens\", found \"workspace.applyEdit+workspace.workspaceEdit.documentChanges\"",
+    ]
+
+    // Using clientCapability on incoming, serverCapability on outgoing, or swapping a `both` method is rejected.
+    let wrong_side = capability_report()
+    wrong_side.methods[0].capability = .Some("textDocument.ask")
+    wrong_side.methods[5].capability = .Some("workspace.didChangeConfiguration")
+    wrong_side.methods[6].capability = .Some("duplexClient")
+    wrong_side.methods[7].capability = .Some("duplexServer")
+    wrong_side.methods[9].capability = .Some("serverRefresh")
+    assert small_problems(CAPABILITY_MODEL, wrong_side)? == [
+        "wrong capability for incoming request \"test/ask\": expected serverCapability \"askProvider\", found \"textDocument.ask\" (matches clientCapability)",
+        "unexpected capability for incoming notification \"test/config\": model has no serverCapability, found \"workspace.didChangeConfiguration\" (matches clientCapability)",
+        "wrong capability for incoming notification \"$/duplex\": expected serverCapability \"duplexServer\", found \"duplexClient\" (matches clientCapability)",
+        "wrong capability for outgoing notification \"$/duplex\": expected clientCapability \"duplexClient\", found \"duplexServer\" (matches serverCapability)",
+        "wrong capability for outgoing request \"test/refresh\": expected clientCapability \"workspace.codeLens\", found \"serverRefresh\" (matches serverCapability)",
+    ]
+
+    // Missing expected capability paths on incoming and outgoing rows are rejected.
+    let missing_caps = capability_report()
+    missing_caps.methods[0].capability = .None
+    missing_caps.methods[8].capability = .None
+    assert small_problems(CAPABILITY_MODEL, missing_caps)? == [
+        "missing capability for incoming request \"test/ask\": expected serverCapability \"askProvider\", found null",
+        "missing capability for outgoing request \"test/apply\": expected clientCapability \"workspace.applyEdit\", found null",
+    ]
+
+    // Unexpected capability paths on capability-free rows are rejected.
+    let extra_caps = capability_report()
+    extra_caps.methods[3].capability = .Some("askProvider")
+    extra_caps.methods[10].capability = .Some("window.showDocument.support")
+    assert small_problems(CAPABILITY_MODEL, extra_caps)? == [
+        "unexpected capability for incoming request \"test/init\": model has no serverCapability, found \"askProvider\"",
+        "unexpected capability for outgoing notification \"test/log\": model has no clientCapability, found \"window.showDocument.support\"",
+    ]
+
+    // A bare string prefix without a dot boundary or `+` list missing the expected path is rejected.
+    let near_miss = capability_report()
+    near_miss.methods[0].capability = .Some("askProviderExtra")
+    near_miss.methods[8].capability = .Some("workspace.workspaceEdit.documentChanges+workspace.configuration")
+    assert small_problems(CAPABILITY_MODEL, near_miss)? == [
+        "wrong capability for incoming request \"test/ask\": expected serverCapability \"askProvider\", found \"askProviderExtra\"",
+        "wrong capability for outgoing request \"test/apply\": expected clientCapability \"workspace.applyEdit\", found \"workspace.workspaceEdit.documentChanges+workspace.configuration\"",
+    ]
+}
+
+test "protocol coverage rejects malformed capability paths in report and model" {
+    for bad in ["", " ", ".askProvider", "askProvider.", "askProvider..sub", "ask Provider",
+        "askProvider+otherProvider", "<method>.dynamicRegistration"] {
+        let report = capability_report()
+        report.methods[0].capability = .Some(bad.clone())
+        assert small_problems(CAPABILITY_MODEL, report)? == [
+            "invalid capability for incoming request \"test/ask\": ${std.json.encode(bad)}",
+        ]
+    }
+    for bad in ["", "workspace.applyEdit+", "+workspace.applyEdit", "workspace.applyEdit++workspace.configuration",
+        "workspace.applyEdit+workspace.applyEdit", "workspace.applyEdit+bad path", "<method>.dynamicRegistration"] {
+        let report = capability_report()
+        report.methods[8].capability = .Some(bad.clone())
+        assert small_problems(CAPABILITY_MODEL, report)? == [
+            "invalid capability for outgoing request \"test/apply\": ${std.json.encode(bad)}",
+        ]
+    }
+    let report = capability_report()
+    assert small_problems(CAPABILITY_MODEL.replace("\"askProvider\"", "\"\""), report)?
+        .contains("model serverCapability: \"\" for request \"test/ask\"")
+    assert small_problems(CAPABILITY_MODEL.replace("\"workspace.applyEdit\"", "\"bad path\""), report)?
+        .contains("model clientCapability: \"bad path\" for request \"test/apply\"")
+    assert rejection(CAPABILITY_MODEL.replace("\"askProvider\"", "7"), std.json.encode(report))
+        .starts_with("Malformed LSP model: ")
+}
+
+priv const EXCEPTIONS_MODEL: str = r#"{"metaData":{"version":"3.18.0"},"requests":[
+{"method":"typeHierarchy/supertypes","messageDirection":"clientToServer"},
+{"method":"typeHierarchy/subtypes","messageDirection":"clientToServer"},
+{"method":"workspace/textDocumentContent/refresh","messageDirection":"serverToClient"},
+{"method":"client/registerCapability","messageDirection":"serverToClient"},
+{"method":"client/unregisterCapability","messageDirection":"serverToClient"},
+{"method":"window/showMessageRequest","messageDirection":"serverToClient","clientCapability":"window.showMessage"}
+],"notifications":[
+{"method":"notebookDocument/didOpen","messageDirection":"clientToServer"},
+{"method":"notebookDocument/didChange","messageDirection":"clientToServer"},
+{"method":"notebookDocument/didSave","messageDirection":"clientToServer"},
+{"method":"notebookDocument/didClose","messageDirection":"clientToServer"},
+{"method":"textDocument/publishDiagnostics","messageDirection":"serverToClient","clientCapability":"textDocument.publishDiagnostics"},
+{"method":"window/showMessage","messageDirection":"serverToClient","clientCapability":"window.showMessage"}
+]}"#
+
+priv fn exceptions_report() -> WireReport {
+    WireReport {
+        schema_version: 1, directional: 12, distinct: 12, tower: 6, incoming: 0, outgoing: 6
+        methods: [
+            wire_row_cap("typeHierarchy/supertypes", "incoming", "request", "tower", .Some("typeHierarchyProvider")),
+            wire_row_cap("typeHierarchy/subtypes", "incoming", "request", "tower", .Some("typeHierarchyProvider")),
+            wire_row_cap("notebookDocument/didOpen", "incoming", "notification", "tower", .Some("notebookDocumentSync")),
+            wire_row_cap("notebookDocument/didChange", "incoming", "notification", "tower", .Some("notebookDocumentSync")),
+            wire_row_cap("notebookDocument/didSave", "incoming", "notification", "tower", .Some("notebookDocumentSync.save")),
+            wire_row_cap("notebookDocument/didClose", "incoming", "notification", "tower", .Some("notebookDocumentSync")),
+            wire_row_cap("workspace/textDocumentContent/refresh", "outgoing", "request", "outgoing",
+                .Some("workspace.textDocumentContent")),
+            wire_row_cap("client/registerCapability", "outgoing", "request", "outgoing",
+                .Some("<method>.dynamicRegistration")),
+            wire_row_cap("client/unregisterCapability", "outgoing", "request", "outgoing",
+                .Some("<method>.dynamicRegistration")),
+            wire_row_cap("window/showMessageRequest", "outgoing", "request", "outgoing", .None),
+            wire_row_cap("textDocument/publishDiagnostics", "outgoing", "notification", "outgoing", .None),
+            wire_row_cap("window/showMessage", "outgoing", "notification", "outgoing", .None),
+        ]
+    }
+}
+
+test "protocol coverage narrows LSP 3.18 capability exceptions and rejects drift on them" {
+    let report = exceptions_report()
+    assert compare_coverage(EXCEPTIONS_MODEL, std.json.encode(report))? ==
+        "Protocol coverage matches LSP 3.18.0: 12 methods, 12 directional rows, 0 capability paths compared (0 capability-free, 9 model-omitted, 3 non-gating)"
+
+    // Swapped or wrong capability paths on model-omitted and non-gating exception rows are still rejected.
+    let drifted = exceptions_report()
+    drifted.methods[0].capability = .Some("callHierarchyProvider")
+    drifted.methods[2].capability = .Some("notebookDocumentSync.save")
+    drifted.methods[4].capability = .Some("notebookDocumentSync")
+    drifted.methods[6].capability = .Some("workspace.configuration")
+    drifted.methods[7].capability = .Some("workspace.applyEdit")
+    drifted.methods[9].capability = .Some("window.showDocument.support")
+    drifted.methods[10].capability = .Some("window.showMessage")
+    drifted.methods[11].capability = .Some("window.showDocument.support")
+    assert small_problems(EXCEPTIONS_MODEL, drifted)? == [
+        "unexpected capability for incoming request \"typeHierarchy/supertypes\": model has no serverCapability, found \"callHierarchyProvider\"",
+        "unexpected capability for incoming notification \"notebookDocument/didOpen\": model has no serverCapability, found \"notebookDocumentSync.save\"",
+        "unexpected capability for incoming notification \"notebookDocument/didSave\": model has no serverCapability, found \"notebookDocumentSync\"",
+        "unexpected capability for outgoing request \"workspace/textDocumentContent/refresh\": model has no clientCapability, found \"workspace.configuration\"",
+        "unexpected capability for outgoing request \"client/registerCapability\": model has no clientCapability, found \"workspace.applyEdit\"",
+        "wrong capability for outgoing request \"window/showMessageRequest\": expected clientCapability \"window.showMessage\", found \"window.showDocument.support\"",
+        "wrong capability for outgoing notification \"textDocument/publishDiagnostics\": expected clientCapability \"textDocument.publishDiagnostics\", found \"window.showMessage\"",
+        "wrong capability for outgoing notification \"window/showMessage\": expected clientCapability \"window.showMessage\", found \"window.showDocument.support\"",
+    ]
+
+    // If a model supplies serverCapability on a previously omitted row, normal comparison overrides the exception.
+    let populated = EXCEPTIONS_MODEL.replace(
+        r#"{"method":"notebookDocument/didOpen","messageDirection":"clientToServer"}"#,
+        r#"{"method":"notebookDocument/didOpen","messageDirection":"clientToServer","serverCapability":"customNotebookSync"}"#)
+    assert small_problems(populated, exceptions_report())? == [
+        "wrong capability for incoming notification \"notebookDocument/didOpen\": expected serverCapability \"customNotebookSync\", found \"notebookDocumentSync\"",
+    ]
+    let matched_populated = exceptions_report()
+    matched_populated.methods[2].capability = .Some("customNotebookSync")
+    assert compare_coverage(populated, std.json.encode(matched_populated))? ==
+        "Protocol coverage matches LSP 3.18.0: 12 methods, 12 directional rows, 1 capability paths compared (0 capability-free, 8 model-omitted, 3 non-gating)"
+
+    // If a model changes the clientCapability of a non-gating row, null is no longer exempted.
+    let changed_non_gating = EXCEPTIONS_MODEL.replace(
+        r#"{"method":"window/showMessage","messageDirection":"serverToClient","clientCapability":"window.showMessage"}"#,
+        r#"{"method":"window/showMessage","messageDirection":"serverToClient","clientCapability":"window.showMessageRequired"}"#)
+    assert small_problems(changed_non_gating, exceptions_report())? == [
+        "missing capability for outgoing notification \"window/showMessage\": expected clientCapability \"window.showMessageRequired\", found null",
+    ]
 }

@@ -28,10 +28,39 @@ To use the same snapshot offline, pass its path as the only argument to
 CI runs it before publishing the reports.
 
 The comparison expands `both` into two directions and matches method,
-direction and message kind for each observation. A count alone could miss
-a duplicated method that replaced a missing method. When updating the
-protocol version, review changes to the model, the method inventories
-and the wire tests together before updating the pinned URL and digest.
+direction, message kind and reported capability path for each observation.
+Incoming rows compare against the model's `serverCapability` and outgoing
+rows compare against its `clientCapability`, accepting valid more-specific
+dotted paths (such as `textDocumentSync.change` under `textDocumentSync`,
+`semanticTokensProvider.full` under `semanticTokensProvider`, and
+`workspace.codeLens.refreshSupport` under `workspace.codeLens`) and
+`+`-joined outgoing capability sets that include a matching path (such as
+`workspace/applyEdit` requiring
+`workspace.applyEdit+workspace.workspaceEdit.documentChanges`).
+A count alone could miss a duplicated method that replaced a missing method,
+and checking method identity alone could miss drifted or swapped capability
+paths.
+
+The summary line reports how many of the 97 directional rows had directly
+comparable capability paths (`70`) alongside the remaining rows:
+
+- `15` capability-free rows where neither the model (for that direction) nor
+  the report names a capability.
+- `9` narrow LSP 3.18.0 model-omitted exceptions where `metaModel.json` leaves
+  `serverCapability` or `clientCapability` absent (`notebookDocument/didOpen`,
+  `notebookDocument/didChange`, `notebookDocument/didSave`,
+  `notebookDocument/didClose`, `typeHierarchy/supertypes`,
+  `typeHierarchy/subtypes`, `workspace/textDocumentContent/refresh`,
+  `client/registerCapability` and `client/unregisterCapability`).
+- `3` narrow LSP 3.18.0 non-gating outgoing exceptions
+  (`textDocument/publishDiagnostics`, `window/showMessage` and
+  `window/showMessageRequest`) where `metaModel.json` points `clientCapability`
+  at optional payload-options objects while LSP permits emission to a minimal
+  `{}` client, so the report records `null`.
+
+When updating the protocol version, review changes to the model, the method
+inventories, the explicit exceptions and the wire tests together before
+updating the pinned URL and digest.
 
 ## What counts
 
@@ -78,4 +107,6 @@ Add it to its inventory and exercise it in the matching wire test. For an incomi
 - `capability` is inventory metadata. The wire tests check advertisement and negotiation separately.
 - Outgoing rows prove emission. The [request tests](../verification/server_to_client_requests_tests.blood) check the editor's replies.
 - The test calls `Server.handle` directly, and `Execution` for `$/cancelRequest`. The [native peer](../checks/protocol.blood) covers stdio.
-- The comparison checks method identity, direction and message kind. It does not compare parameter and result schemas or capability paths.
+- The comparison checks method identity, direction, message kind and reported capability paths against `metaModel.json`'s `serverCapability` (incoming) and `clientCapability` (outgoing). It does not compare parameter, result, error or registration-option schemas.
+- More-specific dotted suffixes beyond the model's capability prefix (such as `.change` under `textDocumentSync`) and additional `+`-joined outgoing paths (such as `workspace.workspaceEdit.documentChanges` on `workspace/applyEdit`) are checked for dotted-path syntax and uniqueness, not resolved against `ServerCapabilities` or `ClientCapabilities` type definitions.
+- For the 12 explicit LSP 3.18.0 exception rows (`9` model-omitted and `3` non-gating outgoing), the checker enforces narrow per-method allowances rather than inferring paths from structure definitions. If a newer model populates a previously omitted capability field, normal model comparison applies instead.
