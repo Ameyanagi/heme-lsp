@@ -1,0 +1,308 @@
+namespace conformance
+
+// The provider from docs/background-work.md with two pages. A page is checked
+// once nothing has changed for two ticks. Saving checks it at once, and new
+// rules from the host check every open page again. The model says what the
+// editor shows after each action and how far away the next check is.
+priv const PROOF_PAUSE: u8 = 2
+priv const PROOF_NOVEL: str = "untitled:novel"
+priv const PROOF_NOTES: str = "untitled:notes"
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum ProofPage { Novel, Notes }
+
+// Only the novel is edited and saved. One busy page is enough to disturb the other.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum ProofAction { Open { page: ProofPage }, Close { page: ProofPage }, Type, Save, Rules, Tick }
+
+// The text and the rules that a published result refers to.
+@derive(Copy, Eq, std.Hash)
+priv struct ProofResult { text: u8, rules: u8 }
+
+@derive(Copy, Eq, std.Hash)
+priv struct ProofSheet {
+    open: bool = false
+    text: u8 = 0
+    // Ticks until the next check. Zero means that none is pending.
+    left: u8 = 0
+    shown: Option<ProofResult> = .None
+    // Results that the last action sent, counting the empty one on closing.
+    sent: u8 = 0
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct ProofDesk { novel: ProofSheet = ProofSheet {}, notes: ProofSheet = ProofSheet {}, rules: u8 = 0 }
+
+// Without the second page the graph is small enough for the interpreter.
+@derive(Copy)
+priv struct ProofModel { notes: bool = true }
+
+priv fn proof_checked(sheet: ProofSheet, rules: u8) -> ProofSheet {
+    ProofSheet { open: true, text: sheet.text, shown: .Some(ProofResult { text: sheet.text, rules }), sent: 1 }
+}
+
+priv fn proof_sheet_step(sheet: ProofSheet, page: ProofPage, action: ProofAction, rules: u8) -> ProofSheet {
+    let next = ProofSheet { sent: 0, ..sheet }
+    let meant = match action { .Open(target) | .Close(target) => target == page, .Type | .Save => page is .Novel, _ => true }
+    if !meant { return next }
+    match action {
+        .Open(_) => return ProofSheet { open: true, left: PROOF_PAUSE },
+        .Close(_) => return ProofSheet { sent: 1 },
+        .Type => { next.text = 1 - sheet.text; next.left = PROOF_PAUSE },
+        .Save => return proof_checked(sheet, rules),
+        .Rules => if sheet.open { next.left = PROOF_PAUSE },
+        .Tick => {
+            if sheet.left == 1 { return proof_checked(sheet, rules) }
+            if sheet.left > 1 { next.left -= 1 }
+        },
+    }
+    next
+}
+
+impl verify.Named<ProofAction> for ProofModel {
+    fn action_name(_m: Self, action: ProofAction) -> str { "$action" }
+}
+
+impl verify.Model<ProofDesk, ProofAction> for ProofModel {
+    fn init(_m: Self, mut out: Vec<ProofDesk>) { out.push(ProofDesk {}) }
+
+    fn actions(m: Self, s: ProofDesk, mut out: Vec<ProofAction>) {
+        out.push(if s.novel.open { .Close(.Novel) } else { .Open(.Novel) })
+        if m.notes { out.push(if s.notes.open { .Close(.Notes) } else { .Open(.Notes) }) }
+        if s.novel.open { out.push(.Type); out.push(.Save) }
+        out.push(.Rules)
+        out.push(.Tick)
+    }
+
+    fn step(_m: Self, s: ProofDesk, action: ProofAction) -> Option<ProofDesk> {
+        let rules = if action is .Rules { 1 - s.rules } else { s.rules }
+        .Some(ProofDesk {
+            novel: proof_sheet_step(s.novel, .Novel, action, rules)
+            notes: proof_sheet_step(s.notes, .Notes, action, rules)
+            rules
+        })
+    }
+
+    // What a person sees, whatever the provider had to do for it.
+    fn check(_m: Self, s: ProofDesk, mut broken: Vec<verify.FailureId>) {
+        for sheet in [s.novel, s.notes] {
+            let current = sheet.shown == .Some(ProofResult { text: sheet.text, rules: s.rules })
+            if sheet.open && sheet.left == 0 && !current {
+                broken.push(verify.FailureId.invariant("proof", .Custom("an old result stays")))
+            }
+            if !sheet.open && (sheet.left > 0 || sheet.shown.is_some()) {
+                broken.push(verify.FailureId.invariant("proof", .Custom("a closed page is checked")))
+            }
+            if sheet.sent > 1 { broken.push(verify.FailureId.invariant("proof", .Custom("a page is checked twice"))) }
+        }
+    }
+}
+
+// Mistakes that a provider can make with alarms. The replay has to notice each.
+@derive(Copy, Eq)
+priv enum ProofSlip { Nothing, KeyPerVersion, KeepsAlarmOnSave, ForgetsOpenPages, ChecksClosedPages }
+
+@derive(Copy)
+priv struct Proofreader { rules: u8 = 0, slip: ProofSlip = .Nothing }
+
+priv fn proof_now(p: Proofreader, workspace: heme.Workspace, uri: str, mut client: heme.Client) {
+    let .Some(ctx) = workspace.context(uri) else {
+        if p.slip is .ChecksClosedPages { client.publish_unversioned(uri, move [proof_note("0", p.rules)]) }
+        return
+    }
+    client.publish_diagnostics(ctx.document, move [proof_note(ctx.document.text(), p.rules)])
+}
+
+priv fn proof_note(text: str, rules: u8) -> heme.Diagnostic {
+    let start = heme.Position { line: 0, character: 0 }
+    heme.Diagnostic { range: heme.Range { start, end: start }, message: "text $text, rules $rules" }
+}
+
+priv fn proof_key(p: Proofreader, doc: heme.Document) -> str {
+    if p.slip is .KeyPerVersion { "${doc.uri()}#${doc.version()}" } else { doc.uri().to_owned() }
+}
+
+priv fn proof_later(mut p: Proofreader, ctx: heme.Context, mut client: heme.Client) {
+    if !client.set_alarm(proof_key(p, ctx.document), PROOF_PAUSE.to_u64()) {
+        proof_now(p, ctx.workspace, ctx.document.uri(), mut client)
+    }
+}
+
+priv fn proof_saved(mut p: Proofreader, ctx: heme.Context, _text: Option<str>, mut client: heme.Client) {
+    if !(p.slip is .KeepsAlarmOnSave) { let _ = client.cancel_alarm(proof_key(p, ctx.document)) }
+    proof_now(p, ctx.workspace, ctx.document.uri(), mut client)
+}
+
+priv fn proof_event(mut p: Proofreader, workspace: heme.Workspace, event: heme.HostEvent, mut client: heme.Client) {
+    p.rules = event.decode<u8>() ?? 9
+    if p.slip is .ForgetsOpenPages { return }
+    for uri in workspace.documents.uris() {
+        let .Some(ctx) = workspace.context(uri) else { continue }
+        let _ = client.set_alarm(proof_key(p, ctx.document), PROOF_PAUSE.to_u64())
+    }
+}
+
+priv fn proof_alarm(mut p: Proofreader, workspace: heme.Workspace, key: str, mut client: heme.Client) {
+    // A mistaken key has a version after the URI.
+    for uri in [PROOF_NOVEL, PROOF_NOTES] { if key.starts_with(uri) { proof_now(p, workspace, uri, mut client) } }
+}
+
+priv fn proof_editor(slip: ProofSlip) -> heme.TestClient<Proofreader> from {} fails { heme.TestError } {
+    heme.TestClient.new(heme.Server.new(move Proofreader { slip }, analyze: .Some(proof_later)
+        host_event: .Some(proof_event), alarm: .Some(proof_alarm), project: .{ did_save: .Some(proof_saved) }))?
+}
+
+// An editor that remembers the last result for each page, as a real one does.
+priv struct ProofSession {
+    initial: heme.TestClient<Proofreader>
+    editor: heme.TestClient<Proofreader>
+    shown: [Option<ProofResult>; 2] = [.None, .None]
+    sent: [u8; 2] = [0, 0]
+    broken: bool = false
+}
+
+priv fn proof_uri(page: ProofPage) -> str { if page is .Novel { PROOF_NOVEL } else { PROOF_NOTES } }
+
+priv fn proof_act(mut editor: heme.TestClient<Proofreader>, action: ProofAction) fails { heme.TestError } {
+    match action {
+        .Open(page) => editor.open(proof_uri(page), "text", "0")?,
+        .Close(page) => editor.close(proof_uri(page))?,
+        .Type => {
+            let old = if editor.workspace().context(PROOF_NOVEL) is .Some(ctx) { ctx.document.text() == "0" } else { false }
+            editor.replace(PROOF_NOVEL, if old { "1" } else { "0" })?
+        },
+        .Save => editor.did_save(PROOF_NOVEL, .None)?,
+        .Rules => editor.post("rules", 1 - editor.state().rules)?,
+        .Tick => editor.advance(1)?,
+    }
+}
+
+priv fn ProofSession.receive(mut c: ProofSession) {
+    c.sent = [0, 0]
+    for message in c.editor.messages() {
+        let .Ok(news) = try message.params<heme.PublishedDiagnostics>() else { c.broken = true; continue }
+        let at: u64 = if news.uri == PROOF_NOVEL { 0 } else { 1 }
+        c.sent[at] += 1
+        c.shown[at] = .None
+        for finding in news.diagnostics {
+            for text in 0u8..2 {
+                for rules in 0u8..2 {
+                    if finding.message == "text $text, rules $rules" { c.shown[at] = .Some(ProofResult { text, rules }) }
+                }
+            }
+        }
+        if news.diagnostics.len() > 1 || (news.diagnostics.len() == 1 && c.shown[at].is_none()) { c.broken = true }
+    }
+}
+
+// Nothing public tells how long an alarm still waits. Let a copy of the editor
+// run ahead until it sends something for the page.
+priv fn proof_left(editor: heme.TestClient<Proofreader>) -> [u8; 2] {
+    let left: [u8; 2] = [0, 0]
+    let ahead = editor.clone()
+    for tick in 1u8..PROOF_PAUSE + 2 {
+        if (try ahead.advance(1)).is_err() { return [9, 9] }
+        if left[0] == 0 && ahead.diagnostics(PROOF_NOVEL).is_some() { left[0] = tick }
+        if left[1] == 0 && ahead.diagnostics(PROOF_NOTES).is_some() { left[1] = tick }
+    }
+    left
+}
+
+priv fn ProofSession.sheet(c: ProofSession, at: u64, left: u8) -> ProofSheet {
+    let text: u8 = 0
+    let open = false
+    if c.editor.workspace().context(if at == 0 { PROOF_NOVEL } else { PROOF_NOTES }) is .Some(ctx) {
+        open = true
+        if ctx.document.text() == "1" { text = 1 }
+    }
+    ProofSheet { open, text, left, shown: c.shown[at], sent: if c.broken { 9 } else { c.sent[at] } }
+}
+
+impl verify.Sut<ProofDesk, ProofAction> for ProofSession {
+    fn reset(mut c: Self) {
+        c.editor = c.initial.clone()
+        c.shown = [.None, .None]
+        c.sent = [0, 0]
+        c.broken = false
+    }
+    fn apply(mut c: Self, action: ProofAction) fails { verify.Refused } {
+        if (try proof_act(mut c.editor, action)).is_err() { fail verify.Refused {} }
+        c.receive()
+    }
+    fn observe(c: Self) -> ProofDesk {
+        let left = proof_left(c.editor)
+        ProofDesk { novel: c.sheet(0, left[0]), notes: c.sheet(1, left[1]), rules: c.editor.state().rules }
+    }
+}
+
+priv fn proof_session(slip: ProofSlip) -> ProofSession fails { heme.TestError } {
+    let editor = proof_editor(slip)?
+    ProofSession { initial: editor.clone(), editor: move editor }
+}
+
+priv fn debounce_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { heme.TestError } {
+    let spec = verify.spec<ProofModel, ProofDesk, ProofAction>(ProofModel {})
+    let graph = spec.explore(.{ name: "debounced checks", deadlock: true })
+    assert graph.is_exhausted() && graph.states_len() == 444 && graph.generated_edges() == 2592
+    let sut = proof_session(.Nothing)?
+    heme_verify.replay_graph("debounced checks", spec, graph, mut sut, [
+        ("typing starts the pause again", { s, a, t => a is .Type && s.novel.left == 1 && t.novel.left == 2 }),
+        ("nothing is checked before the pause is over", { s, a, t => a is .Tick && s.novel.left == 2 && t.novel.sent == 0 }),
+        ("one check replaces an old result after a pause", { s, a, t =>
+            a is .Tick && s.novel.shown == .Some(ProofResult { text: 0, rules: 0 }) &&
+                t.novel.shown == .Some(ProofResult { text: 1, rules: 0 }) && t.novel.sent == 1
+        }),
+        ("a busy page does not hold up the other", { s, a, t =>
+            a is .Tick && s.novel.left == 2 && t.novel.sent == 0 && t.notes.sent == 1
+        }),
+        ("two pages are checked in the same tick", { _s, a, t => a is .Tick && t.novel.sent == 1 && t.notes.sent == 1 }),
+        ("saving checks at once and drops the check that was waiting", { s, a, t =>
+            a is .Save && s.novel.left > 0 && t.novel.left == 0 && t.novel.sent == 1
+        }),
+        ("new rules check a page that nobody has touched", { s, a, t =>
+            a is .Rules && s.notes.open && s.notes.left == 0 && t.notes.left == 2
+        }),
+        ("new rules leave a closed page alone", { s, a, t => a is .Rules && !s.notes.open && s.notes == t.notes }),
+        ("closing a page ends its wait", { s, a, t => a == .Close(.Novel) && s.novel.left > 0 && t.novel.left == 0 }),
+        ("a page that opens again waits like a new one", { s, a, t =>
+            a == .Open(.Novel) && s.novel.sent == 1 && t.novel.left == 2 && t.novel.shown.is_none()
+        }),
+    ])
+}
+
+@tag("model", "native")
+test "debounced checks catch up with the text and the rules after every pause" {
+    let _ = debounce_coverage()?
+}
+
+@tag("model")
+test "debounced checks of a single page behave the same on every engine" {
+    let spec = verify.spec<ProofModel, ProofDesk, ProofAction>(ProofModel { notes: false })
+    let graph = spec.explore(.{ name: "debounced checks of one page", deadlock: true })
+    assert graph.is_exhausted() && graph.states_len() == 52 && graph.generated_edges() == 252
+    let sut = proof_session(.Nothing)?
+    spec.try_conform(graph, mut sut, .{ name: "debounced checks of one page" }).assert_proved()
+}
+
+@tag("model")
+test "the debounce replay notices four common mistakes with alarms" {
+    let spec = verify.spec<ProofModel, ProofDesk, ProofAction>(ProofModel { notes: false })
+    let graph = spec.explore(.{ name: "debounce mistakes" })
+    let mistakes: Vec<(ProofSlip, str, Vec<ProofAction>)> = [
+        // Saving can only cancel the alarm of the last edit.
+        (.KeyPerVersion, "every edit has its own alarm", [.Open(.Novel), .Type, .Save]),
+        (.KeepsAlarmOnSave, "a saved page is checked again", [.Open(.Novel), .Save]),
+        (.ForgetsOpenPages, "new rules wait for an edit", [.Open(.Novel), .Save, .Rules]),
+        (.ChecksClosedPages, "a closed page gets a result", [.Open(.Novel), .Close(.Novel)]),
+    ]
+    for (slip, name, path) in mistakes {
+        let sut = proof_session(slip)?
+        let proof = spec.try_conform(graph, mut sut, .{ name: name.clone() })
+        let .Violated { witness: verify.Witness.Edge { steps, .. }, .. } = proof else {
+            std.test.fail_msg("The replay accepts a mistake: $name")
+            continue
+        }
+        assert steps == path
+        verify.breaks(name, proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

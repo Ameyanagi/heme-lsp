@@ -1,0 +1,185 @@
+namespace heme
+
+// Every callback logs one line, so messages() shows the order of time.
+@derive(Copy)
+priv struct Clockwork { rung: u64 = 0 }
+
+priv fn clockwork() -> Server<Clockwork> {
+    Server.new(move Clockwork {}, move Handlers<Clockwork> {
+        host_event: .Some({ mut _s, _w, event, mut client => {
+            let ms = event.decode<u64>() ?? 0
+            if event.name == "ask" {
+                let id = client.send_request_no_params("test/ask") ?? 0
+                let _ = client.set_timeout(id, ms)
+            } else if !client.set_alarm(event.name, ms) { client.log_message(.Error, "refused") }
+        } })
+        alarm: .Some({ mut s, _w, key, mut client => {
+            s.rung += 1
+            client.log_message(.Info, "$key")
+            if key == "chain" { let _ = client.set_alarm("link", 3) }
+            if key == "loop" { let _ = client.set_alarm("loop", 1) }
+        } })
+        response: .Some({ mut _s, _w, reply, mut client =>
+            client.log_message(.Info, "#${reply.id} late ${reply.timed_out()}")
+        })
+    })
+}
+
+priv fn logged(c: TestClient<Clockwork>) -> Vec<str> fails { TestError } {
+    let out: Vec<str> = []
+    for message in c.messages() {
+        if message.method == "window/logMessage" {
+            out.push(message.params<WindowMessage>()?.message.clone())
+        } else { out.push(message.method.clone()) }
+    }
+    out
+}
+
+test "advance runs alarms and reply limits in the order of time" {
+    let c = TestClient.new(clockwork())?
+    c.post("b", 20u64)?
+    c.post("a", 10u64)?
+    c.post("ask", 15u64)?
+    assert logged(c)? == ["test/ask"]
+    c.advance(9)?
+    assert logged(c)?.is_empty() && c.state().rung == 0
+    c.advance(1)?
+    assert logged(c)? == ["a"]
+    // One call can cover all of it and stops exactly at its end.
+    c.advance(10)?
+    assert logged(c)? == ["$/cancelRequest", "#1 late true", "b"]
+    c.advance(std.u64.MAX)?
+    assert logged(c)?.is_empty()
+    c.shutdown()?
+}
+
+test "time that passes covers alarms set meanwhile and restarts with each reset" {
+    let c = TestClient.new(clockwork())?
+    c.post("chain", 2u64)?
+    c.advance(4)?
+    assert logged(c)? == ["chain"]
+    c.advance(1)?
+    assert logged(c)? == ["link"]
+    c.post("loop", 1u64)?
+    c.advance(4)?
+    assert logged(c)? == ["loop", "loop", "loop", "loop"]
+    c.post("loop", 5u64)?
+    c.advance(4)?
+    c.post("loop", 5u64)?
+    c.advance(4)?
+    assert logged(c)?.is_empty()
+    c.advance(1)?
+    assert logged(c)? == ["loop"]
+}
+
+// The largest time stands for never, also at the end of the clock.
+test "an endless alarm neither rings nor hangs a test" {
+    let c = TestClient.new(clockwork())?
+    c.post("never", std.u64.MAX)?
+    c.advance(std.u64.MAX)?
+    c.post("loop", 1u64)?
+    c.advance(std.u64.MAX)?
+    assert logged(c)?.is_empty() && c.state().rung == 0
+}
+
+test "only advance moves the clock" {
+    let c = TestClient.new(clockwork())?
+    c.post("a", 1u64)?
+    c.open("untitled:a", "x", "one")?
+    c.replace("untitled:a", "two")?
+    c.advance(0)?
+    assert logged(c)?.is_empty() && c.state().rung == 0
+    c.post("ask", 0u64)?
+    // An explicit timeout needs no clock and leaves the alarm alone.
+    c.timeout(1)?
+    assert logged(c)? == ["$/cancelRequest", "#1 late true"]
+    c.advance(1)?
+    assert logged(c)? == ["a"]
+    c.advance(9)?
+    assert logged(c)?.is_empty()
+}
+
+priv fn post_part(mut c: TestClient<Clockwork>) fails { TestError } {
+    let line = "name:value".repeat(3)
+    c.post(line[0..4], line[5..10])?
+}
+
+// Callers often have no more than a view, such as the URI of a document. Blood
+// refuses these calls if anything here keeps it.
+test "keys, names and values can be text that the caller only borrows" {
+    let c = TestClient.new(Server.new(move Clockwork {}, move Handlers<Clockwork> {
+        analyze: .Some({ mut _s, ctx, mut client => {
+            let _ = client.cancel_alarm(ctx.document.uri())
+            let _ = client.set_alarm(ctx.document.uri(), 1)
+        } })
+        host_event: .Some({ mut _s, _w, event, mut client =>
+            client.log_message(.Info, "${event.name} ${event.decode<str>() ?? ""}")
+        })
+        alarm: .Some({ mut _s, _w, key, mut client => client.log_message(.Info, key) })
+    }))?
+    post_part(mut c)?
+    assert logged(c)? == ["name value"]
+    c.open("untitled:a", "x", "one")?
+    c.advance(1)?
+    assert logged(c)? == ["untitled:a"]
+}
+
+// Reports about running work are not pages of a list, whoever sends them. Here
+// that is an alarm, an event and a command whose question got no answer.
+test "progress from alarms, events and late replies is not taken for partial results" {
+    let work = ProgressToken.String("work")
+    let c = TestClient.with_options(Server.new(move EmptyParams {}, move Handlers<EmptyParams> {
+        initialized: .Some({ mut _s, _w, mut client => let _ = try client.create_work_done_progress(.String("work")) })
+        response: .Some({ mut _s, _w, _reply, mut client =>
+            let _ = try client.progress(.String("work"), "Indexing")
+            let _ = client.set_alarm("tick", 5)
+        })
+        alarm: .Some({ mut _s, _w, _key, mut client =>
+            let _ = try client.progress_report(.String("work"), WorkDoneProgressReport { message: .Some("Halfway") })
+        })
+        host_event: .Some({ mut _s, _w, _event, mut client => let _ = try client.progress_end(.String("work"), .None) })
+        project: ProjectHandlers<EmptyParams> {
+            commands: ["rt.timeout"], execute_command_roundtrip: .Some(roundtrip_progress_cmd)
+        }
+    }), move TestOptions { profile: .Modern })?
+    c.respond_null(c.messages()[0].id.get()?)?
+    c.advance(5)?
+    let ticks: Vec<JsonValue> = c.partial_results(work)?
+    assert c.messages().len() == 1 && ticks.is_empty()
+    c.post("done", true)?
+    let ends: Vec<JsonValue> = c.partial_results(work)?
+    assert c.messages().len() == 1 && ends.is_empty()
+
+    c.next_request(move TestRequestOptions {
+        work_done_token: .Some(work.clone()), partial_result_token: .Some(.String("pages"))
+    })?
+    let id = c.start_execute_command(ExecuteCommandParams { command: "rt.timeout" })?
+    c.advance(500)?
+    let late: Vec<JsonValue> = c.partial_results(work)?
+    let pages: Vec<CustomKindPart> = c.partial_results(.String("pages"))?
+    assert late.is_empty() && pages == [CustomKindPart { kind: "end", value: 2 }]
+    assert c.take_response(id)?.decode<str>()? == "done"
+    c.shutdown()?
+}
+
+priv fn refusal<T>(result: Result<T, TestError>) -> str {
+    if result is .Err(.Unexpected(message)) { message.clone() } else { "" }
+}
+
+test "posts and time explain why a test client refuses them" {
+    let c = TestClient.new(clockwork())?
+    assert refusal(try c.post("", 1u64)).contains("name")
+    c.post("a", 1u64)?
+    c.shutdown()?
+    assert refusal(try c.post("late", 1u64)).contains("between initialized and shutdown")
+    assert refusal(try c.advance(1)).contains("exited") && c.state().rung == 0
+    let deaf = TestClient.new(Server.new(move Clockwork {}, move Handlers<Clockwork> {}))?
+    assert refusal(try deaf.post("a", 1u64)).contains("no handler")
+    deaf.advance(1)?
+}
+
+@tag("native")
+test "a test client refuses a post that no session would accept" {
+    let c = TestClient.new(clockwork())?
+    assert refusal(try c.post("big", "b".repeat(MAX_MESSAGE_BYTES))).contains("16 MiB")
+}
