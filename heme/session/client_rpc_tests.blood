@@ -59,35 +59,92 @@ test "client RPC correlates across documents and out of order, with callback fol
     assert server.service.replies == ["example/ask 2 2", "example/ask 1 -32800 Stopped 42", "example/more 3 3"]
 }
 
-test "client RPC never treats a malformed or unknown response as a pending answer" {
+test "client RPC never treats an ambiguous, non-2.0, request-like or unknown response as a pending answer" {
     let server = rpc_server()
     let _ = server.handle(INIT)?
     let _ = server.handle(READY)?
     for bad in [
         r#"{"jsonrpc":"2.0","id":"1","result":{"n":2}}"#,
         r#"{"jsonrpc":"2.0","id":1.0,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":1e0,"result":null}"#,
         r#"{"jsonrpc":"2.0","id":null,"result":null}"#,
         r#"{"jsonrpc":"2.0","id":2147483648,"result":null}"#,
         r#"{"jsonrpc":"2.0","id":-1,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":0,"result":null}"#,
         r#"{"jsonrpc":"2.0","id":3,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"id":1,"result":"\ud800"}"#,
         r#"{"jsonrpc":"2.0","id":1,"\u0069d":2,"result":null}"#,
-        r#"{"jsonrpc":"2.0","id":1,"result":0,"error":null}"#,
-        r#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":false}}"#,
-        r#"{"jsonrpc":"2.0","id":1,"error":{"code":2147483648,"message":"bad"}}"#,
-        r#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"code":2,"message":"bad"}}"#,
-        r#"{"jsonrpc":"2.0","id":1,"result":"\ud800"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"\u0069d":1,"result":"\ud800"}"#,
+        r#"{"jsonrpc":"2.0","j\u0073onrpc":"2.0","id":1,"result":"\ud800"}"#,
         r#"{"jsonrpc":"2.0","id":1,"result":42,"params":[]}"#,
+        r#"{"jsonrpc":"2.0","id":1,"par\u0061ms":{},"result":"\ud800"}"#,
         r#"{"jsonrpc":"1.0","id":1,"result":42}"#,
+        r#"{"id":1,"result":"\ud800"}"#,
         r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}"#,
     ] {
         assert server.handle(bad)?.is_empty()
         assert server.pending_client_requests() == 2 && server.service.replies.is_empty()
     }
-    let incoming = r#"{"jsonrpc":"2.0","id":1,"method":"example/ask"}"#
-    assert error_code(server.handle(incoming)?)? == -32601
-    assert server.pending_client_requests() == 2
+    for req in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"example/ask"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"example/ask","result":"\ud800"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":123,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"m\u0065thod":"example/ask","result":"\ud800"}"#,
+        r#"{"jsonrpc":"2.0","id":1}"#,
+    ] {
+        let reply = server.handle(req)?
+        assert reply.len() == 1 && (error_code(reply)? == -32601 || error_code(reply)? == -32600)
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_i64()? == 1
+        assert server.pending_client_requests() == 2 && server.service.replies.is_empty()
+    }
+    for syntax in [
+        r#"{"jsonrpc":"2.0","id":1,"result":"\ud800""#,
+        r#"{"jsonrpc":"2.0","id":1,"result":1} trailing"#,
+    ] {
+        let reply = server.handle(syntax)?
+        assert error_code(reply)? == -32700
+        assert server.pending_client_requests() == 2 && server.service.replies.is_empty()
+    }
     assert server.handle(r#"{"jsonrpc":"2.0","id":1,"result":false}"#)?.is_empty()
     assert server.service.replies == ["malformed"] && server.pending_client_requests() == 1
+}
+
+test "client RPC terminates identifiable malformed responses with a local error and frees the slot" {
+    let cases = [
+        (r#"{"jsonrpc":"2.0","id":ID,"result":"\ud800"}"#, "Invalid Unicode in editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"result":{"nested":["\udc00"]}}"#, "Invalid Unicode in editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-1,"message":"\ud800"}}"#, "Invalid Unicode in editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-1,"message":"x","data":"\ud800"}}"#, "Invalid Unicode in editor response"),
+        (r#"{"jsonrpc":"\u0032.0","\u0069d":ID,"r\u0065sult":"\ud800"}"#, "Invalid Unicode in editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"result":0,"error":null}"#, "Malformed editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"error":{"code":1,"message":false}}"#, "Malformed editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"error":{"code":2147483648,"message":"bad"}}"#, "Malformed editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"error":{"code":1,"code":2,"message":"bad"}}"#, "Malformed editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"result":1,"result":2}"#, "Malformed editor response"),
+        (r#"{"jsonrpc":"2.0","id":ID,"error":null}"#, "Malformed editor response"),
+    ]
+    let server = rpc_server()
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let next_id: i64 = 1
+    for (template, expected_msg) in cases {
+        if !server.client.is_pending(next_id) {
+            next_id = server.client.send_request_no_params("example/ask")?
+            let _ = drain_client(mut server.client)?
+        }
+        let before = server.pending_client_requests()
+        let wire = template.replace("ID", "$next_id")
+        assert server.handle(wire)?.is_empty()
+        assert server.pending_client_requests() == before - 1
+        assert !server.client.is_pending(next_id)
+        let last = server.service.replies[server.service.replies.len() - 1].clone()
+        assert last == "example/ask $next_id -32700 $expected_msg 0"
+        // A late or repeated reply for the retired ID is ignored.
+        assert server.handle(client_result(next_id, r#"{"n":9}"#))?.is_empty()
+        assert server.handle(wire)?.is_empty()
+        assert server.service.replies[server.service.replies.len() - 1] == last
+        next_id += 1
+    }
 }
 
 test "client RPC test peer can deliver results, null, and typed or ordinary errors" {
@@ -227,11 +284,17 @@ test "client RPC keeps its pending map and next ID on every invalidation and ski
     let _ = s.handle(OPEN)?
     let skipped = skipped_message(mut s, summary_of(CLOSE))?
     assert skipped.len() == 1 && std.json.Cursor.new(skipped[0]).field("id")?.as_i64()? == 6
+    let unknown_response = client_result(99, r#"{"n":1}"#)
+    assert skipped_message(mut s, summary_of(unknown_response))?.is_empty()
+    assert s.service.ids == [1i64, 2i64, 3i64, 4i64, 5i64, 6i64] && s.pending_client_requests() == 6
     let response = client_result(1, r#"{"n":1}"#)
     assert skipped_message(mut s, summary_of(response))?.is_empty()
-    assert s.service.ids == [1i64, 2i64, 3i64, 4i64, 5i64, 6i64] && s.pending_client_requests() == 6
+    assert s.pending_client_requests() == 5
+    assert s.service.replies == ["example/ask 1 -32803 Editor response exceeded 16 MiB 0"]
     assert s.handle(response)?.is_empty() && s.pending_client_requests() == 5
-    assert s.service.replies == ["example/ask 1 1"]
+    assert s.service.replies.len() == 1
+    assert s.handle(client_result(2, r#"{"n":2}"#))?.is_empty() && s.pending_client_requests() == 4
+    assert s.service.replies[1] == "example/ask 2 2"
 }
 
 @tag("native")
@@ -313,4 +376,222 @@ test "client RPC bounds names and progress metadata independently of parameter s
     assert (try c.create_work_done_progress(.String(large.clone()))) is .Err(.TooLarge)
     assert c.messages.is_empty() && c.work.is_empty() && c.pending_count() == 0
     assert c.send_request_no_params("ok")? == 1
+}
+
+priv struct ReuseLog {
+    errors: Vec<i32> = []
+    followed: u64 = 0
+    cancelled_seen: Vec<bool> = []
+}
+
+priv fn reuse_on_error(mut log: ReuseLog, _workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    if reply.error is .Some(error) {
+        log.errors.push(error.code)
+        if reply.progress_token is .Some(token) {
+            // The token must already be rejected and freed before the callback runs.
+            assert (try client.progress(token, "Should fail")) is .Err(.InvalidProgress)
+            if (try client.create_work_done_progress(token)).is_ok() { log.followed += 1 }
+        } else if (try client.send_request_no_params("example/retry")).is_ok() {
+            log.followed += 1
+        }
+    }
+}
+
+priv fn reuse_on_error_cancellable(mut log: ReuseLog, workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    log.cancelled_seen.push(workspace.is_cancelled())
+    reuse_on_error(mut log, workspace, reply, mut client)
+}
+
+test "client RPC recovers past 64 malformed and oversized replies and frees slots before callback" {
+    let server = Server.new(move ReuseLog {}, move Handlers<ReuseLog> { response: .Some(reuse_on_error) })
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    for i in 0..MAX_CLIENT_REQUESTS {
+        assert server.client.send_request_no_params("example/fill")? == (i + 1).to_i64()
+    }
+    let _ = drain_client(mut server.client)?
+    assert server.pending_client_requests() == MAX_CLIENT_REQUESTS
+    assert (try server.client.send_request_no_params("example/blocked")) is .Err(.QueueFull)
+    // Cycle 72 bad/oversize replies while keeping the 64-slot queue full via callback follow-up.
+    let rounds = MAX_CLIENT_REQUESTS + 8
+    for i in 0..rounds {
+        let id = (i + 1).to_i64()
+        let out = match i % 4 {
+            0 => server.handle(r#"{"jsonrpc":"2.0","id":ID,"result":"\ud800"}"#.replace("ID", "$id"))?,
+            1 => server.handle(r#"{"jsonrpc":"2.0","id":ID,"error":{"code":1,"message":false}}"#.replace("ID", "$id"))?,
+            2 => skipped_message(mut server, summary_of(r#"{"result":[1,2,3],"id":ID,"jsonrpc":"2.0"}"#.replace("ID", "$id")))?,
+            _ => skipped_message(mut server, summary_of(r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-1,"message":"big"}}"#.replace("ID", "$id")))?,
+        }
+        assert out.len() == 1
+        let retry = std.json.Cursor.new(out[0])
+        assert retry.field("method")?.as_str()? == "example/retry"
+        assert retry.field("id")?.as_i64()? == (MAX_CLIENT_REQUESTS + i + 1).to_i64()
+        assert server.pending_client_requests() == MAX_CLIENT_REQUESTS
+    }
+    assert server.service.errors.len() == rounds && server.service.followed == rounds
+    for i in 0..rounds {
+        let expected: i32 = if i % 4 < 2 { -32700 } else { REQUEST_FAILED }
+        assert server.service.errors[i] == expected
+    }
+    // Drain remaining calls cleanly with normal responses.
+    for i in 0..MAX_CLIENT_REQUESTS {
+        let id = (rounds + i + 1).to_i64()
+        assert server.handle(client_result(id, "null"))?.is_empty()
+    }
+    assert server.pending_client_requests() == 0
+    assert server.client.send_request_no_params("example/fresh")? == (MAX_CLIENT_REQUESTS + rounds + 1).to_i64()
+}
+
+test "client RPC malformed and oversized replies free workDoneProgress tokens with and without callbacks" {
+    for with_callback in [true, false] {
+        let handlers = Handlers<ReuseLog> {
+            response: if with_callback { .Some(reuse_on_error) } else { .None }
+        }
+        let server = Server.new(move ReuseLog {}, move handlers)
+        let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+        let _ = server.handle(READY)?
+        for i in 0..MAX_CLIENT_PROGRESS {
+            assert server.client.create_work_done_progress(.Integer(i.to_i32()))? == (i + 1).to_i64()
+        }
+        let _ = drain_client(mut server.client)?
+        assert server.client.work.len() == MAX_CLIENT_PROGRESS
+        assert (try server.client.create_work_done_progress(.String("full"))) is .Err(.QueueFull)
+        let rounds = MAX_CLIENT_PROGRESS + 8
+        for i in 0..rounds {
+            let id = (i + 1).to_i64()
+            let out = match i % 3 {
+                0 => server.handle(r#"{"jsonrpc":"2.0","id":ID,"result":"\ud800"}"#.replace("ID", "$id"))?,
+                1 => skipped_message(mut server, summary_of(r#"{"jsonrpc":"2.0","id":ID,"result":null,"extra":"huge"}"#.replace("ID", "$id")))?,
+                _ => skipped_message(mut server, summary_of(r#"{"jsonrpc":"2.0","id":ID,"error":{"code":-1,"message":"huge"}}"#.replace("ID", "$id")))?,
+            }
+            if with_callback {
+                assert out.len() == 1
+                let req = std.json.Cursor.new(out[0])
+                assert req.field("method")?.as_str()? == "window/workDoneProgress/create"
+                assert server.client.work.len() == MAX_CLIENT_PROGRESS
+            } else {
+                assert out.is_empty()
+                let token = ProgressToken.Integer((i % MAX_CLIENT_PROGRESS).to_i32())
+                assert (try server.client.progress(token, "Should fail")) is .Err(.InvalidProgress)
+                let _ = server.client.create_work_done_progress(token)?
+                let _ = drain_client(mut server.client)?
+            }
+        }
+        if with_callback {
+            assert server.service.errors.len() == rounds && server.service.followed == rounds
+        }
+        assert server.pending_client_requests() == MAX_CLIENT_PROGRESS
+        assert server.client.work.len() == MAX_CLIENT_PROGRESS
+    }
+}
+
+test "client RPC ignores ambiguous, non-2.0, request-like and lost oversized summaries" {
+    let server = rpc_server()
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let long = "x".repeat(SUMMARY_STRING + 64)
+    for bad in [
+        r#"{"jsonrpc":"2.0","id":"1","result":"LONG"}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":"LONG","result":null}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":1,"\u0069d":2,"result":"LONG"}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":1,"id":"LONG","result":null}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":1,"params":{},"result":"LONG"}"#.replace("LONG", long),
+        r#"{"jsonrpc":"1.0","id":1,"result":"LONG"}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","j\u0073onrpc":"2.0","id":1,"result":"LONG"}"#.replace("LONG", long),
+    ] {
+        assert skipped_message(mut server, summary_of(bad))?.is_empty()
+        assert server.pending_client_requests() == 2 && server.service.replies.is_empty()
+    }
+    for req in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"example/ask","params":{"text":"LONG"}}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":1,"method":"LONG","result":null}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":1,"method":"x","result":"LONG"}"#.replace("LONG", long),
+        r#"{"jsonrpc":"2.0","id":1,"extra":"LONG"}"#.replace("LONG", long),
+    ] {
+        let reply = skipped_message(mut server, summary_of(req))?
+        assert reply.len() == 1 && (error_code(reply)? == -32602 || error_code(reply)? == -32600)
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_i64()? == 1
+        assert server.pending_client_requests() == 2 && server.service.replies.is_empty()
+    }
+    // A nested result full of textDocument keys must still stay bounded and terminate pending id 1.
+    let repeated = r#"{"textDocument":{"uri":"file:///a"}},"#.repeat(2000)
+    let nested = r#"{"jsonrpc":"2.0","id":1,"result":{"textDocument":{"uri":"file:///a"},"items":[ITEMS]}}"#.replace("ITEMS", repeated[..repeated.len() - 1])
+    let td_spam = r#"{"jsonrpc":"2.0","id":1,"result":{ITEMS"tail":1}}"#.replace("ITEMS", r#""textDocument":{"uri":"file:///a"},"#.repeat(2000))
+    let td_summary = summary_of(td_spam)
+    assert !td_summary.lost && td_summary.bytes.len() < 128
+    assert skipped_message(mut server, td_summary)?.is_empty()
+    assert server.pending_client_requests() == 1
+    assert server.service.replies == ["example/ask 1 -32803 Editor response exceeded 16 MiB 0"]
+    let nested_summary = summary_of(nested.replace(r#""id":1"#, r#""id":2"#))
+    assert !nested_summary.lost && skipped_message(mut server, nested_summary)?.is_empty()
+    assert server.pending_client_requests() == 0
+    assert server.service.replies.len() == 2
+}
+
+@tag("native")
+test "client RPC preserves callback cancellation on malformed and oversized responses" {
+    let server = Server.new(move ReuseLog {}, move Handlers<ReuseLog> { response: .Some(reuse_on_error_cancellable) })
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    for _ in 0..4u64 { let _ = server.client.send_request_no_params("example/ask")? }
+    let _ = drain_client(mut server.client)?
+    let huge = "a".repeat(MAX_MESSAGE_BYTES + 16)
+    let oversize_result = r#"{"jsonrpc":"2.0","id":2,"result":"HUGE"}"#.replace("HUGE", huge)
+    let oversize_error = r#"{"jsonrpc":"2.0","id":4,"error":{"code":-1,"message":"HUGE"}}"#.replace("HUGE", huge)
+    let active = Cancellation.new()
+    let cancelled = Cancellation.new()
+    cancelled.cancel()
+    // handle_cancellable: both uncancelled and cancelled flags reach the response callback without emitting -32800.
+    let r1 = server.handle_cancellable(r#"{"jsonrpc":"2.0","id":1,"result":"\ud800"}"#, active)?
+    assert r1.len() == 1 && std.json.Cursor.new(r1[0]).field("method")?.as_str()? == "example/retry"
+    let r2 = server.handle_cancellable(oversize_result, cancelled)?
+    assert r2.len() == 1 && std.json.Cursor.new(r2[0]).field("method")?.as_str()? == "example/retry"
+    // Execution: malformed and oversized error responses pass execution.current into the callback (both active and cancelled).
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, r#"{"jsonrpc":"2.0","id":3,"result":"\ud800"}"#)
+    assert accepted(x, oversize_error)
+    let .Run(job3) = next_job(x) else { assert false; return }
+    assert perform_job(x, mut server, move job3)?
+    let .Run(job4) = next_job(x) else { assert false; return }
+    x.current.cancel()
+    assert perform_job(x, mut server, move job4)?
+    assert server.service.errors == [-32700i32, REQUEST_FAILED, -32700i32, REQUEST_FAILED]
+    assert server.service.cancelled_seen == [false, true, false, true]
+    assert server.pending_client_requests() == 4
+    // Follow-up requests queued by the callback are sent without any error reply to a reply.
+    let out = sent(x)?
+    assert out == ["example/retry", "example/retry"]
+}
+
+@tag("native")
+test "client RPC stdio drains oversized responses and recovers malformed responses without error replies" {
+    provide { std.sys.Stdio.Capture } {
+        let huge = "x".repeat(MAX_MESSAGE_BYTES + 32)
+        let oversize = r#"{"result":"HUGE","id":1,"jsonrpc":"2.0"}"#.replace("HUGE", huge)
+        let malformed = r#"{"jsonrpc":"2.0","id":2,"result":"\ud800"}"#
+        for body in [INIT, READY, oversize, malformed, STOP, EXIT] {
+            std.sys.Stdio.Capture.feed(frame(body))
+        }
+        let server = rpc_server()
+        assert server.serve_stdio()? == 0
+        assert server.pending_client_requests() == 0
+        assert server.service.replies == [
+            "example/ask 1 -32803 Editor response exceeded 16 MiB 0",
+            "example/ask 2 -32700 Invalid Unicode in editor response 0",
+        ]
+        // Stdout must contain only initialize reply, the 2 outbound requests, and shutdown reply — never an error to a reply.
+        let decoder = Decoder.new()
+        decoder.push(std.sys.Stdio.Capture.stdout_bytes())
+        let m0 = decoder.next()?.get()?
+        assert std.json.Cursor.new(m0).field("id")?.as_str()? == "1"
+        let m1 = decoder.next()?.get()?
+        assert std.json.Cursor.new(m1).field("method")?.as_str()? == "example/ask"
+        let m2 = decoder.next()?.get()?
+        assert std.json.Cursor.new(m2).field("method")?.as_str()? == "example/ask"
+        let m3 = decoder.next()?.get()?
+        assert std.json.Cursor.new(m3).field("id")?.as_i64()? == 2
+        assert decoder.next()?.is_none()
+        decoder.finish()?
+    }
 }
