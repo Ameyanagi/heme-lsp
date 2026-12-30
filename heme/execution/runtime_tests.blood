@@ -1,0 +1,141 @@
+namespace heme
+
+test "portable handlers can flush and check for cancellation in a VM session" {
+    let handlers = Handlers<Probe> { hover: .Some(probe_hover) }
+    handlers.analyze = .Some({ mut state, ctx, mut client =>
+        if !ctx.is_cancelled() { state.calls += 1 }
+        client.log_message(.Info, "a")
+        ctx.flush(mut client)
+        client.log_message(.Info, "b")
+        ctx.workspace.flush(mut client)
+    })
+    let server = Server.new(move Probe {}, move handlers)
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let out = server.handle(OPEN)?
+    assert out.len() == 2 && server.service.calls == 1
+    assert std.json.Cursor.new(out[0]).field("params")?.field("message")?.as_str()? == "a"
+    assert std.json.Cursor.new(out[1]).field("params")?.field("message")?.as_str()? == "b"
+}
+
+priv fn live_provider(mut state: Probe, w: Workspace, _params: CustomParams, mut client: Client) -> CustomReply {
+    let .Some(token) = client.work_done_token() else { return CustomReply.null() }
+    if (try client.progress(token, "Scanning")).is_err() { return CustomReply.null() }
+    w.flush(mut client)
+    // The peer cancels only after seeing begin. This timeout makes a lost
+    // flush a clean test failure even if no request is ever cancelled.
+    let started = std.perf.now_ns()
+    while !w.is_cancelled() && std.perf.now_ns() - started < 2000000000 {}
+    if w.is_cancelled() { state.calls += 1 }
+    let _ = try client.send_partial_result(move 5u64)
+    client.log_message(.Info, "Wrapping up")
+    w.flush(mut client)
+    CustomReply.null()
+}
+
+priv fn observe_live(x: Execution) -> Vec<std.bytes.Bytes> {
+    let messages = x.next_output() ?? []
+    let _ = accepted(x, cancel_body("1"))
+    x.end_input()
+    while x.next_output() is .Some(batch) {
+        for message in move batch { messages.push(move message) }
+    }
+    messages
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "flushed progress reaches a peer before return and cancellation ends the live stream once" {
+    provide { std.tasks.PoolTasks } {
+        let hooks = Handlers<Probe> {}
+        hooks.custom.request("test/run", live_provider)?
+        let server = Server.new(move Probe {}, move hooks)
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let x = Execution.new(ExecutionLimits { output_messages: 4 })
+        defer Execution.close(move x)
+        assert accepted(x, pull_more(RUN_WITH_PROGRESS, r#""partialResultToken":3"#))
+        let frames = scope {
+            let peer = fork { observe_live(x) }
+            let _ = x.run(mut server) ?? 9u8
+            peer.join_ok()
+        }
+        assert server.service.calls == 1 && frames.len() == 4
+        for i in 0..2 {
+            let note = std.json.Cursor.new(frames[i])
+            assert note.field("method")?.as_str()? == "$$/progress"
+            assert note.field("params")?.field("token")?.as_str()? == "7"
+            let kind = note.field("params")?.field("value")?.field("kind")?.as_str()?
+            if i == 0 { assert kind == "begin" } else { assert kind == "end" }
+        }
+        let canceled = std.json.Cursor.new(frames[2])
+        assert canceled.field("id")?.as_u64()? == 1 && canceled.field("error")?.field("code")?.as_i64()? == -32800
+        assert std.json.Cursor.new(frames[3]).field("method")?.as_str()? == "window/logMessage"
+    }
+}
+
+priv fn streaming_probe() -> Server<Probe> fails { ProtocolError, CustomRouteError } {
+    let hooks = Handlers<Probe> {}
+    hooks.custom.request("test/run", { mut probe, workspace, _params, mut client =>
+        let .Some(token) = client.work_done_token() else { return CustomReply.null() }
+        if (try client.progress(token, "Reading")).is_err() { return CustomReply.null() }
+        client.log_message(.Info, "Starting")
+        workspace.flush(mut client)
+        let _ = try client.send_partial_result(move 4u64)
+        let _ = try client.send_request_no_params("test/inspect")
+        workspace.flush(mut client)
+        if probe.calls == 0 {
+            let _ = try client.progress_end(token, .Some("Finished"))
+            workspace.flush(mut client)
+        }
+        probe.calls += 1
+        CustomReply.null()
+    })?
+    let server = Server.new(move Probe {}, move hooks)
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    server
+}
+
+@tag("native")
+test "flushed progress ends once on return and an id can be reused with fresh buffers" {
+    let server = streaming_probe()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    for i in 0..2 {
+        assert accepted(x, pull_more(RUN_WITH_PROGRESS, r#""partialResultToken":3"#))
+        assert step(x, mut server)?
+        assert sent(x)? == ["$$/progress", "window/logMessage", "$$/progress", "test/inspect", "$$/progress", "1 ok"]
+        assert server.client.work.is_empty() && server.pending_client_requests() == i + 1
+        assert server.client.partial_result_token().is_none() && server.client.work_done_token().is_none()
+        assert server.client.queued_bytes == 0 && server.client.messages.is_empty()
+        assert accepted(x, cancel_body("1")) && sent(x)?.is_empty()
+    }
+}
+
+@tag("native")
+test "cancellation after a flushed end never emits a duplicate end" {
+    let server = streaming_probe()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, pull_more(RUN_WITH_PROGRESS, r#""partialResultToken":3"#))
+    let .Run(job) = next_job(x) else { assert false; return }
+    let replies = perform(mut server, move job.work, x.current, .Some(x))?
+    assert replies.messages.len() == 1 && replies.progress.is_empty()
+    assert accepted(x, cancel_body("1")) && x.current.is_cancelled()
+    assert sent(x)? == ["$$/progress", "window/logMessage", "$$/progress", "test/inspect", "$$/progress", "1 -32800"]
+    assert server.pending_client_requests() == 1
+}
+
+@tag("native")
+test "cancellation before a first flush discards all scoped messages and keeps editor calls" {
+    let server = streaming_probe()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, pull_more(RUN_WITH_PROGRESS, r#""partialResultToken":3"#))
+    let .Run(job) = next_job(x) else { assert false; return }
+    assert accepted(x, cancel_body("1"))
+    assert perform_job(x, mut server, move job)?
+    assert sent(x)? == ["1 -32800", "window/logMessage", "test/inspect"]
+    assert server.client.work.is_empty() && server.pending_client_requests() == 1
+}

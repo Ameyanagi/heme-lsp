@@ -1,0 +1,63 @@
+namespace heme
+
+// Bind native operations at the transport boundary. A portable handler can
+// use the same API on a test editor without importing an atomic or a channel.
+@derive(Copy)
+priv struct CallbackRuntime {
+    flag: view Cancellation
+    stopped: fn(Cancellation) -> bool
+    execution: Option<view Execution>
+    write: fn(Execution, mut Client) -> ()
+}
+
+priv fn callback_runtime(flag: Cancellation, execution: Option<view Execution>)
+    -> CallbackRuntime from { flag, execution } {
+    CallbackRuntime { flag, stopped: Cancellation.is_cancelled, execution, write: flush_pending }
+}
+
+/// Hand buffered messages to the concurrent writer now. Synchronous and
+/// in-memory sessions retain the same messages until the callback returns.
+pub fn Workspace.flush(workspace: Workspace, mut client: Client) {
+    if workspace.runtime is .Some(host) && host.execution is .Some(output) {
+        (host.write)(output, mut client)
+    }
+}
+
+/// Send pending progress or editor requests before continuing a long operation.
+pub fn Context.flush(ctx: Context, mut client: Client) { ctx.workspace.flush(mut client) }
+
+// The writer must be able to end an already visible stream before a
+// cancellation response. Other progress disappears with the request.
+@derive(Copy)
+priv enum OutputRole { Independent, Scoped, Begin { token: view ProgressToken }, End }
+
+priv fn output_role(client: Client, index: u64, scoped: bool) -> OutputRole from { client } {
+    if !scoped { return .Independent }
+    if client.request_begin == .Some(index) && client.request_token is .Some(token) { return .Begin(token) }
+    if client.request_end == .Some(index) { return .End }
+    .Scoped
+}
+
+priv fn flush_pending(output: Execution, mut client: Client) {
+    if client.error.is_some() || client.messages.is_empty() { return }
+    let messages = std.mem.take(mut client.messages)
+    let index: u64 = 0
+    let next: u64 = 0
+    for message in move messages {
+        let scoped = next < client.request_progress.len() && client.request_progress[next] == index
+        if !send_output(output, move message, output_role(client, index, scoped)) { break }
+        if scoped { next += 1 }
+        index += 1
+    }
+    reset_batch(mut client)
+}
+
+priv fn end_live_work(mut traffic: Traffic) {
+    let token = std.mem.take(mut traffic.live_work)
+    let .Some(owned) = move token else { return }
+    let params = ProgressParams<WorkDoneValue> { token: move owned, value: WorkDoneValue { kind: "end" } }
+    let bytes = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_notification_typed_into("$$/progress", params, mut bytes)).is_ok() {
+        queue_output(mut traffic, move bytes)
+    }
+}

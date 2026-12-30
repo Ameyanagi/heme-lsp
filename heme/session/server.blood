@@ -52,7 +52,7 @@ priv fn request_allowed(phase: Phase, id: jsonrpc.Id, method: str, mut out: std.
 }
 
 priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request,
-    mut out: std.bytes.Bytes, mut client: Client, cancellation: Option<view Cancellation>) {
+    mut out: std.bytes.Bytes, mut client: Client, runtime: Option<view CallbackRuntime>) {
     if !request_allowed(server.phase, req.id, req.method, mut out) { return }
     if req.method == "initialize" {
         let raw = req.params ?? ""
@@ -89,10 +89,10 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
     } else if req.method == "shutdown" {
         close_client(mut client)
         server.phase = .Shutdown
-        run_shutdown(mut server, req.id, mut out, mut client, cancellation)
+        run_shutdown(mut server, req.id, mut out, mut client, runtime)
     } else {
         try {
-            if !dispatch_provider(mut server, req, cancellation, mut out, mut client)? {
+            if !dispatch_provider(mut server, req, runtime, mut out, mut client)? {
                 reject(req.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found", mut out)
             }
         } catch {
@@ -102,7 +102,7 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
 }
 
 priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
-    cancellation: Option<view Cancellation>) {
+    runtime: Option<view CallbackRuntime>) {
     if note.method == "exit" {
         let code: u8 = if server.phase is .Shutdown { 0 } else { 1 }
         close_client(mut client)
@@ -111,58 +111,58 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         server.phase = .Ready
         client.ready = true
         if server.handlers.initialized is .Some(callback) {
-            let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
+            let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
             callback(mut server.service, workspace, mut client)
         }
     } else if server.phase is .Ready {
         match note.method {
             "$/setTrace" => set_trace(mut server.settings, note, mut client),
-            "$/progress" => receive_progress(mut server, note, mut client, cancellation),
-            "window/workDoneProgress/cancel" => cancel_progress(mut server, note, mut client, cancellation),
+            "$/progress" => receive_progress(mut server, note, mut client, runtime),
+            "window/workDoneProgress/cancel" => cancel_progress(mut server, note, mut client, runtime),
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
                 // Invalid notifications have no reply. Parse before mutating the document.
-                try { sync_document(mut server, note, mut client, cancellation)? } catch {
+                try { sync_document(mut server, note, mut client, runtime)? } catch {
                     std.json.Bad { .. } => {
-                        if note.method == "textDocument/didChange" { invalidate_all(mut server, mut client, false, cancellation) }
+                        if note.method == "textDocument/didChange" { invalidate_all(mut server, mut client, false, runtime) }
                     },
                 }
             },
             "notebookDocument/didOpen" | "notebookDocument/didChange" |
-            "notebookDocument/didSave" | "notebookDocument/didClose" => notebook_notify(mut server, note, mut client, cancellation),
+            "notebookDocument/didSave" | "notebookDocument/didClose" => notebook_notify(mut server, note, mut client, runtime),
             "textDocument/willSave" | "textDocument/didSave" | "workspace/didChangeConfiguration" |
             "workspace/didChangeWorkspaceFolders" | "workspace/didCreateFiles" | "workspace/didRenameFiles" |
-            "workspace/didDeleteFiles" | "workspace/didChangeWatchedFiles" => project_notify(mut server, note, mut client, cancellation),
-            _ => dispatch_custom_notification(mut server, note, mut client, cancellation),
+            "workspace/didDeleteFiles" | "workspace/didChangeWatchedFiles" => project_notify(mut server, note, mut client, runtime),
+            _ => dispatch_custom_notification(mut server, note, mut client, runtime),
         }
     }
 }
 
-priv fn reject_parse_error<S: std.Storable>(mut server: Server<S>, cancellation: Option<view Cancellation>)
+priv fn reject_parse_error<S: std.Storable>(mut server: Server<S>, runtime: Option<view CallbackRuntime>)
     -> Vec<std.bytes.Bytes> from {}
     fails { ProtocolError } {
     let out = std.bytes.Bytes.new()
     reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error", mut out)
     let client = take_client(mut server)
     client.messages.push(move out)
-    invalidate_all(mut server, mut client, true, cancellation)
+    invalidate_all(mut server, mut client, true, runtime)
     flush_client(mut server, move client)?
 }
 
 // A malformed envelope can often still identify the affected document
 // or request. Only an unreadable message requires invalidating all overlays.
 priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], kind: jsonrpc.ErrorKind,
-    omitted_method: bool, cancellation: Option<view Cancellation>, oversize: bool = false)
+    omitted_method: bool, runtime: Option<view CallbackRuntime>, oversize: bool = false)
     -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
-    if kind is .ParseError && !(complete_json(body) ?? false) { return reject_parse_error(mut server, cancellation)? }
+    if kind is .ParseError && !(complete_json(body) ?? false) { return reject_parse_error(mut server, runtime)? }
     let invalid = classify_invalid(body, omitted_method) ?? InvalidInput.Request(.Null)
     if invalid is .Notification(change) {
         let client = take_client(mut server)
-        rejected_notification(mut server, body, change, mut client, cancellation)
+        rejected_notification(mut server, body, change, mut client, runtime)
         return flush_client(mut server, move client)?
     }
     if invalid is .Response {
         if omitted_method { return [] }
-        return reject_client_response(mut server, body, kind, oversize, cancellation)?
+        return reject_client_response(mut server, body, kind, oversize, runtime)?
     }
     let .Request(id) = invalid else { return [] }
     let out = std.bytes.Bytes.new()
@@ -178,18 +178,18 @@ priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], ki
 
 // Shared by the synchronous entry point and the bounded executor.
 priv fn dispatch<S: std.Storable>(mut server: Server<S>, move message: jsonrpc.Message,
-    cancellation: Option<view Cancellation>) -> ReplyBatch from {} fails { ProtocolError } {
+    runtime: Option<view CallbackRuntime>) -> ReplyBatch from {} fails { ProtocolError } {
     let client = take_client(mut server)
     match move message {
         .Request(req) => {
             let out = std.bytes.Bytes.new()
             request_progress(req, mut client)
-            server.request(req, mut out, mut client, cancellation)
+            server.request(req, mut out, mut client, runtime)
             finish_request_progress(mut client)
             client.messages.push(move out)
         },
-        .Notification(note) => server.notify(note, mut client, cancellation),
-        .Response(response) => client_response(mut server, move response, mut client, cancellation),
+        .Notification(note) => server.notify(note, mut client, runtime),
+        .Response(response) => client_response(mut server, move response, mut client, runtime),
     }
     let progress = std.mem.take(mut client.request_progress)
     ReplyBatch { messages: flush_client(mut server, move client)?, progress: move progress }
@@ -212,23 +212,23 @@ priv struct ReplyBatch {
 
 // Direct hosts already hold a complete payload. Inspect it in place, including
 // oversized input, without building a second owned frame for cancellation.
-priv fn handle_payload<S: std.Storable>(mut server: Server<S>, body: [u8], cancellation: Option<view Cancellation>)
+priv fn handle_payload<S: std.Storable>(mut server: Server<S>, body: [u8], runtime: Option<view CallbackRuntime>)
     -> ReplyBatch from {} fails { ProtocolError } {
     if server.phase is .Exited { return ReplyBatch {} }
     if body.len() > MAX_MESSAGE_BYTES {
         let summary = EnvelopeSummary {}
         summarize(mut summary, body)
-        return ReplyBatch { messages: skipped_message(mut server, summary, cancellation)? }
+        return ReplyBatch { messages: skipped_message(mut server, summary, runtime)? }
     }
     let message = try {
         parse_input(body, true)?
     } catch {
         jsonrpc.Error { kind, .. } => return ReplyBatch {
-            messages: reject_unreadable(mut server, body, kind, false, cancellation)?
+            messages: reject_unreadable(mut server, body, kind, false, runtime)?
         },
     }
-    let id: Option<jsonrpc.Id> = if cancellation.is_some() { cancellable_id(message) } else { .None }
-    let batch = dispatch(mut server, move message, cancellation)?
+    let id: Option<jsonrpc.Id> = if runtime.is_some() { cancellable_id(message) } else { .None }
+    let batch = dispatch(mut server, move message, runtime)?
     batch.request = move id
     batch
 }

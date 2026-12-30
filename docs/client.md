@@ -95,7 +95,15 @@ The [trace setting](https://github.com/microsoft/language-server-protocol/blob/g
 
 An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. Unknown or repeated cancellations are silent.
 
-For a client-provided `workDoneToken`, a request handler with access to `Client` can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response. Long synchronous callbacks delay all output until they return.
+For a client-provided `workDoneToken`, a request handler with access to `Client` can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response.
+
+### Show progress during a long callback
+
+In a handler running under `heme_concurrent`, call `ctx.flush(mut client)` or `workspace.flush(mut client)` after a useful batch. The concurrent writer can now deliver queued progress, partial results, logs and editor requests while you work on the next batch. A full output queue can block the flush. Keep polling `ctx.is_cancelled()` or `workspace.is_cancelled()` between batches.
+
+When cancellation wins, Heme closes an already visible work-done stream before sending the cancellation error. It suppresses later progress for that request. Independent messages keep their order. The synchronous runner, `Server.handle_cancellable` and `TestClient` keep everything buffered until return, so the same handler works in tests.
+
+A flush cannot run another handler. Return before waiting for an editor response. Continue the work in `Handlers.response` when the reply arrives.
 
 ## Partial results and incoming progress
 
@@ -110,7 +118,7 @@ Use `editor.send_progress(.String("scan"), move value)?` in a test. Decode outbo
 ## Bounds and verification
 
 - A connection issues positive numeric IDs from 1 through 2,147,483,647, independently of incoming request IDs. `next_request_id()` reserves a fresh number without opening a call. IDs are never reused. Exhaustion returns `.IdExhausted`.
-- Limits are 64 pending requests, 64 progress tokens and 256 queued messages per dispatch. Checked sends enforce a 16 MiB budget for encoded messages in the current dispatch. Method names and retained text tokens are limited to 4,096 UTF-8 bytes. Existing diagnostic and window notifications and required protocol cleanup can still be emitted.
+- Limits are 64 pending requests, 64 progress tokens and 256 queued messages per batch. Checked sends enforce a 16 MiB budget for the current batch. An early flush on the concurrent runner starts a new batch. Method names and retained text tokens are limited to 4,096 UTF-8 bytes. Existing diagnostic and window notifications and required protocol cleanup can still be emitted.
 - `.QueueFull` signals exhausted capacity. `.TooLarge` signals an oversized message or name. Other local failures include `.NotReady`, `.Unsupported`, `.InvalidParams`, `.InvalidProgress` and `.InvalidEdit(reason)`. A rejected send consumes no request ID or pending slot.
 - In tests, read `editor.messages()[i].id` and reply with `respond(id, value)`, `respond_null(id)`, `respond_error(id, code, message)` or `respond_error_with_data(id, code, message, data)`. Each exchange replaces the last-action messages.
 - The [bounded model](../verification/client_tests.blood) starts with two pending calls and explores ten inputs across 19 reachable states and 190 transitions, including identifiable malformed termination and ambiguous duplicate IDs. It probes a disposable server copy to identify pending IDs, checks wire effects, and detects a negative control that confuses a string ID with a number. [Wire tests](../heme/session/client_rpc_tests.blood) cover saturation, malformed and oversized recovery, progress token reuse, cancellation, late replies, framing and connection cleanup.
