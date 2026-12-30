@@ -1,0 +1,118 @@
+namespace heme
+
+test "formatting options preserve false and distinguish omitted preferences" {
+    let custom = r#"{"textDocument":{"uri":"untitled:α"},"options":{"insertSpaces":false,"tabSize":2,"trimTrailingWhitespace":true,"insertFinalNewline":false,"indentStyle":"compact","size":-8,"switch":true}}"#
+    let opts = formatting_options(std.json.Cursor.new(custom))?.get()?
+    assert opts.tab_size == 2 && !opts.insert_spaces
+    assert opts.trim_trailing_whitespace == .Some(true)
+    assert opts.insert_final_newline == .Some(false)
+    assert opts.trim_final_newlines.is_none()
+    assert std.json.encode(opts) == r#"{"tabSize":2,"insertSpaces":false,"trimTrailingWhitespace":true,"insertFinalNewline":false}"#
+    let raw = r#"{"options":{"tabSize":2147483647,"insertSpaces":true,"trimFinalNewlines":false}}"#
+    let top = formatting_options(std.json.Cursor.new(raw))?.get()?
+    assert top.tab_size == 2147483647 && top.insert_spaces
+    assert top.trim_final_newlines == .Some(false) && top.insert_final_newline.is_none()
+}
+
+test "formatting options reject invalid shapes, tab widths and ambiguous members" {
+    for raw in [
+        "{}", r#"{"options":null}"#, r#"{"options":[]}"#,
+        r#"{"options":{"tabSize":4}}"#,
+        r#"{"options":{"insertSpaces":false}}"#,
+        r#"{"options":{"tabSize":0,"insertSpaces":true}}"#,
+        r#"{"options":{"tabSize":-1,"insertSpaces":true}}"#,
+        r#"{"options":{"tabSize":2147483648,"insertSpaces":true}}"#,
+        r#"{"options":{"tabSize":"4","insertSpaces":true}}"#,
+        r#"{"options":{"tabSize":1.5,"insertSpaces":true}}"#,
+        r#"{"options":{"tabSize":4,"insertSpaces":1}}"#,
+        r#"{"options":{"tabSize":4,"insertSpaces":null}}"#,
+        r#"{"options":{"tabSize":4,"insertSpaces":true,"insertFinalNewline":"no"}}"#,
+        r#"{"options":{"tabSize":4,"insertSpaces":true,"trimFinalNewlines":0}}"#,
+        r#"{"options":{"tabSize":4,"insertSpaces":true,"trimTrailingWhitespace":[]}}"#,
+        r#"{"options":{"tabSize":4,"tab\u0053ize":2,"insertSpaces":true}}"#,
+        r#"{"options":{"tabSize":2,"insertSpaces":true,"insertSpaces":false}}"#,
+        r#"{"options":{"tabSize":4,"insertSpaces":true},"options":{"tabSize":3,"insertSpaces":false}}"#
+    ] {
+        assert (formatting_options(std.json.Cursor.new(raw)) ?? .None).is_none()
+    }
+}
+
+test "range formatting resolves line ends, CRLF, EOF and exact Unicode boundaries" {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture("a🍵b\r\n猫", enc)
+        let after = pos(0, enc.units("a🍵"))
+        let eol = pos(0, enc.units("a🍵b"))
+        let eof = pos(1, enc.units("猫"))
+        assert formatting_range(doc, Range { start: after, end: pos(2, 0) }) == .Some(Range { start: after, end: eof })
+        assert formatting_range(doc, Range { start: after, end: pos(0, 999) }) == .Some(Range { start: after, end: eol })
+        assert formatting_range(doc, Range { start: pos(0, 999), end: pos(0, 999) }) == .Some(Range { start: eol, end: eol })
+        assert formatting_range(doc, Range { start: eol, end: after }).is_none()
+        assert formatting_range(doc, Range { start: after, end: pos(2, 1) }).is_none()
+        assert formatting_range(doc, Range { start: pos(2, 0), end: pos(2, 0) }).is_none()
+        assert formatting_range(doc, Range { start: after, end: pos(1, 2147483648) }).is_none()
+        if !(enc is .Utf32) {
+            assert formatting_range(doc, Range { start: pos(0, 2), end: eol }).is_none()
+            assert formatting_range(doc, Range { start: pos(0, 0), end: pos(0, 2) }).is_none()
+        }
+    }
+}
+
+test "formatting emits simultaneous edits in stable order and preserves empty results" {
+    let doc = fixture("a🍵b", .Utf16)
+    let answer: Answer<Vec<TextEdit>> = .Value([replacement(3, 4, ""), replacement(0, 0, " "), replacement(0, 0, "x")])
+    let out = std.bytes.Bytes.new()
+    encode_formatting(.Str("f"), mut answer, doc, mut out)
+    let expected = r#"{"jsonrpc":"2.0","result":[{"range":HERE,"newText":" "},{"range":HERE,"newText":"x"},{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"newText":""}],"id":"f"}"#
+    assert out.to_str()? == expected.replace("HERE", r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}"#)
+    assert doc.text() == "a🍵b"
+    answer = .Value([])
+    out.clear()
+    encode_formatting(.Int(10), mut answer, doc, mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":[],"id":10}"#
+    answer = .Empty
+    out.clear()
+    encode_formatting(.Int(11), mut answer, doc, mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":null,"id":11}"#
+    answer = .Error { code: REQUEST_FAILED, message: "Syntax error" }
+    out.clear()
+    encode_formatting(.Int(12), mut answer, doc, mut out)
+    assert std.json.Cursor.new(out).field("error")?.field("message")?.as_str()? == "Syntax error"
+}
+
+test "formatting rejects invalid selections and overlaps without a partial result" {
+    let doc = fixture("a🍵b", .Utf16)
+    let cases: Vec<Vec<TextEdit>> = [
+        [replacement(0, 1, "NEW"), replacement(1, 2, "NEW")],
+        [replacement(0, 3, "NEW"), replacement(1, 4, "NEW")],
+        [replacement(0, 1, "NEW"), replacement(0, 0, "NEW")],
+        [replacement(3, 1, "NEW")],
+        [replacement(0, 5, "NEW")]
+    ]
+    for edits in move cases {
+        let answer: Answer<Vec<TextEdit>> = .Value(move edits)
+        let out = std.bytes.Bytes.new()
+        encode_formatting(.Int(-9), mut answer, doc, mut out)
+        let json = std.json.Cursor.new(out)
+        assert json.field("error")?.field("code")?.as_i64()? == -32603
+        assert json.field("id")?.as_i64()? == -9 && json.get_field("result")?.is_none()
+        assert !out.to_str()?.contains("NEW")
+    }
+}
+
+test "formatting preserves each combination of optional switches" {
+    let values: Vec<Option<bool>> = [.None, .Some(false), .Some(true)]
+    for spaces in [false, true] {
+        for trim in values {
+            for insert in values {
+                for final_lines in values {
+                    let options = FormattingOptions {
+                        tab_size: 1, insert_spaces: spaces
+                        trim_trailing_whitespace: trim, insert_final_newline: insert, trim_final_newlines: final_lines
+                    }
+                    let raw = std.json.encode(FormattingParams { options })
+                    assert formatting_options(std.json.Cursor.new(raw))? == .Some(options)
+                }
+            }
+        }
+    }
+}

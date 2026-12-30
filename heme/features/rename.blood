@@ -1,0 +1,82 @@
+namespace heme
+
+/// An exact, nonempty selection on the caret's line. An optional display
+/// name can differ from the source token, for example for a quoted name.
+@derive(std.Json)
+pub struct PrepareRename {
+    pub range: Range
+    @std.Json(omit_empty: true) pub placeholder: Option<str> = .None
+}
+
+// The request point is normalized by the dispatcher. Provider output
+// needs exact endpoints, with no clamping or splitting of encoded scalars.
+priv fn valid_rename_selection(doc: Document, point: Position, prepared: PrepareRename) -> bool {
+    let span = prepared.range
+    if !span.valid() || span.start == span.end || span.start.line != span.end.line || !span.touches(point) {
+        return false
+    }
+    if prepared.placeholder is .Some(name) && !action_label(name) { return false }
+    let cursor = EditCursor {}
+    advance_endpoint(mut cursor, doc, span.start).is_some() &&
+        advance_endpoint(mut cursor, doc, point).is_some() &&
+        advance_endpoint(mut cursor, doc, span.end).is_some()
+}
+
+priv fn encode_prepare_rename(id: jsonrpc.Id, answer: Answer<PrepareRename>, doc: Document, point: Position,
+    mut out: std.bytes.Bytes) {
+    match answer {
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+        .Value(prepared) => {
+            if !valid_rename_selection(doc, point, prepared) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid rename selection", mut out)
+            } else if prepared.placeholder.is_some() {
+                jsonrpc.encode_result_into(id, prepared, mut out)
+            } else {
+                jsonrpc.encode_result_into(id, prepared.range, mut out)
+            }
+        },
+    }
+}
+
+@derive(std.Json)
+priv struct RenameChanges { changes: Map<str, Vec<TextEdit>> }
+
+priv fn encode_rename(id: jsonrpc.Id, mut answer: Answer<WorkspaceEdit>, workspace: Workspace, uri: str,
+    document_changes: bool, mut out: std.bytes.Bytes) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+        .Value(edit) => {
+            // Validate the entire proposal before choosing a representation.
+            // A stale or invalid target must never leave a partial rename.
+            let prepared = workspace.prepare_edit(move edit) catch {
+                EditError.Stale => {
+                    reject(id, CONTENT_MODIFIED, "An edit target changed or closed", mut out)
+                    return
+                },
+                error => {
+                    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid workspace edit ($error)", mut out)
+                    return
+                },
+            }
+            if document_changes {
+                jsonrpc.encode_result_into(id, prepared, mut out)
+                return
+            }
+            // An older client cannot check versions. Restrict this fallback
+            // to its own request document, never a second open buffer.
+            if prepared.changes.len() != 1 || prepared.changes[0].document.uri != uri {
+                reject(id, REQUEST_FAILED, "Renaming outside this document requires versioned edits", mut out)
+                return
+            }
+            let changes = Map.new<str, Vec<TextEdit>>()
+            for target in move prepared.changes {
+                changes.insert(move target.document.uri, move target.edits)
+            }
+            jsonrpc.encode_result_into(id, RenameChanges { changes }, mut out)
+        },
+    }
+}
