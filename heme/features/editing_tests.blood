@@ -204,3 +204,106 @@ test "test client normalizes legacy rename maps and rejects prepare without supp
     assert c.workspace().documents.get(uri).get()?.text() == "gobc"
     c.shutdown()?
 }
+
+priv struct CustomFormatProbe {
+    calls: u64 = 0
+    doc_opts: Option<FormattingOptions> = .None
+    range_opts: Option<FormattingOptions> = .None
+    typed_opts: Option<FormattingOptions> = .None
+}
+
+priv fn custom_doc_format(mut s: CustomFormatProbe, ctx: Context, opts: FormattingOptions, mut _client: Client)
+    -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    s.doc_opts = .Some(opts.clone())
+    let style = opts.string_option("indentStyle") ?? "default"
+    let width = opts.integer_option("maxLineLength") ?? 80
+    let align = opts.bool_option("alignArrows") ?? false
+    .Value([TextEdit { range: edit_first(ctx.document), new_text: "$style:$width:$align" }])
+}
+
+priv fn custom_range_format(mut s: CustomFormatProbe, _ctx: Context, span: Range, opts: FormattingOptions,
+    mut _client: Client) -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    s.range_opts = .Some(opts.clone())
+    let ending = opts.string_option("lineEnding") ?? "\n"
+    .Value([TextEdit { range: span, new_text: "r:$ending" }])
+}
+
+priv fn custom_typed_format(mut s: CustomFormatProbe, _ctx: Context, point: Position, ch: str, opts: FormattingOptions,
+    mut _client: Client) -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    s.typed_opts = .Some(opts.clone())
+    let tag = opts.string_option("句読点") ?? "plain"
+    .Value([TextEdit { range: Range { start: point, end: point }, new_text: "$ch$tag" }])
+}
+
+priv fn custom_format_server() -> Server<CustomFormatProbe> {
+    Server.new(move CustomFormatProbe {},
+        formatting: .Some(custom_doc_format),
+        range_formatting: .Some(custom_range_format),
+        on_type_formatting: .Some(custom_typed_format),
+        formatting_triggers: [";", "。"])
+}
+
+test "custom formatting options flow losslessly through document, range and on-type paths and TestClient" {
+    let uri = "untitled:custom"
+    let custom = FormattingOptions { tab_size: 2, insert_spaces: false, trim_trailing_whitespace: .Some(false) }
+        .with_string("indentStyle", "compact")?
+        .with_integer("maxLineLength", 100)?
+        .with_integer("negMin", -2147483648)?
+        .with_bool("alignArrows", true)?
+        .with_string("lineEnding", "\r\n")?
+        .with_string("quote\"key", "a\\b\"c")?
+        .with_string("句読点", "全角")?
+    for profile in [TestProfile.Minimal, TestProfile.Standard, TestProfile.Modern] {
+        for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+            let c = TestClient.with_options(custom_format_server(), move TestOptions { profile, encoding })?
+            c.open(uri, "test", "a🍵。")?
+            let whole = c.formatting(uri, custom)?.get()?
+            assert whole.len() == 1 && whole[0].new_text == "compact:100:true"
+            assert c.state().doc_opts == .Some(custom.clone())
+            let span = Range { start: Position { line: 0, character: 0 }, end: Position { line: 1, character: 0 } }
+            let sel = c.range_formatting(uri, span, custom)?.get()?
+            assert sel.len() == 1 && sel[0].new_text == "r:\r\n"
+            assert c.state().range_opts == .Some(custom.clone())
+            let typed = c.on_type_formatting(uri, sel[0].range.end, "。", custom)?.get()?
+            assert typed.len() == 1 && typed[0].new_text == "。全角"
+            assert c.state().typed_opts == .Some(custom.clone())
+            // Invalid tab_size still surfaces as -32602 through TestClient without invoking handlers.
+            let before = c.state().calls
+            let bad_tab = FormattingOptions { tab_size: 0, insert_spaces: true }.with_bool("alignArrows", true)?
+            assert (try c.formatting(uri, bad_tab)) is .Err(.Rejected { code: -32602, .. })
+            assert c.state().calls == before
+            c.shutdown()?
+        }
+    }
+
+    // Wire-level malformed, invalid-key and duplicate custom options reject on all three paths.
+    let s = custom_format_server()
+    let _ = s.handle(EDIT_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "h🍵o"))?
+    for bad_opts in [
+        r#","options":{"tabSize":2,"insertSpaces":true,"bad":null}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"bad":1.5}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"bad":2147483648}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"bad":[]}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"bad":{}}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"":true}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"bad\nkey":1}"#,
+        r#","options":{"tabSize":2,"insertSpaces":true,"dup":1,"du\u0070":2}"#
+    ] {
+        for call in [
+            edit_request("formatting", bad_opts),
+            edit_request("rangeFormatting", edit_fields(bad_opts, EDIT_SPAN)),
+            edit_request("onTypeFormatting", edit_fields("$EDIT_POINT$bad_opts", r#","ch":"。""#))
+        ] {
+            let reply = s.handle(call)?
+            assert error_code(reply)? == -32602
+            assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "a/b"
+            assert s.handle(call.replace(r#""id":"a/b","#, ""))?.is_empty()
+        }
+    }
+    assert s.service.calls == 0
+}

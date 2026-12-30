@@ -11,6 +11,7 @@ negotiated encoding. Return `.Empty` for a successful null response or
 | `rename` | `Position`, new name as `str` | `WorkspaceEdit` |
 | `formatting` | `FormattingOptions` | `Vec<TextEdit>` |
 | `range_formatting` | `Range`, `FormattingOptions` | `Vec<TextEdit>` |
+| `ranges_formatting` | `RangesFormattingParams` | `Vec<TextEdit>` |
 | `on_type_formatting` | `Position`, character as `str`, `FormattingOptions` | `Vec<TextEdit>` |
 
 ## Renaming a symbol
@@ -47,13 +48,33 @@ Any other target requires versioned edits and yields `REQUEST_FAILED`.
 
 ## Formatting the whole document or a selection
 
-Both [document formatting](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_formatting)
-and [range formatting](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_rangeFormatting)
-supply a positive `tab_size` up to 2,147,483,647 and a required
-`insert_spaces` flag. The three optional flags are
+[Document formatting](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_formatting),
+[range formatting](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_rangeFormatting),
+[multi-range formatting](inline-and-ranges.md#multi-range-formatting) and
+on-type formatting supply a positive `tab_size` up to 2,147,483,647 and a
+required `insert_spaces` flag. The three optional flags are
 `trim_trailing_whitespace`, `insert_final_newline` and
 `trim_final_newlines`. Each distinguishes `.Some(false)` from `.None`.
-Additional editor-specific settings are ignored.
+
+Additional editor-specific `boolean`, signed 32-bit `integer` and `string`
+options permitted by LSP 3.18 are preserved losslessly on every formatting
+path without raw JSON. Read them in a formatter with `bool_option`,
+`integer_option`, `string_option`, `option` (returning
+`FormattingOptionValue`), `option_view`, `custom_options`, `has_custom_options`
+and `custom_len`. Standard construction (`FormattingOptions { tab_size: 4,
+insert_spaces: true }`) stays unchanged and allocates nothing for custom
+options when none are present.
+
+Attach or update custom options in tests and `TestClient` calls with
+`set_bool`, `set_integer`, `set_string`, `set_option` (or the chaining
+`with_bool`, `with_integer`, `with_string`, `with_option`), and clear them
+with `remove_option` or `clear_custom_options`. Keys colliding with the five
+standard fields return `FormattingOptionError.ReservedKey`; empty,
+whitespace-only, control-character or overlong keys (> 4096 bytes) return
+`FormattingOptionError.InvalidKey`. On the wire, Heme rejects malformed custom
+values (`null`, floats, out-of-range integers, arrays or objects), invalid
+keys and duplicate standard or custom keys (including escaped duplicates) with
+`INVALID_PARAMS` (`-32602`) before invoking the handler.
 
 For a selection, Heme clamps excessive columns to the line end and maps
 a linewise end just past the last line to the actual file end. Return the
@@ -84,13 +105,16 @@ version creates a new identity, even when the text is identical.
 
 ## Test the interaction
 
-`TestClient` exposes the same five method names. The default test editor
-supports prepare-rename and versioned edits. For an older client, pass
-`TestOptions` with `capabilities_json: .Some("{}")`. Both variants return
-an optional `PreparedEdit` from `rename`. Inspect the proposed changes and
-call `apply` explicitly. For formatting, use `apply_edits` on the returned
-list. A stale rename is rejected even if a document closes and reopens at
-the same URI and version.
+`TestClient` exposes `prepare_rename`, `rename`, `formatting`,
+`range_formatting`, `ranges_formatting` and `on_type_formatting`. The default
+test editor supports prepare-rename, versioned edits and multi-range
+formatting. For an older client, pass `TestOptions` with `profile: .Minimal`
+or `capabilities_json: .Some("{}")`. Pass standard or customized
+`FormattingOptions` directly to emit editor-specific options cleanly on the
+wire. Both variants return an optional `PreparedEdit` from `rename`. Inspect
+the proposed changes and call `apply` explicitly. For formatting, use
+`apply_edits` on the returned list. A stale rename is rejected even if a
+document closes and reopens at the same URI and version.
 
 ## Edit coordinates
 

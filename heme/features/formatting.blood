@@ -1,25 +1,397 @@
 namespace heme
 
-/// Style preferences for whole-document and range formatting. Absence
-/// leaves the choice to the provider. A supplied false is a real request.
-@derive(Copy, Eq, Show, std.Json)
-pub struct FormattingOptions {
-    @std.Json(rename: "tabSize") pub tab_size: u64
-    @std.Json(rename: "insertSpaces") pub insert_spaces: bool
-    @std.Json(rename: "trimTrailingWhitespace", omit_empty: true) pub trim_trailing_whitespace: Option<bool> = .None
-    @std.Json(rename: "insertFinalNewline", omit_empty: true) pub insert_final_newline: Option<bool> = .None
-    @std.Json(rename: "trimFinalNewlines", omit_empty: true) pub trim_final_newlines: Option<bool> = .None
+/// Maximum UTF-8 byte length of an editor-specific formatting option key.
+pub const MAX_FORMATTING_OPTION_KEY_BYTES: u64 = 4096
+
+/// Reason an editor-specific formatting option key was rejected.
+@derive(Copy, Eq, Show)
+pub enum FormattingOptionError {
+    /// The key is empty, whitespace-only, contains control characters or exceeds MAX_FORMATTING_OPTION_KEY_BYTES.
+    InvalidKey
+    /// The key collides with a standard LSP FormattingOptions field.
+    ReservedKey
 }
 
-@derive(Copy, std.Json)
+/// A single editor-specific formatting option value (LSP 3.18: boolean | integer | string).
+@derive(Eq, Show)
+pub enum FormattingOptionValue {
+    Bool { value: bool }
+    Integer { value: i32 }
+    String { value: str }
+}
+
+pub fn FormattingOptionValue.as_bool(v: FormattingOptionValue) -> Option<bool> {
+    if v is .Bool(flag) { .Some(flag) } else { .None }
+}
+
+pub fn FormattingOptionValue.as_integer(v: FormattingOptionValue) -> Option<i32> {
+    if v is .Integer(n) { .Some(n) } else { .None }
+}
+
+pub fn FormattingOptionValue.as_str(v: FormattingOptionValue) -> Option<view str> from { v } {
+    if v is .String(text) { .Some(text) } else { .None }
+}
+
+impl std.Json for FormattingOptionValue {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Bool(flag) => std.Json.to_json(flag, mut out, mut at),
+            .Integer(n) => std.Json.to_json(n, mut out, mut at),
+            .String(text) => std.json.put_str(mut out, mut at, text),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FormattingOptionValue fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FormattingOptionValue fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start >= bytes.len() {
+            fail std.json.Bad { at: start, field: .None, expected: "boolean, 32-bit integer or string", found: .End }
+        }
+        let b = bytes[start]
+        if b == '"' {
+            let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return .String(move text)
+        }
+        if b == 't' || b == 'f' {
+            let flag: bool = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Bool(flag)
+        }
+        if b == '-' || (b >= '0' && b <= '9') {
+            let number: i32 = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Integer(number)
+        }
+        let peek = start
+        let found = std.json.lex(bytes, mut peek)
+        fail std.json.Bad { at: start, field: .None, expected: "boolean, 32-bit integer or string", found }
+    }
+
+    fn absent() -> FormattingOptionValue fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "FormattingOptionValue", found: .Missing }
+    }
+}
+
+/// One validated editor-specific formatting option entry.
+@derive(Eq, Show)
+pub struct FormattingOption {
+    pub key: str
+    pub value: FormattingOptionValue
+}
+
+priv fn is_standard_formatting_key(key: str) -> bool {
+    key == "tabSize" || key == "insertSpaces" || key == "trimTrailingWhitespace" ||
+        key == "insertFinalNewline" || key == "trimFinalNewlines"
+}
+
+priv fn validate_formatting_key(key: str) fails { FormattingOptionError } {
+    if is_standard_formatting_key(key) { fail .ReservedKey }
+    if key.len() > MAX_FORMATTING_OPTION_KEY_BYTES || key.trim_view().is_empty() { fail .InvalidKey }
+    for c in key.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 { fail .InvalidKey }
+    }
+}
+
+/// Validated collection of editor-specific formatting options (LSP 3.18).
+/// Preserves insertion order on iteration and encoding; equality is order-independent.
+@derive(Show)
+pub struct FormattingExtras {
+    priv entries: Vec<FormattingOption> = []
+}
+
+pub fn FormattingExtras.new() -> FormattingExtras { FormattingExtras {} }
+pub fn FormattingExtras.is_empty(extras: FormattingExtras) -> bool { extras.entries.is_empty() }
+pub fn FormattingExtras.len(extras: FormattingExtras) -> u64 { extras.entries.len() }
+pub fn FormattingExtras.entries(extras: FormattingExtras) -> [FormattingOption] from { extras } {
+    extras.entries.view_of()
+}
+
+impl Eq for FormattingExtras {
+    fn eq(a: Self, b: Self) -> bool {
+        let n = a.entries.len()
+        if n != b.entries.len() { return false }
+        if n == 0 { return true }
+        if n <= 16 {
+            for entry in a.entries {
+                let matched = for other in b.entries {
+                    if other.key == entry.key { break other.value == entry.value }
+                } else { false }
+                if !matched { return false }
+            }
+            return true
+        }
+        let index = Map.new<str, u64>()
+        for i in 0..n { index.insert(b.entries[i].key.clone(), i) }
+        for entry in a.entries {
+            let .Some(j) = index.lookup(entry.key) else { return false }
+            if b.entries[j].value != entry.value { return false }
+        }
+        true
+    }
+}
+
+/// Style preferences for document, range, multi-range and on-type formatting.
+/// Absence leaves the choice to the provider. A supplied false is a real request.
+/// Additional editor-specific boolean, 32-bit integer and string options are
+/// preserved losslessly and can be inspected or attached with typed helpers.
+@derive(Eq, Show)
+pub struct FormattingOptions {
+    pub tab_size: u64
+    pub insert_spaces: bool
+    pub trim_trailing_whitespace: Option<bool> = .None
+    pub insert_final_newline: Option<bool> = .None
+    pub trim_final_newlines: Option<bool> = .None
+    /// Additional editor-specific boolean, 32-bit integer or string options.
+    /// Use the typed methods on FormattingOptions to inspect or modify them.
+    pub extra: FormattingExtras = FormattingExtras.new()
+}
+
+pub fn FormattingOptions.new(tab_size: u64, insert_spaces: bool) -> FormattingOptions {
+    FormattingOptions { tab_size, insert_spaces }
+}
+
+pub fn FormattingOptions.has_custom_options(opts: FormattingOptions) -> bool {
+    !opts.extra.entries.is_empty()
+}
+
+pub fn FormattingOptions.custom_len(opts: FormattingOptions) -> u64 {
+    opts.extra.entries.len()
+}
+
+pub fn FormattingOptions.custom_options(opts: FormattingOptions) -> [FormattingOption] from { opts } {
+    opts.extra.entries.view_of()
+}
+
+pub fn FormattingOptions.option_view(opts: FormattingOptions, key: str)
+    -> Option<view FormattingOptionValue> from { opts } {
+    for entry in opts.extra.entries {
+        if entry.key == key { return .Some(entry.value) }
+    }
+    .None
+}
+
+pub fn FormattingOptions.option(opts: FormattingOptions, key: str) -> Option<FormattingOptionValue> {
+    if opts.option_view(key) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+pub fn FormattingOptions.bool_option(opts: FormattingOptions, key: str) -> Option<bool> {
+    if opts.option_view(key) is .Some(v) { return v.as_bool() }
+    .None
+}
+
+pub fn FormattingOptions.integer_option(opts: FormattingOptions, key: str) -> Option<i32> {
+    if opts.option_view(key) is .Some(v) { return v.as_integer() }
+    .None
+}
+
+pub fn FormattingOptions.string_option(opts: FormattingOptions, key: str) -> Option<view str> from { opts } {
+    if opts.option_view(key) is .Some(v) { return v.as_str() }
+    .None
+}
+
+pub fn FormattingOptions.set_option(mut opts: FormattingOptions, key: str, value: FormattingOptionValue)
+    fails { FormattingOptionError } {
+    validate_formatting_key(key)?
+    for i in 0..opts.extra.entries.len() {
+        if opts.extra.entries[i].key == key {
+            opts.extra.entries[i].value = value.clone()
+            return
+        }
+    }
+    opts.extra.entries.push(FormattingOption { key: key.clone(), value: value.clone() })
+}
+
+pub fn FormattingOptions.set_bool(mut opts: FormattingOptions, key: str, value: bool)
+    fails { FormattingOptionError } {
+    opts.set_option(key, .Bool(value))?
+}
+
+pub fn FormattingOptions.set_integer(mut opts: FormattingOptions, key: str, value: i32)
+    fails { FormattingOptionError } {
+    opts.set_option(key, .Integer(value))?
+}
+
+pub fn FormattingOptions.set_string(mut opts: FormattingOptions, key: str, value: str)
+    fails { FormattingOptionError } {
+    opts.set_option(key, .String(value.clone()))?
+}
+
+pub fn FormattingOptions.with_option(move opts: FormattingOptions, key: str, value: FormattingOptionValue)
+    -> FormattingOptions fails { FormattingOptionError } {
+    opts.set_option(key, value)?
+    opts
+}
+
+pub fn FormattingOptions.with_bool(move opts: FormattingOptions, key: str, value: bool)
+    -> FormattingOptions fails { FormattingOptionError } {
+    opts.set_bool(key, value)?
+    opts
+}
+
+pub fn FormattingOptions.with_integer(move opts: FormattingOptions, key: str, value: i32)
+    -> FormattingOptions fails { FormattingOptionError } {
+    opts.set_integer(key, value)?
+    opts
+}
+
+pub fn FormattingOptions.with_string(move opts: FormattingOptions, key: str, value: str)
+    -> FormattingOptions fails { FormattingOptionError } {
+    opts.set_string(key, value)?
+    opts
+}
+
+pub fn FormattingOptions.remove_option(mut opts: FormattingOptions, key: str) -> Option<FormattingOptionValue> {
+    for i in 0..opts.extra.entries.len() {
+        if opts.extra.entries[i].key == key {
+            if (try opts.extra.entries.remove(i)) is .Ok(entry) { return .Some(move entry.value) }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn FormattingOptions.clear_custom_options(mut opts: FormattingOptions) {
+    opts.extra.entries.clear()
+}
+
+priv fn record_custom_key(entries: Vec<FormattingOption>, mut seen: Option<Set<str>>, key: str) -> bool {
+    if std.mem.take(mut seen) is .Some(set) {
+        let added = set.insert(key.clone())
+        seen = .Some(move set)
+        return added
+    }
+    for entry in entries {
+        if entry.key == key { return false }
+    }
+    if entries.len() >= 16 {
+        let set = Set.new<str>()
+        for entry in entries { let _ = set.insert(entry.key.clone()) }
+        let _ = set.insert(key.clone())
+        seen = .Some(move set)
+    }
+    true
+}
+
+impl std.Json for FormattingOptions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"tabSize\":")
+        std.Json.to_json(x.tab_size, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"insertSpaces\":")
+        std.Json.to_json(x.insert_spaces, mut out, mut at)
+        if x.trim_trailing_whitespace is .Some(flag) {
+            std.json.put(mut out, mut at, ",\"trimTrailingWhitespace\":")
+            std.Json.to_json(flag, mut out, mut at)
+        }
+        if x.insert_final_newline is .Some(flag) {
+            std.json.put(mut out, mut at, ",\"insertFinalNewline\":")
+            std.Json.to_json(flag, mut out, mut at)
+        }
+        if x.trim_final_newlines is .Some(flag) {
+            std.json.put(mut out, mut at, ",\"trimFinalNewlines\":")
+            std.Json.to_json(flag, mut out, mut at)
+        }
+        for entry in x.extra.entries {
+            std.json.put(mut out, mut at, ",")
+            std.json.put_str(mut out, mut at, entry.key)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json(entry.value, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FormattingOptions fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FormattingOptions fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let end = start
+        std.json.skip_value_at(bytes, mut end, depth)?
+        let object = std.json.Cursor.new(bytes[start..end])
+        if !(object.kind()? is .Object) {
+            let peek = start
+            let found = std.json.lex(bytes, mut peek)
+            fail std.json.Bad { at: start, field: .None, expected: "FormattingOptions", found }
+        }
+        let seen_tab = false
+        let seen_spaces = false
+        let seen_trim_ws = false
+        let seen_insert_nl = false
+        let seen_trim_nl = false
+        let options = FormattingOptions { tab_size: 0, insert_spaces: false }
+        let seen_extra: Option<Set<str>> = .None
+        while object.next_field()? is .Some(member) {
+            if member.key_eq("tabSize") {
+                if seen_tab {
+                    fail std.json.Bad { at: start, field: .Some("tabSize"), expected: "a unique field", found: .Str }
+                }
+                seen_tab = true
+                options.tab_size = member.value.as_u64()?
+            } else if member.key_eq("insertSpaces") {
+                if seen_spaces {
+                    fail std.json.Bad { at: start, field: .Some("insertSpaces"), expected: "a unique field", found: .Str }
+                }
+                seen_spaces = true
+                options.insert_spaces = member.value.as_bool()?
+            } else if member.key_eq("trimTrailingWhitespace") {
+                if seen_trim_ws {
+                    fail std.json.Bad { at: start, field: .Some("trimTrailingWhitespace"), expected: "a unique field", found: .Str }
+                }
+                seen_trim_ws = true
+                options.trim_trailing_whitespace = member.value.decode<Option<bool>>()?
+            } else if member.key_eq("insertFinalNewline") {
+                if seen_insert_nl {
+                    fail std.json.Bad { at: start, field: .Some("insertFinalNewline"), expected: "a unique field", found: .Str }
+                }
+                seen_insert_nl = true
+                options.insert_final_newline = member.value.decode<Option<bool>>()?
+            } else if member.key_eq("trimFinalNewlines") {
+                if seen_trim_nl {
+                    fail std.json.Bad { at: start, field: .Some("trimFinalNewlines"), expected: "a unique field", found: .Str }
+                }
+                seen_trim_nl = true
+                options.trim_final_newlines = member.value.decode<Option<bool>>()?
+            } else {
+                let key = member.key_str()?
+                if (try validate_formatting_key(key)).is_err() {
+                    fail std.json.Bad { at: start, field: .Some(move key), expected: "a valid formatting option key", found: .Str }
+                }
+                if !record_custom_key(options.extra.entries, mut seen_extra, key) {
+                    fail std.json.Bad { at: start, field: .Some(move key), expected: "a unique field", found: .Str }
+                }
+                let value = member.value.decode<FormattingOptionValue>()?
+                options.extra.entries.push(FormattingOption { key: move key, value: move value })
+            }
+        }
+        if !seen_tab {
+            fail std.json.Bad { at: start, field: .Some("tabSize"), expected: "tabSize", found: .Missing }
+        }
+        if !seen_spaces {
+            fail std.json.Bad { at: start, field: .Some("insertSpaces"), expected: "insertSpaces", found: .Missing }
+        }
+        if options.tab_size == 0 || options.tab_size > 2147483647 {
+            fail std.json.Bad { at: start, field: .Some("tabSize"), expected: "1..=2147483647", found: .Number }
+        }
+        at = end
+        options
+    }
+
+    fn absent() -> FormattingOptions fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "FormattingOptions", found: .Missing }
+    }
+}
+
+@derive(std.Json)
 priv struct FormattingParams { options: FormattingOptions }
 
-// Derived decoding rejects duplicate known fields, including escaped keys.
-// Editors can send additional properties specific to other formatters.
+// Reject duplicate standard and custom fields (including escaped keys),
+// invalid tab widths and non-LSP custom option values.
 priv fn formatting_options(params: std.json.Cursor) -> Option<FormattingOptions> fails { std.json.Bad } {
-    let options = params.decode<FormattingParams>()?.options
+    let options = required_member(params, "options")?.decode<FormattingOptions>()?
     if options.tab_size == 0 || options.tab_size > 2147483647 { return .None }
-    .Some(options)
+    .Some(move options)
 }
 
 // Editor columns past the line are normalized on input. As for code

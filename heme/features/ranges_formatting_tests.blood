@@ -18,7 +18,7 @@ priv fn ranges_probe(mut s: RangesProbe, _ctx: Context, input: RangesFormattingP
     -> Answer<Vec<TextEdit>> {
     s.calls += 1
     s.seen = input.ranges.clone()
-    s.options = .Some(input.options)
+    s.options = .Some(input.options.clone())
     if s.mode == "empty" { return .Empty }
     if s.mode == "error" { return .Error { code: REQUEST_FAILED, message: "Syntax error" } }
     let edits: Vec<TextEdit> = []
@@ -54,7 +54,9 @@ test "ranges formatting passes ordered ranges and options, then returns document
     let want = r#"{"jsonrpc":"2.0","result":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"NEW"},{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"newText":"NEW"}],"id":"r"}"#
     assert result.len() == 1 && result[0].to_str()? == want
     assert s.service.seen == [Range { start: pos(0, 3), end: pos(0, 4) }, Range { start: pos(0, 0), end: pos(0, 1) }]
-    assert s.service.options == .Some(FormattingOptions { tab_size: 2, insert_spaces: false, trim_final_newlines: .Some(false) })
+    let want_options = FormattingOptions { tab_size: 2, insert_spaces: false, trim_final_newlines: .Some(false) }
+        .with_integer("custom", 1)?
+    assert s.service.options == .Some(move want_options)
     assert s.handle(RANGES.replace(r#""id":"r","#, ""))?.is_empty()
     assert s.service.calls == 1 && s.service.single == 0
     let single = s.handle(ONE_RANGE)?
@@ -217,7 +219,7 @@ test "typed client formats several selections in every encoding" {
         let opts = FormattingOptions { tab_size: 4, insert_spaces: true }
         let tail = Range { start: pos(1, 0), end: pos(2, 0) }
         let head = Range { start: pos(0, 0), end: pos(0, encoding.units("a🍵")) }
-        let edits = c.ranges_formatting(uri, ranges: [tail, head], options: opts)?.get()?
+        let edits = c.ranges_formatting(uri, ranges: [tail, head], options: opts.clone())?.get()?
         assert c.state().seen[0].end == pos(1, encoding.units("猫"))
         assert c.workspace().documents.get(uri).get()?.apply_edits(move edits)? == "NEWb\nNEW"
         assert c.ranges_formatting("untitled:closed", ranges: [head], options: opts)?.is_none()
@@ -226,4 +228,50 @@ test "typed client formats several selections in every encoding" {
     let old = TestClient.with_options(move ranges_server(""), move TestOptions { capabilities_json: .Some("{}") })?
     let request = try old.ranges_formatting("untitled:α", ranges: [], options: FormattingOptions { tab_size: 1, insert_spaces: true })
     assert request is .Err(.Rejected { code, .. }) && code == -32601
+}
+
+test "ranges formatting preserves custom options via TestClient and rejects malformed custom options" {
+    let custom = FormattingOptions { tab_size: 2, insert_spaces: false, insert_final_newline: .Some(true) }
+        .with_bool("alignArrows", true)?
+        .with_integer("maxLineLength", 2147483647)?
+        .with_integer("offset", -2147483648)?
+        .with_string("lineEnding", "\r\n")?
+        .with_string("quote\"key", "a\\b")?
+        .with_string("日本語", "全角")?
+    for profile in [TestProfile.Standard, TestProfile.Modern] {
+        let c = TestClient.with_options(move ranges_server(""), move TestOptions { profile })?
+        let uri = "untitled:ranges-custom"
+        c.open(uri, "test", "ab\ncd")?
+        let head = Range { start: pos(0, 0), end: pos(0, 1) }
+        let tail = Range { start: pos(1, 0), end: pos(1, 1) }
+        let edits = c.ranges_formatting(uri, ranges: [head, tail], options: custom.clone())?.get()?
+        assert edits.len() == 2
+        assert c.state().options == .Some(custom.clone())
+        if c.state().options is .Some(seen_opts) {
+            assert seen_opts.custom_options() == custom.custom_options()
+        } else { assert false }
+        c.shutdown()?
+    }
+    // Minimal profile lacks rangesSupport, so ranges_formatting stays MethodNotFound even with custom options.
+    let minimal = TestClient.with_options(move ranges_server(""), move TestOptions { profile: .Minimal })?
+    assert (try minimal.ranges_formatting("untitled:a", ranges: [], options: custom.clone()))
+        is .Err(.Rejected { code: -32601, .. })
+
+    let s = ranges_ready("", "a🍵b")?
+    let list = RANGES[RANGES.find(r#""ranges":"#)? .. RANGES.find(r#","options""#)?]
+    for bad in [
+        r#""custom":null"#, r#""custom":1.5"#, r#""custom":2147483648"#, r#""custom":-2147483649"#,
+        r#""custom":[]"#, r#""custom":{}"#, r#""":1"#, r#""bad\nkey":1"#,
+        r#""custom":1,"custom":2"#, r#""custom":1,"cust\u006fm":1"#
+    ] {
+        let call = RANGES.replace(r#""custom":1"#, bad)
+        let reply = s.handle(call)?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r"
+        // Even with empty ranges, malformed custom options must still be rejected.
+        let empty_call = call.replace(list, r#""ranges":[]"#)
+        assert error_code(s.handle(empty_call)?)? == -32602
+        assert s.handle(call.replace(r#""id":"r","#, ""))?.is_empty()
+    }
+    assert s.service.calls == 0
 }
