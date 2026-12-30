@@ -93,7 +93,7 @@ Use `FileOperationFilter.files("**/*.txt")` for files under the `file` scheme. C
 
 Before callbacks return `Answer<WorkspaceEdit>`. Build edits using `doc.edit`, `doc.edits` or `WorkspaceEdit.add`. After callbacks receive a final `mut Client`. No callback implicitly reads, writes, creates, renames or deletes a file.
 
-**Edit limits.** The before callbacks require `workspace.workspaceEdit.documentChanges`. This implementation sends versioned text edits for open documents only. It cannot express an unversioned `changes` map, edits to closed documents, change annotations or resource operations. A create request cannot edit a URI about to be created. An edit for a changed, closed or reopened snapshot fails with `-32801`. Invalid provider edits fail with `-32603`. Return `.Empty` when no edit is needed.
+The before callbacks require `workspace.workspaceEdit.documentChanges`. Heme checks each open snapshot and any [resource operations](resource-edits.md) in order. A callback cannot interfere with a pending file operation. An edit for a changed, closed or reopened snapshot fails with `-32801`. Unsupported file operations fail with `-32803`. Invalid provider edits fail with `-32603`. Return `.Empty` when no edit is needed.
 
 ## Dispatch a command
 

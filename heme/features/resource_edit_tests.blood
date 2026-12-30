@@ -1,0 +1,471 @@
+namespace heme
+
+priv struct SavedEdit { edit: WorkspaceEdit = WorkspaceEdit.new() }
+
+priv fn resource_server() -> Server<SavedEdit> {
+    let filters: Vec<FileOperationFilter> = [FileOperationFilter.files("**/*")]
+    let handlers = Handlers<SavedEdit> {
+        rename: .Some({ mut s, _ctx, _at, _name => Answer.Value(s.edit.clone()) })
+        code_actions: .Some({ mut s, _ctx, _range, request =>
+            if request.allows("quickfix") {
+                Answer.Value([
+                    CodeAction { title: "Files", edit: s.edit.clone() }
+                    CodeAction.deferred("Later", 1u64)
+                ])
+            } else { Answer.Empty }
+        })
+        resolve_code_action: .Some({ mut s, _ctx, _action => Answer.Value(s.edit.clone()) })
+        project: ProjectHandlers {
+            will_create_files: .Some(FileRequest {
+                filters: filters.clone(), run: { mut s, _w, _p => Answer.Value(s.edit.clone()) }
+            })
+            will_rename_files: .Some(FileRequest {
+                filters: filters.clone(), run: { mut s, _w, _p => Answer.Value(s.edit.clone()) }
+            })
+            will_delete_files: .Some(FileRequest { filters, run: { mut s, _w, _p => Answer.Value(s.edit.clone()) } })
+        }
+    }
+    Server.new(move SavedEdit {}, move handlers)
+}
+
+priv const RESOURCE_CAPS: str = r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"resourceOperations":["create","rename","delete"]},"fileOperations":{"willCreate":true,"willRename":true,"willDelete":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"dataSupport":true,"resolveSupport":{"properties":["edit"]}}}}"#
+
+priv fn resource_ready(caps: str) -> Server<SavedEdit> fails { ProtocolError } {
+    let s = resource_server()
+    let _ = s.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#).replace("CAPS", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+priv const RESOURCE_RENAME: str = r#"{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0},"newName":"x"}"#
+priv const RESOURCE_ACTIONS: str = r#"{"textDocument":{"uri":"file:///a"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"context":{"diagnostics":[]}}"#
+
+priv fn first_letter(docs: Documents, text: str) -> WorkspaceEdit from {} {
+    let edit = WorkspaceEdit.new()
+    if docs.get("file:///a") is .Some(doc) { edit.add(doc, move [replacement(0, 1, text.clone())]) }
+    edit
+}
+
+priv fn raw_text(bytes: [u8]) -> str fails { std.Malformed } {
+    let copy = std.bytes.Bytes.new()
+    copy.push_bytes(bytes)
+    copy.to_str()?
+}
+
+priv fn prepare_error(workspace: Workspace, edit: WorkspaceEdit) -> Option<EditError> {
+    match try workspace.prepare_edit(move edit.clone()) { .Ok(_) => .None, .Err(error) => .Some(error) }
+}
+
+test "ordered text and file operations have an exact wire form" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let edit = WorkspaceEdit.new()
+    edit.create_file("file:///new", contents: "茶\n\"x\"")
+    let doc = s.documents().get("file:///a").get()?
+    edit.add(doc, move [replacement(0, 1, "J")])
+    edit.rename_file("file:///a", "file:///b", if_exists: .Overwrite)
+    edit.create_file("file:///empty", if_exists: .Ignore)
+    edit.create_file("file:///plain")
+    edit.rename_file("file:///c", "file:///d")
+    edit.delete_file("file:///old")
+    edit.delete_file("file:///dir", recursive: true, ignore_missing: true)
+    edit.delete_file("file:///tree", recursive: true)
+    edit.delete_file("file:///gone", ignore_missing: true)
+    s.service.edit = move edit
+    let expected = r#"{"documentChanges":[{"kind":"create","uri":"file:///new"},{"textDocument":{"uri":"file:///new","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"茶\n\"x\""}]},{"textDocument":{"uri":"file:///a","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"J"}]},{"kind":"rename","oldUri":"file:///a","newUri":"file:///b","options":{"overwrite":true}},{"kind":"create","uri":"file:///empty","options":{"ignoreIfExists":true}},{"kind":"create","uri":"file:///plain"},{"kind":"rename","oldUri":"file:///c","newUri":"file:///d"},{"kind":"delete","uri":"file:///old"},{"kind":"delete","uri":"file:///dir","options":{"recursive":true,"ignoreIfNotExists":true}},{"kind":"delete","uri":"file:///tree","options":{"recursive":true}},{"kind":"delete","uri":"file:///gone","options":{"ignoreIfNotExists":true}}]}"#
+    let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+    assert reply[0].to_str()? == r#"{"jsonrpc":"2.0","result":EDIT,"id":"project-🔬"}"#.replace("EDIT", expected)
+    let decoded = std.json.Cursor.new(expected).decode<PreparedEdit>()?
+    assert decoded.changes.len() == 1 && decoded.resources.len() == 9 && !decoded.is_text_only()
+    assert decoded.resources[0].after == 0 && decoded.resources[1].after == 1
+    assert decoded.resources[0].operation is .Create { contents, .. } && contents == "茶\n\"x\""
+    assert std.json.encode(decoded) == expected
+    // Even a caller that drops the text changes cannot drop an operation.
+    decoded.changes.clear()
+    let rest = std.json.Cursor.new(std.json.encode(decoded)).decode<PreparedEdit>()?
+    assert rest.changes.is_empty() && rest.resources.len() == 9 && !rest.is_empty()
+    assert s.documents().get("file:///a").get()?.text() == "hello"
+}
+
+test "file operations need documentChanges and each exact operation kind" {
+    for text in ["{}", r#"{"documentChanges":true}"#, r#"{"resourceOperations":["create","rename","delete"]}"#,
+        r#"{"documentChanges":false,"resourceOperations":["create","rename","delete"]}"#,
+        r#"{"documentChanges":true,"resourceOperations":null}"#, r#"{"documentChanges":true,"resourceOperations":"create"}"#,
+        r#"{"documentChanges":true,"resourceOperations":["create",1]}"#,
+        r#"{"documentChanges":true,"resourceOperations":["Create","renames"," delete"]}"#] {
+        let s = resource_ready(r#"{"workspace":{"workspaceEdit":EDIT}}"#.replace("EDIT", text))?
+        assert s.workspace().resource_support() == ResourceSupport {}
+        s.service.edit = first_letter(s.documents(), "J")
+        s.service.edit.create_file("file:///new")
+        let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+        assert project_test_error(reply)? == -32803 && !reply[0].to_str()?.contains("newText")
+    }
+    for offered in 0u64..8 {
+        let names: Vec<str> = [r#""future""#]
+        if offered % 2 == 1 { names.push(r#""create""#) }
+        if offered / 2 % 2 == 1 { names.push(r#""rename""#) }
+        if offered >= 4 { names.push(r#""delete""#) }
+        let caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"resourceOperations":[NAMES]}}}"#
+        let s = resource_ready(caps.replace("NAMES", std.text.join(names, ",")))?
+        for needed in 1u64..8 {
+            let edit = first_letter(s.documents(), "J")
+            if needed % 2 == 1 { edit.create_file("file:///x") }
+            if needed / 2 % 2 == 1 { edit.rename_file("file:///y", "file:///z") }
+            if needed >= 4 { edit.delete_file("file:///w") }
+            let supported = (needed % 2 == 0 || offered % 2 == 1) && (needed / 2 % 2 == 0 || offered / 2 % 2 == 1) &&
+                (needed < 4 || offered >= 4)
+            let error = prepare_error(s.workspace(), edit)
+            assert if supported { error.is_none() } else { error == .Some(.Unsupported) }
+        }
+        assert prepare_error(s.workspace(), first_letter(s.documents(), "J")).is_none()
+    }
+}
+
+test "every edit path refuses an unsupported proposal as a whole" {
+    let s = resource_ready(RESOURCE_CAPS.replace(r#","resourceOperations":["create","rename","delete"]"#, ""))?
+    s.service.edit = first_letter(s.documents(), "J")
+    s.service.edit.delete_file("file:///old")
+    let files = r#"{"files":[{"uri":"file:///z"}]}"#
+    for method in ["workspace/willCreateFiles", "workspace/willDeleteFiles"] {
+        assert project_test_error(s.handle(project_test_request(method, files))?)? == -32803
+    }
+    let renames = r#"{"files":[{"oldUri":"file:///y","newUri":"file:///z"}]}"#
+    assert project_test_error(s.handle(project_test_request("workspace/willRenameFiles", renames))?)? == -32803
+    assert project_test_error(s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?)? == -32803
+    // The deferred choice survives, and resolving it reports the same error.
+    let replies = s.handle(project_test_request("textDocument/codeAction", RESOURCE_ACTIONS))?
+    let list = std.json.Cursor.new(replies[replies.len() - 1]).field("result")?
+    let later = list.index(0)?
+    assert later.field("title")?.as_str()? == "Later" && !replies[replies.len() - 1].to_str()?.contains("newText")
+    assert list.decode<Vec<CodeActionResult>>()?.len() == 1
+    let resolved = s.handle(project_test_request("codeAction/resolve", raw_text(later.raw()?)?))?
+    assert project_test_error(resolved)? == -32803
+}
+
+test "a code action can carry only file operations and is not mistaken for a deferred one" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    s.service.edit.create_file("file:///new")
+    let replies = s.handle(project_test_request("textDocument/codeAction", RESOURCE_ACTIONS))?
+    let list = project_test_result(replies)?
+    let actions = list.decode<Vec<CodeActionResult>>()?
+    assert actions.len() == 2 && !actions[0].is_deferred() && actions[1].is_deferred()
+    assert actions[0].edit.changes.is_empty() && actions[0].edit.resources.len() == 1
+    let raw = raw_text(list.index(1)?.raw()?)?
+    let resolved = s.handle(project_test_request("codeAction/resolve", raw))?
+    let edit = project_test_result(resolved)?.field("edit")?
+    assert raw_text(edit.raw()?)? == r#"{"documentChanges":[{"kind":"create","uri":"file:///new"}]}"#
+    actions[0].data_json = "1"
+    assert !actions[0].is_deferred() && std.json.encode(actions[0]).contains(r#""kind":"create""#)
+}
+
+test "invalid operations and snapshots reject the complete edit" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///dir/open"))?
+    let w = s.workspace()
+    for uri in ["", "relative", "file:", "file://", "file:///", "file://host/", "file:////", "file:///a b", "file:///a\n",
+        "file:///x/../a", "file:///x/.", "file:///x/%2E%2e/a", "file:///c:", "file:///C%3A/", "file:///?q", "mem:", "mem:/#a"] {
+        let edits: Vec<WorkspaceEdit> = [
+            first_letter(w.documents, "J"), first_letter(w.documents, "J"), first_letter(w.documents, "J"), first_letter(w.documents, "J")
+        ]
+        edits[0].create_file(uri)
+        edits[1].delete_file(uri, recursive: true)
+        edits[2].rename_file(uri, "file:///z")
+        edits[3].rename_file("file:///z", uri)
+        for edit in edits { assert prepare_error(w, edit) == .Some(.InvalidUri) }
+    }
+    for uri in ["file:///x", "file:///c:/x", "untitled:Draft-1", "mem:/虚", "file://host/share", "file:///x/..y/.z"] {
+        let edit = WorkspaceEdit.new()
+        edit.create_file(uri)
+        assert prepare_error(w, edit).is_none()
+    }
+    for pair in [("file:///x", "file:///x"), ("file:///x", "file:///x/"), ("file:///x", "file:///x/y"), ("file:///x/y", "file:///x")] {
+        let edit = WorkspaceEdit.new()
+        edit.rename_file(pair.0, pair.1)
+        assert prepare_error(w, edit) == .Some(.InvalidRename)
+    }
+    for policy in [IfExists.Fail, IfExists.Overwrite, IfExists.Ignore] {
+        // A buffer is never replaced without a version check, even in a folder.
+        for uri in ["file:///a", "file:///a/", "file:///dir"] {
+            let want: Option<EditError> = if policy == .Ignore { .None } else { .Some(.TargetExists) }
+            let create = WorkspaceEdit.new()
+            create.create_file(uri, if_exists: policy)
+            assert prepare_error(w, create) == want
+            let rename = WorkspaceEdit.new()
+            rename.rename_file("file:///x", uri, if_exists: policy)
+            assert prepare_error(w, rename) == want
+        }
+        let full = WorkspaceEdit.new()
+        full.create_file("file:///x", if_exists: policy, contents: "text")
+        assert prepare_error(w, full) == (if policy == .Fail { .None } else { .Some(.InvalidOptions) })
+    }
+    let reused = WorkspaceEdit.new()
+    reused.rename_file("file:///a", "file:///b")
+    reused.create_file("file:///a", contents: "stub")
+    assert prepare_error(w, reused) == .Some(.TargetExists)
+    let folder = WorkspaceEdit.new()
+    folder.delete_file("file:///dir", recursive: true)
+    let nested = w.documents.get("file:///dir/open").get()?
+    folder.add(nested, move [replacement(0, 1, "J")])
+    assert prepare_error(w, folder) == .Some(.LateTextEdit)
+    let child = WorkspaceEdit.new()
+    child.delete_file("file:///x", recursive: true)
+    child.rename_file("file:///x/y", "file:///z")
+    assert prepare_error(w, child) == .Some(.TargetMissing)
+    // Creating a child restores its deleted parent. A similar name is separate.
+    let restored = WorkspaceEdit.new()
+    restored.delete_file("file:///x", recursive: true)
+    restored.create_file("file:///x/y")
+    restored.rename_file("file:///x", "file:///z")
+    restored.delete_file("file:///di")
+    restored.add(nested, move [replacement(0, 1, "J")])
+    assert prepare_error(w, restored).is_none()
+    let stale = first_letter(w.documents, "J")
+    stale.create_file("file:///new")
+    let range = WorkspaceEdit.new()
+    range.create_file("file:///new")
+    let open = w.documents.get("file:///a").get()?
+    range.add(open, move [replacement(0, 9, "J")])
+    assert prepare_error(w, range) == .Some(.InvalidRange)
+    s.service.edit = move stale
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(OPEN)?
+    let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+    assert project_test_error(reply)? == -32801 && !reply[0].to_str()?.contains("create")
+}
+
+test "initial contents respect the message limit across files" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let half = std.bytes.Bytes.new()
+    for _ in 0..(MAX_MESSAGE_BYTES / 2 / 64) { half.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    let edit = WorkspaceEdit.new()
+    edit.create_file("file:///x", contents: half.to_str()?)
+    edit.create_file("file:///y", contents: half.to_str()?)
+    assert prepare_error(s.workspace(), edit).is_none()
+    edit.create_file("file:///z", contents: "1")
+    assert prepare_error(s.workspace(), edit) == .Some(.TooLarge)
+}
+
+test "a before callback cannot get in the way of the pending file operation" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    for method in ["willCreateFiles", "willRenameFiles", "willDeleteFiles"] {
+        let params = if method == "willRenameFiles" { r#"{"files":[{"oldUri":"file:///src/old","newUri":"file:///lib/new"}]}"# }
+            else if method == "willCreateFiles" { r#"{"files":[{"uri":"file:///lib/new"}]}"# }
+            else { r#"{"files":[{"uri":"file:///src/old"}]}"# }
+        let request = project_test_request("workspace/$method", params)
+        let source = method != "willCreateFiles"
+        let target = method != "willDeleteFiles"
+        for sample in [("file:///src/old", source), ("file:///src", source), ("file:///src/old/child", false),
+            ("file:///lib/new", target), ("file:///lib", target), ("file:///lib/new/child", target),
+            ("file:///lib/new2", false), ("file:///other", false)] {
+            let edits: Vec<WorkspaceEdit> = [
+                WorkspaceEdit.new(), WorkspaceEdit.new(), WorkspaceEdit.new(), WorkspaceEdit.new()
+            ]
+            edits[0].create_file(sample.0)
+            edits[1].delete_file(sample.0)
+            edits[2].rename_file(sample.0, "file:///free")
+            edits[3].rename_file("file:///free", sample.0)
+            for edit in edits {
+                s.service.edit = edit.clone()
+                let reply = s.handle(request)?
+                if sample.1 { assert project_test_error(reply)? == -32603 }
+                else { assert project_test_result(reply)?.decode<PreparedEdit>()?.resources.len() == 1 }
+            }
+        }
+    }
+}
+
+test "decoding refuses versionless edits, annotations and unknown operations" {
+    let blank = r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"x"}"#
+    let text = r#"{"textDocument":{"uri":"file:///x","version":null},"edits":[EDIT]}"#.replace("EDIT", blank)
+    let create = r#"{"kind":"create","uri":"file:///x"}"#
+    for steps in [
+        text.clone(), "$create,$text,$text", "$text,$create",
+        "$create,${text.replace("file:///x", "file:///y")}",
+        "$create,${text.replace(r#""end":{"line":0"#, r#""end":{"line":1"#)}",
+        "$create,${text.replace(blank, "$blank,$blank")}", "$create,${text.replace(blank, "")}",
+        "${create.replace("}", r#","options":{"ignoreIfExists":true}}"#)},$text",
+        r#"{"kind":"create","uri":"file:///x","annotationId":"ask"}"#, r#"{"kind":"copy","uri":"file:///x"}"#,
+        r#"{"kind":"create"}"#, r#"{"kind":"rename","oldUri":"file:///x"}"#, r#"{"kind":"delete","oldUri":"file:///x"}"#,
+        r#"{"edits":[]}"#, r#"{"textDocument":{"uri":"file:///x","version":1}}"#, "{}"
+    ] {
+        let json = r#"{"documentChanges":[STEPS]}"#.replace("STEPS", steps)
+        assert (try std.json.Cursor.new(json).decode<PreparedEdit>()).is_err()
+    }
+    assert (try std.json.Cursor.new("{}").decode<PreparedEdit>()).is_err()
+    let both = r#"{"documentChanges":[{"kind":"create","uri":"file:///x","options":{"overwrite":true,"ignoreIfExists":true}}]}"#
+    let edit = std.json.Cursor.new(both).decode<PreparedEdit>()?
+    assert edit.resources[0].operation is .Create { if_exists, .. } && if_exists == .Overwrite
+}
+
+test "the test editor refuses file operations before sending any text change" {
+    let c = TestClient.new(echo_server())?
+    c.open("file:///a", "test", "hello")?
+    assert c.workspace().resource_support() == ResourceSupport { create: true, rename: true, delete: true }
+    let edit = first_letter(c.workspace().documents, "J")
+    edit.rename_file("file:///a", "file:///b")
+    let prepared = c.workspace().prepare_edit(move edit)?
+    assert (try c.apply(move prepared)) is .Err(.Unexpected)
+    let doc = c.workspace().documents.get("file:///a").get()?
+    assert c.messages().is_empty() && doc.text() == "hello" && doc.version() == 1
+    c.shutdown()?
+}
+
+@derive(Copy)
+priv enum FileStep {
+    Text
+    Create { a: bool, policy: IfExists }
+    Rename { from_a: bool, policy: IfExists }
+    Delete { a: bool, lenient: bool }
+}
+
+@derive(Copy)
+priv struct DiskWorld { alive: bool, a: bool, b: bool }
+
+// Run one step as an editor would, on a disk where only a and b can exist.
+priv fn disk_step(world: DiskWorld, step: FileStep) -> DiskWorld {
+    let next = world
+    match step {
+        .Text => { next.alive = next.alive && world.a },
+        .Create { a, policy } => {
+            if (if a { world.a } else { world.b }) && policy == .Fail { next.alive = false }
+            if a { next.a = true } else { next.b = true }
+        },
+        .Rename { from_a, policy } => {
+            let source = if from_a { world.a } else { world.b }
+            let target = if from_a { world.b } else { world.a }
+            if !source || (target && policy == .Fail) { next.alive = false }
+            if !(target && policy == .Ignore) { next = DiskWorld { alive: next.alive, a: !from_a, b: from_a } }
+        },
+        .Delete { a, lenient } => {
+            if !(if a { world.a } else { world.b }) && !lenient { next.alive = false }
+            if a { next.a = false } else { next.b = false }
+        },
+    }
+    next
+}
+
+// Compare all sequences of this length with two simulated disks. File a is
+// open. Nothing is known about b, so a valid edit has to work on some disk.
+// Returns the number of accepted sequences.
+priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails { ProtocolError, NotFound, std.json.Bad } {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let doc = s.documents().get("file:///a").get()?
+    let steps: Vec<FileStep> = [.Text]
+    for a in [true, false] {
+        for policy in [IfExists.Fail, IfExists.Ignore, IfExists.Overwrite] {
+            steps.push(.Create { a, policy })
+            steps.push(.Rename { from_a: a, policy })
+        }
+        for lenient in [true, false] { steps.push(.Delete { a, lenient }) }
+    }
+    assert steps.len() == 17
+    let accepted: u64 = 0
+    let total: u64 = 1
+    for _ in 0..length { total *= 17 }
+    for n in 0..total {
+        let edit = WorkspaceEdit.new()
+        let worlds: Vec<DiskWorld> = [
+            DiskWorld { alive: true, a: true, b: false }, DiskWorld { alive: true, a: true, b: true }
+        ]
+        let valid = true
+        let unsafe_step = false
+        let ignored = false
+        let touched = false
+        let written = false
+        let code = n
+        for _ in 0..length {
+            let step = steps[code % 17]
+            code /= 17
+            let replaces_a = false
+            match step {
+                .Text => {
+                    edit.add(doc, move [replacement(0, 1, "J")])
+                    if touched || written { unsafe_step = true }
+                    written = true
+                },
+                .Create { a, policy } => {
+                    edit.create_file(if a { "file:///a" } else { "file:///b" }, if_exists: policy)
+                    replaces_a = a && policy != .Ignore
+                    ignored = ignored || policy == .Ignore
+                    touched = touched || a
+                },
+                .Rename { from_a, policy } => {
+                    if from_a { edit.rename_file("file:///a", "file:///b", if_exists: policy) }
+                    else { edit.rename_file("file:///b", "file:///a", if_exists: policy) }
+                    replaces_a = !from_a && policy != .Ignore
+                    ignored = ignored || policy == .Ignore
+                    touched = true
+                },
+                .Delete { a, lenient } => {
+                    edit.delete_file(if a { "file:///a" } else { "file:///b" }, ignore_missing: lenient)
+                    touched = touched || a
+                },
+            }
+            for i in 0..2 {
+                // The open buffer must be gone before anything takes its place.
+                if replaces_a && worlds[i].alive && worlds[i].a { unsafe_step = true }
+                worlds[i] = disk_step(worlds[i], step)
+            }
+            if !worlds[0].alive && !worlds[1].alive { valid = false }
+        }
+        let result = try s.workspace().prepare_edit(move edit)
+        if unsafe_step { assert result.is_err() }
+        else if valid { assert result.is_ok() }
+        // An ignored operation leaves less certainty than two exact disks.
+        else if !ignored { assert result.is_err() }
+        if result is .Ok(prepared) {
+            accepted += 1
+            assert prepared.changes.len() + prepared.resources.len() == length
+            let wire = std.json.encode(prepared)
+            assert std.json.encode(std.json.Cursor.new(wire).decode<PreparedEdit>()?) == wire
+        }
+    }
+    assert doc.text() == "hello"
+    accepted
+}
+
+test "all pairs of steps agree with an independent disk simulation" {
+    assert compare_sequences(1)? == 13
+    assert compare_sequences(2)? == 147
+}
+
+// These 4,913 sequences exceed the step budget of the VM.
+@tag("native")
+test "all sequences of three steps agree with an independent disk simulation" {
+    assert compare_sequences(3)? == 1550
+}
+
+test "client applyEdit preserves the complete operation order and checks the negotiated kinds before sending" {
+    let caps = RESOURCE_CAPS.replace(r#""workspaceEdit":"#, r#""applyEdit":true,"workspaceEdit":"#)
+    let restricted = caps.replace(r#","delete""#, "")
+    for allow in [false, true] {
+        let s = if allow { resource_ready(caps)? } else { resource_ready(restricted)? }
+        let edit = first_letter(s.documents(), "H")
+        edit.rename_file("file:///a", "file:///new-a")
+        edit.create_file("file:///notes", contents: "日本語")
+        edit.delete_file("file:///old")
+        let workspace = workspace_view(s.documents, s.settings, s.encoding)
+        let sent = try s.client.apply_edit_with_label(workspace, move edit, "Prepare workspace")
+        if !allow {
+            assert sent is .Err(.InvalidEdit(.Unsupported))
+            assert s.client.messages.is_empty() && s.pending_client_requests() == 0
+            continue
+        }
+        assert sent is .Ok(1) && s.pending_client_requests() == 1
+        let messages = drain_client(mut s.client)?
+        assert messages.len() == 1
+        let message = std.json.Cursor.new(messages[0])
+        assert message.field("method")?.as_str()? == "workspace/applyEdit"
+        let params = message.field("params")?
+        assert params.field("label")?.as_str()? == "Prepare workspace"
+        let changes = params.field("edit")?.field("documentChanges")?
+        assert changes.index(0)?.field("textDocument")?.field("version")?.as_i64()? == 1
+        assert changes.index(1)?.field("kind")?.as_str()? == "rename"
+        assert changes.index(2)?.field("kind")?.as_str()? == "create"
+        assert changes.index(3)?.field("edits")?.index(0)?.field("newText")?.as_str()? == "日本語"
+        assert changes.index(4)?.field("kind")?.as_str()? == "delete"
+        let reply = r#"{"jsonrpc":"2.0","id":1,"result":{"applied":false,"failedChange":4}}"#
+        assert s.handle(reply)?.is_empty() && s.pending_client_requests() == 0
+        assert s.documents().get("file:///a").get()?.text() == "hello"
+    }
+}
