@@ -274,3 +274,71 @@ test "a stalled input tells a running alarm to stop but not the next one" {
     assert set_at(x, [after(1, "look")], 2 * TICK) && run_at(x, mut server, 2 * TICK)? == ["set"]
     assert run_at(x, mut server, 4 * TICK)? == ["look"]
 }
+
+// Force a timestamp inversion between the two queues. A producer that
+// started preparing its input first can still be the last one admitted.
+// Only the first *eligible* job can hold back a due timer.
+@tag("native")
+test "an event behind a late reply cannot save the reply or suppress an alarm" {
+    let server = ringer()?
+    server.handlers.response = .Some({ mut s, _w, reply, mut _client => {
+        s.log.push(if reply.timed_out() { "timeout" } else { "reply" })
+    } })
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "ask"), after(1, "a")], 0)
+    assert run_at(x, mut server, 0)? == ["set"]
+    assert arrive(x, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}", 2 * TICK)
+    assert arrive(x, STOP_NAMED, 2 * TICK)
+    assert set_at(x, [], TICK - 1)
+    assert run_at(x, mut server, 3 * TICK)? == ["timeout", "a"]
+}
+
+@tag("native")
+test "a message behind a late event cannot bring it ahead of an alarm" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "a")], 0) && run_at(x, mut server, 0)? == ["set"]
+    assert set_at(x, [], 2 * TICK)
+    assert arrive(x, change_body(2, "two"), TICK - 1)
+    assert run_at(x, mut server, 3 * TICK)? == ["a", "set", "two"]
+}
+
+@tag("native")
+test "an event behind a late edit cannot stall an alarm beside a parked read" {
+    let server = ringer(true)?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    assert fill_pool(mut rig, mut server, 0)? && set_at(rig.x, [after(1, "a")], 0)
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    start_limits(mut server.client, 0)
+    assert arrive(rig.x, hover_body("9"), 1) && advance(rig.x, mut server, mut rig.held)? is .Idle
+    assert rig.held.is_some() && arrive(rig.x, change_body(2, "two"), 2 * TICK)
+    assert set_at(rig.x, [], TICK - 1)
+    assert advance(rig.x, mut server, mut rig.held, next_timed(server.client), 3 * TICK)? is .Ran
+    assert server.service.log == ["set", "a"] && rig.held.is_some()
+}
+
+priv fn without_clock(mut server: Server<Ringer>) needs { std.test.Asserts } fails { ProtocolError } {
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    assert !server.client.set_alarm("check", 1)
+}
+
+test "a failed test handshake gives back the server without a clock" {
+    let server = Server.new(move Ringer {}, move Handlers<Ringer> { alarm: .Some(ringer_alarm) })
+    let rejected = TestClient.try_initialize(move server, move TestOptions { capabilities_json: .Some("4") })
+    let recovered = rejected.into_failure()?.into_server()
+    without_clock(mut recovered)?
+}
+
+@tag("native")
+test "a connection ending before initialize gives back the server without a clock" {
+    let server = Server.new(move Ringer {}, move Handlers<Ringer> { alarm: .Some(ringer_alarm) })
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    x.end_input()
+    assert x.run(mut server)? == 1
+    without_clock(mut server)?
+}

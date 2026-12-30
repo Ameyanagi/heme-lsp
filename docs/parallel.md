@@ -182,6 +182,7 @@ Heme keeps ordinary dispatch in these cases.
 
 - The host runs callbacks inline, has no read workers or uses `SnapshotReads`. Notebook cells also keep ordinary dispatch.
 - Request hooks or an observer need to see callbacks in order. An editor reply deadline is active, including one started by `ctx.flush(mut client)`.
+- A [host event](background-work.md#order) is ahead of the read. The service must handle it first. An alarm alone leaves the offer open.
 - The request has invalid parameters, a duplicate ID, a disabled provider, more than 8 KiB of parameters or a string ID longer than 4 KiB.
 - The connection is stopping, the callback is cancelled, or the output queue or read pool has no room.
 

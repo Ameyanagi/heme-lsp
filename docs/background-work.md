@@ -158,6 +158,7 @@ If your host calls `Server.handle` itself, call `server.post(name, value)?` on t
 
 - An event runs after every message that Heme had accepted before the post and before every later one. It sees the documents of exactly that moment. No event replaces or overtakes another. Reads that arrive after an event also wait for it during an analysis that called [`ctx.offer_reads()`](parallel.md#serve-reads-during-a-slow-analysis).
 - Events posted before `initialized` wait for it. They hold up nothing meanwhile.
+- Heme records the time when it accepts a message or event into the queue. Preparing an event on another thread or validating a read can take time. Neither reserves a place ahead of a deadline.
 - An alarm starts to count when its callback returns, or on a flush. When its time comes, messages and events that arrived earlier run first and can still cancel the alarm or set it again.
 - After one alarm has run, everything that waits goes before the next. A message therefore waits for at most one alarm, even if a slow callback has made many of them late.
 - A due alarm runs even if a parallel read waits for a free worker. If it changes an index, that read uses the new one.
@@ -171,7 +172,7 @@ Heme never delivers an event twice, and drops one only at the end of the session
 | The session ends with | Events that still wait | Alarms |
 | --- | --- | --- |
 | `shutdown` | Those posted before it run first. The rest is dropped with the answer. | Dropped with the answer |
-| `exit` or a closed connection | They run unless the [grace period](architecture.md#scheduling-boundary) ends first | None runs from then on |
+| `exit` or a closed connection | They run if the session reaches `initialized` and the [grace period](architecture.md#scheduling-boundary) allows it | None runs from then on |
 | `Execution.abort` or a failed connection | Dropped | Dropped |
 
 In each case, later posts fail with `Closed`. A `shutdown` that Heme refuses changes nothing.
