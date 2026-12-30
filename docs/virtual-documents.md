@@ -49,6 +49,8 @@ test "virtual documents and refreshes" {
 
 ### Capability negotiation and scheme filters
 
+Heme follows the [initialization rule for missing client capabilities](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/general/initialize.md#clientCapabilities). Use an [empty capability object](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/workspace/textDocumentContent.md) to request static support. An omitted object leaves the provider and refresh request disabled.
+
 - **Client capability:** Heme enables `workspace/textDocumentContent` only when the editor advertises a valid `capabilities.workspace.textDocumentContent` object (`TextDocumentContentClientCapabilities`, including `{}` or `{"dynamicRegistration": false | true}`). Missing, null, non-object, duplicate or malformed entries disable the feature without affecting unrelated workspace capabilities.
 - **Derived server capability:** When enabled with at least one valid scheme, Heme advertises `capabilities.workspace.textDocumentContent` (`TextDocumentContentOptions { schemes }`) nested alongside any enabled `workspaceFolders` and `fileOperations` under `capabilities.workspace`. Leaving `text_document_content` unset keeps `capabilities.workspace` unchanged.
 - **Scheme validation:** Declared schemes are validated against RFC 3986 scheme syntax (`ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`, bounded to 4,096 bytes) and deduplicated in declaration order. An empty list or a list with no valid schemes disables the provider.
