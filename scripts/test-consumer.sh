@@ -11,13 +11,13 @@ if [[ $# -eq 1 ]]; then
   tar -xzf "$1" --strip-components=1 -C "$work/repo"
   readme="$work/repo/README.md"
 else
-  cp -R heme runner "$work/repo/"
+  cp -R heme heme_verify runner "$work/repo/"
 fi
 version=$(awk -F '"' '/toolchain:/ {print $2}' workspace.blood)
 # The runner finds Heme through the workspace at the fetched repository root.
-printf 'Workspace { toolchain: "%s", members: ["heme", "runner"] }\n' "$version" >"$work/repo/workspace.blood"
+printf 'Workspace { toolchain: "%s", members: ["heme", "heme_verify", "runner"] }\n' "$version" >"$work/repo/workspace.blood"
 git -C "$work/repo" init --quiet --initial-branch=main
-git -C "$work/repo" add heme runner workspace.blood
+git -C "$work/repo" add heme heme_verify runner workspace.blood
 git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m "Packaged Heme"
 revision=$(git -C "$work/repo" rev-parse HEAD)
 cp tests/consumer/*.blood "$work/app/"
@@ -37,7 +37,7 @@ Package {
 BLOOD
 blood pkg lock
 blood pkg fetch --frozen
-if grep -q 'name: "verify"' package.lock; then
+if grep -Eq 'name: "(heme_verify|verify)"' package.lock; then
   echo "The test-only model checker leaked into a consumer package" >&2
   exit 1
 fi
@@ -120,6 +120,18 @@ blood test --frozen --engine vm
 sed -e 's/^namespace greeting$/namespace threaded/' -e '/^pub fn main()/,$d' main.blood > "$work/threaded/main.blood"
 cat "$work/step-7" >> "$work/threaded/main.blood"
 (cd "$work/threaded" && BLOOD_PKG_ALLOW_LOCAL=1 blood check --frozen)
+
+# Enable the same verification helpers as Heme without a runtime dependency.
+blood pkg add "file://$work/repo" --name heme_verify --path heme_verify --branch main --test
+for dep in heme_verify verify; do
+  if ! sed -n "/name: \"$dep\"/,/^    }/p" package.lock | grep -q 'test_only: true'; then
+    echo "$dep must be test-only in a downstream application" >&2
+    exit 1
+  fi
+done
+extract_example "$(dirname "$readme")/docs/verify-provider.md" 1 coverage_tests.blood
+blood test --frozen -k 'the hover agrees'
+blood test --frozen --engine vm -k 'the hover agrees'
 
 # Both sides of the updated navigation API in the migration guide must work
 # outside the workspace, including with the published archive.

@@ -28,7 +28,7 @@ jq '.models[] | select(.name == "Editor reply deadlines") | .goals' dist/model-c
 
 A hit is an edge that satisfied the named condition in a completed replay. Several conditions can hold on one edge. These counts describe inputs to the finite model. They say nothing about real-world frequency. An unsuccessful model run clears the local report to prevent a stale result from being mistaken for a pass.
 
-The [reporter](../verification/coverage_tests.blood) and its [shared test helper](../heme/testing/replay_tests.blood) use [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
+The [reporter](../verification/coverage_tests.blood) and its [shared test helper](../heme_verify/replay.blood) use [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
 
 - **States** counts the distinct states the implementation replay reached. A refinement row counts concrete snapshots.
 - **Transitions** counts the directed edges checked by `try_conform` or `try_refine`. In a conformance row this must agree with the exhausted model graph. Each refinement checks the expected number of concrete states and edges. Unknown, bounded and sampled verdicts fail this gate.
@@ -48,7 +48,7 @@ jq '.liveness[] | select(.name == "Editor reply deadlines") |
     {guarantee, assumptions, counterexamples}' dist/model-coverage.json
 ```
 
-The [liveness helper](../heme/testing/liveness_tests.blood) uses `verify.Temporal` and requires an exhaustive graph with at least one fair execution. Each assumption names an action that must eventually run if it remains enabled. Each promise must be outstanding in at least one state. The hit counts on promises measure those states. The counts on assumptions measure transitions where the named action changes state.
+The [liveness helper](../heme_verify/liveness.blood) uses `verify.Temporal` and requires an exhaustive graph with at least one fair execution. Each assumption names an action that must eventually run if it remains enabled. Each promise must be outstanding in at least one state. The hit counts on promises measure those states. The counts on assumptions measure transitions where the named action changes state.
 
 The tests then remove assumptions or change the promise. A counterexample includes a finite `prefix` and a nonempty `cycle` of events that can repeat forever. The tests replay each prefix and two cycles on Heme. A failed proof alone gives no such evidence. The [read pool analysis](read-liveness.md) also checks recovery once missing workers or providers resume. These results reuse the safety graphs, so the transition total stays the same.
 
@@ -60,7 +60,7 @@ The editor capability table records inputs checked against Heme's public API. Fo
 jq '.matrices[] | select(.name == "Deferred edits and commands") | .goals' dist/capability-coverage.json
 ```
 
-Declare expected conditions with [`heme.Matrix`](../heme/testing/matrix_tests.blood) before enumerating inputs. Use `.Reachable` for a path the test must exercise and `.Always` for a condition that must hold every time it is observed. Count an input with `case_checked()` after all its assertions, including on paths where Heme refuses a request. Pass the expected number of cases to `finish`. A missing case, unobserved condition or failed invariant fails the test. Add the matrix to the reporter and review the new totals.
+Declare expected conditions with [`heme_verify.Matrix`](../heme_verify/matrix.blood) before enumerating inputs. Use `.Reachable` for a path the test must exercise and `.Always` for a condition that must hold every time it is observed. Count an input with `case_checked()` after all its assertions, including on paths where Heme refuses a request. Pass the expected number of cases to `finish`. A missing case, unobserved condition or failed invariant fails the test. Add the matrix to the reporter and review the new totals.
 
 The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
 
@@ -75,6 +75,8 @@ The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks th
 The [progress matrix](../verification/work_done_tests.blood) requires all 30 eligible providers to be advertised when requested, verifies both ways of attaching options and checks that editors restricted to a boolean keep their boolean. These 33 obligations and the diagnostic format matrix run with the model suite but remain separate from the graph totals.
 
 ## Testing a language service
+
+To run a coverage matrix in a separate repository, [add `heme_verify` as a test dependency](verify-provider.md).
 
 Use `heme.TestClient` in sibling tests when the behavior is visible to an editor. The [README example](../README.md#test-the-handler-without-launching-an-editor) runs in a clean package with no direct dependency on the JSON-RPC package. Both the consumer and the example run on the native and VM engines in `scripts/test-consumer.sh`.
 

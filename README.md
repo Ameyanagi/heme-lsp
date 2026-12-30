@@ -73,6 +73,8 @@ The test editor removes `|` before opening the document. It converts the caret a
 
 Use `client.change` for sequential ranged edits. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
 
+To check the same behavior across several editor configurations, add the optional [verification package](docs/verify-provider.md) to your tests. It reports how many inputs met each requirement.
+
 ## Try the included VS Code example
 
 From a checkout of **this repository**, build the Notes sample, install the example client dependencies, and launch a development window.
