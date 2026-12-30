@@ -85,14 +85,17 @@ priv fn resolve_properties(options: std.json.Cursor) -> Option<Vec<str>> fails {
     .Some(required_member(support, "properties")?.decode<Vec<str>>()?)
 }
 
+// These two properties can be lazy without any declaration. LSP 3.16 added
+// resolveSupport for the others, so an absent parent object means the same.
+priv fn legacy_support(markdown: bool) -> ResolutionSupport {
+    ResolutionSupport { detail: true, documentation: true, markdown }
+}
+
 priv fn item_support(text: std.json.Cursor) -> ResolutionSupport fails { std.json.Bad } {
-    let item = text.field("completion")?.field("completionItem")?
-    if !(item.kind()? is .Object) { return ResolutionSupport {} }
+    let .Some(completion) = optional_member(text, "completion")? else { return legacy_support(false) }
+    let .Some(item) = optional_member(completion, "completionItem")? else { return legacy_support(false) }
     let markdown = prefers_markdown(item) ?? false
-    let .Some(names) = resolve_properties(item)? else {
-        // Before LSP 3.16 only these two properties could be lazy.
-        return ResolutionSupport { detail: true, documentation: true, markdown }
-    }
+    let .Some(names) = resolve_properties(item)? else { return legacy_support(markdown) }
     ResolutionSupport {
         detail: names.contains("detail"), documentation: names.contains("documentation")
         additional_edits: names.contains("additionalTextEdits"), command: names.contains("command"), markdown
@@ -107,8 +110,10 @@ priv fn lazy_action_support(caps: std.json.Cursor, text: std.json.Cursor) -> boo
 }
 
 // An unusable optional capability turns off just the feature it describes.
+// A malformed or duplicate object is unusable, not absent.
 priv fn client_resolution(caps: std.json.Cursor) -> ResolutionSupport {
-    let .Ok(text) = try caps.field("textDocument") else { return ResolutionSupport {} }
+    let .Ok(declared) = try optional_member(caps, "textDocument") else { return ResolutionSupport {} }
+    let .Some(text) = declared else { return legacy_support(false) }
     let support = item_support(text) ?? ResolutionSupport {}
     support.action_edit = lazy_action_support(caps, text) ?? false
     support
@@ -193,6 +198,109 @@ priv fn item_check(doc: Document, item: CompletionItem, value: str) -> str from 
     finish_check(buffer)
 }
 
+// Write a number's exact decimal value without rounding, so 1.0, 1 and 10e-1
+// agree and two integers that share a double do not. Zero has no sign, because
+// JavaScript drops it.
+priv fn push_number(mut out: std.bytes.Bytes, raw: [u8]) {
+    let digits = std.bytes.Bytes.with_capacity(raw.len())
+    let scale = 0i64
+    let fraction = false
+    let at = if raw[0] == '-' { 1u64 } else { 0u64 }
+    while at < raw.len() && raw[at] != 'e' && raw[at] != 'E' {
+        if raw[at] == '.' { fraction = true } else {
+            if fraction { scale -= 1 }
+            // Leading zeros have no value.
+            if raw[at] != '0' || !digits.is_empty() { digits.push_byte(raw[at]) }
+        }
+        at += 1
+    }
+    if digits.is_empty() {
+        out.push_byte('0')
+        return
+    }
+    if at < raw.len() {
+        at += 1
+        let down = raw[at] == '-'
+        if down || raw[at] == '+' { at += 1 }
+        while at + 1 < raw.len() && raw[at] == '0' { at += 1 }
+        if raw.len() - at > 15 {
+            // Too large to add up. The mark keeps it apart from exact values.
+            out.push_byte('!')
+            out.push_bytes(raw)
+            return
+        }
+        let exponent = 0i64
+        while at < raw.len() {
+            exponent = exponent * 10 + (raw[at] - '0').to_i64()
+            at += 1
+        }
+        scale += if down { -exponent } else { exponent }
+    }
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' {
+        end -= 1
+        scale += 1
+    }
+    if raw[0] == '-' { out.push_byte('-') }
+    out.push_bytes(digits.view_of()[..end])
+    out.push_str("e$scale")
+}
+
+// Write one spelling for all JSON texts with the same value. Sorting is stable
+// and keeps duplicate keys: readers disagree on which one counts, so dropping
+// or reordering them is a change. The parser bounds the recursion depth.
+priv fn push_canonical(mut out: std.bytes.Bytes, node: std.json.DocNode) {
+    match node.kind() {
+        .Number => push_number(mut out, node.raw_bytes()),
+        .Str => std.json.push_str_bytes(mut out, node.as_str_bytes() ?? ""),
+        .Array => {
+            out.push_byte('[')
+            let elems = node.elems()
+            while elems.next(node) is .Some(elem) {
+                push_canonical(mut out, elem)
+                out.push_byte(',')
+            }
+            out.push_byte(']')
+        },
+        .Object => {
+            let members: Vec<std.json.DocField> = []
+            let fields = node.fields()
+            while fields.next(node) is .Some(member) { members.push(member) }
+            members.sort_by(|a: std.json.DocField, b: std.json.DocField| -> std.Ordering { std.bytes.cmp(a.key(), b.key()) })
+            out.push_byte('{')
+            for member in members {
+                std.json.push_str_bytes(mut out, member.key())
+                out.push_byte(':')
+                push_canonical(mut out, member.value)
+                out.push_byte(',')
+            }
+            out.push_byte('}')
+        },
+        .Null | .Bool => out.push_bytes(node.raw_bytes()),
+    }
+}
+
+// Editors parse command arguments and write them again. Check their value,
+// not their spelling. The cost is linear in their size, plus sorting the keys.
+priv fn seal_arguments(mut buffer: std.bytes.Bytes, args: Vec<JsonValue>) {
+    buffer.push_u64_be(args.len())
+    let doc = std.json.Doc.new()
+    let text = std.bytes.Bytes.new()
+    for arg in args {
+        text.clear()
+        if (try doc.parse_bytes_into_with(arg.raw, std.json.ParseOptions { surrogates: .Reject })).is_ok() {
+            push_canonical(mut text, doc.root())
+            buffer.push_byte(1)
+        } else {
+            // Commands are validated first. Compare anything else exactly.
+            text.push_str(arg.raw)
+            buffer.push_byte(0)
+        }
+        buffer.push_u64_be(text.len())
+        buffer.push_bytes(text)
+    }
+}
+
 priv fn seal_command(mut buffer: std.bytes.Bytes, command: Option<Command>) {
     let .Some(cmd) = command else {
         buffer.push_byte(0)
@@ -209,8 +317,7 @@ priv fn seal_command(mut buffer: std.bytes.Bytes, command: Option<Command>) {
     }
     if cmd.arguments is .Some(args) {
         buffer.push_byte(1)
-        buffer.push_u64_be(args.len())
-        for arg in args { seal_text(mut buffer, arg.raw) }
+        seal_arguments(mut buffer, args)
     } else {
         buffer.push_byte(0)
     }

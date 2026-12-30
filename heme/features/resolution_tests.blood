@@ -148,8 +148,7 @@ test "resolution is advertised and routed only with a base provider, a resolver 
     let s = Server.new(move Lazy {}, move lazy_handlers())
     assert lazy_start(mut s, LAZY_CAPS)? == (true, true)
     // The editor offers nothing useful, or an unusable declaration.
-    for caps in ["{}", LAZY_CAPS.replace("resolveSupport", "other").replace("completionItem\"", "unused\""),
-        LAZY_CAPS.replace(r#""properties":["#, r#""properties":[3,"#),
+    for caps in [LAZY_CAPS.replace(r#""properties":["#, r#""properties":[3,"#),
         LAZY_CAPS.replace("properties", "names"),
         LAZY_CAPS.replace(r#"["edit"]"#, r#"["command"]"#).replace(r#"["detail","documentation","additionalTextEdits"]"#, r#"["sortText"]"#)] {
         let off = Server.new(move Lazy {}, move lazy_handlers())
@@ -163,7 +162,7 @@ test "resolution is advertised and routed only with a base provider, a resolver 
     // Lazy edits need the complete base capability and preserved data.
     for caps in [LAZY_CAPS.replace(r#""dataSupport":true"#, r#""dataSupport":false"#),
         LAZY_CAPS.replace(r#""documentChanges":true"#, r#""documentChanges":false"#),
-        LAZY_CAPS.replace("codeActionLiteralSupport", "old")] {
+        LAZY_CAPS.replace("codeActionLiteralSupport", "old"), LAZY_CAPS.replace("resolveSupport", "other")] {
         let items_only = Server.new(move Lazy {}, move lazy_handlers())
         assert lazy_start(mut items_only, caps)? == (true, false)
     }
@@ -201,7 +200,7 @@ test "providers see exactly the properties this editor can resolve" {
     let resolved = std.json.Cursor.new(reply[1]).field("result")?
     assert resolved.field("documentation")?.as_str()? == "From file:///a"
     assert resolved.get_field("detail")?.is_none() && resolved.get_field("additionalTextEdits")?.is_none()
-    let none = lazy_server("{}")?
+    let none = lazy_server(LAZY_CAPS.replace("properties", "names"))?
     assert !first_item(mut none)?.contains(r#""data""#)
     assert none.service.hints.is_empty()
 }
@@ -558,4 +557,198 @@ test "deferred code actions preserve attached commands and block client-injected
     assert tc.execute_action_command(ready)?.decode<str>()? == "lazy.reindex"
     assert tc.state().items == 1
     tc.shutdown()?
+}
+
+// The state's reply holds the argument list, so each case chooses its JSON.
+priv fn offer_json_command(mut lazy: Lazy, _ctx: Context, range: Range, _request: CodeActionContext, mut _client: Client)
+    -> Answer<Vec<CodeAction>> {
+    let command = Command { title: "Apply", command: "lazy.reindex" }
+    if (try std.json.decode<Vec<JsonValue>>(lazy.reply)) is .Ok(args) { command.arguments = .Some(args.clone()) }
+    .Value([CodeAction.deferred("Edit", range).with_command(move command)])
+}
+
+priv fn json_command_server(args: str) -> (Server<Lazy>, str) fails { ProtocolError, std.json.Bad } {
+    let handlers = command_lazy_handlers()
+    handlers.code_actions = .Some(offer_json_command)
+    let server = Server.new(move Lazy {}, move handlers)
+    let _ = lazy_start(mut server, LAZY_CAPS)?
+    server.service.reply = args.clone()
+    let action = offered_actions(mut server)?[0].clone()
+    (move server, action)
+}
+
+// Offer one argument list, return another, and report whether it resolved.
+priv fn accepts_arguments(offered: str, returned: str) -> bool fails { ProtocolError, std.json.Bad } {
+    let (server, action) = json_command_server(offered)?
+    let part = r#""arguments":"#
+    assert std.text.count(action, "$part$offered") == 1
+    let reply = server.handle(resolve_call("codeAction", action.replace("$part$offered", "$part$returned")))?
+    assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    if std.json.Cursor.new(reply[0]).get_field("error")?.is_some() {
+        assert error_code(reply)? == -32602 && server.service.actions == 0
+        return false
+    }
+    let result = std.json.Cursor.new(reply[0]).field("result")?
+    assert result.field("edit")?.field("documentChanges")?.index(0)?.field("edits")?.index(0)?.field("newText")?.as_str()? == "R"
+    assert result.field("command")?.field("command")?.as_str()? == "lazy.reindex"
+    assert server.service.actions == 1
+    true
+}
+
+test "command arguments survive an editor that parses and rewrites their JSON" {
+    let rich = r#"[{"uri":"file:///猫/🔬","at":{"line":1.0,"column":0},"tags":["a/b",null,true]},1.5]"#
+    for returned in [
+        rich.clone()
+        r#"[{"tags":["a/b",null,true],"at":{"column":0,"line":1},"uri":"file:///猫/🔬"},1.5]"#
+        "[ {\n\t\"uri\" : \"file:///猫/🔬\", \"at\" : { \"line\" : 1, \"column\" : 0 }, \"tags\" : [ \"a/b\", null, true ] } , 1.50 ]"
+        r#"[{"\u0075ri":"file:\/\/\/\u732b\/\ud83d\uDD2C","at":{"line":10e-1,"column":-0.0},"tags":["a\/b",null,true]},15E-1]"#
+    ] {
+        assert accepts_arguments(rich, returned)?
+    }
+    for (offered, returned) in [
+        ("[1.0]", "[1]"), ("[1]", "[1.0]"), ("[-0.0]", "[0]"), ("[0e5]", "[0]"), ("[100]", "[1e2]"), ("[-120e-1]", "[-12]")
+        ("[1e+300]", "[1E300]"), ("[1e+21]", "[1000000000000000000000]"), ("[1e-7]", "[0.0000001]")
+        ("[18446744073709551615]", "[18446744073709551615.0]"), ("[1e0000000000000000000000002]", "[100]")
+        (r#"["\u0000\n\"\\"]"#, r#"["\u0000\u000a\u0022\u005C"]"#), ("[{},[],\"\"]", "[ { } , [ ] , \"\" ]")
+        // An exponent too large to compare still matches its own spelling.
+        ("[1e99999999999999999999]", "[1e99999999999999999999]")
+    ] {
+        assert accepts_arguments(offered, returned)?
+    }
+}
+
+test "changed command arguments are refused even when they look similar" {
+    for (offered, returned) in [
+        ("[1]", "[2]"), ("[1]", "[-1]"), ("[1]", "[\"1\"]"), ("[1]", "[[1]]"), ("[1]", "[1,1]"), ("[1]", "[]"), ("[10]", "[1]")
+        ("[1.5]", "[15]"), ("[0]", "[null]"), ("[true]", "[false]"), ("[[1,2]]", "[[2,1]]"), ("[1,2]", "[2,1]"), ("[[]]", "[{}]")
+        ("[12,3]", "[1,23]"), ("[\"a\",\"b\"]", "[\"a\\\",\\\"b\"]")
+        // No rounding to a JavaScript number or a double.
+        ("[18446744073709551615]", "[18446744073709552000]"), ("[9007199254740993]", "[9007199254740992]")
+        ("[0.1]", "[0.10000000000000000001]"), ("[1e-400]", "[0]"), ("[1e400]", "[1e401]")
+        ("[1e99999999999999999999]", "[1e99999999999999999998]"), ("[1e-99999999999999999999]", "[1e99999999999999999999]")
+        // No Unicode normalization, case folding or repair.
+        (r#"["é"]"#, r#"["e\u0301"]"#), (r#"["\ufffd"]"#, r#"["\ud800"]"#), (r#"["a"]"#, r#"["A"]"#), (r#"["a"]"#, r#"["a\u0000"]"#)
+        (r#"[{"a":1,"b":2}]"#, r#"[{"a":2,"b":1}]"#), (r#"[{"a":1}]"#, r#"[{"a":1,"b":null}]"#), (r#"[{"a":null}]"#, "[{}]")
+        (r#"[{"a":{"b":1}}]"#, r#"[{"a":{"c":1}}]"#), (r#"[{"a":1,"b":2}]"#, r#"[{"a":1},{"b":2}]"#)
+        ("[1]", "null"), ("[1]", "{}")
+    ] {
+        assert !accepts_arguments(offered, returned)?
+    }
+}
+
+test "duplicate argument keys stay visible in the identity check" {
+    // Readers disagree on which duplicate wins, so neither choice is equal.
+    let twice = r#"[{"a":1,"b":0,"a":2}]"#
+    assert accepts_arguments(twice, twice)?
+    assert accepts_arguments(twice, r#"[{"b":0,"a":1.0,"\u0061":2}]"#)?
+    for returned in [r#"[{"a":2,"b":0,"a":1}]"#, r#"[{"b":0,"a":2}]"#, r#"[{"a":1,"b":0}]"#] {
+        assert !accepts_arguments(twice, returned)?
+        assert !accepts_arguments(returned, twice)?
+    }
+}
+
+test "deep and wide command arguments are compared to the last value" {
+    let open = r#"{"b":0,"a":["#
+    let swapped = r#"{"a":["#
+    let deep = "[${open.repeat(50)}1.0${"]}".repeat(50)}]"
+    assert accepts_arguments(deep, "[${swapped.repeat(50)}1${r#"],"b":0}"#.repeat(50)}]")?
+    assert !accepts_arguments(deep, "[${swapped.repeat(50)}2${r#"],"b":0}"#.repeat(50)}]")?
+    assert !accepts_arguments(deep, "[${"[".repeat(110)}${"]".repeat(110)}]")?
+    // The message parser stops endless nesting before any comparison.
+    let (server, action) = json_command_server("[1]")?
+    let bomb = action.replace(r#""arguments":[1]"#, "\"arguments\":${"[".repeat(5001)}${"]".repeat(5001)}")
+    assert std.json.Cursor.new(server.handle(resolve_call("codeAction", bomb))?[0]).get_field("error")?.is_some()
+    assert server.service.actions == 0
+    let forward = "[{"
+    let backward = "[{"
+    for i in 0u64..2000 {
+        if i > 0 { forward.push(","); backward.push(",") }
+        forward.push("\"key$i\":$i")
+        backward.push("\"key${1999 - i}\":${1999 - i}.0")
+    }
+    forward.push("}]")
+    backward.push("}]")
+    assert accepts_arguments(forward, backward)?
+    assert !accepts_arguments(forward, backward.replace("\"key7\":7.0", "\"key7\":8"))?
+}
+
+test "an editor that declares no resolve support gets lazy detail and documentation" {
+    for caps in [
+        "{}", r#"{"textDocument":{}}"#, r#"{"textDocument":{"hover":{}}}"#
+        r#"{"textDocument":{"completion":{}}}"#, r#"{"textDocument":{"completion":{"contextSupport":true}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"snippetSupport":false}}}}"#
+        r#"{"textDocument":null}"#, r#"{"textDocument":{"completion":null}}"#
+        r#"{"textDocument":{"completion":{"completionItem":null}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":null}}}}"#
+    ] {
+        let s = Server.new(move Lazy {}, move lazy_handlers())
+        assert lazy_start(mut s, caps)? == (true, false)
+        let item = first_item(mut s)?
+        assert s.service.hints == [DeferredField.Detail, DeferredField.Documentation]
+        let reply = s.handle(resolve_call("completionItem", item))?
+        // The resolver also returns edits, which this editor cannot receive.
+        assert reply.len() == 2 && reply[0].to_str()?.contains("window/logMessage")
+        let result = std.json.Cursor.new(reply[1]).field("result")?
+        assert result.field("detail")?.as_str()? == "class Map"
+        assert result.field("documentation")?.as_str()? == "From file:///a"
+        assert result.get_field("additionalTextEdits")?.is_none() && result.get_field("command")?.is_none()
+        // Unsupported edits are dropped before validation. Nothing invalid is sent.
+        s.service.reply = "overlap"
+        let skipped = s.handle(resolve_call("completionItem", item))?
+        assert skipped.len() == 2 && !skipped[1].to_str()?.contains("additionalTextEdits")
+        assert error_code(s.handle(resolve_call("completionItem", item.replace("Map", "Mop")))?)? == -32602
+        assert error_code(s.handle(resolve_call("codeAction", "{}"))?)? == -32601
+        assert s.service.items == 2
+    }
+}
+
+priv fn finish_with_command(mut lazy: Lazy, _ctx: Context, _item: CompletionItem, mut _client: Client)
+    -> Answer<CompletionResolution> {
+    .Value(CompletionResolution {
+        detail: .Some("d"), markdown: .Some("**d**"), command: .Some(Command { title: "Go", command: lazy.reply.clone() })
+    })
+}
+
+test "an older editor gets plain documentation and no resolved command" {
+    let handlers = lazy_handlers()
+    handlers.resolve_completion = .Some(finish_with_command)
+    let s = Server.new(move Lazy { reply: "lazy.go" }, move handlers)
+    assert lazy_start(mut s, "{}")? == (true, false)
+    let call = resolve_call("completionItem", first_item(mut s)?)
+    let reply = s.handle(call)?
+    assert reply.len() == 2 && reply[0].to_str()?.contains("window/logMessage")
+    let result = std.json.Cursor.new(reply[1]).field("result")?
+    assert result.field("detail")?.as_str()? == "d" && result.field("documentation")?.as_str()? == "**d**"
+    assert result.get_field("command")?.is_none()
+    // A command that no editor could run is still the provider's error.
+    s.service.reply = " "
+    let invalid = s.handle(call)?
+    assert invalid.len() == 1 && error_code(invalid)? == -32603
+}
+
+test "malformed and duplicate completion capabilities never fall back to the legacy default" {
+    let good = r#"{"properties":["detail"]}"#
+    for caps in [
+        r#"{"textDocument":[]}"#, r#"{"textDocument":true}"#
+        r#"{"textDocument":{"completion":true}}"#, r#"{"textDocument":{"completion":[]}}"#
+        r#"{"textDocument":{"completion":{"completionItem":3}}}"#, r#"{"textDocument":{"completion":{"completionItem":[]}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":true}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":[]}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{}}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":null}}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":[]}}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":["detail",1]}}}}}"#
+        r#"{"textDocument":{},"textDocument":{}}"#, r#"{"textDocument":{},"text\u0044ocument":{}}"#
+        r#"{"textDocument":{"completion":{},"completion":{}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{},"completionItem":{}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":GOOD,"resolveSupport":GOOD}}}}"#.replace("GOOD", good)
+        r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":["detail"],"properties":["detail"]}}}}}"#
+    ] {
+        let s = Server.new(move Lazy {}, move lazy_handlers())
+        assert lazy_start(mut s, caps)? == (false, false)
+        assert !first_item(mut s)?.contains(r#""data""#) && s.service.hints.is_empty()
+        assert error_code(s.handle(resolve_call("completionItem", "{}"))?)? == -32601
+        assert s.service.items == 0
+    }
 }

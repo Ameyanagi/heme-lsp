@@ -49,11 +49,11 @@ Disabled actions and actions that already contain an edit never carry data or re
 | `detail`, `documentation`, `additionalTextEdits`, `command` | Both completion handlers, and the property in `completionItem.resolveSupport.properties` |
 | `edit` | Both action handlers, literal support, versioned `documentChanges`, `codeAction.dataSupport`, and `edit` in `codeAction.resolveSupport.properties` |
 
-An editor that sends `completionItem` without `resolveSupport` predates LSP 3.16 and can resolve only `detail` and `documentation`. A malformed declaration turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property the editor did not list, Heme omits it. It logs a warning for skipped edits and commands.
+An editor that does not declare `resolveSupport` can resolve only `detail` and `documentation`. This is the [LSP default](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_completion), and editors older than 3.16 rely on it. It also applies if `completionItem`, `completion` or `textDocument` is absent or null. Such an editor gets plain text unless it lists Markdown in `documentationFormat`. A malformed or duplicate declaration is not absent. It turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property the editor did not list, Heme omits it. It logs a warning for skipped edits and commands.
 
 ## Identity checks
 
-A resolve request does not name its document. Heme wraps provider data with the snapshot's connection-local revision, its version and a checksum of the URI, data and fields that must stay the same. Provider data is stored as a string, so 64-bit integers survive editors that use JavaScript numbers. Treat the `data` of a returned item as opaque outside a resolver.
+A resolve request does not name its document. Heme wraps provider data with the snapshot's connection-local revision, its version and a checksum of the URI, data and fields that must stay the same. Provider data is stored as a string, so 64-bit integers survive editors that use JavaScript numbers. The checksum of an action also covers its command. Treat the `data` of a returned item as opaque outside a resolver.
 
 | Response | Cause |
 | --- | --- |
@@ -61,6 +61,8 @@ A resolve request does not name its document. Heme wraps provider data with the 
 | `-32602` | A field is missing, duplicated, malformed or different from the offer, the returned additional edits are not valid for the document, or the data did not come from this feature |
 | `-32803` | A deferred action is no longer available |
 | `-32603` | The resolver returned an invalid edit |
+
+Editors parse a command's `arguments` and write them again, so Heme compares their values and not their spelling. Key order, whitespace, string escapes and number forms such as `1.0`, `1` and `10e-1` make no difference. Neither does the sign of zero. Everything else does, including array order, Unicode normalization, and the presence, order and values of duplicate keys. Numbers are compared exactly. An editor that rounds a 64-bit integer to a JavaScript number has changed the command, and gets `-32602`. Send such integers as strings.
 
 An entry without data is returned byte for byte. Resolved responses keep unknown properties and data byte for byte too.
 
