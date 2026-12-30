@@ -55,9 +55,36 @@ priv fn validate_publication(body: str, version: u64, line: u64, column: u64) fa
 priv const BENCH_URI: str = "untitled:bench"
 priv const BENCH_LINE: str = "第一条 🔬 A sample section with ordinary prose and stable line breaks.\n"
 
-// A single incompatible edit must not repeatedly decode a long prefix.
-// Restore the snapshot outside the timed exchange. The last replacement
-// moves the marker onto a new line with a predictable UTF-16 column.
+// A newline at the end of a forward batch or a clamped insert at the start
+// of a reverse batch forces sequential interpretation of all the changes.
+priv fn mixed_patches(kind: str, width: u64, count: u64) -> (Vec<Patch>, Point) {
+    let patches = Vec.with_capacity<Patch>(count)
+    if kind == "mixed-reverse" {
+        // Replace the old marker so the checked diagnostic must come from
+        // the clamped insert, even for the smallest two-change batch.
+        let far = Point { line: 0, character: 2147483647 }
+        patches.push(Patch { text: "TODO", range: .Some(Span { start: far, end: far }) })
+        let old = Span { start: Point { line: 0, character: width }, end: Point { line: 0, character: width + 4 } }
+        patches.push(Patch { text: "DONE", range: .Some(old) })
+        for j in 2..count {
+            let column = (count - j) * width / (count - 1)
+            let start = Point { line: 0, character: column }
+            let end = Point { line: 0, character: column + 1 }
+            // Equal byte lengths avoid moving the suffix. Each replacement
+            // still moves the marker two UTF-16 units further to the right.
+            patches.push(Patch { text: "abc", range: .Some(Span { start, end }) })
+        }
+        return (move patches, Point { line: 0, character: width + 4 + 2 * (count - 2) })
+    }
+    for j in 0..count {
+        let start = Point { line: 0, character: j * 30 }
+        let end = Point { line: 0, character: j * 30 + 1 }
+        let replacement = if j + 1 == count { "\n" } else { "犬" }
+        patches.push(Patch { text: replacement, range: .Some(Span { start, end }) })
+    }
+    (move patches, Point { line: 1, character: width - (count - 1) * 30 - 1 })
+}
+
 priv fn mixed_line(mut child: std.sys.IoChild, version: u64, batch: u64, mut rows: Vec<Sample>)
     fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
     let width: u64 = 349524
@@ -65,27 +92,26 @@ priv fn mixed_line(mut child: std.sys.IoChild, version: u64, batch: u64, mut row
     text.push("TODO")
     let count = std.num.min(batch, width / 30)
     let wire = std.bytes.Bytes.new()
-    let latency: Vec<u64> = []
+    let current = version
     let n: u64 = 20
-    for i in 0..(n + 10) {
-        let reset = version + 2 * i + 1
-        wire.clear()
-        change(mut wire, BENCH_URI, reset, [Patch { text: text.clone() }])
-        validate_publication(exchange(mut child, wire)?.body, reset, 0, width)?
-        let patches: Vec<Patch> = []
-        for j in 0..count {
-            let start = Point { line: 0, character: j * 30 }
-            let end = Point { line: 0, character: j * 30 + 1 }
-            let replacement = if j + 1 == count { "\n" } else { "犬" }
-            patches.push(Patch { text: replacement, range: .Some(Span { start, end }) })
+    for kind in ["mixed-line", "mixed-reverse"] {
+        let (patches, marker) = mixed_patches(kind, width, count)
+        let latency: Vec<u64> = []
+        for i in 0..(n + 10) {
+            // Restore the original snapshot outside the timed exchange.
+            current += 1
+            wire.clear()
+            change(mut wire, BENCH_URI, current, [Patch { text: text.clone() }])
+            validate_publication(exchange(mut child, wire)?.body, current, 0, width)?
+            current += 1
+            wire.clear()
+            change(mut wire, BENCH_URI, current, move patches.clone())
+            let reply = exchange(mut child, wire)?
+            validate_publication(reply.body, current, marker.line, marker.character)?
+            if i >= 10 { latency.push(reply.elapsed) }
         }
-        wire.clear()
-        change(mut wire, BENCH_URI, reset + 1, move patches)
-        let reply = exchange(mut child, wire)?
-        validate_publication(reply.body, reset + 1, 1, width - (count - 1) * 30 - 1)?
-        if i >= 10 { latency.push(reply.elapsed) }
+        record(mut rows, kind, text.len(), count, move latency)
     }
-    record(mut rows, "mixed-line", text.len(), count, move latency)
 }
 
 priv fn record(mut rows: Vec<Sample>, kind: str, bytes: u64, edits: u64, move latency: Vec<u64>) {
