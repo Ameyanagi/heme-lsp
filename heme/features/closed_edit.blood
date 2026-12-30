@@ -40,14 +40,21 @@ pub fn Workspace.can_edit_closed(workspace: Workspace) -> bool {
 /// the file open, or if Heme cannot rule that out.
 pub fn Workspace.closed_document(workspace: Workspace, uri: view str, move text: str)
     -> ClosedDocument from {} fails { EditError } {
+    workspace.closed_files().document(uri, move text)?
+}
+
+/// Declare one file using the open paths captured for the batch. The
+/// sending workspace rechecks all targets when preparing the edit.
+pub fn ClosedFiles.document(files: ClosedFiles, uri: view str, move text: str)
+    -> ClosedDocument from {} fails { EditError } {
     let name = uri.to_owned()
     let .Some(key) = closed_key(name) else { fail EditError.InvalidUri }
-    if maybe_open(workspace.documents, key) { fail EditError.DocumentOpen }
+    if maybe_open(files, key) { fail EditError.DocumentOpen }
     // Editors remove the mark, which would shift every column on line zero.
     if text.starts_with("\u{feff}") { fail EditError.InvalidText }
     if text.len() > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
     ClosedDocument {
-        document: Document.new(move name, "", 0, move text, workspace.encoding), seen: workspace.documents.revision
+        document: Document.new(move name, "", 0, move text, files.encoding), seen: files.seen
     }
 }
 
@@ -114,16 +121,40 @@ priv fn closed_key(uri: str) -> Option<str> {
     .Some(move key)
 }
 
-// Every URI the editor may hold a buffer for, whether or not its text is
-// readable. Cells excluded by a language filter appear only in owners.
-priv fn maybe_open(docs: Documents, key: str) -> bool {
-    if docs.missed_open { return true }
+/// A snapshot of the open paths known to the editor. Build this once
+/// per callback when an edit needs more than one closed file. The provider
+/// still supplies every file's current text.
+pub struct ClosedFiles {
+    // A server with one active file needs only a single comparison.
+    priv first: Option<str> = .None
+    priv buffered: Set<str> = Set.new<str>()
+    priv unknown: bool
+    priv encoding: Encoding
+    priv seen: u64
+}
+
+/// Index open buffer aliases for a batch of closed files. This neither
+/// reads the project nor changes the document store.
+pub fn Workspace.closed_files(workspace: Workspace) -> ClosedFiles from {} {
+    let docs = workspace.documents
+    let files = ClosedFiles { unknown: docs.missed_open, encoding: workspace.encoding, seen: docs.revision }
+    if files.unknown { return files }
+    // Include invalidated buffers, filtered files and notebook cells.
     let groups: Vec<[str]> = [docs.open.keys_view(), docs.invalid.keys_view(), docs.unread.items_view(),
         docs.notebooks.open.keys_view(), docs.notebooks.lost.keys_view(), docs.notebooks.owners.keys_view()]
     for uris in groups {
-        for uri in uris { if file_key(uri) is .Some(other) && other == key { return true } }
+        for uri in uris {
+            let .Some(key) = file_key(uri) else { continue }
+            if files.first is .Some(first) {
+                if first != key { let _ = files.buffered.insert(move key) }
+            } else { files.first = .Some(move key) }
+        }
     }
-    false
+    files
+}
+
+priv fn maybe_open(files: ClosedFiles, key: str) -> bool {
+    files.unknown || (files.first is .Some(one) && one == key) || files.buffered.contains(key)
 }
 
 // The groups collected so far for one closed file.
@@ -138,6 +169,8 @@ priv struct ClosedTarget {
 }
 
 priv struct ClosedPlan {
+    open: ClosedFiles
+    supported: bool
     targets: Vec<ClosedTarget> = []
     index: Map<str, u64> = Map.new<str, u64>()
 }
@@ -146,13 +179,13 @@ priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: Prepar
     move edits: Vec<TextEdit>, move note: Option<ChangeAnnotation>, support: AnnotationSupport, route: EditRoute)
     fails { EditError } {
     let plain = note.is_none()
-    if !workspace.can_edit_closed() { fail EditError.Unsupported }
+    if !plan.supported { fail EditError.Unsupported }
     if source.seen != workspace.documents.revision || source.document.encoding != workspace.encoding { fail EditError.Stale }
     let uri = source.document.uri
     let .Some(key) = closed_key(uri) else { fail EditError.InvalidUri }
     // Revision counters are local. A snapshot from another connection or
     // another branch of a cloned server can have the same counter.
-    if maybe_open(workspace.documents, key) { fail EditError.Stale }
+    if maybe_open(plan.open, key) { fail EditError.Stale }
     for item in prepared.resources { if operation_touches(item.operation, key) { fail EditError.LateTextEdit } }
     if edits.is_empty() { fail EditError.Empty }
     let at = plan.targets.len()

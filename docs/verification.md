@@ -277,6 +277,13 @@ Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are o
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
 
+Run `blood bench --frozen -k bench_project_closed_` to measure preparation
+of one, 32 or 128 closed-file edits with the same number of open files.
+The loop covers batch indexing, construction and validation. Opening
+the buffers, reading from disk and sending the result are outside the
+measurement. A [native allocation test](../verification/closed_performance_tests.blood)
+guards against scanning every open path for every closed file.
+
 ## Choosing a Blood test
 
 Use the [Blood 0.0.26 testing guide](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/testing.md) and [verify reference](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) for the pinned compiler. Run `blood guide testing` locally.

@@ -33,9 +33,26 @@ If `workspace.documents.get(uri)` returns a document, use that snapshot with `ed
 
 `add_closed_annotated(closed, edits, note)` adds a [change annotation](change-annotations.md). A required confirmation works as it does for an open document, with the same capability for each route.
 
+## Change several closed files
+
+For a project-wide operation, index the open buffer names once at the
+start of the callback. The batch stores aliases and the revision the
+editor was at. It contains no file contents.
+
+```blood
+let files = ctx.workspace.closed_files()
+let index = files.document("file:///notes/index", "See draft")?
+let summary = files.document("file:///notes/summary", "draft")?
+```
+
+The two results are ordinary `ClosedDocument` values. Pass each one to
+`edit.add_closed` or `edit.add_closed_annotated`. Rebuild the batch for a
+new request. Heme checks the current workspace again before returning
+any edit to the editor. For one file, keep using `workspace.closed_document`.
+
 ## What Heme checks
 
-`workspace.closed_document(uri, text)` fails with:
+`workspace.closed_document(uri, text)` and `files.document(uri, text)` use the same errors.
 
 | Error | Reason |
 | --- | --- |
@@ -44,7 +61,7 @@ If `workspace.documents.get(uri)` returns a document, use that snapshot with `ed
 | `InvalidText` | The text starts with a byte order mark. Editors hide it, which would shift the first line |
 | `TooLarge` | The text exceeds the message limit |
 
-A file counts as open in each of these cases:
+These files count as open.
 
 - The editor opened it under another spelling. Heme ignores letter case, percent encoding, a `localhost` authority, backslashes and repeated slashes.
 - `language_ids` excludes it, or its text was too large or damaged.
@@ -52,7 +69,7 @@ A file counts as open in each of these cases:
 - It is an open notebook, or an open cell belongs to it.
 - An earlier message was unreadable and may have been an open. This lasts until the editor reconnects.
 
-The whole edit is refused when it is sent if:
+Heme refuses the whole edit for any of the following reasons.
 
 - The editor lacks `workspace.workspaceEdit.documentChanges` (`Unsupported`, sent as `-32803`). Heme never falls back to the `changes` map.
 - The receiving workspace has the target open or uses a different position encoding. Revision counters are local to one connection, so Heme checks the target again even when the counter matches (`Stale`).
