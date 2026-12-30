@@ -209,6 +209,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
 | Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
+| Run read-only hovers and outlines on workers | `heme.Reads`, `serve_parallel` | [Parallel reads](docs/parallel.md) |
 | Limit the wait for a specific reply | `client.set_timeout`, `reply.timed_out` | [Editor timeouts](docs/editor-timeouts.md) |
 | Advertise progress per provider | `work_done_progress` | [Work-done progress](docs/work-done.md) |
 | Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |
@@ -234,7 +235,7 @@ The wire tests exercise all 95 distinct method names in the [LSP 3.18 model](htt
 - [Eight further incoming methods](verification/lsp_incoming_tests.blood) include inline completion, multi-range formatting, virtual documents, cancellation, progress, tracing and exit.
 - The editor-facing suite checks [requests](verification/server_to_client_requests_tests.blood) and [notifications](verification/server_to_client_notifications_tests.blood) for [22 outgoing methods](verification/server_to_client_inventory_tests.blood).
 
-Method coverage says which conversations were exercised. Some optional fields and capability combinations remain unsupported. By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy.
+Method coverage says which conversations were exercised. Some optional fields and capability combinations remain unsupported. By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy. For expensive hovers or document outlines, [parallel reads](docs/parallel.md) let later edits proceed while workers answer from immutable snapshots.
 
 ## Verify a change
 
