@@ -1,0 +1,168 @@
+namespace heme
+
+// The same fields appear at the top level, in each relatedDocuments
+// value and in each workspace item. Only the latter carries a version.
+@derive(std.Json)
+priv struct PullFields {
+    kind: str
+    @std.Json(rename: "resultId", omit_empty: true) result_id: Option<str> = .None
+    @std.Json(omit_empty: true) items: Option<Vec<Diagnostic>> = .None
+}
+
+@derive(std.Json)
+priv struct PullDocument {
+    @std.Json(flatten: true) report: PullFields
+    @std.Json(rename: "relatedDocuments", omit_empty: true) related: Map<str, PullFields> = Map.new<str, PullFields>()
+}
+
+@derive(std.Json)
+priv struct PullRelated {
+    @std.Json(rename: "relatedDocuments") related: Map<str, PullFields> = Map.new<str, PullFields>()
+}
+
+@derive(std.Json)
+priv struct PullItem {
+    uri: str
+    version: Option<i32>
+    @std.Json(flatten: true) report: PullFields
+}
+
+@derive(std.Json)
+priv struct PullWorkspace { items: Vec<PullItem> = [] }
+
+@derive(Copy, std.Json)
+priv struct PullProgress<K, V> { token: K, value: V }
+
+@derive(Copy, std.Json)
+priv struct PullCancellation {
+    @std.Json(rename: "retriggerRequest") retrigger_request: bool
+}
+
+priv fn pull_emit<V: std.Json>(mut client: Client, token: PullToken, move value: V) {
+    match token {
+        .Number(n) => emit_client(mut client, "$/progress", PullProgress<i32, V> { token: n, value }),
+        .String(s) => emit_client(mut client, "$/progress", PullProgress<str, V> { token: s.clone(), value }),
+    }
+}
+
+priv fn pull_result<T: std.Storable>(mut answer: PullAnswer<T>, move empty: T, id: jsonrpc.Id,
+    mut out: std.bytes.Bytes) -> Option<T> {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Empty => return .Some(move empty),
+        .Value(report) => return .Some(move report),
+        .Error { code, message } => reject(id, code, message, mut out),
+        .Cancelled { message, retrigger_request } => {
+            let data = std.json.encode(PullCancellation { retrigger_request })
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError { code: SERVER_CANCELLED, message, data: .Some(data) }, mut out)
+        },
+    }
+    .None
+}
+
+priv fn pull_fields(move report: DiagnosticReport, support: DiagnosticSupport) -> PullFields {
+    match move report {
+        .Unchanged(id) => PullFields { kind: "unchanged", result_id: .Some(id) },
+        .Full { items, result_id } => {
+            adapt_diagnostics(mut items, support)
+            PullFields { kind: "full", result_id, items: .Some(move items) }
+        },
+    }
+}
+
+priv fn pull_current(entry: DocumentDiagnostics, workspace: Workspace) -> bool {
+    if entry.version is .Some(version) {
+        let .Some(doc) = workspace.documents.lookup(entry.target) else { return false }
+        // An empty edit batch can advance the version without changing the text.
+        return doc.version == version
+    }
+    workspace.documents.version(entry.target.uri).is_none()
+}
+
+// Check the whole response before sending its first partial result. The
+// client can accept repeated workspace URIs only when receiving a stream.
+priv fn pull_valid(entries: Vec<DocumentDiagnostics>, workspace: Workspace, primary: Option<view str>,
+    previous: Map<str, str>, repeats: bool, id: jsonrpc.Id, mut out: std.bytes.Bytes) -> bool {
+    let seen = Map.new<str, bool>()
+    if primary is .Some(uri) { seen.insert(uri.to_owned(), true) }
+    for entry in entries {
+        if !pull_current(entry, workspace) {
+            reject(id, CONTENT_MODIFIED, "A diagnostic target changed or closed", mut out)
+            return false
+        }
+        if !repeats {
+            if seen.contains(entry.target.uri) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Duplicate diagnostic target", mut out)
+                return false
+            }
+            seen.insert(entry.target.uri.clone(), true)
+        }
+        if primary.is_none() && entry.report is .Unchanged(_) && !previous.contains(entry.target.uri) {
+            reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Missing previous diagnostic result ID", mut out)
+            return false
+        }
+    }
+    true
+}
+
+priv fn pull_document(mut answer: PullAnswer<DocumentDiagnosticReport>, workspace: Workspace, uri: str,
+    input: DocumentDiagnosticParams, limit: u64, id: jsonrpc.Id, mut out: std.bytes.Bytes, mut client: Client) {
+    let empty = DocumentDiagnosticReport { report: .Full { items: [], result_id: .None } }
+    let .Some(result) = move pull_result(mut answer, move empty, id, mut out) else { return }
+    if result.report is .Unchanged(_) && input.previous_result_id.is_none() {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Missing previous diagnostic result ID", mut out)
+        return
+    }
+    let request = input.request
+    let response = PullDocument { report: pull_fields(move result.report, request.support) }
+    if !request.related_documents || result.related_documents.is_empty() {
+        jsonrpc.encode_result_into(id, response, mut out)
+        return
+    }
+    if !pull_valid(result.related_documents, workspace, .Some(uri), Map.new<str, str>(), false, id, mut out) {
+        return
+    }
+    if limit > 0 && request.partial_result_token is .Some(token) {
+        pull_emit(mut client, token, move response)
+        let batch = PullRelated {}
+        for item in move result.related_documents {
+            batch.related.insert(move item.target.uri, pull_fields(move item.report, request.support))
+            if batch.related.len() == limit {
+                pull_emit(mut client, token, move batch)
+                batch = PullRelated {}
+            }
+        }
+        if !batch.related.is_empty() { pull_emit(mut client, token, move batch) }
+        jsonrpc.encode_result_null_into(id, mut out)
+        return
+    }
+    for item in move result.related_documents {
+        response.related.insert(move item.target.uri, pull_fields(move item.report, request.support))
+    }
+    jsonrpc.encode_result_into(id, response, mut out)
+}
+
+priv fn pull_workspace(mut answer: PullAnswer<WorkspaceDiagnosticReport>, workspace: Workspace,
+    input: WorkspaceDiagnosticParams, limit: u64, id: jsonrpc.Id, mut out: std.bytes.Bytes, mut client: Client) {
+    let .Some(result) = move pull_result(mut answer, move WorkspaceDiagnosticReport {}, id, mut out) else { return }
+    let request = input.request
+    let partial = limit > 0 && request.partial_result_token.is_some() && !result.items.is_empty()
+    if !pull_valid(result.items, workspace, .None, input.previous_result_ids, partial, id, mut out) { return }
+    let batch = PullWorkspace {}
+    for item in move result.items {
+        batch.items.push(PullItem {
+            uri: move item.target.uri, version: item.version, report: pull_fields(move item.report, request.support)
+        })
+        if partial && batch.items.len() == limit && request.partial_result_token is .Some(token) {
+            pull_emit(mut client, token, move batch)
+            batch = PullWorkspace {}
+        }
+    }
+    if partial && request.partial_result_token is .Some(token) {
+        if !batch.items.is_empty() { pull_emit(mut client, token, move batch) }
+        jsonrpc.encode_result_null_into(id, mut out)
+    } else {
+        jsonrpc.encode_result_into(id, batch, mut out)
+    }
+}

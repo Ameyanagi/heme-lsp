@@ -1,0 +1,70 @@
+namespace heme
+
+priv fn pull_string(params: std.json.Cursor, field: str) -> Option<str> from {} fails { std.json.Bad } {
+    let .Some(value) = unique_member(params, field)? else { return .None }
+    .Some(value.as_str()?)
+}
+
+priv fn pull_token(params: std.json.Cursor, name: str) -> Option<PullToken> from {} fails { std.json.Bad } {
+    let .Some(value) = unique_member(params, name)? else { return .None }
+    if value.kind()? is .Str { return .Some(.String(value.as_str()?)) }
+    .Some(.Number(value.decode<i32>()?))
+}
+
+priv fn pull_params(workspace: Workspace, params: std.json.Cursor) -> PullParams from {} fails { std.json.Bad } {
+    let result = PullParams {
+        identifier: pull_string(params, "identifier")?
+        partial_result_token: pull_token(params, "partialResultToken")?
+        work_done_token: pull_token(params, "workDoneToken")?
+    }
+    let caps = std.json.Cursor.new(workspace.settings.capabilities)
+    let .Some(text) = caps.opt_field("textDocument") ?? .None else { return result }
+    let .Some(options) = text.opt_field("diagnostic") ?? .None else { return result }
+    result.support = diagnostic_support(options)
+    if (options.opt_field("relatedDocumentSupport") ?? .None) is .Some(flag) {
+        result.related_documents = flag.as_bool() ?? false
+    }
+    result
+}
+
+priv fn pull_previous(params: std.json.Cursor) -> Map<str, str> from {} fails { std.json.Bad } {
+    let previous = Map.new<str, str>()
+    let entries = required_member(params, "previousResultIds")?
+    while entries.next_elem()? is .Some(item) {
+        let uri = required_member(item, "uri")?.as_str()?
+        let value = required_member(item, "value")?.as_str()?
+        if previous.contains(uri) {
+            fail std.json.Bad { at: item.offset(), field: .Some("uri"), expected: "a unique URI", found: .Str }
+        }
+        previous.insert(move uri, move value)
+    }
+    previous
+}
+
+priv fn pull_request<S: std.Storable>(mut service: S, handlers: PullHandlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let .Some(document) = handlers.document else { return false }
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    if req.method == "textDocument/diagnostic" {
+        let uri = required_member(required_member(params, "textDocument")?, "uri")?.as_str()?
+        let input = DocumentDiagnosticParams {
+            request: pull_params(workspace, params)?
+            previous_result_id: pull_string(params, "previousResultId")?
+        }
+        let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+        let answer = document(mut service, Context { document: doc, workspace }, input)
+        pull_document(mut answer, workspace, uri, input, handlers.partial_batch_size, req.id, mut out, mut client)
+        return true
+    }
+    if req.method == "workspace/diagnostic" && handlers.workspace is .Some(run) {
+        let input = WorkspaceDiagnosticParams {
+            request: pull_params(workspace, params)?
+            previous_result_ids: pull_previous(params)?
+        }
+        let answer = run(mut service, workspace, input)
+        pull_workspace(mut answer, workspace, input, handlers.partial_batch_size, req.id, mut out, mut client)
+        return true
+    }
+    false
+}
