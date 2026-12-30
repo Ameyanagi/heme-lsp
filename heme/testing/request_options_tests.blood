@@ -1,0 +1,210 @@
+namespace heme
+
+priv struct Scan { seen: Vec<str> = [] }
+
+priv fn scan_note(mut s: Scan, name: str, stopped: bool, client: Client) {
+    let work = if client.work_done_token() is .Some(_) { " work" } else { "" }
+    let partial = if client.partial_result_token() is .Some(_) { " partial" } else { "" }
+    s.seen.push("$name $stopped$work$partial")
+}
+
+priv fn scan_hover(mut s: Scan, ctx: Context, _at: Position, mut client: Client) -> Answer<Hover> {
+    scan_note(mut s, "hover", ctx.is_cancelled(), client)
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress(token, "Scanning")
+        ctx.flush(mut client)
+    }
+    client.log_message(.Info, "Kept")
+    let _ = try client.send_request_no_params("test/ask")
+    .Value(Hover { text: "Found" })
+}
+
+priv fn scan_symbols(mut s: Scan, ctx: Context, mut client: Client) -> Answer<Vec<DocumentSymbol>> {
+    scan_note(mut s, "symbols", ctx.is_cancelled(), client)
+    let range = ctx.document.range(0, 1) ?? Range { start: pos(0, 0), end: pos(0, 0) }
+    let items: Vec<DocumentSymbol> = []
+    for name in ["a", "b"] {
+        items.push(DocumentSymbol { name: name.clone(), kind: .Variable, range, selection_range: range })
+    }
+    .Value(items)
+}
+
+priv fn scan_custom(mut s: Scan, w: Workspace, params: CustomParams, mut client: Client) -> CustomReply {
+    scan_note(mut s, "custom", w.is_cancelled(), client)
+    CustomReply.value(params.decode<JsonValue>() ?? JsonValue.new(false))
+}
+
+priv fn scan_handlers() -> Handlers<Scan> fails { CustomRouteError } {
+    let handlers = Handlers<Scan> {
+        hover: .Some(scan_hover), document_symbols: .Some(scan_symbols), document_symbol_batch_size: 1
+    }
+    handlers.custom.request("test/echo", scan_custom)?
+    handlers
+}
+
+priv const SCANNED: str = "untitled:scan"
+
+priv fn scan_client() -> TestClient<Scan> fails { TestError, CustomRouteError } {
+    let c = TestClient.new(Server.new(move Scan {}, scan_handlers()?))?
+    c.open(SCANNED, "text", "x")?
+    c
+}
+
+priv fn methods(c: TestClient<Scan>) -> Vec<str> {
+    let names: Vec<str> = []
+    for message in c.messages() { names.push(message.method.clone()) }
+    names
+}
+
+priv fn both_tokens(cancelled: bool) -> TestRequestOptions {
+    TestRequestOptions {
+        cancelled, work_done_token: .Some(.String("work")), partial_result_token: .Some(.Integer(7))
+    }
+}
+
+test "a cancelled request runs its callback, drops its own progress and affects no other request" {
+    let c = scan_client()?
+    c.next_request(both_tokens(true))?
+    assert (try c.hover(SCANNED, pos(0, 0))) is .Err(.Rejected { code, .. }) && code == REQUEST_CANCELLED
+    assert methods(c) == ["window/logMessage", "test/ask"]
+    // The next one has neither the flag nor the tokens, and can reuse them.
+    assert c.hover(SCANNED, pos(0, 0))?.get()?.contents.value == "Found"
+    assert methods(c) == ["window/logMessage", "test/ask"]
+    c.next_request(both_tokens(false))?
+    let _ = c.hover(SCANNED, pos(0, 0))?
+    assert methods(c) == ["$$/progress", "window/logMessage", "test/ask", "$$/progress"]
+    assert c.messages()[0].params<ProgressParams<JsonValue>>()?.token == .String("work")
+    assert c.state().seen == ["hover true work partial", "hover false", "hover false work partial"]
+    c.shutdown()?
+}
+
+test "partial results reach a typed request with a token and vanish when it is cancelled" {
+    let c = scan_client()?
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.Integer(7)) })?
+    assert c.symbols(SCANNED)?.get()?.is_empty()
+    assert c.messages().len() == 2
+    let page = c.messages()[1].params<ProgressParams<Vec<DocumentSymbol>>>()?
+    assert page.token == .Integer(7) && page.value.len() == 1 && page.value[0].name == "b"
+    c.next_request(move TestRequestOptions { cancelled: true, partial_result_token: .Some(.Integer(7)) })?
+    assert (try c.symbols(SCANNED)) is .Err(.Rejected { code, .. }) && code == REQUEST_CANCELLED
+    assert c.messages().is_empty()
+    assert c.symbols(SCANNED)?.get()?.len() == 2 && c.messages().is_empty()
+    c.shutdown()?
+}
+
+priv fn stop() -> TestRequestOptions { TestRequestOptions { cancelled: true } }
+
+test "request options wait through notifications but never outlive a failed request" {
+    let c = scan_client()?
+    c.next_request(stop())?
+    c.replace(SCANNED, "y")?
+    // A second set is refused and leaves the first one in place.
+    assert (try c.next_request(both_tokens(false))) is .Err(.Unexpected)
+    assert (try c.hover(SCANNED, pos(0, 0))) is .Err(.Rejected { code, .. }) && code == REQUEST_CANCELLED
+    assert c.state().seen == ["hover true"]
+
+    // These methods find a mistake before they send anything.
+    c.next_request(stop())?
+    assert (try c.complete_with(SCANNED, pos(0, 0), .Character("@"))) is .Err(.Unexpected)
+    c.next_request(stop())?
+    assert (try c.signature_help_with(SCANNED, pos(0, 0), move SignatureHelpContext { trigger: .Character("@") })) is .Err(.Unexpected)
+    c.next_request(stop())?
+    assert (try c.semantic_tokens_full_delta(SCANNED, SemanticTokens { data: [] })) is .Err(.Unexpected)
+    c.next_request(stop())?
+    let twice: Vec<PreviousResultId> = [
+        PreviousResultId { uri: SCANNED.clone(), value: "1" }, PreviousResultId { uri: SCANNED.clone(), value: "2" }
+    ]
+    assert (try c.pull_workspace_diagnostics(PullWorkspaceOptions { previous_result_ids: twice })) is .Err(.Unexpected)
+    c.next_request(stop())?
+    assert (try c.execute_action_command(CodeActionResult { title: "None", kind: "quickfix", edit: PreparedEdit { changes: [] } })) is .Err(.Unexpected)
+    // An unregistered method is a request like any other.
+    c.next_request(stop())?
+    assert (try c.request("test/missing", EmptyParams {})) is .Err(.Rejected { code, .. }) && code == REQUEST_CANCELLED
+    assert c.hover(SCANNED, pos(0, 0))?.is_some()
+
+    // Unused options are a mistake in the test. The server is still running.
+    c.next_request(stop())?
+    assert (try c.shutdown()) is .Err(.Unexpected { message }) && message.contains("next_request")
+    assert c.exit_code().is_none()
+    c.shutdown()?
+}
+
+test "a token option joins object parameters and never replaces a token that is already there" {
+    let c = scan_client()?
+    c.next_request(both_tokens(false))?
+    let echoed = c.request("test/echo", JsonValue.new(PreviousResultId { uri: "ü\"", value: "\\" }))?
+    let fields = echoed.decode<PreviousResultId>()?
+    assert fields.uri == "ü\"" && fields.value == "\\"
+    assert c.state().seen == ["custom false work partial"]
+    c.next_request(both_tokens(false))?
+    assert c.request("test/echo", EmptyParams {})?.decode<WorkDoneAlias>()?.token == .String("work")
+
+    for raw in [r#"{"workDoneToken":1}"#, r#"{"a":[],"partialResultToken":null}"#, r#"{"workDone\u0054oken":"x"}"#, "[]"] {
+        let sent = c.state().seen.len()
+        c.next_request(both_tokens(true))?
+        let params = std.json.Cursor.new(raw).decode<JsonValue>()?
+        assert (try c.request("test/echo", params)) is .Err(.Unexpected)
+        assert c.messages().is_empty() && c.state().seen.len() == sent
+        // The options are gone, so the same parameters now travel unchanged.
+        let _ = c.request("test/echo", params)?
+        assert c.state().seen.len() == sent + 1 && c.state().seen[sent].starts_with("custom false")
+    }
+    // Cancellation alone does not look at the parameters.
+    c.next_request(move TestRequestOptions { cancelled: true })?
+    let own = std.json.Cursor.new(r#"{"workDoneToken":1}"#).decode<JsonValue>()?
+    assert (try c.request("test/echo", own)) is .Err(.Rejected)
+    c.next_request(move TestRequestOptions { cancelled: true })?
+    assert (try c.request("test/echo", 4u64)) is .Err(.Unexpected)
+    c.shutdown()?
+}
+
+@derive(std.Json)
+priv struct WorkDoneAlias { @std.Json(rename: "workDoneToken") token: ProgressToken }
+
+test "document reads see the same cancellation as other callbacks" {
+    let server = Server.new(move Scan {}, move Handlers<Scan> {})
+    server.reads.hover = .Some({ ctx, _at => Answer.Value(Hover { text: if ctx.is_cancelled() { "stopped" } else { "running" } }) })
+    let c = TestClient.new(move server)?
+    c.open(SCANNED, "text", "x")?
+    c.next_request(move TestRequestOptions { cancelled: true })?
+    assert (try c.hover(SCANNED, pos(0, 0))) is .Err(.Rejected { code, .. }) && code == REQUEST_CANCELLED
+    assert c.hover(SCANNED, pos(0, 0))?.get()?.contents.value == "running"
+    c.shutdown()?
+}
+
+test "shutdown completes even when a raw request cancels it" {
+    let c = scan_client()?
+    c.next_request(move TestRequestOptions { cancelled: true })?
+    assert c.request("shutdown", EmptyParams {})?.decode<Option<u64>>()?.is_none()
+}
+
+test "an initialize token opens a progress stream that ends with the handshake" {
+    let begin = Handlers<Scan> { initialize: .Some({ mut s, _w, mut _reply, mut client =>
+        scan_note(mut s, "initialize", false, client)
+        if client.work_done_token() is .Some(token) { let _ = try client.progress(token, "Loading") }
+        .Ok(())
+    }) }
+    let options = TestOptions { work_done_token: .Some(.String("start")) }
+    let c = TestClient.with_options(Server.new(move Scan {}, move begin), move options)?
+    assert c.state().seen == ["initialize false work"] && methods(c) == ["$$/progress", "$$/progress"]
+    assert c.messages()[0].params<ProgressParams<JsonValue>>()?.token == .String("start")
+    c.shutdown()?
+}
+
+priv const SCAN_WIRE: str = r#"{"jsonrpc":"2.0","id":9,"method":"METHOD","params":{"textDocument":{"uri":"untitled:scan"},"position":{"line":0,"character":0},"workDoneToken":"w","partialResultToken":7}}"#
+
+@tag("native")
+test "a test cancellation sends the same bytes as handle_cancellable" {
+    let ours = scan_client()?
+    let shared = scan_client()?
+    for method in ["textDocument/hover", "textDocument/documentSymbol", "test/echo", "test/missing", "shutdown"] {
+        let wire = SCAN_WIRE.replace("METHOD", method)
+        let flag = Cancellation.new()
+        flag.cancel()
+        let expected = shared.server.handle_cancellable(wire, flag)?
+        let actual = handle_cancelled(mut ours.server, wire)?
+        assert actual.len() == expected.len() && !actual.is_empty()
+        for i in 0..actual.len() { assert actual[i].to_str()? == expected[i].to_str()? }
+    }
+    assert ours.state().seen == shared.state().seen && ours.state().seen.len() == 3
+}
