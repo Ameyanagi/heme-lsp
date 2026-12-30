@@ -271,11 +271,14 @@ The [batch and paste benchmarks](../heme/text/performance_tests.blood) add two i
 
 Two native tests limit allocations for an early edit and a planned batch in documents with 131,072 line breaks. The fixtures use short inline URIs and language IDs. Longer metadata or many inserted lines may require more allocations.
 
+The [dispatch benchmarks](../verification/dispatch_performance_tests.blood) measure a complete `didOpen` and `didClose` pair through `Server.handle`. They cover short text, a 1 MiB line, and 16,384 lines with Unicode and escaped line endings. A separate allocation check sends a 1 MiB open, full replacement and hover with an extension field. It allows the JSON-RPC envelope, the decoded document where needed and a small margin. An extra full copy of any parameter object exceeds that budget.
+
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_dispatch_open --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --release --seeds 16384 -k 'ordered inserts'
 blood test --release --seeds 65536 -k 'mixed edits'
