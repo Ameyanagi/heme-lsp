@@ -10,12 +10,21 @@ priv fn put_optional(mut out: [u8], mut at: u64, prefix: str, value: Option<str>
     }
 }
 
-priv fn put_primary(x: CompletionItem, mut out: [u8], mut at: u64) {
+priv fn put_primary(x: CompletionItem, plan: ListDefaults, mut out: [u8], mut at: u64) {
     let .Some(edit) = x.text_edit else {
         put_optional(mut out, mut at, ",\"insertText\":", if x.snippet.is_some() { x.snippet } else { x.insert_text })
         return
     }
     if x.snippet.is_none() { put_optional(mut out, mut at, ",\"insertText\":", x.insert_text) }
+    let text = if x.snippet is .Some(source) { source } else { edit.new_text }
+    if plan.edit == .Some(edit.range) && plan.replace == x.replace_range {
+        // The label is the fallback. Neovim prefers insertText to it.
+        if text != x.label || x.insert_text.is_some() {
+            std.json.put(mut out, mut at, ",\"textEditText\":")
+            std.json.put_str(mut out, mut at, text)
+        }
+        return
+    }
     std.json.put(mut out, mut at, ",\"textEdit\":{")
     if x.replace_range is .Some(wide) {
         put_member(mut out, mut at, "\"insert\":", edit.range)
@@ -24,8 +33,21 @@ priv fn put_primary(x: CompletionItem, mut out: [u8], mut at: u64) {
         put_member(mut out, mut at, "\"range\":", edit.range)
     }
     std.json.put(mut out, mut at, ",\"newText\":")
-    std.json.put_str(mut out, mut at, if x.snippet is .Some(source) { source } else { edit.new_text })
+    std.json.put_str(mut out, mut at, text)
     std.json.put(mut out, mut at, "}")
+}
+
+priv fn put_commit(own: Vec<str>, plan: ListDefaults, mut out: [u8], mut at: u64) {
+    if plan.commit.is_empty() {
+        if own.is_empty() { return }
+    } else if plan.merge_commit {
+        if own.all(|c| { plan.commit.contains(c) }) { return }
+        let extra = own.clone()
+        extra.retain(|c| { !plan.commit.contains(c) })
+        put_member(mut out, mut at, ",\"commitCharacters\":", extra)
+        return
+    } else if own == plan.commit { return }
+    put_member(mut out, mut at, ",\"commitCharacters\":", own)
 }
 
 @derive(std.Json)
@@ -82,47 +104,73 @@ priv struct IncomingCompletion {
     @std.Json(rename: "sortText") sort_text: Option<str> = .None
     @std.Json(rename: "insertText") insert_text: Option<str> = .None
     @std.Json(rename: "insertTextFormat") format: Option<u64> = .None
+    @std.Json(rename: "insertTextMode") insert_text_mode: Option<InsertTextMode> = .None
     @std.Json(rename: "textEdit") text_edit: Option<IncomingEdit> = .None
+    @std.Json(rename: "textEditText") edit_text: Option<str> = .None
     @std.Json(rename: "additionalTextEdits") additional_edits: Vec<TextEdit> = []
     command: Option<Command> = .None
     @std.Json(rename: "labelDetails") label_details: Option<CompletionLabelDetails> = .None
     tags: Vec<u64> = []
     deprecated: bool = false
     preselect: bool = false
-    @std.Json(rename: "commitCharacters") commit_characters: Vec<str> = []
+    @std.Json(rename: "commitCharacters") commit_characters: Option<Vec<str>> = .None
     @std.Json(rename: "data", raw: true) data_json: str = ""
+}
+
+priv fn put_item(x: CompletionItem, plan: ListDefaults, mut out: [u8], mut at: u64) {
+    put_member(mut out, mut at, "{\"label\":", x.label)
+    put_member(mut out, mut at, ",\"kind\":", x.kind)
+    put_optional(mut out, mut at, ",\"detail\":", x.detail)
+    if x.markdown is .Some(value) {
+        std.json.put(mut out, mut at, ",\"documentation\":{\"kind\":\"markdown\",\"value\":")
+        std.json.put_str(mut out, mut at, value)
+        std.json.put(mut out, mut at, "}")
+    } else { put_optional(mut out, mut at, ",\"documentation\":", x.documentation) }
+    put_optional(mut out, mut at, ",\"filterText\":", x.filter_text)
+    put_optional(mut out, mut at, ",\"sortText\":", x.sort_text)
+    put_primary(x, plan, mut out, mut at)
+    if x.snippet.is_some() != plan.snippet {
+        std.json.put(mut out, mut at, if plan.snippet { ",\"insertTextFormat\":1" } else { ",\"insertTextFormat\":2" })
+    }
+    if x.insert_text_mode is .Some(mode) && plan.mode != .Some(mode) {
+        put_member(mut out, mut at, ",\"insertTextMode\":", mode)
+    }
+    if !x.additional_edits.is_empty() {
+        put_member(mut out, mut at, ",\"additionalTextEdits\":", x.additional_edits)
+    }
+    if x.command is .Some(command) { put_member(mut out, mut at, ",\"command\":", command) }
+    if x.label_details is .Some(details) { put_member(mut out, mut at, ",\"labelDetails\":", details) }
+    if !x.tags.is_empty() { std.json.put(mut out, mut at, ",\"tags\":[1]") }
+    else if x.deprecated { std.json.put(mut out, mut at, ",\"deprecated\":true") }
+    if x.preselect { std.json.put(mut out, mut at, ",\"preselect\":true") }
+    put_commit(x.commit_characters, plan, mut out, mut at)
+    if !x.data_json.is_empty() {
+        std.json.put(mut out, mut at, ",\"data\":")
+        std.json.put_raw_or_null(mut out, mut at, x.data_json)
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+priv fn received_completion(move input: IncomingCompletion) -> CompletionItem from {} fails { std.json.Bad } {
+    let tagged = input.tags.contains(1)
+    let item = CompletionItem {
+        label: move input.label, kind: input.kind, detail: move input.detail
+        filter_text: move input.filter_text, sort_text: move input.sort_text
+        insert_text: move input.insert_text, additional_edits: move input.additional_edits
+        command: move input.command, label_details: move input.label_details
+        deprecated: tagged || input.deprecated, tags: if tagged { [.Deprecated] } else { [] }
+        preselect: input.preselect, commit_characters: (move input.commit_characters) ?? []
+        insert_text_mode: input.insert_text_mode
+        data_json: move input.data_json
+    }
+    receive_documentation(mut item, move input.documentation)
+    receive_primary(mut item, move input.text_edit, input.format)?
+    item
 }
 
 impl std.Json for CompletionItem {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
-        put_member(mut out, mut at, "{\"label\":", x.label)
-        put_member(mut out, mut at, ",\"kind\":", x.kind)
-        put_optional(mut out, mut at, ",\"detail\":", x.detail)
-        if x.markdown is .Some(value) {
-            std.json.put(mut out, mut at, ",\"documentation\":{\"kind\":\"markdown\",\"value\":")
-            std.json.put_str(mut out, mut at, value)
-            std.json.put(mut out, mut at, "}")
-        } else { put_optional(mut out, mut at, ",\"documentation\":", x.documentation) }
-        put_optional(mut out, mut at, ",\"filterText\":", x.filter_text)
-        put_optional(mut out, mut at, ",\"sortText\":", x.sort_text)
-        put_primary(x, mut out, mut at)
-        if x.snippet.is_some() { std.json.put(mut out, mut at, ",\"insertTextFormat\":2") }
-        if !x.additional_edits.is_empty() {
-            put_member(mut out, mut at, ",\"additionalTextEdits\":", x.additional_edits)
-        }
-        if x.command is .Some(command) { put_member(mut out, mut at, ",\"command\":", command) }
-        if x.label_details is .Some(details) { put_member(mut out, mut at, ",\"labelDetails\":", details) }
-        if !x.tags.is_empty() { std.json.put(mut out, mut at, ",\"tags\":[1]") }
-        else if x.deprecated { std.json.put(mut out, mut at, ",\"deprecated\":true") }
-        if x.preselect { std.json.put(mut out, mut at, ",\"preselect\":true") }
-        if !x.commit_characters.is_empty() {
-            put_member(mut out, mut at, ",\"commitCharacters\":", x.commit_characters)
-        }
-        if !x.data_json.is_empty() {
-            std.json.put(mut out, mut at, ",\"data\":")
-            std.json.put_raw_or_null(mut out, mut at, x.data_json)
-        }
-        std.json.put(mut out, mut at, "}")
+        put_item(x, ListDefaults {}, mut out, mut at)
     }
 
     fn from_json(bytes: [u8], mut at: u64) -> CompletionItem fails { std.json.Bad } {
@@ -131,19 +179,7 @@ impl std.Json for CompletionItem {
 
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CompletionItem fails { std.json.Bad } {
         let input: IncomingCompletion = std.Json.from_json_at(bytes, mut at, depth)?
-        let tagged = input.tags.contains(1)
-        let item = CompletionItem {
-            label: move input.label, kind: input.kind, detail: move input.detail
-            filter_text: move input.filter_text, sort_text: move input.sort_text
-            insert_text: move input.insert_text, additional_edits: move input.additional_edits
-            command: move input.command, label_details: move input.label_details
-            deprecated: tagged || input.deprecated, tags: if tagged { [.Deprecated] } else { [] }
-            preselect: input.preselect, commit_characters: move input.commit_characters
-            data_json: move input.data_json
-        }
-        receive_documentation(mut item, move input.documentation)
-        receive_primary(mut item, move input.text_edit, input.format)?
-        item
+        received_completion(move input)?
     }
 
     fn absent() -> CompletionItem fails { std.json.Bad } {

@@ -107,6 +107,10 @@ Existing `add` calls still work. When reading a `PreparedEdit`, handle `change.a
 
 The `Modern` test profile advertises [change annotations](change-annotations.md). Use `editor.apply_reviewed(move edit, |note: heme.ChangeAnnotation| -> bool { ... })?` to test confirmation and rejection. Ordinary `apply` refuses a change requiring approval. Check `ctx.workspace.annotation_support().can_confirm(.Rename)` before offering a rename that depends on confirmation.
 
+## Check completion lists
+
+Providers can keep returning full items. Heme now [shares repeated item fields](completion.md) with editors that accept list defaults. The `Modern` profile advertises these capabilities. Tests that inspect the raw response may now find `itemDefaults` and `applyKind`. `TestClient` applies them before handing you each item.
+
 ## Optional changes
 
 - `heme.Server.new(move state, hover: .Some(hover))` is a shorter way to write the constructor. Passing a `Handlers` value still works.

@@ -1,0 +1,255 @@
+namespace heme
+
+priv const LIST_ITEM: str = r#"{"snippetSupport":true,"insertReplaceSupport":true,"commitCharactersSupport":true,"insertTextModeSupport":{"valueSet":[1,2]},"resolveSupport":{"properties":["detail"]}}"#
+priv const ALL_DEFAULTS: str = r#"{"itemDefaults":["commitCharacters","editRange","insertTextFormat","insertTextMode","data"],"applyKindSupport":true}"#
+
+priv struct Shelf {
+    items: Vec<CompletionItem>
+    resolved: u64 = 0
+}
+
+priv fn shelf_item(label: str) -> CompletionItem {
+    let item = CompletionItem {
+        label: label.clone(), text_edit: .Some(TextEdit { range: word(2), new_text: label.clone() })
+        commit_characters: ["(", "."], insert_text_mode: .Some(.AsIs)
+    }
+    item.set_data(label)
+    item
+}
+
+priv fn shelf(labels: Vec<str>) -> Vec<CompletionItem> {
+    let items: Vec<CompletionItem> = []
+    for label in labels { items.push(shelf_item(label)) }
+    items
+}
+
+priv fn open_shelf(mut s: Shelf, _ctx: Context, _at: Position, _why: CompletionTrigger, mut _client: Client)
+    -> Answer<CompletionList> { .Value(CompletionList { items: s.items.clone() }) }
+
+priv fn read_label(mut s: Shelf, _ctx: Context, item: CompletionItem, mut _client: Client) -> Answer<CompletionResolution> {
+    s.resolved += 1
+    .Value(CompletionResolution { detail: item.data<str>() ?? .None })
+}
+
+priv fn shelf_handlers() -> Handlers<Shelf> {
+    Handlers<Shelf> { completion: .Some(open_shelf), resolve_completion: .Some(read_label) }
+}
+
+priv fn shelf_server(move items: Vec<CompletionItem>, lists: str) -> Server<Shelf> fails { ProtocolError } {
+    let server = Server.new(move Shelf { items }, shelf_handlers())
+    let caps = r#"{"textDocument":{"completion":{"completionItem":ITEM,"completionList":LIST}}}"#
+    let _ = server.handle(INIT.replace("{}", caps.replace("ITEM", LIST_ITEM).replace("LIST", lists)))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+    server
+}
+
+priv fn shelf_wire(items: Vec<CompletionItem>, lists: str) -> str fails { ProtocolError, std.json.Bad } {
+    let server = shelf_server(items.clone(), lists)?
+    result_text(server.handle(MENU)?)?
+}
+
+test "shared values move to the list and the items keep only their differences" {
+    let raw = shelf_wire(shelf(["map", "max", "mat", "may"]), ALL_DEFAULTS)?
+    let list = std.json.Cursor.new(raw)
+    let shared = list.field("itemDefaults")?
+    assert shared.field("editRange")?.decode<Range>()? == word(2)
+    assert shared.field("commitCharacters")?.decode<Vec<str>>()? == ["(", "."]
+    assert shared.field("insertTextMode")?.as_u64()? == 1 && shared.get_field("insertTextFormat")?.is_none()
+    assert shared.field("data")?.field("version")?.as_u64()? == 1
+    // Commit characters use Replace, which needs no applyKind entry.
+    assert list.field("applyKind")?.raw()?.to_str()? == r#"{"data":2}"#
+    for i in 0..4u64 {
+        let item = list.field("items")?.index(i)?
+        for name in ["textEdit", "textEditText", "commitCharacters", "insertTextMode", "insertTextFormat"] {
+            assert item.get_field(name)?.is_none()
+        }
+        assert item.field("data")?.get_field("revision")?.is_none() && item.field("data")?.get_field("check")?.is_some()
+    }
+}
+
+test "an editor without usable list capabilities gets the original encoding" {
+    let items = shelf(["map", "max", "mat", "may"])
+    let plain = shelf_wire(items, "null")?
+    assert !plain.contains("itemDefaults") && !plain.contains("applyKind") && !plain.contains("textEditText")
+    let twice = r#"{"itemDefaults":["editRange"],"itemDefaults":["editRange"]}"#
+    for caps in ["{}", "[]", "7", r#"{"itemDefaults":null}"#, r#"{"itemDefaults":["editRange",1]}"#, r#"{"itemDefaults":"editRange"}"#
+        r#"{"itemDefaults":["EditRange","future"]}"#, r#"{"applyKindSupport":true}"#, twice] {
+        assert shelf_wire(items, caps)? == plain
+    }
+    // The stamp needs Merge. A damaged flag does not turn off the other defaults.
+    for flag in ["false", "null", "1", r#""true""#, "true,\"applyKindSupport\":true"] {
+        let raw = shelf_wire(items, ALL_DEFAULTS.replace("true", flag))?
+        assert raw.contains("\"editRange\"") && !raw.contains("applyKind")
+        assert raw.contains("\"revision\"") && std.json.Cursor.new(raw).field("itemDefaults")?.get_field("data")?.is_none()
+    }
+}
+
+test "a default never reaches an item that cannot opt out of it" {
+    // An inherited range would replace insertText with the label.
+    let items = shelf(["map", "max", "mat", "may"])
+    items[3].text_edit = .None
+    items[3].insert_text = .Some("may()")
+    let raw = shelf_wire(items, ALL_DEFAULTS)?
+    assert !raw.contains("editRange") && raw.contains(r#""insertText":"may()""#)
+    // Inherited data would look like a damaged seal.
+    items = shelf(["map", "max", "mat", "may", "mad"])
+    items[2].data_json = ""
+    raw = shelf_wire(items, ALL_DEFAULTS)?
+    assert std.json.Cursor.new(raw).field("itemDefaults")?.get_field("data")?.is_none() && !raw.contains("applyKind")
+    // Only the editor knows its own default mode.
+    items[1].insert_text_mode = .None
+    assert list_defaults(items, ListSupport { mode: true }, false, .None).mode.is_none()
+    // Neovim would mix a shared pair of ranges into an item with one range.
+    for i in 0..4u64 { items[i].replace_range = .Some(word(5)) }
+    assert !shelf_wire(items, ALL_DEFAULTS)?.contains("editRange")
+    items[4].replace_range = .Some(word(5))
+    assert shelf_wire(items, ALL_DEFAULTS)?.contains(r#""editRange":{"insert":"#)
+}
+
+test "text that differs from the label or competes with insertText stays explicit" {
+    let items = shelf(["map", "max"])
+    items[0].insert_text = .Some("other")
+    items[1].text_edit = .Some(TextEdit { range: word(2), new_text: "" })
+    let list = std.json.Cursor.new(shelf_wire(items, ALL_DEFAULTS)?).field("items")?
+    assert list.index(0)?.field("textEditText")?.as_str()? == "map" && list.index(0)?.field("insertText")?.as_str()? == "other"
+    assert list.index(1)?.field("textEditText")?.as_str()? == ""
+}
+
+test "plain items and items without commit characters state their exception" {
+    let items = shelf(["a", "b", "c", "d", "e"])
+    for i in 0..4u64 { items[i].snippet = .Some(r#"$${1}"#) }
+    items[4].commit_characters.clear()
+    let last = std.json.Cursor.new(shelf_wire(items, ALL_DEFAULTS)?).field("items")?.index(4)?
+    assert last.field("insertTextFormat")?.as_u64()? == 1
+    assert last.field("commitCharacters")?.decode<Vec<str>>()?.is_empty()
+    // An explicit [] would also hide the server-wide characters.
+    let none = list_defaults(items, ListSupport { commit_characters: true, apply_kind: true }, true, .None)
+    assert none.commit.is_empty()
+}
+
+test "nested commit character sets use Merge only for editors that support it" {
+    let items: Vec<CompletionItem> = []
+    for i in 0..12u64 {
+        let item = shelf_item("n$i")
+        item.commit_characters = ["(", ".", ";", "${"abcdefghijkl"[i..i + 1]}"]
+        items.push(item)
+    }
+    let raw = shelf_wire(items, ALL_DEFAULTS)?
+    let list = std.json.Cursor.new(raw)
+    assert list.field("itemDefaults")?.field("commitCharacters")?.decode<Vec<str>>()? == ["(", ".", ";"]
+    assert list.field("applyKind")?.raw()?.to_str()? == r#"{"commitCharacters":2,"data":2}"#
+    assert list.field("items")?.index(1)?.field("commitCharacters")?.decode<Vec<str>>()? == ["b"]
+    assert !shelf_wire(items, ALL_DEFAULTS.replace("true", "false"))?.contains("applyKind")
+    assert list.decode<CompletionList>()?.items[1].commit_characters == ["(", ".", ";", "b"]
+}
+
+test "a factored item resolves only with the defaults of its own offer" {
+    let server = shelf_server(shelf(["map", "max", "mat", "may"]), ALL_DEFAULTS)?
+    let raw = result_text(server.handle(MENU)?)?
+    let offered = std.json.Cursor.new(raw).decode<CompletionList>()?
+    for item in offered.items {
+        let reply = server.handle(resolve_call("completionItem", std.json.encode(item)))?
+        assert std.json.Cursor.new(reply[0]).field("result")?.field("detail")?.as_str()? == item.label
+    }
+    assert server.service.resolved == 4
+    let good = std.json.encode(offered.items[0])
+    let bare = std.json.Cursor.new(raw).field("items")?.index(0)?.raw()?.to_str()?
+    let stamp = std.json.Cursor.new(raw).field("itemDefaults")?.field("data")?.raw()?.to_str()?
+    let other = offered.items[1].clone()
+    other.label = offered.items[0].label.clone()
+    let moved = offered.items[0].clone()
+    moved.text_edit = .Some(TextEdit { range: word(1), new_text: "map" })
+    // Unmerged, default-only, another item's seal and another range.
+    for bad in [bare, "{\"label\":\"map\",\"data\":$stamp}", std.json.encode(other), std.json.encode(moved)
+        good.replace("\"value\"", "\"values\"")] {
+        assert bad != good
+        assert error_code(server.handle(resolve_call("completionItem", bad))?)? == -32602
+    }
+    let wrong = good.replace("\"revision\":", "\"revision\":9")
+    assert wrong != good && error_code(server.handle(resolve_call("completionItem", wrong))?)? == CONTENT_MODIFIED.to_i64()
+    let _ = server.handle(CHANGE)?
+    assert error_code(server.handle(resolve_call("completionItem", good))?)? == CONTENT_MODIFIED.to_i64()
+    assert server.service.resolved == 4
+}
+
+priv fn receive_with(kinds: str, item: str) -> CompletionItem fails { std.json.Bad } {
+    let raw = r#"{"items":[ITEM],"itemDefaults":{"commitCharacters":["."],"editRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"insertTextFormat":2,"insertTextMode":2,"data":{"a":{"x":1},"b":2}}KINDS}"#
+    std.json.Cursor.new(raw.replace("ITEM", item).replace("KINDS", kinds)).decode<CompletionList>()?.items[0].clone()
+}
+
+test "received defaults follow Replace and Merge from the specification" {
+    let merge = r#","applyKind":{"commitCharacters":2,"data":2}"#
+    for kinds in ["", merge.clone(), r#","applyKind":null"#] {
+        let item = receive_with(kinds, r#"{"label":"l","insertText":"unused","data":null}"#)?
+        assert item.snippet == .Some("l") && item.text_edit.clone().get()?.new_text == "l"
+        assert item.commit_characters == ["."] && item.insert_text_mode == .Some(.AdjustIndentation)
+        assert item.data_json == r#"{"a":{"x":1},"b":2}"#
+    }
+    let own = r#"{"label":"l","textEditText":"t","insertTextFormat":1,"commitCharacters":["(","."],"data":{"a":{"y":3}}}"#
+    let replaced = receive_with("", own)?
+    assert replaced.commit_characters == ["(", "."] && replaced.data_json == r#"{"a":{"y":3}}"#
+    assert replaced.snippet.is_none() && replaced.text_edit.clone().get()?.new_text == "t"
+    let merged = receive_with(merge, own)?
+    assert merged.commit_characters == [".", "("] && merged.data_json == r#"{"b":2,"a":{"y":3}}"#
+    // Only objects can merge. Any other value replaces the default.
+    assert receive_with(merge, r#"{"label":"l","data":[1]}"#)?.data_json == "[1]"
+    assert receive_with("", r#"{"label":"l","commitCharacters":[],"data":{}}"#)?.commit_characters.is_empty()
+    for bad in [r#""editRange":{}"#, r#""editRange":{"insert":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}}"#] {
+        assert (try std.json.Cursor.new("{\"items\":[{\"label\":\"l\"}],\"itemDefaults\":{$bad}}").decode<CompletionList>()).is_err()
+    }
+}
+
+test "a mode reaches only an editor that lists it" {
+    let item = shelf_item("a")
+    for (values, sent) in [("[1,2]", true), ("[1]", true), ("[2]", false), ("7", false)] {
+        let caps = completion_support(std.json.Cursor.new("{\"completionItem\":{\"insertTextModeSupport\":{\"valueSet\":$values}}}"))
+        let copy = item.clone()
+        adapt_item(mut copy, caps)
+        assert copy.insert_text_mode.is_some() == sent
+    }
+}
+
+test "completion options advertise server-wide characters and resolvable label details" {
+    let handlers = shelf_handlers()
+    handlers.completion_commit_characters = [";", "第"]
+    let modern = TestClient.with_options(Server.checked(move Shelf { items: shelf(["a", "b"]) }, move handlers)?,
+        move TestOptions { profile: .Modern })?
+    let options = modern.capabilities().completion.clone().get()?
+    assert options.all_commit_characters == [";", "第"]
+    assert options.item.get()?.label_details == .Some(true)
+    modern.shutdown()?
+    // Without resolution or client support there is nothing to declare.
+    let handlers = Handlers<Shelf> { completion: .Some(open_shelf) }
+    let plain = TestClient.with_options(Server.new(move Shelf { items: [] }, move handlers), move TestOptions { profile: .Modern })?
+    assert plain.capabilities().completion.clone().get()?.item.is_none()
+    let old = TestClient.with_options(Server.new(move Shelf { items: [] }, shelf_handlers()), move TestOptions { profile: .Minimal })?
+    let options = old.capabilities().completion.clone().get()?
+    assert options.resolve == .Some(true) && options.item.is_none() && options.all_commit_characters.is_empty()
+    for (bad, message) in [("->", "single Unicode scalar"), (";", "duplicate")] {
+        let handlers = shelf_handlers()
+        handlers.completion_commit_characters = [";", bad.clone()]
+        let .Err(problem) = try handlers.validate() else { std.test.fail_msg("expected an error"); return }
+        assert problem.field == "completion_commit_characters[1]" && problem.message.contains(message)
+    }
+    let .Err(problem) = try Handlers<Shelf> { completion_commit_characters: [";"] }.validate() else {
+        std.test.fail_msg("expected an error"); return
+    }
+    assert problem.field == "completion_commit_characters"
+}
+
+test "every typed client profile sees and resolves the same items" {
+    let seen: Vec<str> = []
+    for profile in [TestProfile.Standard, .Modern] {
+        let items = shelf(["map", "max", "mat", "may"])
+        for i in 0..4u64 { items[i].insert_text_mode = .None }
+        let c = TestClient.with_options(Server.new(move Shelf { items }, shelf_handlers()), move TestOptions { profile })?
+        c.open("file:///a", "text", MENU_TEXT)?
+        let list = c.completion("file:///a", pos(1, 2))?.get()?
+        assert c.resolve_completion(list.items[2])?.detail == .Some("mat")
+        seen.push(std.json.encode(list.items[2].text_edit))
+        seen.push(std.json.encode(list.items[2].commit_characters))
+        c.shutdown()?
+    }
+    assert seen[0] == seen[2] && seen[1] == seen[3]
+}

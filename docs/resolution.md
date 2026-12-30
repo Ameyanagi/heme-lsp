@@ -93,7 +93,7 @@ An editor that does not declare `resolveSupport` can resolve only `detail` and `
 
 ## Identity checks
 
-A resolve request does not name its document. Heme wraps provider data with the snapshot's connection-local revision, its version and a checksum of the URI, data and fields that must stay the same. Provider data is stored as a string, so 64-bit integers survive editors that use JavaScript numbers. The checksum of an action also covers its command and the parts it defers. Treat the `data` of a returned item as opaque outside a resolver.
+A resolve request does not name its document. Heme wraps provider data with the snapshot's connection-local revision, its version and a checksum of the URI, data and fields that must stay the same. Provider data is stored as a string, so 64-bit integers survive editors that use JavaScript numbers. Items in one list can [share the revision and version](completion.md#large-lists). The checksum of an action also covers its command and the parts it defers. Treat the `data` of a returned item as opaque outside a resolver.
 
 | Response | Cause |
 | --- | --- |

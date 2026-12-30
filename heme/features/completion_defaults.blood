@@ -1,0 +1,354 @@
+namespace heme
+
+/// How the editor indents the later lines of inserted text.
+@derive(Copy, Eq, Show)
+pub enum InsertTextMode {
+    /// Insert every line exactly as written.
+    AsIs
+    /// Indent later lines like the line that has the cursor.
+    AdjustIndentation
+}
+
+priv fn mode_number(mode: InsertTextMode) -> u64 {
+    match mode { .AsIs => 1, .AdjustIndentation => 2 }
+}
+
+impl std.Json for InsertTextMode {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let number = mode_number(x)
+        std.Json.to_json(number, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> InsertTextMode fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> InsertTextMode fails { std.json.Bad } {
+        let start = at
+        let number: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        match number {
+            1 => .AsIs, 2 => .AdjustIndentation,
+            _ => fail std.json.Bad { at: start, field: .None, expected: "InsertTextMode", found: .Number },
+        }
+    }
+
+    fn absent() -> InsertTextMode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "InsertTextMode", found: .Missing }
+    }
+}
+
+// The entries of completionList.itemDefaults that this editor lists.
+@derive(Copy)
+priv struct ListSupport {
+    edit_range: bool = false
+    commit_characters: bool = false
+    format: bool = false
+    mode: bool = false
+    data: bool = false
+    apply_kind: bool = false
+}
+
+priv fn list_support(completion: std.json.Cursor) -> ListSupport {
+    let .Some(options) = optional_member(completion, "completionList") ?? .None else { return ListSupport {} }
+    let .Some(declared) = optional_member(options, "itemDefaults") ?? .None else { return ListSupport {} }
+    let names = declared.decode<Vec<str>>() ?? []
+    ListSupport {
+        edit_range: names.contains("editRange"), commit_characters: names.contains("commitCharacters")
+        format: names.contains("insertTextFormat"), mode: names.contains("insertTextMode")
+        data: names.contains("data"), apply_kind: client_flag(options, "applyKindSupport")
+    }
+}
+
+// The part of SealedData that every item in one list shares.
+@derive(Copy, std.Json)
+priv struct DataStamp {
+    revision: u64
+    version: i32
+}
+
+@derive(std.Json)
+priv struct StampedData {
+    check: str
+    value: str
+}
+
+// Values moved from the items to the list. This changes only the encoding:
+// an editor that applies the defaults gets the items it would get without
+// them. Heme factors after sealing, so the checksums are the same too.
+priv struct ListDefaults {
+    edit: Option<Range> = .None
+    replace: Option<Range> = .None
+    snippet: bool = false
+    mode: Option<InsertTextMode> = .None
+    commit: Vec<str> = []
+    merge_commit: bool = false
+    stamp: Option<DataStamp> = .None
+}
+
+// An item without data would inherit the stamp, and no value can prevent it.
+// The checksums always differ, so the stamp needs Merge. From four items on,
+// the saving is larger than the default itself.
+priv fn shares_stamp(items: Vec<CompletionItem>, support: ListSupport) -> bool {
+    support.data && support.apply_kind && items.len() >= 4 && items.all(|item| { !item.data_json.is_empty() })
+}
+
+// An item without an edit would inherit the range and lose its insertText.
+// Neovim adds the default insert and replace ranges to an item that has its
+// own range, so that pair must suit every item.
+priv fn plan_edit(items: Vec<CompletionItem>, mut plan: ListDefaults) {
+    let best: Option<Range> = .None
+    let votes: u64 = 0
+    let pairs = false
+    for item in items {
+        let .Some(edit) = item.text_edit else { return }
+        if item.replace_range.is_some() { pairs = true }
+        if votes == 0 { best = .Some(edit.range) }
+        if best == .Some(edit.range) { votes += 1 } else { votes -= 1 }
+    }
+    let wide: Option<Range> = if pairs { items[0].replace_range } else { .None }
+    let shared: u64 = 0
+    for item in items {
+        if item.replace_range == wide && item.text_edit is .Some(edit) && best == .Some(edit.range) { shared += 1 }
+    }
+    if shared < 2 || (pairs && shared < items.len()) { return }
+    plan.edit = best
+    plan.replace = wide
+}
+
+// Only the editor knows the mode of an item that has none, so every item
+// must have one.
+priv fn plan_mode(items: Vec<CompletionItem>, mut plan: ListDefaults) {
+    let literal: u64 = 0
+    let adjusted: u64 = 0
+    for item in items {
+        match item.insert_text_mode {
+            .Some(.AsIs) => { literal += 1 },
+            .Some(.AdjustIndentation) => { adjusted += 1 },
+            .None => return,
+        }
+    }
+    if literal >= adjusted { if literal >= 2 { plan.mode = .Some(.AsIs) } }
+    else if adjusted >= 2 { plan.mode = .Some(.AdjustIndentation) }
+}
+
+// The least that a set of characters takes in an item, without escapes.
+priv fn characters_size(set: Vec<str>) -> i64 {
+    let size: i64 = 0
+    for ch in set { size += ch.len().to_i64() + 3 }
+    size
+}
+
+// An item without characters needs an explicit [] to escape a default. That
+// also escapes allCommitCharacters, so do not use it if the server has those.
+priv fn plan_commit(items: Vec<CompletionItem>, support: ListSupport, server_wide: bool, mut plan: ListDefaults) {
+    let best: u64 = 0
+    let votes: u64 = 0
+    let bare: i64 = 0
+    for i in 0..items.len() {
+        let set = items[i].commit_characters
+        if set.is_empty() { bare += 1; continue }
+        if votes == 0 { best = i }
+        if items[best].commit_characters == set { votes += 1 } else { votes -= 1 }
+    }
+    if items[best].commit_characters.is_empty() || (bare > 0 && server_wide) { return }
+    let common: Vec<str> = if support.apply_kind && bare == 0 { items[best].commit_characters.clone() } else { [] }
+    let replaced: i64 = 0 - bare * 22
+    for item in items {
+        let set = item.commit_characters
+        if !common.is_empty() { common.retain(|c| { set.contains(c) }) }
+        if !set.is_empty() && items[best].commit_characters == set { replaced += characters_size(set) + 21 }
+    }
+    // The names and braces around each default, if no other default exists.
+    replaced -= std.json.encode(items[best].commit_characters).len().to_i64() + 37
+    let merged: i64 = -1
+    if !common.is_empty() {
+        merged = 0 - std.json.encode(common).len().to_i64() - 72
+        for item in items {
+            for ch in item.commit_characters {
+                if common.contains(ch) { merged += ch.len().to_i64() + 3 }
+            }
+            if item.commit_characters.all(|c| { common.contains(c) }) { merged += 21 }
+        }
+    }
+    if replaced > 0 && replaced >= merged {
+        plan.commit = items[best].commit_characters.clone()
+    } else if merged > 0 {
+        plan.commit = move common
+        plan.merge_commit = true
+    }
+}
+
+// Choose a default only where it makes the reply smaller.
+priv fn list_defaults(items: Vec<CompletionItem>, support: ListSupport, server_wide: bool, stamp: Option<DataStamp>)
+    -> ListDefaults from {} {
+    let plan = ListDefaults { stamp }
+    if items.len() < 2 { return plan }
+    if support.edit_range { plan_edit(items, mut plan) }
+    if support.format {
+        let snippets: u64 = 0
+        for item in items { if item.snippet.is_some() { snippets += 1 } }
+        plan.snippet = snippets >= items.len() - snippets + 2
+    }
+    if support.mode { plan_mode(items, mut plan) }
+    if support.commit_characters { plan_commit(items, support, server_wide, mut plan) }
+    plan
+}
+
+priv struct CompletionReply {
+    list: CompletionList
+    defaults: ListDefaults
+}
+
+priv fn put_default(mut out: [u8], mut at: u64, mut first: bool, name: str) {
+    std.json.put(mut out, mut at, if first { ",\"itemDefaults\":{\"" } else { ",\"" })
+    std.json.put(mut out, mut at, name)
+    std.json.put(mut out, mut at, "\":")
+    first = false
+}
+
+priv fn put_list(list: CompletionList, plan: ListDefaults, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "{\"items\":[")
+    for i in 0..list.items.len() {
+        if i > 0 { std.json.put(mut out, mut at, ",") }
+        put_item(list.items[i], plan, mut out, mut at)
+    }
+    put_member(mut out, mut at, "],\"isIncomplete\":", list.is_incomplete)
+    let first = true
+    if plan.edit is .Some(range) {
+        put_default(mut out, mut at, mut first, "editRange")
+        if plan.replace is .Some(wide) {
+            put_member(mut out, mut at, "{\"insert\":", range)
+            put_member(mut out, mut at, ",\"replace\":", wide)
+            std.json.put(mut out, mut at, "}")
+        } else { std.Json.to_json(range, mut out, mut at) }
+    }
+    if plan.snippet {
+        put_default(mut out, mut at, mut first, "insertTextFormat")
+        std.json.put(mut out, mut at, "2")
+    }
+    if plan.mode is .Some(mode) {
+        put_default(mut out, mut at, mut first, "insertTextMode")
+        std.Json.to_json(mode, mut out, mut at)
+    }
+    if !plan.commit.is_empty() {
+        put_default(mut out, mut at, mut first, "commitCharacters")
+        std.Json.to_json(plan.commit, mut out, mut at)
+    }
+    if plan.stamp is .Some(stamp) {
+        put_default(mut out, mut at, mut first, "data")
+        std.Json.to_json(stamp, mut out, mut at)
+    }
+    if !first { std.json.put(mut out, mut at, "}") }
+    if plan.merge_commit && plan.stamp.is_some() {
+        std.json.put(mut out, mut at, ",\"applyKind\":{\"commitCharacters\":2,\"data\":2}")
+    } else if plan.merge_commit {
+        std.json.put(mut out, mut at, ",\"applyKind\":{\"commitCharacters\":2}")
+    } else if plan.stamp.is_some() { std.json.put(mut out, mut at, ",\"applyKind\":{\"data\":2}") }
+    std.json.put(mut out, mut at, "}")
+}
+
+impl std.Json for CompletionReply {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_list(x.list, x.defaults, mut out, mut at) }
+
+    fn from_json(bytes: [u8], mut at: u64) -> CompletionReply fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CompletionReply fails { std.json.Bad } {
+        CompletionReply { list: std.Json.from_json_at(bytes, mut at, depth)?, defaults: ListDefaults {} }
+    }
+
+    fn absent() -> CompletionReply fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "completion list", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+priv struct IncomingRange {
+    start: Option<Position> = .None
+    end: Option<Position> = .None
+    insert: Option<Range> = .None
+    replace: Option<Range> = .None
+}
+
+@derive(std.Json)
+priv struct IncomingDefaults {
+    @std.Json(rename: "commitCharacters") commit_characters: Option<Vec<str>> = .None
+    @std.Json(rename: "editRange") edit_range: Option<IncomingRange> = .None
+    @std.Json(rename: "insertTextFormat") format: Option<u64> = .None
+    @std.Json(rename: "insertTextMode") mode: Option<InsertTextMode> = .None
+    @std.Json(rename: "data", raw: true) data_json: str = ""
+}
+
+@derive(Copy, std.Json)
+priv struct IncomingApplyKind {
+    @std.Json(rename: "commitCharacters") commit_characters: u64 = 1
+    data: u64 = 1
+}
+
+@derive(std.Json)
+priv struct IncomingList {
+    items: Vec<IncomingCompletion>
+    @std.Json(rename: "isIncomplete") is_incomplete: bool = false
+    @std.Json(rename: "itemDefaults") defaults: Option<IncomingDefaults> = .None
+    @std.Json(rename: "applyKind") kinds: Option<IncomingApplyKind> = .None
+}
+
+priv fn default_edit(range: IncomingRange, move new_text: str) -> IncomingEdit fails { std.json.Bad } {
+    if range.insert.is_some() || range.replace.is_some() {
+        if range.start.is_some() || range.end.is_some() { fail bad_edit() }
+        return IncomingEdit { new_text, insert: range.insert, replace: range.replace }
+    }
+    let .Some(start) = range.start else { fail bad_edit() }
+    let .Some(end) = range.end else { fail bad_edit() }
+    IncomingEdit { new_text, range: .Some(Range { start, end }) }
+}
+
+priv fn json_object(raw: str) -> bool { (std.json.Cursor.new(raw).kind() ?? .Null) is .Object }
+
+// Apply the list's defaults as LSP describes, so a test sees the same items
+// from every profile. A range default means insertText is not used.
+priv fn apply_defaults(mut item: IncomingCompletion, defaults: IncomingDefaults, kinds: IncomingApplyKind)
+    fails { std.json.Bad } {
+    if item.text_edit.is_none() && defaults.edit_range is .Some(range) {
+        item.text_edit = .Some(default_edit(range, (item.edit_text ?? item.label).clone())?)
+    }
+    if item.format.is_none() { item.format = defaults.format }
+    if item.insert_text_mode.is_none() { item.insert_text_mode = defaults.mode }
+    if defaults.commit_characters is .Some(shared) {
+        if item.commit_characters is .Some(own) {
+            if kinds.commit_characters == 2 {
+                let all = shared.clone()
+                for ch in own { if !all.contains(ch) { all.push(ch.clone()) } }
+                item.commit_characters = .Some(move all)
+            }
+        } else { item.commit_characters = .Some(shared.clone()) }
+    }
+    if item.data_json.is_empty() || item.data_json == "null" { item.data_json = defaults.data_json.clone() }
+    else if kinds.data == 2 && json_object(defaults.data_json) && json_object(item.data_json) {
+        item.data_json = merge_members(defaults.data_json, item.data_json, [])?
+    }
+}
+
+impl std.Json for CompletionList {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { put_list(x, ListDefaults {}, mut out, mut at) }
+
+    fn from_json(bytes: [u8], mut at: u64) -> CompletionList fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CompletionList fails { std.json.Bad } {
+        let input: IncomingList = std.Json.from_json_at(bytes, mut at, depth)?
+        let kinds = input.kinds ?? IncomingApplyKind {}
+        let list = CompletionList { items: [], is_incomplete: input.is_incomplete }
+        for i in 0..input.items.len() {
+            if input.defaults is .Some(defaults) { apply_defaults(mut input.items[i], defaults, kinds)? }
+            list.items.push(received_completion(input.items[i].clone())?)
+        }
+        list
+    }
+
+    fn absent() -> CompletionList fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "completion list", found: .Missing }
+    }
+}

@@ -34,6 +34,7 @@ An editor with snippet support inserts `print(value)` and selects `value`. Any o
 | `deprecated`, or the tag `.Deprecated` | `tagSupport` with tag 1, or `deprecatedSupport` | Omitted |
 | `preselect` | `preselectSupport` | Omitted |
 | `commit_characters` | `commitCharactersSupport` | Omitted |
+| `insert_text_mode` | `insertTextModeSupport` lists the mode | Omitted, so the editor uses its own default |
 | `command` | None | |
 
 A malformed capability turns off only the property it describes. Entries in `commit_characters` that are not exactly one character are dropped.
@@ -52,6 +53,55 @@ To supply LSP snippet syntax directly, set the `snippet` field and put the plain
 
 `command` takes the same [`heme.Command`](../heme/features/assist_items.blood) as a code lens. The editor runs it after inserting the item. Use a command that the editor has, or one that your service [registers](project.md). Prefer `additional_edits` for changes to the document.
 
+## Commit characters for every item
+
+Set `completion_commit_characters: [";"]` in `Handlers` to accept any item with these characters. Heme advertises them as `allCommitCharacters`. They also work in editors without commit characters per item. An item with its own `commit_characters` uses only those. An empty list means that the item has none of its own, so it cannot opt out of the server-wide characters.
+
+`Server.checked` rejects an entry that is a duplicate or not exactly one character.
+
+## Large lists
+
+Items often repeat the same range, commit characters, snippet format, insert mode and resolution data. Write complete items anyway. If the editor supports list defaults, Heme sends each shared value once in `itemDefaults`. No provider code changes, and there is nothing to turn on.
+
+```blood
+for word in ["import", "in", "include", "inline"] {
+    let item = heme.CompletionItem {
+        label: word.clone(), kind: .Keyword, commit_characters: [" "], insert_text_mode: .Some(.AsIs)
+        text_edit: .Some(heme.TextEdit { range: typed, new_text: word.clone() })
+    }
+    if ctx.can_defer(.Detail) { item.set_data(word) }
+    list.items.push(move item)
+}
+```
+
+The [consumer test](../tests/consumer/completion_tests.blood) runs this provider with and without list defaults, and resolves an item in both.
+
+| Default | Sent once when `completionList.itemDefaults` lists it and |
+| --- | --- |
+| `editRange` | Every item has a `text_edit`. If any item has a `replace_range`, all items must have the same two ranges. |
+| `commitCharacters` | It saves space. If the server has `completion_commit_characters`, every item must also have its own characters. |
+| `insertTextFormat` | At least two more items are snippets than are not |
+| `insertTextMode` | Every item has a mode |
+| `data` | The editor also declares `applyKindSupport`, and the list has at least four items, all with data |
+
+Heme uses `applyKind` Merge for `data`, and for commit characters if the items share only some of them. It never sends `applyKind` to an editor that does not declare it. A malformed list capability turns off list defaults only.
+
+List defaults do not affect the [identity checks](resolution.md#identity-checks). Only the document's revision and version are shared. Each item keeps its own checksum and value. An editor must return an item with the defaults applied, as VS Code and Neovim do. Heme rejects an incomplete or mixed-up item with `-32602` and does not call the resolver.
+
+These are the sizes in bytes of a reply with 1,000 items. Neovim does not declare `applyKindSupport` or default commit characters.
+
+| 1,000 items | No defaults | Neovim's list | All defaults | Smaller by |
+| --- | ---: | ---: | ---: | ---: |
+| Snippets, two ranges | 373,812 | 175,034 | 121,120 | 68% |
+| Plain text, one range | 279,812 | 154,055 | 117,166 | 59% |
+| Half without an edit | 242,312 | 223,348 | 169,434 | 31% |
+
+```sh
+blood test -k 'completion list defaults reduce' --show-output
+```
+
+The same command without `reduce` also checks each combination of capabilities against an independent reading of the specification: 1,024 cases, with every item resolved.
+
 ## Validation
 
 Heme rejects the whole list with `-32603` if an item is invalid. The result does not depend on which properties the editor supports.
@@ -69,4 +119,4 @@ The snippet format and both ranges are part of the item's identity, so an altere
 
 ## Test it
 
-`TestClient` supports every property above. Set `prefer_markdown: true` in `TestOptions` to receive Markdown, or use `set_capabilities` to model an older editor. A received item with a `snippet` has that same source in `text_edit.new_text` or `insert_text`, because LSP does not send the plain form to an editor that supports snippets. The [consumer test](../tests/consumer/completion_tests.blood) runs one provider with both kinds of editor.
+`TestClient` supports every property above. It applies list defaults, so received items are always complete. Only the `.Modern` profile declares `completionList` and `insertTextModeSupport`. Set `prefer_markdown: true` in `TestOptions` to receive Markdown, or use `set_capabilities` to model an older editor. A received item with a `snippet` has that same source in `text_edit.new_text` or `insert_text`, because LSP does not send the plain form to an editor that supports snippets. The [consumer test](../tests/consumer/completion_tests.blood) runs one provider with both kinds of editor.

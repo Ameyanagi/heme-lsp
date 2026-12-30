@@ -1,0 +1,267 @@
+namespace conformance
+
+// Checks that list defaults change only the encoding of a completion list.
+// The editor below applies them as LSP 3.18 describes, from raw JSON and
+// without Heme's own decoder, and must end up with the same items as an
+// editor without the capability.
+priv const DEFAULT_NAMES: [str; 5] = ["commitCharacters", "editRange", "insertTextFormat", "insertTextMode", "data"]
+priv const DEFAULT_SHAPES: [str; 8] = [
+    "uniform snippets", "mixed ranges", "items without an edit", "bare exceptions", "nested commit sets"
+    "one item without a second range", "text variants", "short list"
+]
+
+@derive(Copy)
+priv struct DefaultMenu {
+    shape: u64
+    count: u64 = 8
+    resolved: u64 = 0
+}
+
+priv fn default_span(start: u64, end: u64) -> heme.Range {
+    heme.Range { start: heme.Position { line: 0, character: start }, end: heme.Position { line: 0, character: end } }
+}
+
+priv fn default_menu_item(shape: u64, i: u64) -> heme.CompletionItem {
+    let label = "item$i"
+    let item = heme.CompletionItem {
+        label: label.clone(), kind: .Function, insert_text_mode: .Some(.AsIs), commit_characters: ["(", "."]
+        text_edit: .Some(heme.TextEdit { range: default_span(0, 2), new_text: label.clone() })
+    }
+    item.set_data(9007199254740993u64 + i)
+    match shape {
+        0 | 5 => {
+            item.snippet = .Some("${label}($$1)")
+            if shape == 0 || i != 3 { item.replace_range = .Some(default_span(0, 5)) }
+        },
+        1 => { if i % 3 == 0 { item.text_edit = .Some(heme.TextEdit { range: default_span(1, 2), new_text: label.clone() }) } },
+        2 => {
+            if i % 2 == 0 {
+                item.text_edit = .None
+                item.insert_text = .Some("${label}()")
+            } else { item.snippet = .Some("${label}$$0") }
+        },
+        3 => {
+            if i == 1 { item.commit_characters.clear() }
+            if i == 2 { item.data_json = "" }
+            if i == 3 { item.insert_text_mode = .None } else { item.snippet = .Some("$label$$0") }
+        },
+        4 => {
+            item.commit_characters = ["(", ".", ";", ["a", "b", "c", "d", "e", "f", "g", "h"][i % 8].clone()]
+            if i == 4 { item.insert_text_mode = .Some(.AdjustIndentation) }
+        },
+        6 => {
+            let text = ["", "item1", "第🔬\n\"", "item3", "$$x", "item"][i % 6].clone()
+            item.text_edit = .Some(heme.TextEdit { range: default_span(0, 2), new_text: text })
+            if i == 3 { item.insert_text = .Some("not used") }
+            if i == 1 { item.snippet = .Some("item1") }
+        },
+        _ => (),
+    }
+    item
+}
+
+priv fn default_menu(mut m: DefaultMenu, _ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger,
+    mut _client: heme.Client) -> heme.Answer<heme.CompletionList> {
+    let list = heme.CompletionList { items: [], is_incomplete: m.shape == 1 }
+    let count = if m.shape == 7 { 1 } else { m.count }
+    for i in 0..count { list.items.push(default_menu_item(m.shape, i)) }
+    .Value(move list)
+}
+
+priv fn default_detail(mut m: DefaultMenu, _ctx: heme.Context, item: heme.CompletionItem, mut _client: heme.Client)
+    -> heme.Answer<heme.CompletionResolution> {
+    m.resolved += 1
+    let .Ok(.Some(id)) = try item.data<u64>() else { return .Empty }
+    .Value(heme.CompletionResolution { detail: .Some("${item.label}:$id") })
+}
+
+priv fn default_menu_server(shape: u64, server_wide: bool, lists: str, count: u64) -> heme.Server<DefaultMenu>
+    fails { heme.ProtocolError } {
+    let handlers = heme.Handlers<DefaultMenu> { completion: .Some(default_menu), resolve_completion: .Some(default_detail) }
+    if server_wide { handlers.completion_commit_characters = [";"] }
+    let server = heme.Server.new(move DefaultMenu { shape, count }, move handlers)
+    let caps = r#"{"textDocument":{"completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":true,"commitCharactersSupport":true,"insertTextModeSupport":{"valueSet":[1,2]},"resolveSupport":{"properties":["detail"]}},"completionList":LISTS}}}"#
+    let _ = server.handle(s2c_init_payload(caps.replace("LISTS", lists)))?
+    let _ = server.handle(s2c_initialized_payload())?
+    let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "abcde"))?
+    server
+}
+
+priv fn default_menu_reply(mut server: heme.Server<DefaultMenu>) -> str fails { heme.ProtocolError, std.json.Bad, std.Malformed } {
+    let ask = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///s2c.txt"},"position":{"line":0,"character":2}}}"#
+    let reply = server.handle(ask)?
+    assert reply.len() == 1
+    std.json.Cursor.new(reply[0]).field("result")?.raw()?.to_str()?
+}
+
+priv fn raw_member(object: Option<std.json.Cursor>, name: str) -> Option<str> fails { std.json.Bad, std.Malformed } {
+    let .Some(found) = object else { return .None }
+    let .Some(value) = found.get_field(name)? else { return .None }
+    .Some(value.raw()?.to_str()?)
+}
+
+priv fn merges(list: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let .Some(kinds) = list.get_field("applyKind")? else { return false }
+    kinds.u64_or(name, 1)? == 2
+}
+
+// One spelling for the item that the editor holds after applying defaults.
+priv fn effective_item(list: std.json.Cursor, item: std.json.Cursor, server_wide: bool) -> str
+    fails { std.json.Bad, std.Malformed } {
+    let shared = list.get_field("itemDefaults")?
+    let out = "{\"label\":${item.field("label")?.raw()?.to_str()?}"
+    let members = item
+    while members.next_field()? is .Some(member) {
+        let key = member.key_str()?
+        if ["label", "textEdit", "textEditText", "insertText", "insertTextFormat", "insertTextMode", "commitCharacters", "data"].to_vec().contains(key) { continue }
+        out.push(",\"$key\":${member.value.raw()?.to_str()?}")
+    }
+    let edit = raw_member(.Some(item), "textEdit")?
+    if edit.is_none() && raw_member(shared, "editRange")? is .Some(range) {
+        let text = raw_member(.Some(item), "textEditText")? ?? item.field("label")?.raw()?.to_str()?
+        let pair = std.json.Cursor.new(range).get_field("insert")?.is_some()
+        let head = if pair { "${range[..range.len() - 1]}" } else { "{\"range\":$range" }
+        edit = .Some("$head,\"newText\":$text}")
+    }
+    // An edit hides insertText.
+    if edit is .Some(value) { out.push(",\"textEdit\":$value") }
+    else if raw_member(.Some(item), "insertText")? is .Some(text) { out.push(",\"insertText\":$text") }
+    let format = raw_member(.Some(item), "insertTextFormat")? ?? raw_member(shared, "insertTextFormat")? ?? "1"
+    out.push(",\"insertTextFormat\":$format")
+    let mode = raw_member(.Some(item), "insertTextMode")? ?? raw_member(shared, "insertTextMode")? ?? ""
+    if !mode.is_empty() { out.push(",\"insertTextMode\":$mode") }
+    let own = raw_member(.Some(item), "commitCharacters")?
+    let common = raw_member(shared, "commitCharacters")?
+    let fallback = if server_wide { "[\";\"]" } else { "[]" }
+    let chars = std.json.Cursor.new(own ?? common ?? fallback).decode<Vec<str>>()?
+    if merges(list, "commitCharacters")? && own.is_some() {
+        for ch in std.json.Cursor.new(common ?? "[]").decode<Vec<str>>()? { if !chars.contains(ch) { chars.push(ch.clone()) } }
+    }
+    chars.sort()
+    out.push(",\"commitCharacters\":${std.json.encode(chars)}")
+    let data = raw_member(.Some(item), "data")?
+    let stamp = raw_member(shared, "data")?
+    if data.is_some() && stamp.is_some() && merges(list, "data")? {
+        // Both are objects from Heme. No name occurs in both.
+        let left = stamp ?? ""
+        let right = data ?? ""
+        data = .Some("${left[..left.len() - 1]},${right[1..]}")
+    } else if data.is_none() { data = move stamp }
+    if data is .Some(value) { out.push(",\"data\":$value") }
+    out.push("}")
+    out
+}
+
+priv fn effective_items(raw: str, server_wide: bool) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let list = std.json.Cursor.new(raw)
+    let found: Vec<str> = ["${list.field("isIncomplete")?.as_bool()?}"]
+    let items = list.field("items")?
+    for i in 0..items.decode<Vec<std.json.Value>>()?.len() { found.push(effective_item(list, items.index(i)?, server_wide)?) }
+    found
+}
+
+priv fn check_default_choice(mut matrix: heme.Matrix, shape: u64, server_wide: bool, plain: str, mask: u32, merge: bool)
+    needs { std.test.Asserts } fails { heme.ProtocolError, std.json.Bad, std.Malformed } {
+    let names: Vec<str> = []
+    for i in 0..5u32 { if (mask & (1u32 << i)) != 0 { names.push(DEFAULT_NAMES[i.to_u64()].clone()) } }
+    let lists = "{\"itemDefaults\":${std.json.encode(names)},\"applyKindSupport\":$merge}"
+    let server = default_menu_server(shape, server_wide, lists, 8)?
+    let raw = default_menu_reply(mut server)?
+    let list = std.json.Cursor.new(raw)
+    let shared = list.get_field("itemDefaults")?
+    let declared = merge || list.get_field("applyKind")?.is_none()
+    for name in DEFAULT_NAMES {
+        if raw_member(shared, name)?.is_some() {
+            matrix.reachable("$name: shared")
+            declared = declared && names.contains(name)
+            if merges(list, name)? { matrix.reachable("$name: merged") }
+        } else if names.contains(name) { matrix.reachable("$name: supported but not safe or useful") }
+    }
+    assert matrix.always("only declared defaults", declared)
+    let found = effective_items(raw, server_wide)?
+    assert matrix.always("same items as without defaults", found == effective_items(plain, server_wide)?)
+    assert matrix.always("never larger", raw.len() <= plain.len() && (shared.is_some() || raw == plain))
+    let answered = true
+    for i in 1..found.len() {
+        let ask = r#"{"jsonrpc":"2.0","id":3,"method":"completionItem/resolve","params":"#
+        let reply = server.handle("$ask${found[i]}}")?
+        let result = std.json.Cursor.new(reply[0]).get_field("result")?
+        let sealed = std.json.Cursor.new(found[i]).get_field("data")?.is_some()
+        let expected = "\"item${i - 1}:${9007199254740993u64 + i - 1}\""
+        answered = answered && result.is_some() &&
+            raw_member(result, "detail")? == (if sealed { .Some(expected) } else { .None })
+    }
+    assert matrix.always("every item resolves", answered)
+    matrix.case_checked()
+}
+
+priv fn completion_defaults_goals() -> heme.Matrix {
+    let matrix = heme.Matrix.new()
+    for name in DEFAULT_NAMES { matrix.expect(.Reachable, "$name: shared") }
+    for name in DEFAULT_NAMES { matrix.expect(.Reachable, "$name: supported but not safe or useful") }
+    for name in ["commitCharacters", "data"] { matrix.expect(.Reachable, "$name: merged") }
+    for goal in ["only declared defaults", "same items as without defaults", "never larger", "every item resolves"] {
+        matrix.expect(.Always, goal)
+    }
+    matrix
+}
+
+priv fn completion_defaults_matrix() -> heme.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad, std.Malformed } {
+    let matrix = completion_defaults_goals()
+    for shape in 0..DEFAULT_SHAPES.len() {
+        for server_wide in [false, true] {
+            let reference = default_menu_server(shape, server_wide, "{}", 8)?
+            let plain = default_menu_reply(mut reference)?
+            for mask in 0..32u32 {
+                for merge in [false, true] { check_default_choice(mut matrix, shape, server_wide, plain, mask, merge)? }
+            }
+        }
+    }
+    matrix.finish("Completion list defaults", 1024)
+}
+
+@tag("model", "native")
+test "completion list defaults never change an item, for any set of capabilities" {
+    let _ = completion_defaults_matrix()?
+}
+
+// The VM has a step budget. One case per shape still reaches every goal.
+test "completion list defaults never change an item when an editor lists them all" {
+    let matrix = completion_defaults_goals()
+    for shape in 0..DEFAULT_SHAPES.len() {
+        let reference = default_menu_server(shape, false, "{}", 8)?
+        check_default_choice(mut matrix, shape, false, default_menu_reply(mut reference)?, 31, true)?
+    }
+    let _ = matrix.finish("Completion list defaults, all declared", 8)
+}
+
+// The matrix above, for the concrete-case coverage report.
+priv fn completion_default_matrices() -> Vec<heme.MatrixCoverage> needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad, std.Malformed } {
+    [completion_defaults_matrix()?]
+}
+
+// blood test -k 'completion list defaults reduce' --show-output
+@tag("native")
+test "completion list defaults reduce large replies by the documented amounts" {
+    let all = r#"{"itemDefaults":["commitCharacters","editRange","insertTextFormat","insertTextMode","data"],"applyKindSupport":true}"#
+    let neovim = r#"{"itemDefaults":["editRange","insertTextFormat","insertTextMode","data"]}"#
+    let rows: Vec<str> = []
+    for (shape, name) in [(0u64, "Snippets, two ranges"), (4u64, "Plain text, one range"), (2u64, "Half without an edit")] {
+        let replies: Vec<str> = []
+        for lists in ["{}", neovim.clone(), all.clone()] {
+            let server = default_menu_server(shape, false, lists, 1000)?
+            replies.push(default_menu_reply(mut server)?)
+        }
+        let (plain, some, full) = (replies[0].clone(), replies[1].clone(), replies[2].clone())
+        let wanted = effective_items(plain, false)?
+        assert wanted.len() == 1001 && effective_items(some, false)? == wanted && effective_items(full, false)? == wanted
+        assert full.len() < some.len() && some.len() < plain.len()
+        rows.push("| $name | ${plain.len()} | ${some.len()} | ${full.len()} | ${100 - full.len() * 100 / plain.len()}% |")
+    }
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln("| 1,000 items | No defaults | Neovim's list | All defaults | Smaller by |")
+        for row in rows { std.sys.Stdio.eprintln(row) }
+    }
+}
