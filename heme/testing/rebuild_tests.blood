@@ -1,0 +1,81 @@
+namespace heme
+
+priv fn rebuild_hover(mut c: TestClient<Echo>, uri: str) -> Option<HoverResult> fails { TestError } {
+    c.hover(uri, pos(0, 0))?
+}
+
+test "incremental hover agrees with a clean open at each revision in all encodings" {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] { rebuild_edits(encoding)? }
+}
+
+priv fn rebuild_edits(encoding: Encoding) needs { std.test.Asserts } fails { TestError } {
+    let uri = "untitled:rebuild"
+    let c = TestClient.with_options(echo_server(), move TestOptions { encoding })?
+    c.open(uri, "text", "水🔬\rA\nB")?
+    let old = c.find(uri, "A")?
+    c.change(uri, move [TextEdit { range: old, new_text: "" }])?
+    let clean = TestClient.with_options(echo_server(), move TestOptions { encoding })?
+    c.check_rebuild(move clean, uri, "水🔬\r\nB", rebuild_hover)?
+    let token = c.find(uri, "🔬")?
+    c.change(uri, move [TextEdit { range: token, new_text: "入力" }])?
+    let again = TestClient.with_options(echo_server(), move TestOptions { encoding })?
+    c.check_rebuild(move again, uri, "水入力\r\nB", rebuild_hover)?
+    assert c.versions.lookup(uri) == .Some(3)
+    c.shutdown()?
+}
+
+priv fn stale_hover_server() -> Server<Echo> {
+    Server.new(move Echo {}, hover: .Some({ mut _s, ctx, _at, mut _client =>
+        let text = if ctx.document.version() == 1 { ctx.document.text().to_owned() } else { "old" }
+        Answer.Value(Hover { text })
+    }))
+}
+
+test "clean-open verification detects a stale hover even when the document is correct" {
+    let uri = "untitled:stale"
+    let c = TestClient.new(stale_hover_server())?
+    c.open(uri, "text", "old")?
+    let span = c.find(uri, "old")?
+    c.change(uri, move [TextEdit { range: span, new_text: "new" }])?
+    let result = try c.check_rebuild(TestClient.new(stale_hover_server())?, uri, "new", rebuild_hover)
+    let .Err(.Unexpected(message)) = result else {
+        std.test.fail_msg("Expected stale hover to disagree with the clean open")
+        return
+    }
+    assert message.contains("untitled:stale") && message.contains("version 2")
+    assert message.contains("new") && message.contains("old")
+}
+
+test "a rebuild check refuses wrong expected text, missing documents and different encodings" {
+    let uri = "untitled:rebuild"
+    let c = TestClient.new(echo_server())?
+    assert (try c.check_rebuild(TestClient.new(echo_server())?, uri, "", rebuild_hover)).is_err()
+    c.open(uri, "text", "水🔬\n")?
+    let result = try c.check_rebuild(TestClient.new(echo_server())?, uri, "水🔬\r\n", rebuild_hover)
+    let .Err(.Unexpected(message)) = result else {
+        std.test.fail_msg("Expected a text mismatch before observing either server")
+        return
+    }
+    assert message.contains("byte 7")
+    let different = TestClient.with_options(echo_server(), move TestOptions { encoding: .Utf8 })?
+    assert (try c.check_rebuild(move different, uri, "水🔬\n", rebuild_hover)).is_err()
+    let used = TestClient.new(echo_server())?
+    used.open(uri, "text", "水🔬\n")?
+    assert (try c.check_rebuild(move used, uri, "水🔬\n", rebuild_hover)).is_err()
+}
+
+test "a rebuild comparison can query a captured cursor and propagates provider errors" {
+    let uri = "untitled:query"
+    let c = TestClient.new(echo_server())?
+    let point = c.open_at(uri, "text", "水🔬|")?
+    c.check_rebuild(TestClient.new(echo_server())?, uri, "水🔬", |mut editor, path| {
+        editor.hover(path, point)?
+    })?
+    let refused = try c.check_rebuild(TestClient.new(echo_server())?, uri, "水🔬", |mut editor, path| {
+        editor.find(path, "missing")?
+    })
+    assert refused is .Err(.Unexpected(_))
+    let reply = "🔬水".repeat(1024)
+    let snippet = rebuild_excerpt(reply, 3000)
+    assert snippet.starts_with("…") && snippet.ends_with("…") && snippet.len() < 144
+}

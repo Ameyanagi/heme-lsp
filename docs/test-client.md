@@ -61,6 +61,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | [Set up an editor](test-profiles.md) | `new`, `with_options`, `capabilities`, `server_info`, `reports_work_done`, `set_trace`, `shutdown`, `exit_code` |
 | [Inspect the last exchange](client.md) | `messages`, `diagnostics`, `state`, `workspace`, `pending_client_requests` |
 | [Open and edit text](editing.md) | `open`, `open_at`, `find`, `find_nth`, `change`, `replace`, `close` |
+| [Compare edits with a clean open](verify-provider.md#compare-edits-with-a-clean-open) | `check_rebuild` |
 | [Save a document](project.md) | `will_save`, `will_save_wait_until`, `did_save` |
 | [Follow a symbol](structure.md) | `hover`, `declaration`, `definition`, `type_definition`, `implementation`, `references` |
 | [Explore an outline](symbols.md) | `symbols`, `flat_symbols`, `workspace_symbols`, `resolve_workspace_symbol` |

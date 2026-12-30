@@ -97,6 +97,7 @@ extract_example() {
   ' "$1" > "$3"
   test -s "$3"
 }
+extract_example "$(dirname "$readme")/docs/verify-provider.md" 3 rebuild_tests.blood
 extract_example "$readme" 1 main.blood
 extract_example "$readme" 2 main_tests.blood
 guide="$(dirname "$readme")/docs/test-client.md"

@@ -114,6 +114,49 @@ shared state or nondeterminism. Restore the original text to make the test pass.
   [refinement model](verification.md#when-two-lines-look-the-same-to-the-model) to check hidden state.
   The table is best for small workflows.
 
+## Compare edits with a clean open
+
+A stale index can return an old answer even when the document is correct.
+Save this test as `rebuild_tests.blood` next to the greeting server. It
+uses [`TestClient.check_rebuild`](../heme/testing/rebuild.blood) from
+`heme` alone. Run `blood test --frozen -k 'clean open'`.
+
+```blood
+namespace greeting
+
+test "edited hover matches a clean open" {
+    let uri = "untitled:sample"
+    let live = heme.TestClient.new(heme.Server.new(move Greeting {}, hover: .Some(hover)))?
+    let at = live.open_at(uri, "greeting", "水🔬|A\r\n")?
+    let old = live.find(uri, "A")?
+    live.change(uri, move [heme.TextEdit { range: old, new_text: "入力" }])?
+    let clean = heme.TestClient.new(heme.Server.new(move Greeting {}, hover: .Some(hover)))?
+    live.check_rebuild(move clean, uri, "水🔬入力\r\n", |mut editor, path| {
+        editor.hover(path, at)?
+    })?
+    let answer = live.hover(uri, at)?.get()?
+    assert answer.contents.value == "The Unicode scalar count is 4."
+    live.shutdown()?
+}
+```
+
+Supply the expected text independently. Copying it from the edited server
+would hide a bad edit. The helper checks text and version first, opens the
+expected text on the fresh client, and compares the two query results in
+JSON wire order. It reports the URI, version and first differing byte.
+For different answers, it shows a short excerpt from each side.
+
+Use the same server configuration, position encoding and supporting files
+on both clients. Leave the target URI closed on the fresh client. Choose a
+deterministic observation that excludes revision numbers and request IDs.
+For example, return the diagnostic items before sending another query if
+you want to compare publications. A query can replace the live client's
+message list. The live client remains open for further edits.
+
+Keep a direct assertion about what the answer means. A bug shared by both
+paths can still produce identical results. The [negative controls](../heme/testing/rebuild_tests.blood)
+exercise a stale hover and incorrect expected text.
+
 ## Use Blood's model interface
 
 For larger state spaces or custom transition rules, run
