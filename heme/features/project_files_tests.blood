@@ -1,0 +1,197 @@
+namespace heme
+
+priv const PROJECT_FILES: str = r#"{"files":[{"uri":"file:///b"},{"uri":"mem:虚"}]}"#
+priv const PROJECT_RENAMES: str = r#"{"files":[{"oldUri":"file:///b","newUri":"file:///c"},{"oldUri":"mem:虚","newUri":"mem:実"}]}"#
+
+priv fn project_test_edit(workspace: Workspace, text: str) -> Answer<WorkspaceEdit> {
+    let .Some(doc) = workspace.documents.get("file:///a") else { return .Empty }
+    let .Some(range) = doc.range(0, 1) else { return .Empty }
+    .Value(doc.edit(range, text.clone()))
+}
+
+priv fn project_test_will_create(mut state: Index, workspace: Workspace, params: CreateFilesParams)
+    -> Answer<WorkspaceEdit> {
+    for file in params.files { state.visited.push("will create ${file.uri}") }
+    project_test_edit(workspace, "create")
+}
+
+priv fn project_test_will_rename(mut state: Index, workspace: Workspace, params: RenameFilesParams)
+    -> Answer<WorkspaceEdit> {
+    for file in params.files { state.visited.push("will rename ${file.old_uri} ${file.new_uri}") }
+    project_test_edit(workspace, "rename")
+}
+
+priv fn project_test_will_delete(mut state: Index, workspace: Workspace, params: DeleteFilesParams)
+    -> Answer<WorkspaceEdit> {
+    for file in params.files { state.visited.push("will delete ${file.uri}") }
+    project_test_edit(workspace, "delete")
+}
+
+priv fn project_test_did_create(mut state: Index, _workspace: Workspace, params: CreateFilesParams, mut _client: Client) {
+    for file in params.files { state.visited.push("did create ${file.uri}") }
+}
+
+priv fn project_test_did_rename(mut state: Index, _workspace: Workspace, params: RenameFilesParams, mut _client: Client) {
+    for file in params.files { state.visited.push("did rename ${file.old_uri} ${file.new_uri}") }
+}
+
+priv fn project_test_did_delete(mut state: Index, _workspace: Workspace, params: DeleteFilesParams, mut _client: Client) {
+    for file in params.files { state.visited.push("did delete ${file.uri}") }
+}
+
+priv fn project_test_files() -> Server<Index> {
+    let folders = FileOperationFilter { pattern: FileOperationPattern {
+        glob: "**/src", matches: .Some(.Folder), options: .Some(FileOperationPatternOptions { ignore_case: .Some(true) })
+    } }
+    let filters: Vec<FileOperationFilter> = [FileOperationFilter.files("**/*"), move folders]
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        will_create_files: .Some(FileRequest { filters: filters.clone(), run: project_test_will_create })
+        will_rename_files: .Some(FileRequest { filters: filters.clone(), run: project_test_will_rename })
+        will_delete_files: .Some(FileRequest { filters: filters.clone(), run: project_test_will_delete })
+        did_create_files: .Some(FileNotification { filters: filters.clone(), run: project_test_did_create })
+        did_rename_files: .Some(FileNotification { filters: filters.clone(), run: project_test_did_rename })
+        did_delete_files: .Some(FileNotification { filters, run: project_test_did_delete })
+    } }
+    Server.new(move Index {}, move handlers)
+}
+
+test "project file operation capabilities keep the exact scheme, match kind, glob and options" {
+    let s = project_test_files()
+    let reply = s.handle(PROJECT_INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.field("workspace")?
+    assert caps.get_field("workspaceFolders")?.is_none()
+    let files = caps.field("fileOperations")?
+    for field in ["willCreate", "didCreate", "willRename", "didRename", "willDelete", "didDelete"] {
+        let filters = files.field(field)?.field("filters")?
+        let parsed = filters.decode<Vec<FileOperationFilter>>()?
+        assert parsed.len() == 2
+        let first = filters.next_elem()?.get()?
+        assert first.field("scheme")?.as_str()? == "file"
+        assert first.field("pattern")?.field("glob")?.as_str()? == "**/*"
+        assert first.field("pattern")?.field("matches")?.as_str()? == "file"
+        assert first.field("pattern")?.get_field("options")?.is_none()
+        let second = filters.next_elem()?.get()?
+        assert second.get_field("scheme")?.is_none()
+        assert second.field("pattern")?.field("matches")?.as_str()? == "folder"
+        assert second.field("pattern")?.field("options")?.field("ignoreCase")?.as_bool()?
+    }
+}
+
+test "project file operations preserve every event and only propose versioned workspace edits" {
+    let s = project_test_files()
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    for op in ["Create", "Rename", "Delete"] {
+        let params = if op == "Rename" { PROJECT_RENAMES } else { PROJECT_FILES }
+        let reply = s.handle(project_test_request("workspace/will${op}Files", params))?
+        let result = project_test_result(reply)?
+        assert result.get_field("changes")?.is_none()
+        let edit = result.decode<PreparedEdit>()?
+        assert edit.changes.len() == 1
+        let change = edit.changes[0]
+        assert change.document.uri == "file:///a" && change.document.version == 1
+        assert change.edits.len() == 1 && change.edits[0].new_text == std.text.lower(op)
+        assert s.handle(project_test_note("workspace/did${op}Files", params))?.is_empty()
+        let doc = s.documents().get("file:///a").get()?
+        assert doc.version() == 1 && doc.text() == "hello" && s.documents().len() == 1
+    }
+    assert s.service.visited == [
+        "will create file:///b", "will create mem:虚", "did create file:///b", "did create mem:虚",
+        "will rename file:///b file:///c", "will rename mem:虚 mem:実",
+        "did rename file:///b file:///c", "did rename mem:虚 mem:実",
+        "will delete file:///b", "will delete mem:虚", "did delete file:///b", "did delete mem:虚"
+    ]
+    let invalid = project_test_request("workspace/willCreateFiles", PROJECT_FILES.replace("file:///b", "file:///a"))
+    assert project_test_error(s.handle(invalid)?)? == -32603
+    let _ = s.handle(CLOSE)?
+    let none = s.handle(project_test_request("workspace/willCreateFiles", PROJECT_FILES))?
+    project_test_result(none)?.as_null()?
+}
+
+test "project malformed file operations are atomic and silent for notifications" {
+    let s = project_test_files()
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    for op in ["Create", "Rename", "Delete"] {
+        for params in ["{}", r#"{"files":null}"#, r#"{"files":{},"files":[]}"#,
+            r#"{"files":[{"uri":"file:///b"},{"uri":false}]}"#, r#"{"files":[{"uri":"file:///b","uri":"mem:a"}]}"#,
+            r#"{"files":[{"uri":""}]}"#, r#"{"files":[{"uri":"file:///b"},{"uri":"relative/path"}]}"#,
+            r#"{"files":[{"oldUri":"file:///b","newUri":"file:///c"},{"oldUri":"mem:x"}]}"#,
+            r#"{"files":[{"oldUri":"file:///b","newUri":""}]}"#] {
+            let request = project_test_request("workspace/will${op}Files", params)
+            assert project_test_error(s.handle(request)?)? == -32602
+            assert s.handle(project_test_note("workspace/did${op}Files", params))?.is_empty()
+        }
+    }
+    assert s.service.visited.is_empty()
+}
+
+test "project operation registration requires both valid filters and matching client support" {
+    let s = project_test_files()
+    let init = PROJECT_INIT.replace(r#""documentChanges":true"#, r#""documentChanges":false"#)
+        .replace(r#""didRename":true"#, r#""didRename":false"#)
+    let reply = s.handle(init)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.field("workspace")?.field("fileOperations")?
+    assert caps.get_field("didCreate")?.is_some() && caps.get_field("didDelete")?.is_some()
+    assert caps.get_field("didRename")?.is_none()
+    assert s.handle(READY)?.is_empty()
+    for op in ["Create", "Rename", "Delete"] {
+        assert caps.get_field("will$op")?.is_none()
+        let request = project_test_request("workspace/will${op}Files", "{}")
+        assert project_test_error(s.handle(request)?)? == -32601
+    }
+    assert s.handle(project_test_note("workspace/didRenameFiles", PROJECT_RENAMES))?.is_empty()
+    assert s.service.visited.is_empty()
+    let disabled = Handlers<Index> { project: ProjectHandlers {
+        will_create_files: .Some(FileRequest { filters: [], run: project_test_will_create })
+        will_rename_files: .Some(FileRequest {
+            filters: [FileOperationFilter { scheme: .Some("1file"), pattern: FileOperationPattern { glob: "**" } }]
+            run: project_test_will_rename
+        })
+        did_delete_files: .Some(FileNotification { filters: [FileOperationFilter.files("")], run: project_test_did_delete })
+    } }
+    let empty = Server.new(move Index {}, move disabled)
+    let no_files = empty.handle(PROJECT_INIT)?
+    assert !no_files[0].to_str()?.contains("workspace")
+    let _ = empty.handle(READY)?
+    assert project_test_error(empty.handle(project_test_request("workspace/willCreateFiles", PROJECT_FILES))?)? == -32601
+    assert project_test_error(empty.handle(project_test_request("workspace/willRenameFiles", PROJECT_RENAMES))?)? == -32601
+    assert empty.handle(project_test_note("workspace/didDeleteFiles", PROJECT_FILES))?.is_empty()
+    assert empty.service.visited.is_empty()
+}
+
+priv struct ProjectEditCache { saved: Option<WorkspaceEdit> = .None }
+
+priv fn project_test_cached_edit(mut state: ProjectEditCache, workspace: Workspace, params: RenameFilesParams)
+    -> Answer<WorkspaceEdit> {
+    if params.files.is_empty() { return .Error { code: REQUEST_FAILED, message: "Empty selection" } }
+    if params.files[0].old_uri == "mem:bad" { return .Value(WorkspaceEdit.new()) }
+    if state.saved is .Some(edit) { return .Value(edit.clone()) }
+    let .Some(doc) = workspace.documents.get("file:///a") else { return .Empty }
+    let .Some(range) = doc.range(0, 0) else { return .Empty }
+    state.saved = .Some(doc.edit(range, "old"))
+    .Empty
+}
+
+test "project stale file edits fail across document lifetimes even when a version is reused" {
+    let handlers = Handlers<ProjectEditCache> { project: ProjectHandlers {
+        will_rename_files: .Some(FileRequest {
+            filters: [FileOperationFilter.files("**/*")], run: project_test_cached_edit
+        })
+    } }
+    let s = Server.new(move ProjectEditCache {}, move handlers)
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let request = project_test_request("workspace/willRenameFiles", PROJECT_RENAMES)
+    let snapshot = s.handle(request)?
+    project_test_result(snapshot)?.as_null()?
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(OPEN.replace("hello", "fresh"))?
+    assert project_test_error(s.handle(request)?)? == -32801
+    assert project_test_error(s.handle(request.replace("file:///b", "mem:bad"))?)? == -32603
+    let empty = project_test_request("workspace/willRenameFiles", r#"{"files":[]}"#)
+    assert project_test_error(s.handle(empty)?)? == -32803
+    assert s.documents().get("file:///a").get()?.text() == "fresh"
+}

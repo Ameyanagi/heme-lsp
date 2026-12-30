@@ -1,0 +1,122 @@
+namespace heme
+
+priv fn project_test_configuration(mut state: Index, workspace: Workspace, mut _client: Client) {
+    let mode = workspace.settings.configuration<Options>() ?? .None
+    if mode is .Some(value) { state.visited.push(value.mode.clone()) }
+    else { state.visited.push("reset") }
+}
+
+priv fn project_test_folders(mut state: Index, workspace: Workspace, event: WorkspaceFoldersChangeEvent, mut _client: Client) {
+    state.visited.push("+${event.added.len()} -${event.removed.len()}")
+    if workspace.settings.folders is .Some(current) {
+        for folder in current { state.visited.push("${folder.uri} ${folder.name}") }
+    }
+}
+
+priv fn project_test_watched(mut state: Index, _workspace: Workspace, params: DidChangeWatchedFilesParams, mut _client: Client) {
+    for change in params.changes {
+        let op = match change.kind { .Created => "created", .Changed => "changed", .Deleted => "deleted" }
+        state.visited.push("$op ${change.uri}")
+    }
+}
+
+priv fn project_test_events() -> Server<Index> {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        did_change_configuration: .Some(project_test_configuration)
+        did_change_workspace_folders: .Some(project_test_folders)
+        did_change_watched_files: .Some(project_test_watched)
+    } }
+    Server.new(move Index {}, move handlers)
+}
+
+priv const PROJECT_FOLDERS: str = r#"{"event":{"removed":[{"uri":"file:///a","name":"old name"}],
+    "added":[{"uri":"mem:one","name":"One"},{"uri":"file:///b","name":"B"}]}}"#
+priv const PROJECT_CONFIG: str = r#"{"settings":{"mode":"live","extra":[null,true]}}"#
+priv const PROJECT_WATCHED: str = r#"{"changes":[{"type":1,"uri":"mem:new"},{"type":2,"uri":"file:///a"},{"type":3,"uri":"mem:new"}]}"#
+
+test "project configuration and workspace roots update before callbacks and stay local to a session" {
+    let s = project_test_events()
+    let change = project_test_note("workspace/didChangeConfiguration", PROJECT_CONFIG)
+    let folders = project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS)
+    let reply = s.handle(PROJECT_INIT.replace(r#""rootUri":"#, r#""configuration":{"mode":"wrong"},"rootUri":"#))?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.field("workspace")?
+    let support = caps.field("workspaceFolders")?
+    assert support.field("supported")?.as_bool()? && support.field("changeNotifications")?.as_bool()?
+    assert caps.get_field("didChangeConfiguration")?.is_none()
+    assert caps.get_field("didChangeWatchedFiles")?.is_none()
+    assert caps.get_field("fileOperations")?.is_none()
+    assert s.handle(change)?.is_empty() && s.handle(folders)?.is_empty()
+    assert s.workspace().settings.configuration<Options>()?.is_none()
+    assert s.service.visited.is_empty()
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    assert s.handle(change)?.is_empty() && s.handle(folders)?.is_empty()
+    assert s.service.visited == ["live", "+2 -1", "mem:one One", "file:///b B"]
+    assert s.workspace().settings.options<Options>()?.get()?.mode == "startup"
+    assert s.workspace().settings.configuration<Options>()?.get()?.mode == "live"
+    assert s.workspace().settings.root_uri == .Some("file:///root")
+    assert s.workspace().settings.workspace_folders().get()?.len() == 2
+    let rename = r#"{"event":{"removed":[],"added":[{"uri":"mem:one","name":"first"},{"uri":"mem:one","name":"final"}]}}"#
+    assert s.handle(project_test_note("workspace/didChangeWorkspaceFolders", rename))?.is_empty()
+    assert s.workspace().settings.workspace_folders().get()?.len() == 2
+    assert s.workspace().settings.workspace_folders().get()?[0].name == "final"
+    assert s.workspace().settings.workspace_folders().get()?[1].name == "B"
+    assert s.documents().get("file:///a").get()?.text() == "hello"
+    let other = project_test_events()
+    let _ = other.handle(PROJECT_INIT)?
+    let _ = other.handle(READY)?
+    assert other.workspace().settings.configuration<Options>()?.is_none()
+    assert other.workspace().settings.workspace_folders().get()?[0].uri == "file:///a"
+    assert s.handle(project_test_note("workspace/didChangeConfiguration", r#"{"settings":null}"#))?.is_empty()
+    assert s.workspace().settings.configuration<Options>()?.is_none()
+    assert s.service.visited[7] == "reset"
+    let _ = s.handle(STOP)?
+    assert s.handle(change)?.is_empty() && s.handle(folders)?.is_empty()
+    assert s.workspace().settings.configuration<Options>()?.is_none()
+    assert s.workspace().settings.workspace_folders().get()?[0].name == "final"
+}
+
+test "project malformed events are silent, all-or-nothing and leave cached settings and text alone" {
+    let s = project_test_events()
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(project_test_note("workspace/didChangeConfiguration", PROJECT_CONFIG))?
+    for params in ["{}", r#"{"settings":{"mode":"bad"},"settings":null}"#] {
+        assert s.handle(project_test_note("workspace/didChangeConfiguration", params))?.is_empty()
+    }
+    for params in ["{}", r#"{"event":{"added":[]}}"#, r#"{"event":{"added":[],"removed":false}}"#,
+        PROJECT_FOLDERS.replace("file:///b", "invalid URI"), PROJECT_FOLDERS.replace(r#""name":"B""#, r#""name":1"#),
+        PROJECT_FOLDERS.replace(r#""added":"#, r#""removed":[],"added":"#)] {
+        assert s.handle(project_test_note("workspace/didChangeWorkspaceFolders", params))?.is_empty()
+    }
+    for params in ["{}", r#"{"changes":{}}"#, PROJECT_WATCHED.replace(":3", ":0"),
+        PROJECT_WATCHED.replace(":2", ":4"), PROJECT_WATCHED.replace("file:///a", "bad"),
+        PROJECT_WATCHED.replace(r#""type":3"#, r#""type":3,"type":1"#)] {
+        assert s.handle(project_test_note("workspace/didChangeWatchedFiles", params))?.is_empty()
+    }
+    assert s.service.visited == ["live"]
+    assert s.workspace().settings.workspace_folders().get()?[0].uri == "file:///a"
+    assert s.workspace().settings.configuration<Options>()?.get()?.mode == "live"
+    assert s.handle(project_test_note("workspace/didChangeWatchedFiles", PROJECT_WATCHED))?.is_empty()
+    assert s.service.visited == ["live", "created mem:new", "changed file:///a", "deleted mem:new"]
+    let doc = s.documents().get("file:///a").get()?
+    assert doc.version() == 1 && doc.text() == "hello"
+}
+
+test "project unregistered workspace events have no side effects" {
+    let s = Server.new(move Index {}, move Handlers<Index> {})
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    assert s.handle(project_test_note("workspace/didChangeConfiguration", PROJECT_CONFIG))?.is_empty()
+    assert s.handle(project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS))?.is_empty()
+    assert s.workspace().settings.configuration<Options>()?.is_none()
+    assert s.workspace().settings.workspace_folders().get()?[0].uri == "file:///a"
+    let disabled = project_test_events()
+    let init = disabled.handle(INIT)?
+    assert !init[0].to_str()?.contains("workspaceFolders")
+    let _ = disabled.handle(READY)?
+    assert disabled.handle(project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS))?.is_empty()
+    assert disabled.workspace().settings.folders.is_none()
+    assert disabled.service.visited.is_empty()
+}

@@ -1,0 +1,144 @@
+namespace heme
+
+priv fn project_test_search(mut state: Index, _workspace: Workspace, params: WorkspaceSymbolParams)
+    -> Answer<Vec<WorkspaceSymbol>> {
+    state.visited.push(params.query.clone())
+    if params.work_done_token is .Some(.Integer(n)) { state.visited.push("work $n") }
+    if params.partial_result_token is .Some(.Text(token)) { state.visited.push("partial $token") }
+    if params.query == "none" { return .Empty }
+    if params.query == "error" { return .Error { code: REQUEST_CANCELLED, message: "Cancelled" } }
+    if params.query == "broken" { return .Value([WorkspaceSymbol.deferred(" ", .File, "file:///a")]) }
+    let symbol = WorkspaceSymbol.deferred("音楽Σ", .Struct, "mem:音楽")
+    symbol.tags = [.Deprecated]
+    symbol.container = .Some("module")
+    symbol.set_data(Options { mode: "index 1" })
+    if !params.matches(symbol.name) { return .Value([]) }
+    .Value([move symbol])
+}
+
+priv fn project_test_resolve(mut state: Index, _workspace: Workspace, symbol: WorkspaceSymbol) -> Answer<Range> {
+    state.visited.push(symbol.location.uri.clone())
+    if symbol.name == "error" { return .Error { code: CONTENT_MODIFIED, message: "Reindexed" } }
+    if symbol.name == "invalid" {
+        return .Value(Range { start: Position { line: 1, character: 0 }, end: Position { line: 0, character: 0 } })
+    }
+    let .Some(data) = symbol.data<Options>() ?? .None else { return .Empty }
+    state.visited.push(data.mode.clone())
+    .Value(Range { start: Position { line: 2, character: 0 }, end: Position { line: 2, character: 3 } })
+}
+
+priv fn project_test_symbols() -> Server<Index> {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        workspace_symbols: .Some(project_test_search)
+        resolve_workspace_symbol: .Some(project_test_resolve)
+    } }
+    Server.new(move Index {}, move handlers)
+}
+
+test "project workspace symbols resolve a range, preserving typed data, kind, tags and container" {
+    let s = project_test_symbols()
+    let reply = s.handle(PROJECT_INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    assert caps.field("workspaceSymbolProvider")?.field("resolveProvider")?.as_bool()?
+    assert caps.get_field("workspace")?.is_none()
+    assert s.handle(READY)?.is_empty()
+    let params = r#"{"query":"音ς","workDoneToken":-2,"partialResultToken":"001"}"#
+    let search = s.handle(project_test_request("workspace/symbol", params))?
+    let found = project_test_result(search)?.decode<Vec<WorkspaceSymbol>>()?
+    assert found.len() == 1
+    let item = found[0]
+    assert item.name == "音楽Σ" && item.kind == SymbolKind.Struct
+    assert item.tags == [SymbolTag.Deprecated] && item.container == .Some("module")
+    assert item.location.uri == "mem:音楽" && item.location.range.is_none()
+    assert item.data<Options>()?.get()?.mode == "index 1"
+    assert !search[0].to_str()?.contains(r#""range""#)
+    assert s.service.visited == ["音ς", "work -2", "partial 001"]
+    let resolved = s.handle(project_test_request("workspaceSymbol/resolve", std.json.encode(item)))?
+    let symbol = project_test_result(resolved)?.decode<WorkspaceSymbol>()?
+    assert symbol.location.uri == "mem:音楽" && symbol.location.range.get()?.end.character == 3
+    assert symbol.name == "音楽Σ" && symbol.kind == SymbolKind.Struct
+    assert symbol.tags == [SymbolTag.Deprecated] && symbol.container == .Some("module")
+    assert symbol.data<Options>()?.get()?.mode == "index 1"
+    assert s.service.visited == ["音ς", "work -2", "partial 001", "mem:音楽", "index 1"]
+    let empty = s.handle(project_test_request("workspace/symbol", r#"{"query":"Σ音"}"#))?
+    assert project_test_result(empty)?.decode<Vec<WorkspaceSymbol>>()?.is_empty()
+    let none = s.handle(project_test_request("workspace/symbol", r#"{"query":"none"}"#))?
+    project_test_result(none)?.as_null()?
+}
+
+test "project legacy clients receive eager ranges and compatible symbols without deferred data" {
+    for init in [INIT.clone(), PROJECT_INIT.replace("location.range", "detail")] {
+        let s = project_test_symbols()
+        let reply = s.handle(init)?
+        let provider = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.field("workspaceSymbolProvider")?
+        assert provider.get_field("resolveProvider")?.is_none()
+        assert s.handle(READY)?.is_empty()
+        let search = s.handle(project_test_request("workspace/symbol", r#"{"query":""}"#))?
+        let found = project_test_result(search)?.decode<Vec<SymbolInformation>>()?
+        assert found.len() == 1 && found[0].location.range.start.line == 2
+        assert found[0].container == .Some("module")
+        assert !search[0].to_str()?.contains(r#""data""#)
+        if init == INIT {
+            assert found[0].kind == SymbolKind.Class
+            assert !search[0].to_str()?.contains(r#""tags""#)
+        }
+        assert s.service.visited == ["", "mem:音楽", "index 1"]
+        assert project_test_error(s.handle(project_test_request("workspaceSymbol/resolve", "{}"))?)? == -32601
+    }
+}
+
+test "project invalid searches and resolve inputs never reach providers" {
+    let s = project_test_symbols()
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    for params in ["{}", r#"{"query":12}"#, r#"{"query":"","que\u0072y":""}"#,
+        r#"{"query":"","workDoneToken":null}"#, r#"{"query":"","partialResultToken":null}"#,
+        r#"{"query":"","workDoneToken":2147483648}"#, r#"{"query":"","partialResultToken":false}"#] {
+        assert project_test_error(s.handle(project_test_request("workspace/symbol", params))?)? == -32602
+    }
+    for params in ["{}", r#"{"name":"n","kind":0,"location":{"uri":"file:///a"}}"#,
+        r#"{"name":"n","kind":5,"tags":[2],"location":{"uri":"file:///a"}}"#,
+        r#"{"name":"n","kind":5,"location":{"uri":"no scheme"}}"#,
+        r#"{"name":"n","kind":5,"location":{"uri":"mem:x","range":null}}"#,
+        r#"{"name":"n","kind":5,"containerName":null,"location":{"uri":"mem:x"}}"#,
+        r#"{"name":"n","kind":5,"location":{"uri":"mem:a","uri":"mem:b"}}"#,
+        r#"{"name":"n","kind":5,"location":{"uri":"mem:a","range":{"start":{"line":1,"character":0},"end":{"line":0,"character":1}}}}"#,
+        r#"{"name":"  ","kind":5,"location":{"uri":"file:///a"}}"#] {
+        assert project_test_error(s.handle(project_test_request("workspaceSymbol/resolve", params))?)? == -32602
+    }
+    assert s.service.visited.is_empty()
+    let bad = project_test_request("workspace/symbol", r#"{"query":"broken"}"#)
+    assert project_test_error(s.handle(bad)?)? == -32603
+    let cancelled = project_test_request("workspace/symbol", r#"{"query":"error"}"#)
+    assert project_test_error(s.handle(cancelled)?)? == -32800
+    let resolve = project_test_request("workspaceSymbol/resolve", r#"{"name":"gone","kind":5,"location":{"uri":"mem:a"}}"#)
+    assert project_test_error(s.handle(resolve)?)? == -32803
+    assert project_test_error(s.handle(resolve.replace("gone", "error"))?)? == -32801
+    assert project_test_error(s.handle(resolve.replace("gone", "invalid"))?)? == -32603
+}
+
+test "project symbols require a search provider and never emit an unresolvable location" {
+    let resolver = Handlers<Index> { project: ProjectHandlers { resolve_workspace_symbol: .Some(project_test_resolve) } }
+    let s = Server.new(move Index {}, move resolver)
+    let init = s.handle(PROJECT_INIT)?
+    assert !init[0].to_str()?.contains("workspaceSymbolProvider")
+    let _ = s.handle(READY)?
+    assert project_test_error(s.handle(project_test_request("workspaceSymbol/resolve", "{}"))?)? == -32601
+    let search = Handlers<Index> { project: ProjectHandlers { workspace_symbols: .Some(project_test_search) } }
+    let no_resolver = Server.new(move Index {}, move search)
+    let caps = no_resolver.handle(PROJECT_INIT)?
+    assert !caps[0].to_str()?.contains("resolveProvider")
+    let _ = no_resolver.handle(READY)?
+    assert project_test_error(no_resolver.handle(project_test_request("workspace/symbol", r#"{"query":""}"#))?)? == -32603
+}
+
+test "project workspace symbol matching is ordered, case-insensitive and scalar based" {
+    assert WorkspaceSymbolParams { query: "" }.matches("")
+    assert WorkspaceSymbolParams { query: "äβ" }.matches("Ärger Β")
+    assert WorkspaceSymbolParams { query: "🔬Ω" }.matches("a🔬—ω")
+    assert !WorkspaceSymbolParams { query: "aa" }.matches("a")
+    assert !WorkspaceSymbolParams { query: "ba" }.matches("ab")
+    let range = Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 1 } }
+    let item = WorkspaceSymbol.at("A", .File, move Location { uri: "mem:doc", range })
+    assert item.location.range == .Some(range) && item.location.uri == "mem:doc"
+}

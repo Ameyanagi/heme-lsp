@@ -1,0 +1,215 @@
+namespace heme
+
+priv const PROJECT_INIT: str = r#"{
+    "jsonrpc":"2.0","id":"init","method":"initialize","params":{
+        "rootUri":"file:///root","workspaceFolders":[{"name":"A","uri":"file:///a"}],
+        "initializationOptions":{"mode":"startup"},
+        "capabilities":{
+            "textDocument":{"synchronization":{"willSave":true,"willSaveWaitUntil":true,"didSave":true}},
+            "workspace":{
+                "workspaceEdit":{"documentChanges":true},"workspaceFolders":true,
+                "symbol":{"symbolKind":{"valueSet":[23]},"tagSupport":{"valueSet":[1]},
+                    "resolveSupport":{"properties":["location.range"]}},
+                "fileOperations":{"willCreate":true,"didCreate":true,"willRename":true,
+                    "didRename":true,"willDelete":true,"didDelete":true}
+            }
+        }
+    }
+}"#
+
+priv fn project_test_request(method: str, params: str) -> str {
+    r#"{"jsonrpc":"2.0","id":"project-🔬","method":"METHOD","params":PARAMS}"#
+        .replace("METHOD", method).replace("PARAMS", params)
+}
+
+priv fn project_test_note(method: str, params: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"METHOD","params":PARAMS}"#
+        .replace("METHOD", method).replace("PARAMS", params)
+}
+
+priv fn project_test_error(replies: Vec<std.bytes.Bytes>) -> i64 fails { std.json.Bad } {
+    if replies.len() != 1 { return 0 }
+    let response = std.json.Cursor.new(replies[0])
+    if response.field("jsonrpc")?.as_str()? != "2.0" || response.field("id")?.as_str()? != "project-🔬" ||
+        response.get_field("result")?.is_some() { return 0 }
+    response.field("error")?.field("code")?.as_i64()?
+}
+
+priv fn project_test_result(replies: Vec<std.bytes.Bytes>) -> std.json.Cursor from { replies } fails { std.json.Bad } {
+    if replies.len() != 1 {
+        fail std.json.Bad { at: 0, field: .Some("id"), expected: "one reply", found: .Missing }
+    }
+    let response = std.json.Cursor.new(replies[0])
+    if response.field("jsonrpc")?.as_str()? != "2.0" ||
+        response.field("id")?.as_str()? != "project-🔬" || response.get_field("error")?.is_some() {
+        fail std.json.Bad { at: 0, field: .Some("id"), expected: "one project reply", found: .Missing }
+    }
+    response.field("result")?
+}
+
+test "project providers are entirely opt in, even for capable editors" {
+    let s = Server.new(move Index {}, move Handlers<Index> {})
+    let reply = s.handle(PROJECT_INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    for field in ["workspace", "workspaceSymbolProvider", "executeCommandProvider"] {
+        assert caps.get_field(field)?.is_none()
+    }
+    let sync = caps.field("textDocumentSync")?
+    for field in ["save", "willSave", "willSaveWaitUntil"] { assert sync.get_field(field)?.is_none() }
+    assert s.handle(READY)?.is_empty()
+    for method in ["textDocument/willSaveWaitUntil", "workspace/symbol", "workspaceSymbol/resolve",
+        "workspace/willCreateFiles", "workspace/willRenameFiles", "workspace/willDeleteFiles", "workspace/executeCommand"] {
+        assert project_test_error(s.handle(project_test_request(method, "{}"))?)? == -32601
+    }
+    for method in ["textDocument/willSave", "textDocument/didSave", "workspace/didChangeConfiguration",
+        "workspace/didChangeWorkspaceFolders", "workspace/didCreateFiles", "workspace/didRenameFiles",
+        "workspace/didDeleteFiles", "workspace/didChangeWatchedFiles"] {
+        assert s.handle(project_test_note(method, "{}"))?.is_empty()
+    }
+}
+
+priv fn project_test_will_save(mut state: Index, ctx: Context, reason: TextDocumentSaveReason, mut _client: Client) {
+    state.visited.push("$reason ${ctx.document.text()}")
+}
+
+priv fn project_test_wait(mut state: Index, ctx: Context, reason: TextDocumentSaveReason) -> Answer<Vec<TextEdit>> {
+    state.visited.push("wait $reason")
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([TextEdit { range, new_text: "H" }])
+}
+
+priv fn project_test_did_save(mut state: Index, ctx: Context, text: Option<str>, mut _client: Client) {
+    let received = text ?? "absent"
+    state.visited.push("$received ${ctx.document.version()}")
+}
+
+priv fn project_test_saves() -> Server<Index> {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        will_save: .Some(project_test_will_save), will_save_wait_until: .Some(project_test_wait)
+        did_save: .Some(project_test_did_save), save_include_text: true
+    } }
+    Server.new(move Index {}, move handlers)
+}
+
+priv const PROJECT_SAVE: str = r#"{"textDocument":{"uri":"file:///a"},"reason":1}"#
+
+test "project save events and edits preserve the open snapshot" {
+    let s = project_test_saves()
+    let reply = s.handle(PROJECT_INIT)?
+    let sync = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.field("textDocumentSync")?
+    assert sync.field("willSave")?.as_bool()?
+    assert sync.field("willSaveWaitUntil")?.as_bool()?
+    assert sync.field("save")?.field("includeText")?.as_bool()?
+    assert s.handle(READY)?.is_empty()
+    assert s.handle(OPEN)?.is_empty()
+    assert s.handle(project_test_note("textDocument/willSave", PROJECT_SAVE))?.is_empty()
+    let wait = project_test_request("textDocument/willSaveWaitUntil", PROJECT_SAVE.replace(":1", ":2"))
+    let answer = s.handle(wait)?
+    let edits = project_test_result(answer)?.decode<Vec<TextEdit>>()?
+    assert edits.len() == 1 && edits[0].new_text == "H"
+    assert s.handle(project_test_note("textDocument/didSave", PROJECT_SAVE.replace(r#""reason":1"#, r#""text":"other""#)))?.is_empty()
+    assert s.handle(project_test_note("textDocument/didSave", r#"{"textDocument":{"uri":"file:///a"}}"#))?.is_empty()
+    assert s.service.visited == ["TextDocumentSaveReason.Manual hello", "wait TextDocumentSaveReason.AfterDelay", "other 1", "absent 1"]
+    let doc = s.workspace().documents.get("file:///a").get()?
+    assert doc.version() == 1 && doc.text() == "hello"
+    assert doc.apply_edits(move edits)? == "Hello"
+}
+
+test "project save dispatch requires valid parameters, a readable target and the negotiated capability" {
+    let s = project_test_saves()
+    let wait = project_test_request("textDocument/willSaveWaitUntil", PROJECT_SAVE)
+    let will = project_test_note("textDocument/willSave", PROJECT_SAVE)
+    let did = project_test_note("textDocument/didSave", r#"{"textDocument":{"uri":"file:///a"},"text":"body"}"#)
+    assert project_test_error(s.handle(wait)?)? == -32002
+    let _ = s.handle(PROJECT_INIT)?
+    assert project_test_error(s.handle(wait)?)? == -32002
+    let _ = s.handle(READY)?
+    let missing = s.handle(wait)?
+    project_test_result(missing)?.as_null()?
+    assert s.handle(will)?.is_empty() && s.handle(did)?.is_empty()
+    let _ = s.handle(OPEN)?
+    for params in ["{}", r#"{"textDocument":{"uri":"file:///a"}}"#, PROJECT_SAVE.replace(":1", ":0"),
+        PROJECT_SAVE.replace(":1", ":4"), PROJECT_SAVE.replace(":1", ":1.5"), PROJECT_SAVE.replace(":1", ":null"),
+        PROJECT_SAVE.replace(r#""reason""#, r#""reason":3,"reason""#),
+        PROJECT_SAVE.replace(r#""uri""#, r#""uri":"file:///a","uri""#)] {
+        assert s.handle(project_test_note("textDocument/willSave", params))?.is_empty()
+        assert project_test_error(s.handle(project_test_request("textDocument/willSaveWaitUntil", params))?)? == -32602
+    }
+    assert s.handle(did.replace(r#""body""#, "42"))?.is_empty()
+    assert s.handle(did.replace(r#""body""#, "null"))?.is_empty()
+    assert s.handle(did.replace(r#""text""#, r#""text":"x","text""#))?.is_empty()
+    assert s.service.visited.is_empty()
+    assert s.handle(will.replace(":1", ":3"))?.is_empty()
+    assert s.service.visited == ["TextDocumentSaveReason.FocusOut hello"]
+    let _ = s.handle(change(2, r#"[{"range":null,"text":"lost"}]"#))?
+    assert s.documents().needs_refresh("file:///a")
+    assert project_test_error(s.handle(wait)?)? == -32801
+    assert s.handle(will)?.is_empty() && s.handle(did)?.is_empty()
+    assert s.documents().needs_refresh("file:///a") && s.documents().version("file:///a") == .Some(2)
+    assert s.service.visited.len() == 1
+    let _ = s.handle(STOP)?
+    assert project_test_error(s.handle(wait)?)? == -32600
+    let unsupported = project_test_saves()
+    let caps = unsupported.handle(INIT)?
+    assert !caps[0].to_str()?.contains("willSave") && !caps[0].to_str()?.contains("includeText")
+    let _ = unsupported.handle(READY)?
+    let _ = unsupported.handle(OPEN)?
+    assert project_test_error(unsupported.handle(wait)?)? == -32601
+    assert unsupported.handle(will)?.is_empty() && unsupported.handle(did)?.is_empty()
+    assert unsupported.service.visited.is_empty()
+}
+
+priv fn project_test_bad_save(mut _state: Index, _ctx: Context, reason: TextDocumentSaveReason)
+    -> Answer<Vec<TextEdit>> {
+    if reason is .AfterDelay { return .Value([]) }
+    if reason is .FocusOut { return .Error { code: REQUEST_CANCELLED, message: "Cancelled" } }
+    let range = Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 1 } }
+    .Value([TextEdit { range, new_text: "first" }, TextEdit { range, new_text: "second" }])
+}
+
+test "project save edit validation catches overlaps and split scalars without publishing a partial answer" {
+    let handlers = Handlers<Index> { project: ProjectHandlers { will_save_wait_until: .Some(project_test_bad_save) } }
+    let s = Server.new(move Index {}, move handlers)
+    let init = s.handle(PROJECT_INIT)?
+    let sync = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?.field("textDocumentSync")?
+    assert sync.get_field("willSave")?.is_none() && sync.get_field("save")?.is_none()
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let wait = project_test_request("textDocument/willSaveWaitUntil", PROJECT_SAVE)
+    assert project_test_error(s.handle(wait)?)? == -32603
+    let empty = s.handle(wait.replace(":1", ":2"))?
+    assert project_test_result(empty)?.decode<Vec<TextEdit>>()?.is_empty()
+    assert project_test_error(s.handle(wait.replace(":1", ":3"))?)? == -32800
+    let _ = s.handle(change(3, r#"[{"text":"🔬"}]"#))?
+    assert project_test_error(s.handle(wait)?)? == -32603
+    let doc = s.documents().get("file:///a").get()?
+    assert doc.text() == "🔬" && doc.version() == 3
+}
+
+test "project malformed capability flags cannot enable providers or suppress unrelated registrations" {
+    let s = project_test_saves()
+    let init = PROJECT_INIT.replace(r#""willSave":true"#, r#""willSave":true,"willSave":true"#)
+        .replace(r#""didSave":true"#, r#""didSave":"yes""#)
+    let reply = s.handle(init)?
+    let sync = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.field("textDocumentSync")?
+    assert sync.get_field("willSave")?.is_none() && sync.get_field("save")?.is_none()
+    assert sync.field("willSaveWaitUntil")?.as_bool()?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    assert s.handle(project_test_note("textDocument/willSave", PROJECT_SAVE))?.is_empty()
+    assert s.handle(project_test_note("textDocument/didSave", PROJECT_SAVE))?.is_empty()
+    assert s.service.visited.is_empty()
+    let symbols = project_test_symbols()
+    let response = symbols.handle(PROJECT_INIT.replace(r#"["location.range"]"#, r#"["location.range",42]"#))?
+    assert !response[0].to_str()?.contains("resolveProvider")
+    let _ = symbols.handle(READY)?
+    assert project_test_error(symbols.handle(project_test_request("workspaceSymbol/resolve", "{}"))?)? == -32601
+    let files = project_test_files()
+    let caps = files.handle(PROJECT_INIT.replace(r#""willCreate":true"#, r#""willCreate":false"#))?
+    assert !caps[0].to_str()?.contains("willCreate")
+    assert caps[0].to_str()?.contains("didCreate") && caps[0].to_str()?.contains("willDelete")
+    let _ = files.handle(READY)?
+    assert project_test_error(files.handle(project_test_request("workspace/willCreateFiles", PROJECT_FILES))?)? == -32601
+    assert files.handle(project_test_note("workspace/didCreateFiles", PROJECT_FILES))?.is_empty()
+    assert files.service.visited == ["did create file:///b", "did create mem:虚"]
+}

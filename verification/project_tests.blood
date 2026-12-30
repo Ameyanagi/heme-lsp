@@ -1,0 +1,187 @@
+namespace conformance
+
+// This model observes only public session data. A configuration bit, three
+// root states and two document versions give 12 states with 12 inputs each.
+@derive(Copy, Eq, std.Hash)
+priv enum ProjectRoot { Empty, A, B }
+
+@derive(Copy, Eq, std.Hash)
+priv struct ProjectState {
+    configured: bool = false
+    root: ProjectRoot = .Empty
+    changed: bool = false
+    invalid: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProjectEvent {
+    Configure, Clear, BadConfig, Add, Rename, Remove, BadRoots, Change, WillSave, Wait, DidSave, Watch
+}
+
+@derive(Copy)
+priv struct ProjectModel {}
+
+impl verify.Named<ProjectEvent> for ProjectModel {
+    fn action_name(_m: Self, event: ProjectEvent) -> str { "$event" }
+}
+
+impl verify.Model<ProjectState, ProjectEvent> for ProjectModel {
+    fn init(_m: Self, mut out: Vec<ProjectState>) { out.push(ProjectState {}) }
+
+    fn actions(_m: Self, _s: ProjectState, mut out: Vec<ProjectEvent>) {
+        for event in [ProjectEvent.Configure, ProjectEvent.Clear, ProjectEvent.BadConfig, ProjectEvent.Add,
+            ProjectEvent.Rename, ProjectEvent.Remove, ProjectEvent.BadRoots, ProjectEvent.Change,
+            ProjectEvent.WillSave, ProjectEvent.Wait, ProjectEvent.DidSave, ProjectEvent.Watch] {
+            out.push(event)
+        }
+    }
+
+    fn step(_m: Self, s: ProjectState, event: ProjectEvent) -> Option<ProjectState> {
+        let next = s
+        match event {
+            .Configure => { next.configured = true },
+            .Clear => { next.configured = false },
+            .Add => { next.root = .A },
+            .Rename => { next.root = .B },
+            .Remove => { next.root = .Empty },
+            .Change => { next.changed = true },
+            .BadConfig | .BadRoots | .WillSave | .Wait | .DidSave | .Watch => (),
+        }
+        .Some(next)
+    }
+}
+
+priv fn project_input(event: ProjectEvent) -> str {
+    match event {
+        .Configure => r#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":true}}"#,
+        .Clear => r#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":null}}"#,
+        .BadConfig => r#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":true,"settings":null}}"#,
+        .Add => r#"{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"mem:root","name":"A"}],"removed":[]}}}"#,
+        .Rename => r#"{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"mem:root","name":"B"}],"removed":[{"uri":"mem:root","name":"A"}]}}}"#,
+        .Remove => r#"{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[],"removed":[{"uri":"mem:root","name":"B"}]}}}"#,
+        .BadRoots => r#"{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[{"uri":"mem:root","name":"A"},{"uri":"mem:bad"}],"removed":[{"uri":"mem:root","name":"B"}]}}}"#,
+        .Change => r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"mem:x","version":2},"contentChanges":[{"text":"b🔬"}]}}"#,
+        .WillSave => r#"{"jsonrpc":"2.0","method":"textDocument/willSave","params":{"textDocument":{"uri":"mem:x"},"reason":1}}"#,
+        .Wait => r#"{"jsonrpc":"2.0","id":"save","method":"textDocument/willSaveWaitUntil","params":{"textDocument":{"uri":"mem:x"},"reason":2}}"#,
+        .DidSave => r#"{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"mem:x"},"text":"stale"}}"#,
+        .Watch => r#"{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"mem:x","type":3}]}}"#,
+    }
+}
+
+priv fn project_config(mut _s: Empty, workspace: heme.Workspace, mut client: heme.Client) {
+    let value = workspace.settings.configuration<bool>() ?? .None
+    client.log_message(.Info, if value == .Some(true) { "enabled" } else { "cleared" })
+}
+
+priv fn project_roots(mut _s: Empty, workspace: heme.Workspace, _event: heme.WorkspaceFoldersChangeEvent,
+    mut client: heme.Client) {
+    if workspace.settings.folders is .Some(roots) && !roots.is_empty() { client.log_message(.Info, roots[0].name) }
+    else { client.log_message(.Info, "removed") }
+}
+
+priv fn project_save(mut _s: Empty, _ctx: heme.Context, reason: heme.TextDocumentSaveReason, mut client: heme.Client) {
+    if reason is .Manual { client.log_message(.Info, "manual") }
+}
+
+priv fn project_wait(mut _s: Empty, ctx: heme.Context, reason: heme.TextDocumentSaveReason)
+    -> heme.Answer<Vec<heme.TextEdit>> {
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    if !(reason is .AfterDelay) { return .Empty }
+    .Value([heme.TextEdit { range, new_text: "save" }])
+}
+
+priv fn project_saved(mut _s: Empty, _ctx: heme.Context, text: Option<str>, mut client: heme.Client) {
+    if text is .Some(value) { client.log_message(.Info, value) }
+}
+
+priv fn project_watch(mut _s: Empty, _workspace: heme.Workspace, params: heme.DidChangeWatchedFilesParams,
+    mut client: heme.Client) {
+    if params.changes.len() == 1 && params.changes[0].kind is .Deleted { client.log_message(.Info, "deleted") }
+}
+
+priv fn project_start(mut server: heme.Server<Empty>) -> bool fails { heme.ProtocolError } {
+    let start = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"workspaceFolders":[],"capabilities":{
+        "workspace":{"workspaceFolders":true},"textDocument":{"synchronization":{"willSave":true,"willSaveWaitUntil":true,"didSave":true}}
+    }}}"#
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"mem:x","version":1,"languageId":"x","text":"a🔬"}}}"#
+    server.handle(start)?.len() == 1 && server.handle(payload(.Initialized))?.is_empty() && server.handle(open)?.is_empty()
+}
+
+priv struct ProjectSession {
+    server: heme.Server<Empty>
+    started: bool
+    drop_clear: bool
+}
+
+priv fn project_session(drop_clear: bool) -> ProjectSession {
+    let handlers = heme.Handlers<Empty> { project: heme.ProjectHandlers {
+        will_save: .Some(project_save), will_save_wait_until: .Some(project_wait)
+        did_save: .Some(project_saved), save_include_text: true
+        did_change_configuration: .Some(project_config)
+        did_change_workspace_folders: .Some(project_roots)
+        did_change_watched_files: .Some(project_watch)
+    } }
+    let server = heme.Server.new(move Empty {}, move handlers)
+    let started = project_start(mut server) ?? false
+    ProjectSession { server, started, drop_clear }
+}
+
+priv fn project_observe(w: heme.Workspace) -> Option<ProjectState> {
+    let doc = w.documents.get("mem:x")?
+    if w.documents.len() != 1 || doc.uri() != "mem:x" { return .None }
+    let changed = doc.version() == 2 && doc.text() == "b🔬"
+    if !changed && (doc.version() != 1 || doc.text() != "a🔬") { return .None }
+    let .Ok(config) = try w.settings.configuration<bool>() else { return .None }
+    if config == .Some(false) { return .None }
+    let folders = w.settings.workspace_folders()?
+    let root = ProjectRoot.Empty
+    if !folders.is_empty() {
+        if folders.len() != 1 || folders[0].uri != "mem:root" { return .None }
+        root = match folders[0].name { "A" => .A, "B" => .B, _ => return .None }
+    }
+    .Some(ProjectState { root, configured: config.is_some(), changed })
+}
+
+priv fn project_outputs(event: ProjectEvent, messages: Vec<std.bytes.Bytes>) -> bool fails { std.json.Bad } {
+    if event is .BadConfig || event is .BadRoots || event is .Change { return messages.is_empty() }
+    if messages.len() != 1 { return false }
+    let response = std.json.Cursor.new(messages[0])
+    if response.field("jsonrpc")?.as_str()? != "2.0" || response.get_field("error")?.is_some() { return false }
+    if event is .Wait {
+        let edits = response.field("result")?.decode<Vec<heme.TextEdit>>()?
+        return response.field("id")?.as_str()? == "save" && edits.len() == 1 && edits[0].new_text == "save"
+    }
+    if response.get_field("id")?.is_some() || response.field("method")?.as_str()? != "window/logMessage" { return false }
+    let expected = match event {
+        .Configure => "enabled", .Clear => "cleared", .Add => "A", .Rename => "B", .Remove => "removed",
+        .WillSave => "manual", .DidSave => "stale", .Watch => "deleted", _ => return false,
+    }
+    response.field("params")?.field("message")?.as_str()? == expected
+}
+
+impl verify.Sut<ProjectState, ProjectEvent> for ProjectSession {
+    fn reset(mut s: Self) { s = project_session(s.drop_clear) }
+
+    fn apply(mut s: Self, event: ProjectEvent) fails { verify.Refused } {
+        if s.drop_clear && event is .Clear { return }
+        let .Ok(messages) = try s.server.handle(project_input(event)) else { fail verify.Refused {} }
+        if !(project_outputs(event, messages) ?? false) { fail verify.Refused {} }
+    }
+
+    fn observe(s: Self) -> ProjectState {
+        if !s.started { return ProjectState { invalid: true } }
+        project_observe(s.server.workspace()) ?? ProjectState { invalid: true }
+    }
+}
+
+test "project configuration, roots and saves conform over all bounded transitions" {
+    let spec = verify.spec<ProjectModel, ProjectState, ProjectEvent>(ProjectModel {})
+    let space = spec.explore(.{ name: "project", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 12
+    assert space.generated_edges() == 144
+    let session = project_session(false)
+    spec.conform(space, mut session, .{ name: "project" })
+    let mutant = project_session(true)
+    assert spec.try_conform(space, mut mutant, .{ name: "lost configuration reset" }) is .Violated
+}
