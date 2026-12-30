@@ -362,12 +362,15 @@ The [initialization benchmarks](../heme/session/startup_performance_tests.blood)
 
 The [workspace edit benchmarks](../heme/features/edit_support_cost_tests.blood) measure reading the negotiated permissions and preparing a small annotated snippet edit for the Modern profile. Both start after initialization. The combined permissions and individual helpers must pass a step budget without allocating, including when the editor lists file operations.
 
+The [outline benchmarks](../heme/features/symbol_output_cost_tests.blood) include the provider's copy of a cached tree, range checks and response encoding. Compare a hierarchical outline with the same symbols sent as a flat list, either in a single response or in eight pages. The [wire comparison](../heme/features/symbol_output_tests.blood) checks both shapes against owned symbol lists across 512 generated offers, including escaped names, nested containers, deprecation markers, progress tokens and page boundaries.
+
 The [transport latency test](../runner/net/performance_tests.blood) times a 1 MiB hover on socketpairs, a Unix-domain socket and TCP loopback. It is a test because `blood bench` does not time functions that need host services.
 
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_initialize_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_outline_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_dispatch_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50

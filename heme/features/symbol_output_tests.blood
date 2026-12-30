@@ -1,0 +1,170 @@
+namespace heme
+
+// The reference path owns every field and uses the derived codecs. Vary the
+// shape of the tree independently of the page boundaries and tag support.
+@derive(Copy, Show)
+priv struct OutlineTrial { roots: u64, mask: u64, batch: u64, token: u64, tree: bool, tags: bool }
+
+priv fn draw_outline(mut tape: std.Tape) -> OutlineTrial from {} {
+    OutlineTrial {
+        roots: tape.pick(4), mask: tape.pick(256), batch: [0u64, 1, 2, 3, 11, std.u64.MAX][tape.pick(6)]
+        token: tape.pick(3), tree: tape.pick(2) == 1, tags: tape.pick(2) == 1
+    }
+}
+
+priv fn trial_outline(t: OutlineTrial, adapted: bool) -> Vec<DocumentSymbol> {
+    let roots = outline_groups(t.roots)
+    for i in 0..roots.len() {
+        if (t.mask >> i) & 1 == 0 { roots[i].children.clear() }
+        if !roots[i].children.is_empty() && t.mask & 8 != 0 {
+            let leaf = roots[i].children[2].clone()
+            roots[i].children[0].children.push(move leaf)
+        }
+        if t.mask & 16 != 0 {
+            roots[i].name = "水 $i \t \"root\"\\"
+            roots[i].detail = .Some("unrelated detail")
+        }
+        if t.mask & 32 != 0 {
+            if !adapted { roots[i].tags = [.Deprecated, .Deprecated] }
+            else if t.tags { roots[i].tags = [.Deprecated] }
+            else { roots[i].deprecated = .Some(true) }
+        }
+        if t.mask & 64 != 0 && !roots[i].children.is_empty() {
+            if adapted && t.tags { roots[i].children[0].tags = [.Deprecated] }
+            else { roots[i].children[0].deprecated = .Some(true) }
+        }
+        if t.mask & 128 != 0 && !roots[i].children.is_empty() {
+            roots[i].children[0].name = "method\n🔬\\\t"
+        }
+    }
+    roots
+}
+
+priv fn trial_outline_token(t: OutlineTrial) -> Option<ProgressToken> from {} {
+    match t.token {
+        0 => .None,
+        1 => .Some(.Integer(-7)),
+        _ => .Some(.String("0007\"🔬\t")),
+    }
+}
+
+@derive(Eq, Show)
+priv struct OutlineWire {
+    messages: Vec<str>
+    indices: Vec<u64>
+    bytes: u64
+    result: str
+}
+
+priv fn collect_outline(client: Client, out: std.bytes.Bytes) -> OutlineWire from {} {
+    OutlineWire {
+        messages: [msg.to_str() ?? "bad" for msg in client.messages]
+        indices: client.request_progress.clone()
+        bytes: client.queued_bytes
+        result: out.to_str() ?? "bad"
+    }
+}
+
+priv fn actual_outline(t: OutlineTrial) -> OutlineWire {
+    let doc = outline_document()
+    let prefs = ReadSupport { hierarchical_symbols: t.tree, symbol_tags: t.tags }
+    let client = Client { partial_token: trial_outline_token(t) }
+    let out = std.bytes.Bytes.new()
+    encode_symbols(.Str("001\t🔬"), .Value(trial_outline(t, false)), doc, prefs, t.batch, mut out, mut client)
+    collect_outline(client, out)
+}
+
+@derive(Copy, Show)
+priv enum OutlineFault { None, Parent, Tag, Range, Last, Token, NullResult, Index }
+
+priv fn expected_outline_rows(nodes: Vec<DocumentSymbol>, doc: Document, parent: str, fault: OutlineFault,
+    mut rows: Vec<SymbolInformation>) {
+    for node in nodes {
+        rows.push(SymbolInformation {
+            name: node.name.clone(), kind: node.kind
+            tags: if fault is .Tag { [] } else { node.tags.clone() }
+            deprecated: node.deprecated
+            location: doc.location(if fault is .Range { node.range } else { node.selection_range })
+            container: if parent.is_empty() || fault is .Parent { .None } else { .Some(parent.clone()) }
+        })
+        expected_outline_rows(node.children, doc, node.name, fault, mut rows)
+    }
+}
+
+priv fn expected_symbol_reply<T: std.Json + std.Storable>(t: OutlineTrial, move entries: Vec<T>,
+    fault: OutlineFault) -> OutlineWire {
+    let client = Client {}
+    let out = std.bytes.Bytes.new()
+    let id = jsonrpc.Id.Str("001\t🔬")
+    if t.batch > 0 && trial_outline_token(t) is .Some(token) {
+        if fault is .Token { token = .String("other") }
+        let page: Vec<T> = []
+        for entry in move entries {
+            page.push(move entry)
+            if page.len() == t.batch { emit_partial(mut client, token, std.mem.take(mut page)) }
+        }
+        if !page.is_empty() && !(fault is .Last) { emit_partial(mut client, token, std.mem.take(mut page)) }
+        if fault is .NullResult { jsonrpc.encode_result_null_into(id, mut out) }
+        else { jsonrpc.encode_result_into(id, page, mut out) }
+        if fault is .Index { client.request_progress.clear() }
+    } else {
+        jsonrpc.encode_result_into(id, entries, mut out)
+    }
+    collect_outline(client, out)
+}
+
+priv fn expected_outline(t: OutlineTrial, fault: OutlineFault) -> OutlineWire {
+    let roots = trial_outline(t, true)
+    if t.tree { return expected_symbol_reply(t, move roots, fault) }
+    let rows: Vec<SymbolInformation> = []
+    expected_outline_rows(roots, outline_document(), "", fault, mut rows)
+    expected_symbol_reply(t, move rows, fault)
+}
+
+test "outline rows and progress agree byte for byte with owned symbol lists" {
+    let options = verify.TrialOptions { name: "borrowed outline rows", seed: 31349, trials: 512 }
+    let check = verify.check_compare<OutlineTrial, OutlineWire>(options, draw_outline, actual_outline,
+        { sample: OutlineTrial => expected_outline(sample, .None) })
+    check.assert_ok()
+    assert check is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [OutlineFault.Parent, .Tag, .Range, .Last, .Token, .NullResult, .Index] {
+        let wrong = verify.check_compare<OutlineTrial, OutlineWire>(options, draw_outline, actual_outline,
+            { sample: OutlineTrial => expected_outline(sample, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}
+
+test "a tight client queue coalesces validated outline pages or returns the whole result" {
+    let doc = outline_document()
+    for tree in [false, true] {
+        let prefs = ReadSupport { hierarchical_symbols: tree }
+        let count = if tree { 5u64 } else { 20u64 }
+        for room in 0u64..3 {
+            let client = Client { partial_token: .Some(.String("p")) }
+            for _ in 0..(MAX_CLIENT_MESSAGES - room) { client.messages.push(std.bytes.Bytes.new()) }
+            let out = std.bytes.Bytes.new()
+            encode_symbols(.Int(99), .Value(outline_groups(5)), doc, prefs, 1, mut out, mut client)
+            let final_items = std.json.Cursor.new(out).field("result")?.decode<Vec<JsonValue>>()?
+            assert client.messages.len() == MAX_CLIENT_MESSAGES
+            assert client.request_progress.len() == room
+            if room == 0 {
+                assert final_items.len() == count && client.queued_bytes == 0
+            } else {
+                assert final_items.is_empty()
+                let total = 0u64
+                let bytes = 0u64
+                for i in 0..room {
+                    let at = MAX_CLIENT_MESSAGES - room + i
+                    assert client.request_progress[i] == at
+                    let page = symbols_batch(client.messages[at])?.decode<Vec<JsonValue>>()?
+                    assert !page.is_empty() && page.len() <= (count + room - 1) / room
+                    total += page.len()
+                    bytes += client.messages[at].len()
+                }
+                assert total == count && bytes == client.queued_bytes
+            }
+        }
+    }
+}
