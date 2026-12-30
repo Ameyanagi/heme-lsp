@@ -92,6 +92,14 @@ on every input. For all 17 valid combinations it inspects the initialization
 reply and exercises the registered providers through a serial test client.
 The [parallel fixture](../tests/cancellation/parallel.blood) exercises actual workers.
 
+The [action tag and help matrix](../verification/action_presentation_tests.blood)
+combines 11 forms of `tagSupport` with 6 forms of `documentationSupport`
+for five kinds of editor, with startup and dynamic registration. On all
+660 inputs it compares the complete provider options and the complete
+list of actions with bytes written in the test. If the editor can resolve
+an action, the test also returns a tag that the editor cannot have
+received. Heme must refuse it without calling the resolver.
+
 The **Completion promises** matrix checks all 15 nonempty subsets of
 detail, documentation, imports and commands against the 16 subsets an
 editor can resolve. Its 240 cases check what appears on all three offered
@@ -163,6 +171,18 @@ the grouping step and requires `verify.breaks` to find a difference.
 Blood shrinks a disagreement and prints a replay token on failure. These
 samples exercise edit arithmetic, including edits inside a token. They
 do not count toward graph coverage or validate document positions.
+
+## Compare action help with a search
+
+Run `blood test -k 'agrees with a search'` to [check which help entries reach an editor](../heme/features/action_documentation_tests.blood).
+Blood's `verify.check_compare` draws 768 sets of kinds and entries using
+a fixed seed. Heme decides by comparing two kinds. The reference instead
+searches for an action that the server can offer and the entry covers.
+Both must keep the same entries and accept the same registrations.
+
+The test then puts five mistakes into the reference, one at a time. One
+of them treats `quick` as the parent of `quickfix`. `verify.breaks` must
+find a difference from Heme each time.
 
 ## When two lines look the same to the model
 

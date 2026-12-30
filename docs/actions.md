@@ -27,6 +27,44 @@ Use an exact range from `doc.range` or `doc.line_range`. Each range uses the neg
 
 Read `request.diagnostics` as optional hints. Other extensions can supply a numeric or string code, an earlier range or unrelated data. Use `d.data<T>()` with a type that implements `std.Json`, and handle absent or invalid data. `d.message` always holds the text. If the client sent a Markdown message, `d.markdown` is set and both fields hold its source. Heme never renders it, so treat it as untrusted input. A malformed individual hint is skipped, including one whose message has an unknown markup kind or a repeated property. Null data means no attachment. Null `only` or `triggerKind` fields get the same defaults as absent values. When testing, convert your own `Diagnostic` with `reported()`.
 
+## Mark generated actions
+
+Tag an action if a language model wrote its edit or command.
+
+```blood
+priv fn rewrite(mut _state: Notes, ctx: heme.Context, span: heme.Range, _why: heme.CodeActionContext, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.CodeAction>> {
+    let title = if ctx.supports_action_tag(.LlmGenerated) { "Rewrite" } else { "Rewrite (AI)" }
+    let action = heme.CodeAction.edit_for("refactor.rewrite", title, ctx.document.edit(span, "done"))
+    .Value([(move action).with_tag(.LlmGenerated)])
+}
+```
+
+Heme sends the tag only if the editor lists it in `textDocument.codeAction.tagSupport`. Other editors get the same action without the tag. That is why this example changes the title for them.
+
+Disabled and [deferred](resolution.md) actions can have a tag too. Set it when you offer the action. A resolver cannot add one later.
+
+## Add help for a kind of action
+
+An editor can show a help entry in its action menu. Give each entry a kind and a command that opens the help.
+
+```blood
+let handlers = heme.Handlers<Notes> {
+    code_actions: .Some(rewrite)
+    code_action_kinds: ["refactor.rewrite"]
+    code_action_documentation: [heme.CodeActionDocumentation {
+        kind: "refactor"
+        command: heme.Command { title: "About refactorings", command: "notes.help" }
+    }]
+}
+```
+
+The menu shows the title of the command. The command can belong to the editor or be one of your [server commands](project.md). An entry for `refactor` also covers `refactor.rewrite`. If several entries fit, the editor shows the closest one.
+
+Heme sends the entries only if the editor sets `textDocument.codeAction.documentationSupport`. [`Server.checked`](registration.md) rejects an entry that no editor could show, for example one for `source` in this server. `Server.new` leaves out such an entry and keeps the others.
+
+To test tags and help, use the `Modern` [test profile](test-profiles.md). The default profile supports neither.
+
 ## Check the workflow
 
 Use the [executable service test](../example/main_tests.blood) as a template. Open text that includes an emoji and two identical markers. Request actions at the second one with a diagnostic hint for the first one. Check the replacement, call `editor.apply_action(actions[0])?` and inspect both the document and the remaining warning. Also test a changed or reopened document between selecting and applying the fix.

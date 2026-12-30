@@ -214,6 +214,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Merge results from several analyzers | `DiagnosticSet` | [Diagnostic ownership](docs/diagnostic-set.md) |
 | Answer requests for diagnostics | `pull` | [Pull diagnostics](docs/pull.md) |
 | Offer Quick Fixes | `code_actions` | [Quick Fixes](docs/actions.md) and [actions that run commands](docs/command-actions.md) |
+| Mark AI-generated actions or link to help | `CodeAction.with_tag`, `code_action_documentation` | [Tags](docs/actions.md#mark-generated-actions) and [help entries](docs/actions.md#add-help-for-a-kind-of-action) |
 | Complete text | `completion` | [Completion items and snippets](docs/completion.md) |
 | Compute details, edits or commands on demand | `resolve_completion`, `resolve_code_action` | [Lazy resolution](docs/resolution.md) |
 | Show inline suggestions | `inline_completion` | [Inline completion](docs/inline-and-ranges.md) |

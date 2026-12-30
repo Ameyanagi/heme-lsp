@@ -1,0 +1,237 @@
+namespace heme
+
+// MORE stands for further members of textDocument.codeAction.
+priv const HELP_EDITOR: str = r#"{"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}}MORE}}}"#
+priv const SHOWS_HELP: str = r#","documentationSupport":true"#
+
+priv fn help_for(kind: str, id: str) -> CodeActionDocumentation from {} {
+    CodeActionDocumentation { kind: kind.clone(), command: Command { title: "About $kind", command: id.clone() } }
+}
+
+priv fn help_handlers(move kinds: Vec<str>, move documentation: Vec<CodeActionDocumentation>) -> Handlers<RegState> {
+    Handlers<RegState> {
+        code_actions: .Some(reg_actions), code_action_kinds: move kinds, code_action_documentation: move documentation
+    }
+}
+
+// The codeActionProvider member as sent, or an empty string without one.
+priv fn help_provider(move handlers: Handlers<RegState>, caps: str) -> str from {} fails { ProtocolError, std.json.Bad } {
+    let server = Server.new(move RegState {}, move handlers)
+    let hello = server.handle(INIT.replace("{}", caps))?
+    let sent = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.get_field("codeActionProvider")?
+    let .Some(provider) = sent else { return "" }
+    provider.raw()?.to_str() ?? ""
+}
+
+test "documentation is advertised only to an editor that can show it" {
+    let guide = help_for("refactor", "help.refactor")
+    guide.command.add_argument(18446744073709551615u64)
+    let handlers = help_handlers(move ["quickfix", "refactor.extract"], move [help_for("quickfix", "help.fix"), move guide])
+    handlers.legacy_code_actions = true
+    let bare = r#"{"codeActionKinds":["quickfix","refactor.extract"]}"#
+    let full = r#"{"codeActionKinds":["quickfix","refactor.extract"],"documentation":[{"kind":"quickfix","command":{"title":"About quickfix","command":"help.fix"}},{"kind":"refactor","command":{"title":"About refactor","command":"help.refactor","arguments":[18446744073709551615]}}]}"#
+    assert help_provider(handlers.clone(), HELP_EDITOR.replace("MORE", SHOWS_HELP))? == full
+    for more in ["", r#","documentationSupport":false"#, r#","documentationSupport":null"#, r#","documentationSupport":1"#,
+        r#","documentationSupport":"true""#, r#","documentationSupport":{}"#,
+        r#","documentationSupport":true,"documentationSupport":true"#] {
+        assert help_provider(handlers.clone(), HELP_EDITOR.replace("MORE", more))? == bare
+    }
+    // LSP allows an options object only with literal support.
+    assert help_provider(handlers.clone(), r#"{"textDocument":{"codeAction":{"documentationSupport":true}}}"#)? == "true"
+    let damaged = r#"{"textDocument":{"codeAction":{"documentationSupport":true,"codeActionLiteralSupport":{}}}}"#
+    assert help_provider(handlers.clone(), damaged)? == ""
+    handlers.code_actions = .None
+    assert help_provider(move handlers, HELP_EDITOR.replace("MORE", SHOWS_HELP))? == ""
+}
+
+test "documentation keeps its place beside resolve, progress and a dynamic selector" {
+    let handlers = help_handlers(move [], move [help_for("quickfix", "help.fix")])
+    handlers.resolve_code_action = .Some(reg_resolve_action)
+    handlers.work_done_progress = [.CodeActions]
+    let more = r#","documentationSupport":true,"dataSupport":true,"resolveSupport":{"properties":["command"]}"#
+    let options = r#""codeActionKinds":["quickfix"],"resolveProvider":true,"documentation":[{"kind":"quickfix","command":{"title":"About quickfix","command":"help.fix"}}],"workDoneProgress":true}"#
+    assert help_provider(handlers.clone(), HELP_EDITOR.replace("MORE", more))? == "{$options"
+
+    handlers.dynamic_providers = [.CodeActions]
+    let server = Server.checked(move RegState {}, move handlers)?
+    let caps = HELP_EDITOR.replace("MORE", r#"MORE,"dynamicRegistration":true"#).replace("MORE", more)
+    let hello = server.handle(INIT.replace("{}", caps))?
+    assert std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.get_field("codeActionProvider")?.is_none()
+    let _ = server.handle(READY)?
+    assert server.client.register_provider("actions", .CodeActions)? == 1
+    let call = std.json.Cursor.new(drain_client(mut server.client)?[0])
+    let item = call.field("params")?.field("registrations")?.index(0)?
+    assert item.field("method")?.as_str()? == "textDocument/codeAction"
+    assert item.field("registerOptions")?.raw()?.to_str()? == "{\"documentSelector\":null,$options"
+}
+
+test "registration names the documentation entry that no editor could show" {
+    let first = "code_action_documentation[0]"
+    let orphan = Handlers<RegState> { code_action_documentation: [help_for("quickfix", "help.fix")] }
+    assert_reg_err(orphan, "code_action_documentation", "requires code_actions")
+    for bad in ["", ".fix", "fix..all", "quick fix"] {
+        assert_reg_err(help_handlers(move [], move [help_for(bad, "x")]), "$first.kind", "invalid code action kind")
+    }
+    // Without a list, the only advertised kind is quickfix.
+    assert_reg_err(help_handlers(move [], move [help_for("refactor", "x")]), "$first.kind", "'refactor' is unrelated")
+    let two = help_handlers(move ["quickfix", "refactor.extract"], move [help_for("refactor", "x"), help_for("refactor", "y")])
+    assert_reg_err(two, "code_action_documentation[1].kind", "duplicate")
+    for (title, id, needle) in [
+        ("", "x", "title"), ("Two\nlines", "x", "title"), ("Help", "", "identifier"), ("Help", " x", "identifier"),
+    ] {
+        let entry = CodeActionDocumentation { kind: "quickfix", command: Command { title: title.clone(), command: id.clone() } }
+        assert_reg_err(help_handlers(move [], move [move entry]), "$first.command", needle)
+    }
+    let broken = help_for("quickfix", "x")
+    broken.command.arguments = .Some([JsonValue { raw: "{" }])
+    assert_reg_err(help_handlers(move [], move [move broken]), "$first.command", "arguments")
+
+    // One mistake costs one entry, and the actions stay available.
+    let mixed = help_handlers(move [], move [help_for("refactor", "x"), help_for("quickfix", ""), help_for("quickfix", "y")])
+    let kept = r#"{"codeActionKinds":["quickfix"],"documentation":[{"kind":"quickfix","command":{"title":"About quickfix","command":"y"}}]}"#
+    assert help_provider(move mixed, HELP_EDITOR.replace("MORE", SHOWS_HELP))? == kept
+}
+
+// "quick" is a text prefix of "quickfix" but not its parent.
+priv const HELP_NAMES: [str; 3] = ["quick", "quickfix", "all"]
+priv const HELP_DEPTH: u64 = 3
+
+@derive(Show)
+priv struct HelpTopic { kind: str, runnable: bool }
+
+@derive(Show)
+priv struct HelpTrial { kinds: Vec<str>, topics: Vec<HelpTopic> }
+
+@derive(Eq, Show)
+priv struct HelpOutcome { shown: Vec<str>, accepted: bool }
+
+@derive(Copy, Eq, Show)
+priv enum HelpFault { None, NarrowerOnly, BroaderOnly, TextPrefix, KeepRepeats, KeepBroken }
+
+priv fn draw_help_kind(mut t: std.Tape) -> str from {} {
+    let kind = HELP_NAMES[t.pick(3)].clone()
+    for _ in 0..t.pick(HELP_DEPTH) { kind = "$kind.${HELP_NAMES[t.pick(3)]}" }
+    match t.pick(12) { 0 => "$kind.", 1 => " $kind", _ => kind }
+}
+
+priv fn draw_help(mut t: std.Tape) -> HelpTrial from {} {
+    let trial = HelpTrial { kinds: [], topics: [] }
+    for _ in 0..t.pick(4) { trial.kinds.push(draw_help_kind(mut t)) }
+    for _ in 0..t.pick(5) { trial.topics.push(HelpTopic { kind: draw_help_kind(mut t), runnable: t.pick(6) > 0 }) }
+    trial
+}
+
+// What Heme does with a trial, from its handlers to the editor.
+priv fn advertised_help(trial: HelpTrial) -> HelpOutcome from {} {
+    let handlers = help_handlers(trial.kinds.clone(), move [])
+    for i in 0..trial.topics.len() {
+        let topic = trial.topics[i]
+        handlers.code_action_documentation.push(help_for(topic.kind, if topic.runnable { "help$i" } else { " " }))
+    }
+    let accepted = (try handlers.validate()).is_ok()
+    let shown: Vec<str> = []
+    let provider = help_provider(move handlers, HELP_EDITOR.replace("MORE", SHOWS_HELP)) ?? "damaged"
+    if !provider.is_empty() {
+        let .Ok(options) = try std.json.Cursor.new(provider).decode<CodeActionOptions>() else {
+            return HelpOutcome { shown: ["damaged"], accepted }
+        }
+        for entry in options.documentation { shown.push(entry.command.command.clone()) }
+    }
+    HelpOutcome { shown, accepted }
+}
+
+priv fn help_path(kind: str) -> Option<Vec<str>> from {} {
+    let path = kind.split(".")
+    for part in path {
+        let known = false
+        for name in HELP_NAMES { if name == part { known = true } }
+        if !known { return .None }
+    }
+    .Some(move path)
+}
+
+priv fn help_within(path: Vec<str>, family: Vec<str>) -> bool {
+    if family.len() > path.len() { return false }
+    for i in 0..family.len() { if path[i] != family[i] { return false } }
+    true
+}
+
+// Every kind an action could have here. No path in a trial is longer.
+priv fn help_paths() -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = [[name.clone()] for name in HELP_NAMES]
+    let from = 0u64
+    for _ in 1..HELP_DEPTH {
+        let until = all.len()
+        for i in from..until {
+            for name in HELP_NAMES {
+                let longer = all[i].clone()
+                longer.push(name.clone())
+                all.push(move longer)
+            }
+        }
+        from = until
+    }
+    all
+}
+
+// LSP says that an editor shows an entry when it requests or receives an
+// action of that kind. Look for such an action instead of comparing kinds.
+priv fn useful_help(topic: Vec<str>, families: Vec<Vec<str>>, fault: HelpFault) -> bool {
+    for family in families {
+        match fault {
+            .NarrowerOnly => if help_within(topic, family) { return true },
+            .BroaderOnly => if help_within(family, topic) { return true },
+            .TextPrefix => {
+                let (a, b) = (std.text.join(topic, "."), std.text.join(family, "."))
+                if a.starts_with(b) || b.starts_with(a) { return true }
+            },
+            _ => for action in help_paths() {
+                if help_within(action, family) && help_within(action, topic) { return true }
+            },
+        }
+    }
+    false
+}
+
+priv fn expected_help(trial: HelpTrial, fault: HelpFault) -> HelpOutcome from {} {
+    let families: Vec<Vec<str>> = []
+    for kind in trial.kinds {
+        let .Some(path) = help_path(kind) else { continue }
+        if !families.contains(path) { families.push(move path) }
+    }
+    let accepted = families.len() == trial.kinds.len()
+    if trial.kinds.is_empty() { families.push(["quickfix"]) }
+    let shown: Vec<str> = []
+    let topics: Vec<Vec<str>> = []
+    for i in 0..trial.topics.len() {
+        let topic = trial.topics[i]
+        let path = help_path(topic.kind) ?? []
+        let usable = !path.is_empty() && (topic.runnable || fault is .KeepBroken) && useful_help(path, families, fault) &&
+            (!topics.contains(path) || fault is .KeepRepeats)
+        if !usable {
+            accepted = false
+            continue
+        }
+        shown.push(if topic.runnable { "help$i" } else { " " })
+        topics.push(move path)
+    }
+    HelpOutcome { shown, accepted }
+}
+
+@tag("native")
+test "advertised documentation agrees with a search for an action that shows it" {
+    let options = verify.TrialOptions { name: "action-documentation", seed: 318, trials: 768 }
+    let checked = verify.check_compare<HelpTrial, HelpOutcome>(options, draw_help, advertised_help,
+        { trial: HelpTrial => expected_help(trial, .None) })
+    checked.assert_ok()
+    assert checked is .Sampled { accepted: 768, rejected: 0, masked: 0 }
+
+    // Each plausible mistake in the search must show up as a disagreement.
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [HelpFault.NarrowerOnly, .BroaderOnly, .TextPrefix, .KeepRepeats, .KeepBroken] {
+        let wrong = verify.check_compare<HelpTrial, HelpOutcome>(options, draw_help, advertised_help,
+            { trial: HelpTrial => expected_help(trial, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}

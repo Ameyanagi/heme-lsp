@@ -1,0 +1,144 @@
+namespace heme
+
+@derive(Copy)
+priv struct TagProbe {
+    asked: u64 = 0
+    resolved: u64 = 0
+    shown: bool = false
+}
+
+priv fn tag_offers(mut s: TagProbe, ctx: Context, range: Range, _why: CodeActionContext, mut _client: Client)
+    -> Answer<Vec<CodeAction>> {
+    s.asked += 1
+    s.shown = ctx.supports_action_tag(.LlmGenerated)
+    .Value([
+        CodeAction.quick_fix("Rewrite", ctx.document.edit(range, "X")).with_tag(.LlmGenerated),
+        CodeAction.quick_fix("Trim", ctx.document.edit(range, "Y")),
+        CodeAction.deferred("Draft", 7u64).with_tag(.LlmGenerated),
+        CodeAction.disabled("Ask again", "The model is offline").with_tag(.LlmGenerated),
+    ])
+}
+
+priv fn tag_finish(mut s: TagProbe, ctx: Context, _action: DeferredAction, mut _client: Client)
+    -> Answer<ActionResolution> {
+    s.resolved += 1
+    s.shown = ctx.supports_action_tag(.LlmGenerated)
+    .Value(.Edit(ctx.document.edit(Range { start: pos(0, 0), end: pos(0, 1) }, "Z")))
+}
+
+// MORE stands for further members of textDocument.codeAction.
+priv const TAG_EDITOR: str = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"disabledSupport":true,"dataSupport":true,"resolveSupport":{"properties":["edit"]}MORE}}}"#
+priv const SHOWS_TAGS: str = r#","tagSupport":{"valueSet":[1]}"#
+
+priv fn tag_server(more: str) -> Server<TagProbe> fails { ProtocolError } {
+    let s = Server.new(move TagProbe {}, move Handlers<TagProbe> {
+        code_actions: .Some(tag_offers), resolve_code_action: .Some(tag_finish)
+    })
+    let _ = s.handle(INIT.replace("{}", TAG_EDITOR.replace("MORE", more)))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+// One offered action exactly as the editor received it.
+priv fn tag_offer(mut s: Server<TagProbe>, index: u64) -> str from {} fails { ProtocolError, std.json.Bad } {
+    let list = result_text(s.handle(ACTION_REQUEST)?)?
+    std.json.Cursor.new(list).index(index)?.raw()?.to_str() ?? ""
+}
+
+test "a generated action is marked only in an editor that shows its tag" {
+    let plain = tag_server("")?
+    let bare = result_text(plain.handle(ACTION_REQUEST)?)?
+    assert !plain.service.shown && !bare.contains("tags")
+
+    let able = tag_server(SHOWS_TAGS)?
+    assert able.handle(ACTION_REQUEST.replace(r#""id":"act","#, ""))?.is_empty() && able.service.asked == 0
+    let reply = able.handle(ACTION_REQUEST)?
+    assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "act"
+    let marked = result_text(reply)?
+    assert able.service.shown && able.service.asked == 1
+    // The tag is the only difference between the two replies.
+    assert marked.replace(r#","tags":[1]"#, "") == bare
+    let actions = std.json.Cursor.new(marked).decode<Vec<CodeActionResult>>()?
+    assert actions[0].tags == [CodeActionTag.LlmGenerated] && actions[0].has_edit()
+    assert actions[1].tags.is_empty()
+    assert actions[2].tags == [CodeActionTag.LlmGenerated] && actions[2].is_deferred()
+    assert actions[3].tags == [CodeActionTag.LlmGenerated] && actions[3].disabled.is_some()
+
+    let none = Server.new(move TagProbe {}, move Handlers<TagProbe> {})
+    let _ = none.handle(INIT.replace("{}", TAG_EDITOR.replace("MORE", SHOWS_TAGS)))?
+    let _ = none.handle(READY)?
+    let refused = none.handle(ACTION_REQUEST)?
+    assert error_code(refused)? == -32601 && std.json.Cursor.new(refused[0]).field("id")?.as_str()? == "act"
+}
+
+test "a damaged or unknown tag declaration changes nothing else about the actions" {
+    let plain = tag_server("")?
+    let bare = result_text(plain.handle(ACTION_REQUEST)?)?
+    for declared in [
+        "null", "true", "1", "[1]", "{}", r#"{"valueSet":null}"#, r#"{"valueSet":1}"#, r#"{"valueSet":{"1":1}}"#,
+        r#"{"valueSet":[]}"#, r#"{"valueSet":[2]}"#, r#"{"valueSet":["1"]}"#, r#"{"valueSet":[1,-1]}"#,
+        r#"{"valueSet":[1,null]}"#, r#"{"valueSet":[1],"valueSet":[1]}"#, r#"{"valueSet":[1]},"tagS\u0075pport":null"#,
+    ] {
+        let s = tag_server(r#","tagSupport":VALUE"#.replace("VALUE", declared))?
+        assert result_text(s.handle(ACTION_REQUEST)?)? == bare && !s.service.shown
+    }
+    // A newer editor can list tags that Heme does not know.
+    let newer = tag_server(r#","tagSupport":{"valueSet":[31,1,2,4294967297]}"#)?
+    assert result_text(newer.handle(ACTION_REQUEST)?)?.replace(r#","tags":[1]"#, "") == bare && newer.service.shown
+}
+
+test "resolve repeats the tags it offered and lets an editor leave them out" {
+    let s = tag_server(SHOWS_TAGS)?
+    let draft = tag_offer(mut s, 2)?
+    for returned in [draft.clone(), draft.replace(r#","tags":[1]"#, r#","tags":[]"#), draft.replace(r#","tags":[1]"#, "")] {
+        let done = s.handle(resolve_call("codeAction", returned))?
+        assert done.len() == 1 && std.json.Cursor.new(done[0]).field("id")?.as_str()? == "r-7"
+        let text = result_text(done)?
+        // Everything the editor sent comes back unchanged before the edit.
+        assert text.starts_with(returned[..returned.len() - 1]) && text.contains(r#","edit":{"#)
+    }
+    assert s.service.resolved == 3 && s.service.shown
+    assert s.handle(resolve_call("codeAction", draft).replace(r#""id":"r-7","#, ""))?.is_empty()
+    assert s.service.resolved == 3
+    // An action without data is complete. It comes back byte for byte.
+    let whole = tag_offer(mut s, 0)?
+    assert whole.contains(r#""tags":[1]"#) && result_text(s.handle(resolve_call("codeAction", whole))?)? == whole
+}
+
+test "resolve refuses tags that this editor cannot have received" {
+    for (more, tags) in [
+        ("", "[1]"), ("", "[2]"), ("", "7"), (r#","tagSupport":{"valueSet":[2]}"#, "[1]"),
+        (SHOWS_TAGS, "[2]"), (SHOWS_TAGS, "[1,2]"), (SHOWS_TAGS, r#"["1"]"#), (SHOWS_TAGS, "[null]"), (SHOWS_TAGS, "[1.5]"),
+        (SHOWS_TAGS, "[-1]"), (SHOWS_TAGS, "[[1]]"), (SHOWS_TAGS, "1"), (SHOWS_TAGS, "{}"), (SHOWS_TAGS, r#""1""#),
+        (SHOWS_TAGS, r#"[1],"tags":[1]"#), (SHOWS_TAGS, r#"[1],"t\u0061gs":[2]"#),
+    ] {
+        let s = tag_server(more)?
+        for index in [0u64, 2, 3] {
+            let offered = tag_offer(mut s, index)?.replace(r#","tags":[1]"#, "")
+            let forged = "${offered[..offered.len() - 1]},\"tags\":$tags}"
+            let refused = s.handle(resolve_call("codeAction", forged))?
+            assert refused.len() == 1 && error_code(refused)? == -32602
+            assert std.json.Cursor.new(refused[0]).field("id")?.as_str()? == "r-7"
+        }
+        assert s.service.resolved == 0
+    }
+    // Neither form carries a tag, so neither needs support.
+    let plain = tag_server("")?
+    let draft = tag_offer(mut plain, 2)?
+    for empty in ["null", "[]"] {
+        let returned = "${draft[..draft.len() - 1]},\"tags\":$empty}"
+        assert result_text(plain.handle(resolve_call("codeAction", returned))?)?.contains(r#","edit":{"#)
+    }
+    assert plain.service.resolved == 2
+}
+
+test "action tags keep their wire number and combine once" {
+    assert std.json.encode(CodeActionTag.LlmGenerated) == "1"
+    assert std.json.Cursor.new("1").decode<CodeActionTag>()? == .LlmGenerated
+    for other in ["0", "2", "-1", r#""1""#, "null", "true"] {
+        assert (try std.json.Cursor.new(other).decode<CodeActionTag>()).is_err()
+    }
+    let action = CodeAction.deferred("Draft", 7u64).with_tag(.LlmGenerated).with_tag(.LlmGenerated)
+    assert action.tags == [CodeActionTag.LlmGenerated]
+}
