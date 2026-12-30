@@ -60,26 +60,130 @@ pub struct SemanticTokens {
     pub data: Vec<u64>
 }
 
+// Cached bounds and verified ASCII prefix for the active line. Scanning
+// lazily in 256-byte chunks verifies normal source lines in one SIMD call
+// without scanning untouched tails of huge single-line documents.
+@derive(Copy)
+priv struct SemanticLine {
+    number: u64 = std.u64.MAX
+    start: u64 = 0
+    len: u64 = 0
+    ascii_until: u64 = 0
+    ascii_broken: bool = false
+}
+
+@inline(always)
+priv fn semantic_line_load(doc: Document, mut seen: SemanticLine, line_num: u64) -> Option<()> {
+    if line_num == seen.number { return .Some(()) }
+    let line: [u8] = doc.line(line_num)?
+    seen = SemanticLine {
+        number: line_num
+        start: doc.starts[line_num]
+        len: line.len()
+        ascii_until: 0
+        ascii_broken: false
+    }
+    .Some(())
+}
+
+@inline(always)
+priv fn semantic_line_ascii(text: [u8], mut seen: SemanticLine, need: u64) -> bool {
+    if need <= seen.ascii_until { return true }
+    if seen.ascii_broken || need > seen.len { return false }
+    let target = std.num.min(seen.len, std.num.max(need, seen.ascii_until + 256))
+    let hit = std.bytes.find_non_ascii(text, seen.start + seen.ascii_until, seen.start + target) - seen.start
+    seen.ascii_until = hit
+    if hit < target { seen.ascii_broken = true }
+    need <= hit
+}
+
+// Reuse the closer of the previous token's start or end cursor on the same
+// line so non-overlapping tokens never re-decode preceding Unicode scalars,
+// while overlapping tokens still start from the earlier start cursor.
+@inline
+priv fn semantic_advance_on_line(mut cursor: EditCursor, end_hint: EditCursor, text: [u8], seen: SemanticLine,
+    encoding: Encoding, pos: Position) -> Option<u64> {
+    if !cursor.point.at_or_before(pos) { return .None }
+    if pos.character <= seen.ascii_until {
+        cursor.byte_in_line = pos.character
+        cursor.point = pos
+        return .Some(seen.start + pos.character)
+    }
+    let best_char = seen.ascii_until
+    let best_byte = seen.ascii_until
+    if cursor.point.line == pos.line && cursor.point.character > best_char {
+        best_char = cursor.point.character
+        best_byte = cursor.byte_in_line
+    }
+    if end_hint.point.line == pos.line && end_hint.point.character <= pos.character &&
+        end_hint.point.character > best_char {
+        best_char = end_hint.point.character
+        best_byte = end_hint.byte_in_line
+    }
+    let units = pos.character - best_char
+    let (used, resolved) = resolve_column(text[seen.start + best_byte..seen.start + seen.len], units, encoding)?
+    if resolved != units { return .None }
+    cursor.byte_in_line = best_byte + used
+    cursor.point = pos
+    .Some(seen.start + cursor.byte_in_line)
+}
+
 /// Supply tokens in source order. Measure lengths in the agreed units,
 /// including the actual line terminators when a token spans lines.
 pub fn Document.semantic_tokens(doc: Document, tokens: [SemanticToken]) -> Option<SemanticTokens> from {} {
+    let text: [u8] = doc.text()
+    let encoding = doc.encoding()
+    let utf8 = encoding is .Utf8
     let cursor = EditCursor {}
+    let end_hint = EditCursor {}
+    let seen = SemanticLine {}
     let data = Vec.with_capacity<u64>(tokens.len() * 5)
     for token in tokens {
         let span = token.range
-        if !span.valid() || span.start == span.end || token.token_type >= 65536 || token.modifiers > 2147483647 {
+        let s_line = span.start.line
+        let s_char = span.start.character
+        let e_line = span.end.line
+        let e_char = span.end.character
+        if (s_line | s_char | e_line | e_char | token.modifiers) > 2147483647 || token.token_type >= 65536 {
             return .None
         }
         let last = cursor.point
-        let start = advance_endpoint(mut cursor, doc, span.start)?
-        let end_cursor = cursor
-        let end = advance_endpoint(mut end_cursor, doc, span.end)?
-        let same = last.line == span.start.line
-        let length = if span.start.line == span.end.line {
-            span.end.character - span.start.character
-        } else { doc.encoding().units(doc.text()[start..end]) }
-        data.push(span.start.line - last.line)
-        data.push(if same { span.start.character - last.character } else { span.start.character })
+        if s_line < last.line || (s_line == last.line && s_char < last.character) { return .None }
+        let length: u64 = 0
+        if s_line == e_line {
+            if s_char >= e_char { return .None }
+            semantic_line_load(doc, mut seen, s_line)?
+            if e_char > seen.len { return .None }
+            if semantic_line_ascii(text, mut seen, e_char) {
+                cursor.point = span.start
+                cursor.byte_in_line = s_char
+            } else if utf8 {
+                let start_byte = seen.start + s_char
+                let end_byte = seen.start + e_char
+                if (text[start_byte] & 0xc0u8) == 0x80u8 ||
+                    (e_char < seen.len && (text[end_byte] & 0xc0u8) == 0x80u8) {
+                    return .None
+                }
+                cursor.point = span.start
+                cursor.byte_in_line = s_char
+            } else {
+                let _ = semantic_advance_on_line(mut cursor, end_hint, text, seen, encoding, span.start)?
+                let end_cursor = cursor
+                let _ = semantic_advance_on_line(mut end_cursor, end_hint, text, seen, encoding, span.end)?
+                end_hint = end_cursor
+            }
+            length = e_char - s_char
+        } else {
+            if s_line > e_line { return .None }
+            semantic_line_load(doc, mut seen, s_line)?
+            let start = semantic_advance_on_line(mut cursor, end_hint, text, seen, encoding, span.start)?
+            let end_cursor = cursor
+            let end = advance_endpoint(mut end_cursor, doc, span.end)?
+            length = encoding.units(doc.text()[start..end])
+        }
+        let same = last.line == s_line
+        data.push(s_line - last.line)
+        data.push(if same { s_char - last.character } else { s_char })
         data.push(length)
         data.push(token.token_type)
         data.push(token.modifiers)
@@ -181,16 +285,43 @@ priv fn semantic_vocabulary(settings: Settings, legend: SemanticTokensLegend, cu
 // Decode in document order. A start cursor allows overlap without rescanning
 // an unbounded line prefix for every token. A multiline length may span a
 // CRLF pair, but cannot finish between the CR and LF.
-priv fn semantic_token_end(doc: Document, mut cursor: EditCursor, support: SemanticTokensSupport,
-    point: Position, length: u64, previous_end: u64) -> Option<u64> {
-    let start = advance_endpoint(mut cursor, doc, point)?
+@inline(always)
+priv fn semantic_token_end(doc: Document, text: [u8], encoding: Encoding, mut cursor: EditCursor,
+    mut end_hint: EditCursor, mut seen: SemanticLine, support: SemanticTokensSupport, point: Position,
+    length: u64, previous_end: u64) -> Option<u64> {
+    let end_col = point.character + length
+    semantic_line_load(doc, mut seen, point.line)?
+    if end_col <= seen.len {
+        if semantic_line_ascii(text, mut seen, end_col) {
+            let start = seen.start + point.character
+            if !support.overlapping && start < previous_end { return .None }
+            cursor.point = point
+            cursor.byte_in_line = point.character
+            return .Some(seen.start + end_col)
+        }
+        if encoding is .Utf8 {
+            let start = seen.start + point.character
+            let end = seen.start + end_col
+            if (text[start] & 0xc0u8) == 0x80u8 || (!support.overlapping && start < previous_end) ||
+                (end_col < seen.len && (text[end] & 0xc0u8) == 0x80u8) { return .None }
+            cursor.point = point
+            cursor.byte_in_line = point.character
+            return .Some(end)
+        }
+    } else if !support.multiline {
+        return .None
+    }
+    let start = semantic_advance_on_line(mut cursor, end_hint, text, seen, encoding, point)?
     if !support.overlapping && start < previous_end { return .None }
-    let text: [u8] = doc.text()
-    let limit = if support.multiline { text.len() } else { doc.starts[point.line] + doc.line(point.line)?.len() }
-    let (used, units) = resolve_column(text[start..limit], length, doc.encoding())?
+    let line_end = seen.start + seen.len
+    let limit = if support.multiline { text.len() } else { line_end }
+    let (used, units) = resolve_column(text[start..limit], length, encoding)?
     if units != length { return .None }
     let end = start + used
     if end < text.len() && text[end - 1] == '\r' && text[end] == '\n' { return .None }
+    if end <= line_end {
+        end_hint = EditCursor { point: Position { line: point.line, character: end_col }, byte_in_line: end - seen.start }
+    }
     .Some(end)
 }
 
@@ -198,39 +329,51 @@ priv fn semantic_token_end(doc: Document, mut cursor: EditCursor, support: Seman
 // filtering changed any element. The old side of a delta has no live text.
 priv fn semantic_prepare_tokens(doc: Option<view Document>, vocabulary: SemanticVocabulary, mut data: Vec<u64>)
     -> Option<bool> {
-    if data.len() % 5 != 0 { return .None }
-    let cursor = EditCursor {}
+    let n = data.len()
+    if n % 5 != 0 { return .None }
+    if n == 0 { return .Some(false) }
+    let type_count = vocabulary.types.len()
+    let all_modifiers = vocabulary.all_modifiers
+    let allowed_modifiers = vocabulary.modifiers
     let previous = Position { line: 0, character: 0 }
     let emitted = previous
-    let previous_end: u64 = 0
     let at: u64 = 0
     let write: u64 = 0
     let changed = false
-    while at < data.len() {
+    let support = vocabulary.support
+    let cursor = EditCursor {}
+    let end_hint = EditCursor {}
+    let seen = SemanticLine {}
+    let previous_end: u64 = 0
+    while at + 5 <= n {
         let lines = data[at]
         let column = data[at + 1]
         let length = data[at + 2]
         let kind = data[at + 3]
         let flags = data[at + 4]
-        if lines > 2147483647 || column > 2147483647 || length == 0 || length > 2147483647 ||
-            kind >= vocabulary.types.len() || flags > vocabulary.all_modifiers { return .None }
+        if (lines | column | length) > 2147483647 || length == 0 ||
+            kind >= type_count || flags > all_modifiers { return .None }
         let point = Position {
             line: previous.line + lines
             character: if lines == 0 { previous.character + column } else { column }
         }
-        if !point.valid() { return .None }
+        if (point.line | point.character) > 2147483647 { return .None }
         if doc is .Some(snapshot) {
-            previous_end = semantic_token_end(snapshot, mut cursor, vocabulary.support, point, length, previous_end)?
+            previous_end = semantic_token_end(snapshot, snapshot.text(), snapshot.encoding(), mut cursor,
+                mut end_hint, mut seen, support, point, length, previous_end)?
         }
         if vocabulary.types[kind] {
+            let masked = flags & allowed_modifiers
             if write != at {
                 data[write] = point.line - emitted.line
                 data[write + 1] = if emitted.line == point.line { point.character - emitted.character } else { point.character }
                 data[write + 2] = length
                 data[write + 3] = kind
+                data[write + 4] = masked
+            } else if masked != flags {
+                data[write + 4] = masked
+                changed = true
             }
-            data[write + 4] = flags & vocabulary.modifiers
-            if data[write + 4] != flags { changed = true }
             write += 5
             emitted = point
         } else { changed = true }
@@ -243,25 +386,24 @@ priv fn semantic_prepare_tokens(doc: Option<view Document>, vocabulary: Semantic
 
 // ServerCancelled asks the client to retry the request. An editor that
 // doesn't offer retries still receives the provider's message and data.
-priv fn semantic_token_error(id: jsonrpc.Id, ctx: Context, code: i32, message: str, data: Option<JsonValue>,
+priv fn semantic_token_error(id: jsonrpc.Id, support: SemanticTokensSupport, code: i32, message: str, data: Option<JsonValue>,
     mut out: std.bytes.Bytes) {
     let retry = code == SERVER_CANCELLED
-    let actual = if retry && !ctx.workspace.settings.semantic_tokens_support().server_cancel { REQUEST_FAILED } else { code }
+    let actual = if retry && !support.server_cancel { REQUEST_FAILED } else { code }
     reject_answer(id, actual, message, data, mut out)
 }
 
-priv fn semantic_encode_tokens(id: jsonrpc.Id, ctx: Context, legend: SemanticTokensLegend, custom: bool,
+priv fn semantic_encode_tokens(id: jsonrpc.Id, ctx: Context, allowed: SemanticVocabulary,
     mut answer: Answer<SemanticTokens>, stream: SemanticStream, mut out: std.bytes.Bytes, mut client: Client) {
     let result = move answer
     answer = .Empty
     match move result {
         .Value(tokens) => {
-            let allowed = semantic_vocabulary(ctx.workspace.settings, legend, custom) ?? SemanticVocabulary {}
             if semantic_prepare_tokens(.Some(ctx.document), allowed, mut tokens.data).is_none() {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid semantic tokens", mut out)
             } else { semantic_send_tokens(id, tokens, stream, mut out, mut client) }
         },
         .Empty => jsonrpc.encode_result_null_into(id, mut out),
-        .Error { code, message, data } => semantic_token_error(id, ctx, code, message, data, mut out),
+        .Error { code, message, data } => semantic_token_error(id, allowed.support, code, message, data, mut out),
     }
 }

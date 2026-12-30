@@ -61,29 +61,56 @@ pub fn SemanticTokensDelta.apply(delta: SemanticTokensDelta, previous: SemanticT
     replay_token_edits(delta, previous, mut order)
 }
 
-priv fn replay_token_edits(delta: SemanticTokensDelta, previous: SemanticTokens, mut order: Vec<u64>)
-    -> Option<SemanticTokens> from {} {
-    if previous.data.len() % 5 != 0 { return .None }
-    for value in previous.data { if value > 2147483647 { return .None } }
-    order = Vec.with_capacity<u64>(delta.edits.len())
-    for i in 0..delta.edits.len() { order.push(i) }
-    order.sort_by(|a: u64, b: u64| -> std.Ordering { delta.edits[a].start.cmp(delta.edits[b].start) })
+priv fn replay_token_edits(delta: SemanticTokensDelta, previous: SemanticTokens, mut order: Vec<u64>,
+    check_previous: bool = true) -> Option<SemanticTokens> from {} {
+    let prev_len = previous.data.len()
+    if prev_len % 5 != 0 { return .None }
+    if check_previous {
+        let bad: u64 = 0
+        for value in previous.data { bad |= value }
+        if bad > 2147483647 { return .None }
+    }
+    let edit_count = delta.edits.len()
+    order = Vec.with_capacity<u64>(edit_count)
+    for i in 0..edit_count { order.push(i) }
+    if edit_count > 1 {
+        order.sort_by(|a: u64, b: u64| -> std.Ordering { delta.edits[a].start.cmp(delta.edits[b].start) })
+    }
     let start: u64 = 0
-    let data = Vec.with_capacity<u64>(previous.data.len())
+    let final_len = prev_len
     for i in order {
         let edit = delta.edits[i]
         if edit.start > 2147483647 || edit.delete_count > 2147483647 ||
-            edit.start < start || edit.start > previous.data.len() ||
-            edit.delete_count > previous.data.len() - edit.start { return .None }
-        for j in start..edit.start { data.push(previous.data[j]) }
-        for value in edit.data {
-            if value > 2147483647 { return .None }
-            data.push(value)
-        }
+            edit.start < start || edit.start > prev_len ||
+            edit.delete_count > prev_len - edit.start { return .None }
+        let edit_bad: u64 = 0
+        for value in edit.data { edit_bad |= value }
+        if edit_bad > 2147483647 { return .None }
+        final_len = final_len - edit.delete_count + edit.data.len()
         start = edit.start + edit.delete_count
     }
-    for i in start..previous.data.len() { data.push(previous.data[i]) }
-    if data.len() % 5 != 0 { return .None }
+    if final_len % 5 != 0 { return .None }
+    let data = Vec.with_capacity<u64>(final_len)
+    let pos: u64 = 0
+    let written: u64 = 0
+    for i in order {
+        let edit = delta.edits[i]
+        let keep = edit.start - pos
+        if keep > 0 {
+            data.items.copy_from_slice(written, previous.data, pos, keep)
+            written += keep
+        }
+        let ins = edit.data.len()
+        if ins > 0 {
+            data.items.copy_from_slice(written, edit.data, 0, ins)
+            written += ins
+        }
+        pos = edit.start + edit.delete_count
+    }
+    let tail = prev_len - pos
+    if tail > 0 {
+        data.items.copy_from_slice(written, previous.data, pos, tail)
+    }
     .Some(SemanticTokens { result_id: delta.result_id.clone(), data })
 }
 
@@ -120,13 +147,16 @@ priv fn unique_delta_starts(move delta: SemanticTokensDelta, order: [u64]) -> Se
     SemanticTokensDelta { result_id: move delta.result_id, edits }
 }
 
-priv fn semantic_checked_delta(ctx: Context, legend: SemanticTokensLegend, custom: bool, requested: str,
+priv fn semantic_checked_delta(ctx: Context, allowed: SemanticVocabulary, requested: str,
     move previous: SemanticTokens, move delta: SemanticTokensDelta) -> Option<SemanticTokensDelta> from {} {
     let id = previous.result_id?
     if id != requested { return .None }
+    if delta.edits.is_empty() {
+        let _ = semantic_prepare_tokens(.Some(ctx.document), allowed, mut previous.data)?
+        return .Some(move delta)
+    }
     let order: Vec<u64> = []
-    let current = replay_token_edits(delta, previous, mut order)?
-    let allowed = semantic_vocabulary(ctx.workspace.settings, legend, custom) ?? SemanticVocabulary {}
+    let current = replay_token_edits(delta, previous, mut order, false)?
     let before = semantic_prepare_tokens(.None, allowed, mut previous.data)?
     let after = semantic_prepare_tokens(.Some(ctx.document), allowed, mut current.data)?
     // If either side was filtered, the provider's offsets refer to a
@@ -135,7 +165,7 @@ priv fn semantic_checked_delta(ctx: Context, legend: SemanticTokensLegend, custo
     .Some(unique_delta_starts(move delta, order))
 }
 
-priv fn semantic_encode_delta(id: jsonrpc.Id, ctx: Context, legend: SemanticTokensLegend, custom: bool,
+priv fn semantic_encode_delta(id: jsonrpc.Id, ctx: Context, allowed: SemanticVocabulary,
     requested: str, mut answer: Answer<SemanticTokensUpdate>, stream: SemanticStream, mut out: std.bytes.Bytes,
     mut client: Client) {
     let result = move answer
@@ -143,15 +173,15 @@ priv fn semantic_encode_delta(id: jsonrpc.Id, ctx: Context, legend: SemanticToke
     match move result {
         .Value(.Full(tokens)) => {
             let full = Answer.Value(move tokens)
-            semantic_encode_tokens(id, ctx, legend, custom, mut full, stream, mut out, mut client)
+            semantic_encode_tokens(id, ctx, allowed, mut full, stream, mut out, mut client)
         },
         .Value(.Delta { previous, delta }) => {
-            let checked = semantic_checked_delta(ctx, legend, custom, requested, move previous, move delta)
+            let checked = semantic_checked_delta(ctx, allowed, requested, move previous, move delta)
             if move checked is .Some(result) {
                 semantic_send_delta(id, move result, stream, mut out, mut client)
             } else { reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid semantic token delta", mut out) }
         },
         .Empty => jsonrpc.encode_result_null_into(id, mut out),
-        .Error { code, message, data } => semantic_token_error(id, ctx, code, message, data, mut out),
+        .Error { code, message, data } => semantic_token_error(id, allowed.support, code, message, data, mut out),
     }
 }

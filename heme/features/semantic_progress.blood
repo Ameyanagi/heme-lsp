@@ -4,6 +4,109 @@ namespace heme
 // as diagnostic pulls. Partial token and edit results cannot carry resultId.
 priv struct SemanticStream { limit: u64, token: Option<ProgressToken> = .None }
 
+priv const SEMANTIC_DEC_PAIRS: str =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+priv fn semantic_push_u64_array(mut out: std.bytes.Bytes, data: [u64]) {
+    let pairs: [u8] = SEMANTIC_DEC_PAIRS
+    let chunk: [u8; 2048] = [0u8; 2048]
+    let pos: u64 = 0
+    for i in 0..data.len() {
+        // Allow one comma and up to twenty decimal digits.
+        if pos + 21 > chunk.len() {
+            out.push_bytes(chunk[0..pos])
+            pos = 0
+        }
+        if i > 0 {
+            chunk[pos] = ','
+            pos += 1
+        }
+        let v = data[i]
+        if v < 10 {
+            chunk[pos] = '0' + v.to_u8()
+            pos += 1
+        } else if v < 100 {
+            let p = v << 1
+            chunk[pos] = pairs[p]
+            chunk[pos + 1] = pairs[p + 1]
+            pos += 2
+        } else {
+            pos = std.text.write_decimal(mut chunk, pos, v)
+        }
+    }
+    if pos > 0 { out.push_bytes(chunk[0..pos]) }
+}
+
+// Most token fields are a single digit followed by a separator. Allow
+// another digit for a quarter of the fields. Bytes grows if needed.
+priv fn semantic_data_size(count: u64) -> u64 { 2 * count + count / 4 }
+
+priv fn semantic_edits_size(edits: [SemanticTokensEdit]) -> u64 {
+    let ints = 0u64
+    for edit in edits { ints += edit.data.len() }
+    36 * edits.len() + semantic_data_size(ints)
+}
+
+// Use the same value writers for full replies and borrowed progress batches.
+priv fn semantic_value_start(result_id: Option<str>, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    if result_id is .Some(rid) {
+        out.push_str("\"resultId\":")
+        std.json.push_str(mut out, rid)
+        out.push_byte(',')
+    }
+}
+
+priv fn semantic_write_tokens(data: [u64], result_id: Option<str>, mut out: std.bytes.Bytes) {
+    semantic_value_start(result_id, mut out)
+    out.push_str("\"data\":[")
+    semantic_push_u64_array(mut out, data)
+    out.push_str("]}")
+}
+
+priv fn semantic_write_edits(edits: [SemanticTokensEdit], result_id: Option<str>, mut out: std.bytes.Bytes) {
+    semantic_value_start(result_id, mut out)
+    out.push_str("\"edits\":[")
+    for i in 0..edits.len() {
+        if i > 0 { out.push_byte(',') }
+        let edit = edits[i]
+        out.push_str("{\"start\":")
+        out.push_u64(edit.start)
+        out.push_str(",\"deleteCount\":")
+        out.push_u64(edit.delete_count)
+        if !edit.data.is_empty() {
+            out.push_str(",\"data\":[")
+            semantic_push_u64_array(mut out, edit.data)
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn semantic_reply(id: jsonrpc.Id, result_id: Option<str>, estimate: u64, mut out: std.bytes.Bytes,
+    write: |mut std.bytes.Bytes|) {
+    let extra = if result_id is .Some(rid) { rid.len() + 16 } else { 0u64 }
+    out.reserve(64 + extra + estimate)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"result\":")
+    write(mut out)
+    out.push_str(",\"id\":")
+    jsonrpc.encode_id_into(id, mut out)
+    out.push_byte('}')
+}
+
+priv fn semantic_encode_tokens_reply(id: jsonrpc.Id, tokens: SemanticTokens, mut out: std.bytes.Bytes) {
+    semantic_reply(id, tokens.result_id, semantic_data_size(tokens.data.len()), mut out) { mut dst =>
+        semantic_write_tokens(tokens.data, tokens.result_id, mut dst)
+    }
+}
+
+priv fn semantic_encode_delta_reply(id: jsonrpc.Id, delta: SemanticTokensDelta, mut out: std.bytes.Bytes) {
+    semantic_reply(id, delta.result_id, semantic_edits_size(delta.edits), mut out) { mut dst =>
+        semantic_write_edits(delta.edits, delta.result_id, mut dst)
+    }
+}
+
 priv fn semantic_send_tokens(id: jsonrpc.Id, tokens: SemanticTokens, stream: SemanticStream,
     mut out: std.bytes.Bytes, mut client: Client) {
     let total = tokens.data.len() / 5
@@ -11,30 +114,32 @@ priv fn semantic_send_tokens(id: jsonrpc.Id, tokens: SemanticTokens, stream: Sem
     if limit > 0 && stream.token is .Some(token) && tokens.result_id.is_none() && !tokens.data.is_empty() {
         let at: u64 = 0
         while at < total {
-            // Partial arrays concatenate. Keep the first token of each
-            // chunk relative to the preceding chunk's last token.
+            // Relative positions continue across progress notifications.
             let end = at + std.num.min(limit, total - at)
-            let batch = SemanticTokens { data: tokens.data.slice(5 * at, 5 * end) }
-            emit_partial(mut client, token, move batch)
+            let data = tokens.data.items.slice(5 * at, 5 * end)
+            emit_partial_with(mut client, token, semantic_data_size(data.len())) { mut dst =>
+                semantic_write_tokens(data, .None, mut dst)
+            }
             at = end
         }
         jsonrpc.encode_result_null_into(id, mut out)
-    } else { jsonrpc.encode_result_into(id, tokens, mut out) }
+    } else { semantic_encode_tokens_reply(id, tokens, mut out) }
 }
 
 priv fn semantic_send_delta(id: jsonrpc.Id, move delta: SemanticTokensDelta, stream: SemanticStream,
     mut out: std.bytes.Bytes, mut client: Client) {
-    let limit = partial_limit(client, stream.limit, delta.edits.len())
-    if limit > 0 && stream.token is .Some(token) && delta.result_id.is_none() && !delta.edits.is_empty() {
-        let batch = SemanticTokensDelta { edits: [] }
-        for edit in move delta.edits {
-            batch.edits.push(move edit)
-            if batch.edits.len() == limit {
-                emit_partial(mut client, token, move batch)
-                batch = SemanticTokensDelta { edits: [] }
+    let total = delta.edits.len()
+    let limit = partial_limit(client, stream.limit, total)
+    if limit > 0 && stream.token is .Some(token) && delta.result_id.is_none() && total > 0 {
+        let at = 0u64
+        while at < total {
+            let end = at + std.num.min(limit, total - at)
+            let edits = delta.edits.items.slice(at, end)
+            emit_partial_with(mut client, token, semantic_edits_size(edits)) { mut dst =>
+                semantic_write_edits(edits, .None, mut dst)
             }
+            at = end
         }
-        if !batch.edits.is_empty() { emit_partial(mut client, token, move batch) }
         jsonrpc.encode_result_null_into(id, mut out)
-    } else { jsonrpc.encode_result_into(id, delta, mut out) }
+    } else { semantic_encode_delta_reply(id, delta, mut out) }
 }

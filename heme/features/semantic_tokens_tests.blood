@@ -262,3 +262,321 @@ test "semantic standard names match LSP 3.18 and the modern test editor offers t
         "documentation", "defaultLibrary"
     ]
 }
+
+// Independent scalar-walk reference for Document.semantic_tokens and
+// semantic_prepare_tokens, free of line-cache, ASCII-chunk, or end-hint shortcuts.
+priv fn ref_semantic_offset(doc: Document, pos: Position) -> Option<u64> {
+    if !pos.valid() { return .None }
+    let line = doc.line(pos.line)?
+    let raw: [u8] = line
+    let (used, units) = resolve_column(raw, pos.character, doc.encoding())?
+    if units != pos.character { return .None }
+    .Some(doc.starts[pos.line] + used)
+}
+
+priv fn ref_semantic_tokens(doc: Document, tokens: [SemanticToken]) -> Option<Vec<u64>> from {} {
+    let last = Position { line: 0, character: 0 }
+    let data: Vec<u64> = []
+    for token in tokens {
+        let span = token.range
+        if !span.valid() || span.start == span.end || token.token_type >= 65536 || token.modifiers > 2147483647 {
+            return .None
+        }
+        if !last.at_or_before(span.start) { return .None }
+        let start = ref_semantic_offset(doc, span.start)?
+        let end = ref_semantic_offset(doc, span.end)?
+        let length = if span.start.line == span.end.line {
+            span.end.character - span.start.character
+        } else { doc.encoding().units(doc.text()[start..end]) }
+        data.push(span.start.line - last.line)
+        data.push(if last.line == span.start.line { span.start.character - last.character } else { span.start.character })
+        data.push(length)
+        data.push(token.token_type)
+        data.push(token.modifiers)
+        last = span.start
+    }
+    .Some(move data)
+}
+
+priv fn ref_prepare_tokens(doc: Option<view Document>, vocabulary: SemanticVocabulary, data: [u64])
+    -> Option<(Vec<u64>, bool)> from {} {
+    if data.len() % 5 != 0 { return .None }
+    let previous = Position { line: 0, character: 0 }
+    let emitted = previous
+    let previous_end: u64 = 0
+    let out: Vec<u64> = []
+    let changed = false
+    let at: u64 = 0
+    while at < data.len() {
+        let lines = data[at]
+        let column = data[at + 1]
+        let length = data[at + 2]
+        let kind = data[at + 3]
+        let flags = data[at + 4]
+        if lines > 2147483647 || column > 2147483647 || length == 0 || length > 2147483647 ||
+            kind >= vocabulary.types.len() || flags > vocabulary.all_modifiers { return .None }
+        let point = Position {
+            line: previous.line + lines
+            character: if lines == 0 { previous.character + column } else { column }
+        }
+        if !point.valid() { return .None }
+        if doc is .Some(snapshot) {
+            let start = ref_semantic_offset(snapshot, point)?
+            if !vocabulary.support.overlapping && start < previous_end { return .None }
+            let text: [u8] = snapshot.text()
+            let limit = if vocabulary.support.multiline { text.len() } else { snapshot.starts[point.line] + snapshot.line(point.line)?.len() }
+            let (used, units) = resolve_column(text[start..limit], length, snapshot.encoding())?
+            if units != length { return .None }
+            let end = start + used
+            if end < text.len() && text[end - 1] == '\r' && text[end] == '\n' { return .None }
+            previous_end = end
+        }
+        if vocabulary.types[kind] {
+            let masked = flags & vocabulary.modifiers
+            if masked != flags { changed = true }
+            out.push(point.line - emitted.line)
+            out.push(if emitted.line == point.line { point.character - emitted.character } else { point.character })
+            out.push(length)
+            out.push(kind)
+            out.push(masked)
+            emitted = point
+        } else { changed = true }
+        previous = point
+        at += 5
+    }
+    .Some((move out, changed))
+}
+
+test "semantic chunk boundary, overlapping Unicode, and CR/CRLF rules match the reference across all encodings" {
+    let chunk_offsets: Vec<u64> = [0, 1, 255, 256, 257, 512]
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let u_emoji = encoding.units("🔬")
+        let u_water = encoding.units("水")
+        for prefix_len in chunk_offsets {
+            let line_text = "a".repeat(prefix_len)
+            line_text.push("🔬水xyz\r\nnext\rtail")
+            let doc = Document.new("file:///chunk.txt", "test", 1, move line_text, encoding)
+            let tokens: Vec<SemanticToken> = []
+            if prefix_len >= 4 {
+                tokens.push(SemanticToken {
+                    range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 3 } }
+                    token_type: 0, modifiers: 1
+                })
+                tokens.push(SemanticToken {
+                    range: Range { start: Position { line: 0, character: prefix_len - 2 }, end: Position { line: 0, character: prefix_len } }
+                    token_type: 1, modifiers: 2
+                })
+            }
+            let emoji_end = prefix_len + u_emoji + u_water
+            tokens.push(SemanticToken {
+                range: Range { start: Position { line: 0, character: prefix_len }, end: Position { line: 0, character: emoji_end } }
+                token_type: 0, modifiers: 3
+            })
+            // Non-overlapping ASCII suffix after Unicode (exercises end_hint reuse).
+            tokens.push(SemanticToken {
+                range: Range { start: Position { line: 0, character: emoji_end + 1 }, end: Position { line: 0, character: emoji_end + 3 } }
+                token_type: 1, modifiers: 0
+            })
+            let actual = doc.semantic_tokens(tokens).get()?
+            let expected = ref_semantic_tokens(doc, tokens).get()?
+            assert actual.data == expected
+            for overlapping in [false, true] {
+                for multiline in [false, true] {
+                    let vocab = SemanticVocabulary {
+                        types: [true, true], modifiers: 3, all_modifiers: 3
+                        support: SemanticTokensSupport { multiline, overlapping }
+                    }
+                    let copy = actual.data.clone()
+                    let got = semantic_prepare_tokens(.Some(doc), vocab, mut copy)
+                    let want = ref_prepare_tokens(.Some(doc), vocab, actual.data)
+                    assert got.is_some() == want.is_some()
+                    if want is .Some((w_data, w_changed)) {
+                        assert copy == w_data && got == .Some(w_changed)
+                    }
+                }
+            }
+            // Overlapping inner token after a wider Unicode token must fall back from end_hint to cursor.
+            let wide_span = Range { start: Position { line: 0, character: prefix_len }, end: Position { line: 0, character: emoji_end + 3 } }
+            let inner_span = Range { start: Position { line: 0, character: prefix_len + u_emoji }, end: Position { line: 0, character: emoji_end + 1 } }
+            let after_span = Range { start: Position { line: 0, character: emoji_end + 1 }, end: Position { line: 0, character: emoji_end + 3 } }
+            let overlap_tokens = [
+                SemanticToken { range: wide_span, token_type: 0, modifiers: 0 },
+                SemanticToken { range: inner_span, token_type: 1, modifiers: 0 },
+                SemanticToken { range: after_span, token_type: 0, modifiers: 0 }
+            ]
+            let ov_actual = doc.semantic_tokens(overlap_tokens).get()?
+            assert ov_actual.data == ref_semantic_tokens(doc, overlap_tokens).get()?
+            for overlapping in [false, true] {
+                let vocab = SemanticVocabulary {
+                    types: [true, true], modifiers: 0, all_modifiers: 0
+                    support: SemanticTokensSupport { overlapping }
+                }
+                let copy = ov_actual.data.clone()
+                let got = semantic_prepare_tokens(.Some(doc), vocab, mut copy)
+                let want = ref_prepare_tokens(.Some(doc), vocab, ov_actual.data)
+                assert got.is_some() == want.is_some()
+                if want is .Some((w_data, w_changed)) {
+                    assert copy == w_data && got == .Some(w_changed)
+                }
+            }
+        }
+        // CR/CRLF multiline boundaries: starting at EOL, ending between CR and LF,
+        // spanning full CRLF, and ending right after a standalone CR.
+        let crlf_doc = Document.new("file:///crlf.txt", "test", 1, "ab\r\ncd\ref", encoding)
+        let eol_start: Vec<Vec<u64>> = [
+            [0, 0, 3, 0, 0], // "ab\r" splits CRLF -> reject
+            [0, 0, 4, 0, 0], // "ab\r\n" -> accept iff multiline
+            [0, 2, 1, 0, 0], // "\r" at EOL splits CRLF -> reject
+            [0, 2, 2, 0, 0], // "\r\n" at EOL -> accept iff multiline
+            [1, 0, 3, 0, 0], // "cd\r" standalone CR -> accept iff multiline
+            [1, 0, 4, 0, 0]  // "cd\re" across standalone CR -> accept iff multiline
+        ]
+        for multiline in [false, true] {
+            let vocab = SemanticVocabulary {
+                types: [true], modifiers: 0, all_modifiers: 0
+                support: SemanticTokensSupport { multiline }
+            }
+            for sample in eol_start {
+                let copy = sample.clone()
+                let got = semantic_prepare_tokens(.Some(crlf_doc), vocab, mut copy)
+                let want = ref_prepare_tokens(.Some(crlf_doc), vocab, sample)
+                assert got.is_some() == want.is_some()
+                if want is .Some((w_data, w_changed)) {
+                    assert copy == w_data && got == .Some(w_changed)
+                }
+            }
+        }
+    }
+}
+
+@tag("property")
+test "semantic conversion and validation agree with scalar reference on mixed, multiline, overlapping, and invalid inputs" (seed: u64, mut t: std.Tape) {
+    let atoms = ["a", "bb", "ident", "水", "🔬", "é", "🌊猫"]
+    let breaks = ["\n", "\r\n", "\r"]
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let text = std.bytes.Bytes.new()
+        let lines = 1 + t.pick(5)
+        for line in 0..lines {
+            if line > 0 { text.push_str(breaks[t.pick(breaks.len())]) }
+            let count = t.pick(7)
+            for _ in 0..count { text.push_str(atoms[t.pick(atoms.len())]) }
+        }
+        let doc = Document.new("file:///prop.txt", "test", 1, text.to_str()?, encoding)
+        // Build mixed valid and deliberately perturbed absolute tokens.
+        let tokens: Vec<SemanticToken> = []
+        let cur_line: u64 = 0
+        let cur_char: u64 = 0
+        let token_count = t.pick(10)
+        for _ in 0..token_count {
+            if t.pick(3) == 0 && cur_line + 1 < doc.line_count() {
+                cur_line += 1
+                cur_char = 0
+            }
+            let line_len = doc.line(cur_line).get()?.len()
+            let start_char = cur_char + t.pick(3)
+            let end_line = if t.pick(5) == 0 && cur_line + 1 < doc.line_count() { cur_line + 1 } else { cur_line }
+            let end_char = if end_line == cur_line { start_char + 1 + t.pick(4) } else { t.pick(4) }
+            if t.pick(12) == 0 { start_char = line_len + 1 }
+            let kind = t.pick(3)
+            let flags = t.pick(4)
+            tokens.push(SemanticToken {
+                range: Range {
+                    start: Position { line: cur_line, character: start_char }
+                    end: Position { line: end_line, character: end_char }
+                }
+                token_type: kind, modifiers: flags
+            })
+            if t.pick(4) != 0 { cur_char = start_char }
+        }
+        let fast_conv = doc.semantic_tokens(tokens)
+        let ref_conv = ref_semantic_tokens(doc, tokens)
+        assert fast_conv.is_some() == ref_conv.is_some()
+        if fast_conv is .Some(fc) && ref_conv is .Some(rc) {
+            assert fc.data == rc
+        }
+        // Test semantic_prepare_tokens with raw relative arrays (valid and invalid).
+        let raw: Vec<u64> = []
+        for _ in 0..t.pick(10) {
+            raw.push(t.pick(3))
+            raw.push(t.pick(8))
+            raw.push(t.pick(8))
+            raw.push(t.pick(4))
+            raw.push(t.pick(5))
+        }
+        if t.pick(10) == 0 { raw.push(1) }
+        let vocab = SemanticVocabulary {
+            types: [t.pick(2) == 0, true, t.pick(2) == 0]
+            modifiers: t.pick(4)
+            all_modifiers: 3
+            support: SemanticTokensSupport { multiline: t.pick(2) == 0, overlapping: t.pick(2) == 0 }
+        }
+        let copy_live = raw.clone()
+        let got_live = semantic_prepare_tokens(.Some(doc), vocab, mut copy_live)
+        let want_live = ref_prepare_tokens(.Some(doc), vocab, raw)
+        assert got_live.is_some() == want_live.is_some()
+        if want_live is .Some((w_data, w_changed)) {
+            assert copy_live == w_data && got_live == .Some(w_changed)
+        }
+        let copy_old = raw.clone()
+        let got_old = semantic_prepare_tokens(.None, vocab, mut copy_old)
+        let want_old = ref_prepare_tokens(.None, vocab, raw)
+        assert got_old.is_some() == want_old.is_some()
+        if want_old is .Some((w_data, w_changed)) {
+            assert copy_old == w_data && got_old == .Some(w_changed)
+        }
+    }
+}
+
+test "semantic vocabulary handles escaped names, large legends, duplicate flags, and no-op or poisoned deltas" {
+    // Escaped client names and duplicate optional booleans must match single-pass rules.
+    let escaped_caps = SEMANTIC_CAPS
+        .replace(r#""variable""#, r#""vari\u0061ble""#)
+        .replace(r#""readonly""#, r#""read\u006fnly""#)
+        .replace(r#""requests":"#, r#""multilineTokenSupport":true,"multilineTokenSupport":true,"overlappingTokenSupport":true,"requests":"#)
+    let client = TestClient.with_options(move semantic_test_server(), move TestOptions { capabilities_json: .Some(escaped_caps) })?
+    let support = client.workspace().settings.semantic_tokens_support()
+    assert !support.multiline && support.overlapping
+    client.open("file:///esc.txt", "test", "🔬 水\r\nx")?
+    let tokens = client.semantic_tokens_full("file:///esc.txt")?.get()?
+    assert tokens.data == [0u64, 0, 2, 1, 3, 0, 3, 1, 0, 0, 1, 0, 1, 1, 1]
+    client.shutdown()?
+
+    // Large legend (> 32 types) exercises the map-backed vocabulary lookup.
+    let many_types: Vec<str> = []
+    for i in 0..40 { many_types.push("custom_$i") }
+    let large_legend = SemanticTokensLegend { token_types: many_types, token_modifiers: ["readonly"] }
+    let large_handlers = SemanticHandlers<SemanticExample> {
+        legend: large_legend.clone()
+        semantic_tokens_full: .Some(semantic_fixed_tokens)
+    }
+    let state = SemanticExample { cached: .Some(SemanticTokens { data: [0, 0, 2, 39, 1] }) }
+    let large_server = Server.new(move state, move Handlers<SemanticExample> { semantic: large_handlers })
+    let large_client = TestClient.with_options(move large_server, move TestOptions.semantic(.Utf16, large_legend))?
+    large_client.open("file:///big.txt", "test", "ok")?
+    assert large_client.semantic_tokens_full("file:///big.txt")?.get()?.data == [0u64, 0, 2, 39, 1]
+    large_client.shutdown()?
+
+    // No-op delta with invalid previous tokens and non-empty delta overwriting a poisoned previous integer must reject.
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full_delta = .Some(semantic_given_delta)
+    let poisoned = SemanticTokens { result_id: .Some("答/1"), data: [0, 0, 2, 0, 2147483648] }
+    let delta_server = Server.new(
+        move SemanticExample { cached: .Some(move poisoned), delta: .Some(SemanticTokensDelta { edits: [] }) },
+        move Handlers<SemanticExample> { semantic: group }
+    )
+    let _ = delta_server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = delta_server.handle(READY)?
+    let _ = delta_server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let method = "textDocument/semanticTokens/full/delta"
+    let params = semantic_wire_params(method)
+    semantic_wire_error(mut delta_server, method, params, -32603)?
+    // Even if an edit replaces the poisoned integer with a valid one, previous is still invalid.
+    delta_server.service.delta = .Some(SemanticTokensDelta {
+        edits: [SemanticTokensEdit { start: 4, delete_count: 1, data: [0] }]
+    })
+    semantic_wire_error(mut delta_server, method, params, -32603)?
+    // No-op delta where previous no longer fits the live document must also reject.
+    delta_server.service.cached = .Some(SemanticTokens { result_id: .Some("答/1"), data: [0, 0, 99, 0, 0] })
+    delta_server.service.delta = .Some(SemanticTokensDelta { edits: [] })
+    semantic_wire_error(mut delta_server, method, params, -32603)?
+}

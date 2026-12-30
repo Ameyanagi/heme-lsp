@@ -277,12 +277,15 @@ Two native tests limit allocations for an early edit and a planned batch in docu
 
 The [dispatch benchmarks](../verification/dispatch_performance_tests.blood) measure a complete `didOpen` and `didClose` pair through `Server.handle`. They cover short text, a 1 MiB line, and 16,384 lines with Unicode and escaped line endings. A separate allocation check sends a 1 MiB open, full replacement and hover with an extension field. It allows the JSON-RPC envelope, the decoded document where needed and a small margin. An extra full copy of any parameter object exceeds that budget.
 
+The [semantic token benchmarks](../heme/features/semantic_performance_tests.blood) separate range conversion, validation, filtering, delta replay and reply encoding. The `full_request` cases exercise an initialized server, including the provider's copy of its results. The `send_partial` case sends 10,000 tokens in 20 batches. Check allocated bytes alongside the elapsed times. The [reference tests](../heme/features/semantic_tokens_tests.blood) compare absolute positions and relative data across all three encodings, including overlapping tokens and CRLF boundaries.
+
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_dispatch_open --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --release --seeds 16384 -k 'ordered inserts'
 blood test --release --seeds 65536 -k 'mixed edits'

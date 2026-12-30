@@ -88,10 +88,14 @@ priv fn semantic_requests(settings: Settings) -> SemanticRequests fails { std.js
 // request negotiation; baseline inline values and inlay hints are static
 // client-to-server requests whose optional capability objects only carry
 // dynamicRegistration and lazy resolveSupport.
-priv fn semantic_negotiate<S>(mut handlers: SemanticHandlers<S>, settings: Settings) {
+priv fn semantic_negotiate<S>(mut handlers: SemanticHandlers<S>, settings: Settings) -> SemanticVocabulary from {} {
+    let vocabulary = SemanticVocabulary {}
     if handlers.semantic_tokens_full.is_some() || handlers.semantic_tokens_range.is_some() {
         let requests = semantic_requests(settings) ?? SemanticRequests {}
-        if !handlers.legend.valid() || (try semantic_vocabulary(settings, handlers.legend, handlers.send_custom_tokens)).is_err() {
+        if handlers.legend.valid() && (requests.full || requests.range) {
+            let allowed = try semantic_vocabulary(settings, handlers.legend, handlers.send_custom_tokens)
+            if move allowed is .Ok(value) { vocabulary = move value } else { requests = SemanticRequests {} }
+        } else {
             requests = SemanticRequests {}
         }
         if !requests.full { handlers.semantic_tokens_full = .None }
@@ -102,6 +106,7 @@ priv fn semantic_negotiate<S>(mut handlers: SemanticHandlers<S>, settings: Setti
     if handlers.inlay_hint.is_none() || !settings.inlay_hint_resolve_support().any() {
         handlers.inlay_hint_resolve = .None
     }
+    vocabulary
 }
 
 priv fn semantic_capabilities<S>(handlers: SemanticHandlers<S>, mut caps: ServerCapabilities) {
@@ -152,8 +157,8 @@ priv fn semantic_selection(doc: Document, span: Range) -> Option<Range> {
     .Some(Range { start, end })
 }
 
-priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHandlers<S>, workspace: Workspace,
-    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHandlers<S>, vocabulary: SemanticVocabulary,
+    workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
     let .Some(query) = semantic_query(handlers, req.method) else { return false }
     let raw: view str = raw_params(req.params)
     let params = std.json.Cursor.new(raw)
@@ -167,20 +172,54 @@ priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHand
         }
         return true
     }
-    let item = required_member(params, "textDocument")?
-    let uri = required_member(item, "uri")?.as_str()?
-    let _ = progress_token(params, "workDoneToken")?
+    let want_partial = query is .Full | .Delta | .Range
+    let want_previous = query is .Delta(_)
+    let want_range = query is .Range | .Inline | .Hints
+    let want_context = query is .Inline(_)
+    let fields = params
+    let uri_opt: Option<str> = .None
+    let work_done_seen = false
     let stream = SemanticStream { limit: handlers.partial_batch_size }
-    if query is .Full | .Delta | .Range {
-        stream.token = progress_token(params, "partialResultToken")?
+    let previous_opt: Option<str> = .None
+    let selection: Option<Range> = .None
+    let stopped: Option<InlineValueContext> = .None
+    while fields.next_field()? is .Some(member) {
+        if member.key_eq("textDocument") {
+            if uri_opt.is_some() { fail repeated_field(fields.offset()) }
+            uri_opt = .Some(required_member(member.value, "uri")?.as_str()?)
+        } else if member.key_eq("workDoneToken") {
+            if work_done_seen { fail repeated_field(fields.offset()) }
+            work_done_seen = true
+            let _ = member.value.decode<ProgressToken>()?
+        } else if want_partial && member.key_eq("partialResultToken") {
+            if stream.token.is_some() { fail repeated_field(fields.offset()) }
+            stream.token = .Some(member.value.decode<ProgressToken>()?)
+        } else if want_previous && member.key_eq("previousResultId") {
+            if previous_opt.is_some() { fail repeated_field(fields.offset()) }
+            previous_opt = .Some(member.value.as_str()?)
+        } else if want_range && member.key_eq("range") {
+            if selection.is_some() { fail repeated_field(fields.offset()) }
+            selection = .Some(member.value.decode<Range>()?)
+        } else if want_context && member.key_eq("context") {
+            if stopped.is_some() { fail repeated_field(fields.offset()) }
+            stopped = .Some(member.value.decode<InlineValueContext>()?)
+        }
     }
-    let previous = if query is .Delta(_) { required_member(params, "previousResultId")?.as_str()? } else { "" }
-    let selection: Option<Range> = if query is .Full(_) || query is .Delta(_) {
-        .None
-    } else { .Some(required_member(params, "range")?.decode<Range>()?) }
-    let stopped: Option<InlineValueContext> = if query is .Inline(_) {
-        .Some(required_member(params, "context")?.decode<InlineValueContext>()?)
-    } else { .None }
+    let .Some(uri) = move uri_opt else {
+        fail missing_field(params.offset(), "textDocument")
+    }
+    let previous = if want_previous {
+        let .Some(prev) = move previous_opt else {
+            fail missing_field(params.offset(), "previousResultId")
+        }
+        prev
+    } else { "" }
+    if want_range && selection.is_none() {
+        fail missing_field(params.offset(), "range")
+    }
+    if want_context && stopped.is_none() {
+        fail missing_field(params.offset(), "context")
+    }
     if (selection is .Some(r) && !r.valid()) || (stopped is .Some(c) && !c.stopped_location.valid()) {
         reject(req.id, INVALID_PARAMS, "Invalid range", mut out)
         return true
@@ -191,12 +230,12 @@ priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHand
         let answer = run(mut service, ctx, mut client)
         // Release the callback borrow before streaming through the same client.
         let result = std.mem.replace(mut answer, .Empty)
-        semantic_encode_tokens(req.id, ctx, handlers.legend, handlers.send_custom_tokens, mut result, stream,
+        semantic_encode_tokens(req.id, ctx, vocabulary, mut result, stream,
             mut out, mut client)
     } else if query is .Delta(run) {
         let answer = run(mut service, ctx, previous, mut client)
         let result = std.mem.replace(mut answer, .Empty)
-        semantic_encode_delta(req.id, ctx, handlers.legend, handlers.send_custom_tokens, previous, mut result, stream,
+        semantic_encode_delta(req.id, ctx, vocabulary, previous, mut result, stream,
             mut out, mut client)
     } else if selection is .Some(requested) {
         let .Some(span) = semantic_selection(doc, requested) else {
@@ -206,7 +245,7 @@ priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHand
         if query is .Range(run) {
             let answer = run(mut service, ctx, span, mut client)
             let result = std.mem.replace(mut answer, .Empty)
-            semantic_encode_tokens(req.id, ctx, handlers.legend, handlers.send_custom_tokens, mut result, stream,
+            semantic_encode_tokens(req.id, ctx, vocabulary, mut result, stream,
                 mut out, mut client)
         } else if query is .Inline(run) && stopped is .Some(context) {
             let .Some(location) = semantic_selection(doc, context.stopped_location) else {
