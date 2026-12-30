@@ -1,0 +1,223 @@
+namespace checks
+
+// A real Python provider handles each didChange, rebuilds the symbol index
+// and publishes diagnostics. Keep the peer independent of Heme's types.
+priv const PYTHON_URI: str = "file:///measurements.py"
+priv const WARMUPS: u64 = 10
+priv const SAMPLES: u64 = 100
+
+priv fn python_source(functions: u64) -> str {
+    let text = std.text.Builder.new()
+    for i in 0..functions {
+        text.push_str("def scale_$i(value: int) -> int:\r\n")
+        text.push_str("    \"\"\"Convert a reading.\"\"\"\r\n    return value + $i\r\n\r\n")
+    }
+    text.push_str("def 計算(value):\r\n    return value * 2\r\n\r\nlabel = \"🔬\"; 計算(7)\r\n")
+    text.finish()
+}
+
+priv fn on_row(line: u64, start: u64, end: u64) -> Span {
+    Span { start: Point { line, character: start }, end: Point { line, character: end } }
+}
+
+@derive(std.Json)
+priv struct PythonProblem { range: Span, severity: u64, source: str, code: str, message: str }
+
+priv fn python_diagnostics(body: str, version: u64, call: u64, broken: bool) fails { std.json.Bad, Failure } {
+    let root = std.json.Cursor.new(body)
+    let params = root.field("params")?
+    expect(root.field("jsonrpc")?.as_str()? == "2.0" && root.get_field("id")?.is_none() &&
+        root.field("method")?.as_str()? == "textDocument/publishDiagnostics" &&
+        params.field("uri")?.as_str()? == PYTHON_URI && params.field("version")?.as_u64()? == version,
+        "Expected Python diagnostics for version $version")?
+    let items = params.field("diagnostics")?.decode<Vec<PythonProblem>>()?
+    if !broken {
+        expect(items.is_empty(), "Unexpected Python diagnostic after repair or reindex")?
+        return
+    }
+    expect(items.len() == 1 && items[0].code == "mismatched-bracket" &&
+        items[0].message == "Closing ']' does not match '('" && items[0].source == "heme-python" &&
+        items[0].severity == 1 && items[0].range == on_row(call, 18, 19), "Missing or misplaced Python diagnostic")?
+}
+
+@derive(std.Json)
+priv struct PythonLocation { uri: str, range: Span }
+
+priv fn python_answer(body: str, id: u64, method: str, definition: u64) fails { std.json.Bad, Failure } {
+    let root = std.json.Cursor.new(body)
+    expect(root.field("jsonrpc")?.as_str()? == "2.0" && root.field("id")?.as_u64()? == id &&
+        root.get_field("error")?.is_none(), "Unexpected $method reply")?
+    let result = root.field("result")?
+    let call = on_row(definition + 3, 14, 16)
+    if method == "hover" {
+        expect(result.field("contents")?.field("value")?.as_str()? == "def 計算(value):" &&
+            result.field("range")?.decode<Span>()? == call, "Stale hover after reindex")?
+        return
+    }
+    let locations = result.decode<Vec<PythonLocation>>()?
+    let refs = method == "references"
+    let count: u64 = if refs { 2 } else { 1 }
+    expect(locations.len() == count && locations[0].uri == PYTHON_URI &&
+        locations[0].range == on_row(definition, 4, 6), "Stale definition after reindex")?
+    if refs {
+        expect(locations[1].uri == PYTHON_URI && locations[1].range == call, "Stale call site after reindex")?
+    }
+}
+
+priv fn python_lookup(mut child: std.sys.IoChild, method: str, id: u64, definition: u64) -> u64
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let template = r#"{"jsonrpc":"2.0","method":"textDocument/METHOD","id":ID,"params":{"textDocument":{"uri":URI},"position":POINTCONTEXT}}"#
+    let point = Point { line: definition + 3, character: 14 }
+    let context = if method == "references" { r#","context":{"includeDeclaration":true}"# } else { "" }
+    let wire = std.bytes.Bytes.new()
+    append(mut wire, template.replace("METHOD", method).replace("ID", "$id").replace("URI", std.json.encode(PYTHON_URI))
+        .replace("POINT", std.json.encode(point)).replace("CONTEXT", context))
+    let timed = exchange(mut child, wire)?
+    python_answer(timed.body, id, method, definition)?
+    timed.elapsed
+}
+
+priv fn python_samples(mut child: std.sys.IoChild, functions: u64, mut rows: Vec<Sample>)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    check_init(exchange(mut child, wire)?.body, "utf-16")?
+    let source = python_source(functions)
+    let definition = 4 * functions
+    let version: u64 = 1
+    wire.clear()
+    open_document(mut wire, PYTHON_URI, source, "python")
+    python_diagnostics(exchange(mut child, wire)?.body, version, definition + 3, false)?
+    let errors: Vec<u64> = []
+    let repairs: Vec<u64> = []
+    let shifts: Vec<u64> = []
+    let hovers: Vec<u64> = []
+    let jumps: Vec<u64> = []
+    let references: Vec<u64> = []
+    for i in 0..(WARMUPS + SAMPLES) {
+        for broken in [true, false] {
+            let text = if broken { "]" } else { ")" }
+            let patch = Patch { text, range: .Some(on_row(definition + 3, 18, 19)) }
+            version += 1
+            wire.clear()
+            change(mut wire, PYTHON_URI, version, move [patch])
+            let reply = exchange(mut child, wire)?
+            python_diagnostics(reply.body, version, definition + 3, broken)?
+            if i >= WARMUPS {
+                if broken { errors.push(reply.elapsed) } else { repairs.push(reply.elapsed) }
+            }
+        }
+        // Move both the declaration and its use. Cached locations from
+        // the previous version must fail even if the signature is unchanged.
+        let insert = i % 2 == 0
+        let head = Point { line: 0, character: 0 }
+        let end = Point { line: if insert { 0 } else { 1 }, character: 0 }
+        let text = if insert { "# recalibrated 🔬\r\n" } else { "" }
+        let patch = Patch { text, range: .Some(Span { start: head, end }) }
+        definition = if insert { definition + 1 } else { definition - 1 }
+        version += 1
+        wire.clear()
+        change(mut wire, PYTHON_URI, version, move [patch])
+        let reply = exchange(mut child, wire)?
+        python_diagnostics(reply.body, version, definition + 3, false)?
+        let hover_time = python_lookup(mut child, "hover", 3 * i, definition)?
+        let jump_time = python_lookup(mut child, "definition", 3 * i + 1, definition)?
+        let reference_time = python_lookup(mut child, "references", 3 * i + 2, definition)?
+        if i >= WARMUPS {
+            shifts.push(reply.elapsed)
+            hovers.push(hover_time)
+            jumps.push(jump_time)
+            references.push(reference_time)
+        }
+    }
+    record(mut rows, "python-diagnose", source.len(), 1, move errors)
+    record(mut rows, "python-repair", source.len(), 1, move repairs)
+    record(mut rows, "python-reindex", source.len(), 1, move shifts)
+    record(mut rows, "python-hover", source.len(), 0, move hovers)
+    record(mut rows, "python-definition", source.len(), 0, move jumps)
+    record(mut rows, "python-references", source.len(), 0, move references)
+    wire.clear()
+    finish(mut wire)
+    check_stop(exchange(mut child, wire)?.body)?
+}
+
+// An acknowledgement alone cannot distinguish a request cancelled while
+// queued from one whose callback actually observed the flag.
+priv fn observed_cancel(ack: str, next: str, id: u64, observed: u64) -> bool fails { Failure, std.json.Bad } {
+    let error = std.json.Cursor.new(ack)
+    let result = std.json.Cursor.new(next)
+    expect(error.field("jsonrpc")?.as_str()? == "2.0" && error.field("id")?.as_u64()? == id &&
+        error.get_field("result")?.is_none() && code(ack)? == -32800, "Expected cancellation of the outstanding hover")?
+    expect(result.field("jsonrpc")?.as_str()? == "2.0" && result.field("id")?.as_u64()? == id + 1 &&
+        result.get_field("error")?.is_none(), "Unexpected recovery reply")?
+    let text = result.field("result")?.field("contents")?.field("value")?.as_str()?
+    if text == "quick $observed" { return false }
+    expect(text == "quick ${observed + 1}", "Unexpected number of observed cancellations")?
+    true
+}
+
+// The Python provider is synchronous. Use the threaded fixture to time
+// cancellation and the first subsequent request independently. A "quick"
+// hover returns the number of callbacks that actually saw the flag.
+priv fn cancellation_samples(mut s: Session, mut rows: Vec<Sample>) -> u64
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    begin(mut s)?
+    let cancelled: Vec<u64> = []
+    let recovered: Vec<u64> = []
+    let observed: u64 = 0
+    let attempts: u64 = 0
+    while observed < WARMUPS + SAMPLES {
+        attempts += 1
+        expect(attempts <= (WARMUPS + SAMPLES) * 3, "Too few callbacks started before cancellation")?
+        let id = 2 * attempts
+        let cancel_wire = std.bytes.Bytes.new()
+        append(mut cancel_wire, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$id"))
+        let probe = std.bytes.Bytes.new()
+        hover(mut probe, "untitled:quick", Point { line: 0, character: 0 }, id + 1)
+        request(mut s, "$id", "wait")?
+        expect(receive(mut s, 2 * MS)?.is_none() && s.input.is_empty(), "Waiting hover returned early")?
+        let ack = exchange(mut s.child, cancel_wire)?
+        let next = exchange(mut s.child, probe)?
+        if !observed_cancel(ack.body, next.body, id, observed)? { continue }
+        observed += 1
+        if observed > WARMUPS {
+            cancelled.push(ack.elapsed)
+            recovered.push(next.elapsed)
+        }
+    }
+    record(mut rows, "threaded-cancel", "wait".len(), 0, move cancelled)
+    record(mut rows, "threaded-recovery", "quick".len(), 0, move recovered)
+    let wire = std.bytes.Bytes.new()
+    finish(mut wire)
+    check_stop(exchange(mut s.child, wire)?.body)?
+    attempts - observed
+}
+
+@derive(std.Json)
+priv struct WorkloadReport {
+    warmups: u64
+    cancelled_before_start: u64
+    samples: Vec<Sample>
+}
+
+priv fn workload(python: str, fixture: str)
+    needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let rows: Vec<Sample> = []
+    for functions in [64u64, 1024u64] {
+        let child = spawn(python)?
+        try { python_samples(mut child, functions, mut rows)? } catch {
+            err => { child.abort(); fail err },
+        }
+        let result = child.close()?
+        expect(result.status == .Code(0) && result.stdout.is_empty(), "Python provider failed to shut down")?
+    }
+    let s = Session { child: spawn(fixture)? }
+    let skipped = try { cancellation_samples(mut s, mut rows)? } catch {
+        err => { s.child.abort(); fail err },
+    }
+    let result = s.child.close()?
+    expect(result.status == .Code(0) && result.stdout.is_empty(), "Threaded fixture failed to shut down")?
+    let report = WorkloadReport { warmups: WARMUPS, cancelled_before_start: skipped, samples: move rows }
+    std.sys.Stdio.write_out(std.json.encode(report))?
+    std.sys.Stdio.write_out("\n")?
+}

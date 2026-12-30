@@ -222,6 +222,8 @@ blood test --tsan --tag threads
 
 ## External checks
 
+For a complete edit and navigation cycle with a downstream analyzer, see [the Python workload and cancellation benchmark](workload.md). Run `scripts/bench-workload.sh > workload.json` after fetching dependencies.
+
 ```sh
 blood build --release example.main -o notes-lsp
 blood build --release checks.main -o heme-checks

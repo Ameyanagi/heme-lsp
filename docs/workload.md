@@ -1,0 +1,70 @@
+# Measure a real analyzer and request cancellation
+
+Run these commands from the workspace root with the pinned Blood compiler.
+
+```sh
+scripts/fetch.sh
+scripts/bench-workload.sh > workload.json
+```
+
+The [build script](../scripts/bench-workload.sh) fetches the source of
+[Heme Python at bcfa228](https://github.com/Ameyanagi/heme-python-lsp/tree/bcfa2280fa78525006e5081ff891602979141709/src)
+and compiles it against the Heme sources in this checkout. It uses the workspace lockfile
+and a temporary directory. You can supply a local clone containing that commit
+with `scripts/bench-workload.sh ../heme-python-lsp`. Changes in that clone's
+working tree have no effect. Manually dispatched CI runs include
+`workload.json` in the latency artifact.
+
+## Python analysis and navigation
+
+The [independent Blood peer](../checks/workload.blood) sends UTF-16
+requests over pipes for two generated CRLF modules. They have 64 and 1,024
+helper functions, followed by a declaration and a call to `計算` after an emoji.
+The real provider tokenizes and analyzes the module and rebuilds its symbol
+index for each edit. It does not run the Python code.
+
+Each cycle measures six exchanges in this order.
+
+| Row | Timed exchange | Checked after receiving the frame |
+| --- | --- | --- |
+| `python-diagnose` | Replace the call's closing parenthesis with `]` | Exactly one bracket error, including its code, message, source, severity and UTF-16 range |
+| `python-repair` | Restore the parenthesis | An empty diagnostic publication |
+| `python-reindex` | Insert or remove the first line | An empty publication for the new version |
+| `python-hover` | Hover over the call | Signature and current call range |
+| `python-definition` | Jump from the call | Current declaration URI and range |
+| `python-references` | Include the declaration | Both updated locations |
+
+Every publication must identify the right document and version. Moving the first
+line makes stale locations observable. Index maintenance is included in all
+three edit measurements. The navigation rows query the index built by the
+preceding edit. They measure a single open module and exclude editor rendering.
+
+## Threaded cancellation
+
+Heme Python uses synchronous stdio. The two `threaded-` rows exercise the
+[concurrent fixture](../tests/cancellation/main.blood) in a separate process.
+
+1. Start a waiting hover. It polls its flag about once per 50 µs of work.
+   Allow it 2 ms to start, outside the timing window.
+2. Time `$/cancelRequest` through the complete `-32800` reply with the original ID.
+3. Time the next hover and check the number of callbacks that observed cancellation.
+
+If the counter stayed unchanged, the request may have been cancelled before
+the callback started. Discard both latencies and report that attempt in
+`cancelled_before_start`. Unexpected counts, IDs or errors fail the run.
+The acknowledgement can arrive before the callback stops. The recovery row
+measures how soon the same session can serve a new request.
+
+## Reading the report
+
+The peer discards 10 warm-up cycles and keeps 100 observations per row.
+Each timer starts before writing a prepared message and stops at the complete
+response frame. JSON validation runs outside that interval. The `samples` array
+records initial document size in bytes, edits per message, sample count,
+median, p95, p99 and maximum latency in nanoseconds. The median averages
+the two middle observations. The other percentiles use nearest rank.
+
+For comparisons, alternate runs on the same host with identical compiler and
+provider revisions. Keep each report. Scheduling, allocator state and analyzer
+cost can dominate individual timings. Use the [snapshot benchmarks](verification.md#external-checks)
+to isolate copying, line indexing and change detection.
