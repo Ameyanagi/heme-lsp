@@ -18,24 +18,29 @@ verify_vm() {
 }
 
 verify_models() {
+    local log table report
+    mkdir -p dist
+    rm -f dist/model-coverage.json
     blood test --frozen --tag model
-    local log table
     if ! log=$(blood test --frozen --tag coverage --show-output --no-color 2>&1); then
         printf '%s\n' "$log" >&2
         return 1
     fi
-    printf '%s\n' "$log"
+    sed '/^HEME_COVERAGE=/d' <<<"$log"
+    report=$(sed -n 's/^HEME_COVERAGE=//p' <<<"$log")
     table=$(sed -n '/^| /p' <<<"$log")
-    if [[ $table != *'| **Total** |'* ]]; then
+    if [[ $table != *'| **Total** |'* || $report != '{'*'}' || $report == *$'\n'* ]]; then
         echo 'Missing Blood model coverage report' >&2
         return 1
     fi
+    printf '%s\n' "$report" >dist/model-coverage.json
+    echo 'Model goals and hit counts are in dist/model-coverage.json'
     if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
         {
             echo '## Bounded verification'
             echo
             printf '%s\n\n' "$table"
-            echo 'Blood replayed the reachable transitions against Heme. Goals are required behaviors in these finite graphs. Depth is the longest shortest path from an initial state.'
+            echo 'Blood replayed the reachable transitions against Heme. Goals are required behaviors in these finite graphs. Depth is the longest shortest path from an initial state. Download the model-coverage artifact for the named goals and hit counts.'
         } >>"$GITHUB_STEP_SUMMARY"
     fi
 }

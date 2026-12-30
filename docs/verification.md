@@ -20,6 +20,14 @@ blood test --frozen --tag model --skip-tag native --engine vm
 
 The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test prints the table. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
+After a successful run, read `dist/model-coverage.json` or download the **model-coverage** artifact from CI. The file contains the same totals, the kind of proof for each model and a list of the required behaviors with their measured hit counts. To see exactly which deadline cases ran, for example, use this optional query.
+
+```sh
+jq '.models[] | select(.name == "Editor reply deadlines") | .goals' dist/model-coverage.json
+```
+
+A hit is an edge that satisfied the named condition in a completed replay. Several conditions can hold on one edge. These counts describe inputs to the finite model. They say nothing about real-world frequency. An unsuccessful model run clears the local report to prevent a stale result from being mistaken for a pass.
+
 The [reporter](../verification/coverage_tests.blood) and its [shared test helper](../heme/testing/replay_tests.blood) use [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
 
 - **States** counts the distinct states the implementation replay reached. A refinement row counts concrete snapshots.
