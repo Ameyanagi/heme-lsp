@@ -64,6 +64,14 @@ jq '.matrices[] | select(.name == "Deferred edits and commands") | .goals' dist/
 
 Declare expected conditions with [`heme_verify.Matrix`](../heme_verify/matrix.blood) before enumerating inputs. Use `.Reachable` for a path the test must exercise and `.Always` for a condition that must hold every time it is observed. Count an input with `case_checked()` after all its assertions, including on paths where Heme refuses a request. Pass the expected number of cases to `finish`. A missing case, unobserved condition or failed invariant fails the test. Add the matrix to the reporter and review the new totals.
 
+The **Completion promises** matrix checks all 15 nonempty subsets of
+detail, documentation, imports and commands against the 16 subsets an
+editor can resolve. Its 240 cases check what appears on all three offered
+items, which properties the resolver sees, whether the client keeps
+resolution data, and the result after one item is selected. The editor's
+support and the provider's promises determine the expected answer
+independently of Heme's data stamp.
+
 The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
 
 The [pull diagnostics model](pull-verification.md) checks document and workspace results as text changes, becomes unreadable, or is closed and reopened. It exercises both cached replies and new results. The provider owns the result IDs.
