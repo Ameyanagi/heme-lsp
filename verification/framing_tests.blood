@@ -1,0 +1,182 @@
+namespace conformance
+
+// Two hand-written frames cut at named byte offsets. The model knows only where
+// each frame ends. It never parses a header and never calls heme.frame.
+// Bounds and exclusions are recorded in docs/framing-verification.md.
+priv const FRAMING_WIRE: str = "Content-Length: 10\r\n\r\né\r\n\r\n🔬content-length:4\r\n\r\n水!"
+priv const FRAMING_FIRST_END: u64 = 32
+priv const FRAMING_SECOND_END: u64 = 56
+
+// Header name, between the length digits, both halves of the delimiter,
+// empty body, inside é, inside 🔬, first end. Then the same for frame two.
+priv const FRAMING_CUTS: [u64; 14] = [9, 17, 20, 21, 22, 23, 30, 32, 41, 50, 51, 52, 54, 56]
+
+@derive(Copy, Eq, std.Hash)
+priv enum FramingAnswer { Silent, Waiting, First, Second, Unexpected }
+
+// waited is the offset at which Next last asked for more input. Keeping it
+// makes the checker replay every pair of cuts with a poll between them.
+@derive(Copy, Eq, std.Hash)
+priv struct FramingState {
+    sent: u64 = 0
+    waited: u64 = 0
+    taken: u64 = 0
+    last: FramingAnswer = .Silent
+    clean: bool = true
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum FramingEvent { Read { upto: u64 }, Next }
+
+@derive(Copy)
+priv struct FramingModel {}
+
+impl verify.Named<FramingEvent> for FramingModel {
+    fn action_name(_m: Self, event: FramingEvent) -> str { "$event" }
+}
+
+priv fn framing_end(frames: u64) -> u64 {
+    match frames { 0 => 0, 1 => FRAMING_FIRST_END, _ => FRAMING_SECOND_END }
+}
+
+impl verify.Model<FramingState, FramingEvent> for FramingModel {
+    fn init(_m: Self, mut out: Vec<FramingState>) { out.push(FramingState {}) }
+
+    // Decoder asks its caller to drain until None before supplying more bytes.
+    fn actions(_m: Self, s: FramingState, mut out: Vec<FramingEvent>) {
+        out.push(.Next)
+        if s.last is .First || s.last is .Second { return }
+        for upto in FRAMING_CUTS {
+            if upto > s.sent { out.push(.Read { upto }) }
+        }
+    }
+
+    fn step(_m: Self, s: FramingState, event: FramingEvent) -> Option<FramingState> {
+        let next = s
+        match event {
+            .Read { upto } => {
+                next.sent = upto
+                next.last = .Silent
+            },
+            .Next => {
+                if s.taken < 2 && framing_end(s.taken + 1) <= s.sent {
+                    next.taken = s.taken + 1
+                    next.last = if s.taken == 0 { .First } else { .Second }
+                } else {
+                    next.waited = s.sent
+                    next.last = .Waiting
+                }
+            },
+        }
+        next.clean = next.sent == framing_end(next.taken)
+        .Some(next)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FramingFault { None, LostLeftover, TextReads }
+
+priv struct FramingReader {
+    wire: std.bytes.Bytes = framing_wire()
+    decoder: heme.Decoder = heme.Decoder.new()
+    seen: FramingState = FramingState {}
+    fault: FramingFault = .None
+}
+
+priv fn framing_wire() -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str(FRAMING_WIRE)
+    wire
+}
+
+priv fn pull_frame(mut decoder: heme.Decoder) -> FramingAnswer {
+    let .Ok(packet) = try decoder.next() else { return .Unexpected }
+    let .Some(body) = packet else { return .Waiting }
+    match body.to_str() ?? "" {
+        "é\r\n\r\n🔬" => .First,
+        "水!" => .Second,
+        _ => .Unexpected,
+    }
+}
+
+// Deliver the rest of the stream to a disposable copy. Any byte lost, repeated
+// or reordered so far changes a body, adds a frame or leaves a dirty end.
+priv fn framing_resumes(seen: FramingState, decoder: heme.Decoder, rest: [u8]) -> bool {
+    let probe = decoder.clone()
+    probe.push(rest)
+    if seen.taken < 1 && !(pull_frame(mut probe) is .First) { return false }
+    if seen.taken < 2 && !(pull_frame(mut probe) is .Second) { return false }
+    pull_frame(mut probe) is .Waiting && (try probe.finish()).is_ok()
+}
+
+impl verify.Sut<FramingState, FramingEvent> for FramingReader {
+    fn reset(mut r: Self) {
+        r.decoder = heme.Decoder.new()
+        r.seen = FramingState {}
+    }
+
+    fn apply(mut r: Self, event: FramingEvent) fails { verify.Refused } {
+        match event {
+            .Read { upto } => {
+                let chunk = r.wire.view_range(r.seen.sent, upto)
+                // This fault treats each read as complete text.
+                let lost = r.fault is .TextReads && (try std.text.from_utf8_slice(chunk)).is_err()
+                if !lost { r.decoder.push(chunk) }
+                r.seen.sent = upto
+                r.seen.last = .Silent
+            },
+            .Next => {
+                r.seen.last = pull_frame(mut r.decoder)
+                match r.seen.last {
+                    .Waiting => { r.seen.waited = r.seen.sent },
+                    .First | .Second => { r.seen.taken += 1 },
+                    _ => (),
+                }
+                // This fault keeps one frame per read and drops what follows it.
+                if r.fault is .LostLeftover && r.seen.last is .First { r.decoder = heme.Decoder.new() }
+            },
+        }
+    }
+
+    // A wrong answer reaches the checker as a state, never as a refusal.
+    fn observe(r: Self) -> FramingState {
+        let state = r.seen
+        state.clean = (try r.decoder.finish()).is_ok()
+        if !framing_resumes(state, r.decoder, r.wire.view_range(state.sent, r.wire.len())) { state.last = .Unexpected }
+        state
+    }
+}
+
+@tag("model")
+test "transport framing conforms at every pair of cuts across two frames" {
+    assert FRAMING_WIRE.len() == FRAMING_SECOND_END
+    let spec = verify.spec<FramingModel, FramingState, FramingEvent>(FramingModel {})
+    let space = spec.explore(.{ name: "transport framing", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 191
+    assert space.generated_edges() == 765
+    let reader = FramingReader {}
+    spec.conform(space, mut reader, .{ name: "transport framing" })
+}
+
+@tag("model")
+test "transport framing faults produce exact counterexamples" {
+    let spec = verify.spec<FramingModel, FramingState, FramingEvent>(FramingModel {})
+    let space = spec.explore(.{ name: "transport framing", deadlock: true })
+    let lost = FramingReader { fault: .LostLeftover }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut lost, .{ name: "leftover bytes lost" }) else {
+        std.test.fail_msg("Expected a lost leftover counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [FramingEvent.Read { upto: 41 }, FramingEvent.Next]
+    let text = FramingReader { fault: .TextReads }
+    let .Violated { id: split, witness: verify.Witness.Edge { steps: cut, .. }, .. } =
+        spec.try_conform(space, mut text, .{ name: "split scalar lost" }) else {
+        std.test.fail_msg("Expected a split scalar counterexample")
+        return
+    }
+    assert split.kind == verify.FailureKind.ConformDrift
+    assert cut == [FramingEvent.Read { upto: 23 }]
+}
