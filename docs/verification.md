@@ -46,6 +46,19 @@ The [overlay model](../verification/overlay_tests.blood) exercises the modular c
 
 The lifecycle model uses a hover-only service and no open documents. The overlay model uses one tracked URI, a second excluded URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
 
+## Cancellation and execution
+
+The [execution tests](../heme/execution/execution_tests.blood) place each cancellation in an exact window: queued, taken but not run, completed but not written, and after the id is reused. No timing is involved. The `interleaving` test compares random sequences of admissions, cancellations and completions with an independent list of who owes which reply, including output order. The [thread test](../runner/execution_tests.blood) races three threads over queues of four and three messages, requires exactly one reply per request, and also runs under ThreadSanitizer. These tests are native only, because the Blood VM refuses atomics.
+
+The [native peer](../checks/cancellation.blood) drives the [fixture server](../tests/cancellation/main.blood) over real pipes with a time limit on every step. It covers a callback that observes its cancellation, one that ignores it for 700 ms, string and numeric ids, reuse, shutdown, exit and EOF during a callback with stdin open, a broken frame, a hangup behind a full queue, 1 MiB replies to a slow client, and a client that stops reading. The mirror program repeats the edit traces through the queue.
+
+```sh
+blood build --release cancellation_fixture.main -o cancellation-fixture
+./heme-checks cancellation ./cancellation-fixture
+blood test --release --seeds 4096 --tag interleaving
+blood test --tsan --tag threads
+```
+
 ## External checks
 
 ```sh

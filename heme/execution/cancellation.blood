@@ -1,0 +1,62 @@
+namespace heme
+
+/// A cancellation flag for one callback. Any thread that borrows it can set
+/// it. The callback has to poll it. Heme never interrupts running code.
+pub struct Cancellation { priv flag: std.sync.Atomic<bool> }
+
+pub fn Cancellation.new() -> Cancellation { Cancellation { flag: std.sync.Atomic.new(false) } }
+
+pub fn Cancellation.cancel(cancellation: Cancellation) { cancellation.flag.store(true, .Release) }
+
+pub fn Cancellation.is_cancelled(cancellation: Cancellation) -> bool { cancellation.flag.load(.Acquire) }
+
+/// Poll this between units of work and return early with any answer. Heme
+/// discards it, since the editor has already been told about the cancellation.
+/// Always false under Server.handle and Server.serve_stdio.
+pub fn Workspace.is_cancelled(workspace: Workspace) -> bool {
+    if workspace.cancellation is .Some(state) { state.is_cancelled() } else { false }
+}
+
+/// The same flag as ctx.workspace.is_cancelled().
+pub fn Context.is_cancelled(ctx: Context) -> bool { ctx.workspace.is_cancelled() }
+
+priv fn cancelled_reply(id: jsonrpc.Id) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    reject(id, REQUEST_CANCELLED, "Request cancelled", mut out)
+    out
+}
+
+// Losing the reply to a lifecycle request would strand the connection.
+priv fn cancellable_id(message: jsonrpc.Message) -> Option<jsonrpc.Id> {
+    let .Request(request) = message else { return .None }
+    if !valid_id(request.id) || request.method == "initialize" || request.method == "shutdown" { return .None }
+    .Some(request.id.clone())
+}
+
+// A malformed cancellation names no request, so it is ignored like any other
+// malformed notification. Numeric 1 and string "1" remain different ids.
+priv fn cancelled_id(note: jsonrpc.Notification) -> Option<jsonrpc.Id> {
+    let raw = note.params ?? ""
+    let .Ok(.Some(field)) = try unique_member(std.json.Cursor.new(raw), "id") else { return .None }
+    let .Ok(bytes) = try field.raw() else { return .None }
+    let .Ok(id) = try jsonrpc.parse_id_bytes(bytes) else { return .None }
+    if valid_id(id) { .Some(id) } else { .None }
+}
+
+/// Dispatch one unframed payload like Server.handle, with a flag another
+/// thread can set. If it is set by the time a request returns, the request
+/// gets a single RequestCancelled error in place of its answer. Initialize
+/// and shutdown always complete. Use a new flag for each payload.
+pub fn Server.handle_cancellable<S: std.Storable>(mut server: Server<S>, body: [u8], cancellation: Cancellation)
+    -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    if server.phase is .Exited { return [] }
+    let owned = std.bytes.Bytes.with_capacity(body.len())
+    owned.push_bytes(body)
+    let work = classify(move owned)
+    let id: Option<jsonrpc.Id> = if work is .Message(message) { cancellable_id(message) } else { .None }
+    let replies = perform(mut server, move work, cancellation)?
+    if id is .Some(value) && cancellation.is_cancelled() && (try replies.pop()).is_ok() {
+        replies.push(cancelled_reply(value))
+    }
+    replies
+}

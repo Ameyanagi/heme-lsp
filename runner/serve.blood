@@ -1,0 +1,49 @@
+namespace heme_concurrent
+
+@derive(Copy)
+pub struct Options {
+    pub limits: heme.ExecutionLimits = heme.ExecutionLimits {}
+    /// After shutdown, exit or a disconnect, how long to go without finishing
+    /// a message before every outstanding request is cancelled.
+    pub grace_ms: u64 = 500
+    /// How long a pending write may make no progress before the connection is
+    /// treated as dead. Time spent with nothing to write does not count.
+    pub stall_ms: u64 = 30000
+}
+
+priv const MS: u64 = 1000000
+// A full queue cannot see EOF. Look for a hangup this often while it is full.
+priv const FULL_CHECK_NS: u64 = 50 * MS
+priv const STREAM: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Serve one editor connection on standard I/O while watching for
+/// cancellations. Callbacks run on the calling thread in arrival order, as
+/// they do under Server.serve_stdio. One task reads and another writes.
+///
+/// Cancellation is cooperative. A callback has to poll Context.is_cancelled.
+/// One that never returns also keeps this function from returning.
+pub fn serve_stdio<S: std.Storable>(mut server: heme.Server<S>, options: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    let execution = heme.Execution.new(options.limits)
+    defer heme.Execution.close(move execution)
+    let (ran, input, output) = scope {
+        let reader = fork { read_input(execution, options) }
+        let writer = fork { write_output(execution, options) }
+        let code = try execution.run(mut server)
+        // Everything the service sent is delivered or timed out first.
+        let written = writer.join_ok()
+        // Then wake a reader still blocked on the open input stream.
+        std.tasks.scope_token().cancel()
+        (code, reader.join_ok(), written)
+    }
+    if move output is .Err(error) { fail error }
+    let code = ran?
+    if move input is .Err(error) {
+        match move error {
+            .Io { error } => fail error,
+            .Frame { error } => fail error,
+        }
+    }
+    code
+}

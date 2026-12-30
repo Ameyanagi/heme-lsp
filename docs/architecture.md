@@ -9,8 +9,10 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/wire/` | CRLF framing, bounded reads, JSON-RPC classification and stdio | Only the stdio adapter needs host I/O. |
 | `heme/session/` | Initialization, negotiated capabilities, ordered document mutations, requests and shutdown | One writer per connection. The in-memory entry point is `Server.handle`. |
 | `heme/text/` | Document snapshots, line index and checked conversion of position encodings | Pure functions over UTF-8 text. |
+| `heme/execution/` | Bounded queues, request identity, inbound cancellation and stop deadlines | Thread-safe and transport-independent. Starts no threads and needs no host capability. |
 | `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
 | `heme/testing/` | A typed in-process editor with its own versions and last-action notifications | Exchanges real protocol messages. The independent native peer stays in `checks/`. |
+| `runner/` | The `heme_concurrent` package: one reader task, one writer task and the calling thread over stdio | A separate package, because it needs `.Scheduler` and `.Tty`. |
 | `heme/lib.blood` | Public protocol error | Hosts can handle encoding failures without importing the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
@@ -90,6 +92,25 @@ The [code action handler](actions.md) returns eager edit literals. A prepared re
 
 ## Scheduling boundary
 
-The default runner is synchronous. A long handler blocks later messages. Keep that limitation explicit. An asynchronous host needs bounded pending calls, unique internal generations to handle reused wire IDs, cancellation and shutdown processing independent of worker admission, and one terminal response per accepted call. Reverse calls to the editor require their own ID space. A queued answer from a worker must never satisfy a new call that reused the same wire ID.
+`Server.handle` and `Server.serve_stdio` are synchronous. A long handler blocks later messages, and a cancellation has no effect because it is read after the answer. This remains the default.
 
-Before introducing a concurrent stdio runner, test cancellation before start and during work, stale completions after close and reopen, slow readers, abrupt disconnects, saturated queues and handlers that ask the editor for information. Bound bytes as well as job counts. A worker slot stays occupied until computation actually ends, even if its response has been cancelled. Do not advertise preemptive cancellation from a synchronous callback.
+`heme_concurrent.serve_stdio` adds inbound cancellation. It lives in a separate package because Blood checks every function of a dependency against the capabilities granted to it, even functions the application never calls. Adding a function that needs `Tasks` to `heme` would stop every existing application from compiling.
+
+```text
+stdin → reader task: frame, parse → offer ─┬─ queue → run: Server, callbacks (calling thread)
+                                           │                        │ replies, notifications
+                         $/cancelRequest ──┴─ -32800 ──→ output queue → writer task → stdout
+```
+
+- **Ordering.** One thread owns the server and runs one message at a time in arrival order. Document changes, parse errors and queries keep the order they have in the synchronous runner, and a service needs no locks. This is not parallel execution of requests. Only a cancellation overtakes queued messages, and it never touches a document. Its error may therefore precede replies to earlier requests.
+- **One reply.** A request is outstanding from admission until, under one lock, either a cancellation or the completed callback claims it. The claimant sends the only reply. Cancelling a queued request removes it and frees its space without calling the provider. Cancelling a running one answers immediately, sets the flag and discards the eventual result.
+- **Identity.** Numeric `1` and string `"1"` differ. A cancellation applies to requests admitted before it and is never remembered, so late, repeated and unknown cancellations are ignored and an id can be reused as soon as its reply arrives. If a client breaks the protocol by reusing an id that is still outstanding, a cancellation answers each of those requests. `initialize` and `shutdown` cannot be cancelled.
+- **Bounds.** `ExecutionLimits` caps queued messages and bytes in both directions. The running message, one decoded message waiting for space, the frame decoder and one reply that crosses the output limit come on top. A full queue stops the reader. Nothing is dropped or rejected. A cancellation behind a full queue is not seen until space appears.
+- **Stopping.** After `shutdown`, `exit`, a framing error or a disconnect, queued work continues while messages keep completing. When nothing completes for `grace_ms`, every outstanding request gets `-32800` and later callbacks start with the flag set. Once the peer has left, queued document notifications are skipped as well. The reader waits for readiness instead of blocking in `read`, so an open but silent stdin never delays the exit. While the queue is full it checks for a hangup every 50 ms.
+- **Slow clients.** The writer waits until the stream is writable and then writes at most what a writable pipe is guaranteed to accept. If the client accepts nothing for `stall_ms`, the connection fails with `TimedOut`. A slow client that keeps reading is never cut off.
+
+Cancellation is cooperative. Blood cannot stop a running thread, so a callback has to poll `ctx.is_cancelled()` or `workspace.is_cancelled()`. One that does not still gets its client an immediate `-32800`, but later messages, `shutdown` and the process exit wait until it returns. `removed` callbacks always see a clear flag.
+
+Other hosts can use `heme.Execution` directly with their own threads and transport. Call `offer`, `wait_room`, `expire` and `end_input` from one input thread, `run` from the thread that owns the service, and `next_output` from one output thread. `Server.handle_cancellable` is the unqueued form.
+
+Requests from the server to the editor are not part of this layer. A response from the editor takes a place in the queue like any other message, so a callback must not wait for one: the thread that would process it is the one waiting.

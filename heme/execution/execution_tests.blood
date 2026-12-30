@@ -1,0 +1,339 @@
+namespace heme
+
+// Interleavings are explicit. A test takes a job, does whatever another
+// thread could do in that window, and then performs the job.
+priv struct Probe { calls: u64 = 0, analyzed: Vec<str> = [] }
+
+priv fn probe_hover(mut probe: Probe, ctx: Context, _at: Position) -> Answer<Hover> {
+    probe.calls += 1
+    .Value(Hover { text: if ctx.is_cancelled() { "partial" } else { ctx.document.text().to_owned() } })
+}
+
+priv fn probe_analyze(mut probe: Probe, ctx: Context, mut client: Client) {
+    probe.analyzed.push(if ctx.is_cancelled() { "partial" } else { ctx.document.text().to_owned() })
+    client.publish_diagnostics(ctx.document, move [])
+}
+
+priv fn incoming(body: str) -> Incoming { Incoming.new(std.bytes.Bytes.from_vec(std.bytes.of_str(body))) }
+
+priv const START: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}"#
+priv const STOP_NAMED: str = r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#
+
+priv fn hover_body(id: str) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#.replace("ID", id)
+}
+
+priv fn cancel_body(id: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", id)
+}
+
+priv fn change_body(version: u64, text: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":"TEXT"}]}}"#
+        .replace("VER", "$version").replace("TEXT", text)
+}
+
+priv fn probe_server() -> Server<Probe> fails { ProtocolError } {
+    let handlers = Handlers<Probe> { hover: .Some(probe_hover), analyze: .Some(probe_analyze) }
+    let server = Server.new(move Probe {}, move handlers)
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"one"}}}"#)?
+    server.service = Probe {}
+    server
+}
+
+priv fn accepted(execution: Execution, body: str) -> bool { offer_at(execution, incoming(body), 0).is_none() }
+
+priv fn step(execution: Execution, mut server: Server<Probe>) -> bool fails { ProtocolError } {
+    match next_job(execution) {
+        .Run(job) => perform_job(execution, mut server, move job)?,
+        .Idle | .Done => false,
+    }
+}
+
+// Describe pending output without blocking, then release its space.
+priv fn sent(execution: Execution) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    if execution.load().output_messages == 0 { return names }
+    let batch = execution.next_output() ?? []
+    for bytes in batch {
+        let message = std.json.Cursor.new(bytes)
+        if message.get_field("method")? is .Some(method) {
+            names.push(method.as_str()?)
+            continue
+        }
+        let id = std.text.from_utf8_slice(message.field("id")?.raw()?) ?? ""
+        let kind = if message.get_field("error")? is .Some(error) { "${error.field("code")?.as_i64()?}" } else { "ok" }
+        names.push("$id $kind")
+    }
+    execution.traffic.with { mut t => { t.writing = 0; t.writing_bytes = 0 } }
+    names
+}
+
+@tag("native")
+test "a request cancelled in the queue never reaches its provider" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("\"1\"")) && accepted(x, hover_body("2"))
+    assert accepted(x, cancel_body("\"1\""))
+    assert sent(x)? == ["\"1\" -32800"]
+    // A repeated cancellation has nothing left to answer.
+    assert accepted(x, cancel_body("\"1\""))
+    assert x.load().queued == 2
+    while step(x, mut server)? { }
+    assert sent(x)? == ["1 ok", "2 ok"]
+    assert server.service.calls == 2
+}
+
+@tag("native")
+test "a running request is answered at once and its late result is discarded" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1"))
+    let .Run(job) = next_job(x) else { assert false; return }
+    assert accepted(x, cancel_body("\"1\""))
+    assert !x.current.is_cancelled()
+    assert accepted(x, cancel_body("1"))
+    // The reply does not wait for the callback, even if it never polls.
+    assert x.current.is_cancelled() && x.load().running
+    assert sent(x)? == ["1 -32800"]
+    // The id is free again before the old callback has returned.
+    assert accepted(x, hover_body("1"))
+    assert perform_job(x, mut server, move job)?
+    assert sent(x)?.is_empty()
+    assert step(x, mut server)?
+    assert !x.current.is_cancelled()
+    assert sent(x)? == ["1 ok"]
+}
+
+@tag("native")
+test "a cancellation after completion is ignored and cannot poison a reused id" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("7")) && step(x, mut server)?
+    // The answer is claimed but the writer has not sent it yet.
+    assert accepted(x, cancel_body("7")) && accepted(x, cancel_body("8"))
+    assert sent(x)? == ["7 ok"]
+    assert accepted(x, cancel_body("7")) && accepted(x, hover_body("7")) && step(x, mut server)?
+    assert sent(x)? == ["7 ok"]
+}
+
+@tag("native")
+test "malformed cancellations and lifecycle requests are left alone" {
+    let handlers = Handlers<Probe> { hover: .Some(probe_hover) }
+    let server = Server.new(move Probe {}, move handlers)
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, START) && accepted(x, cancel_body("0")) && accepted(x, READY)
+    assert accepted(x, hover_body("1"))
+    for bad in ["null", "1.5", "[1]", "2147483648", "1,\"id\":1", "{}"] { assert accepted(x, cancel_body(bad)) }
+    assert accepted(x, r#"{"jsonrpc":"2.0","method":"$/cancelRequest"}"#)
+    // With an id it is an ordinary unknown request.
+    assert accepted(x, r#"{"jsonrpc":"2.0","id":5,"method":"$/cancelRequest","params":{"id":1}}"#)
+    assert accepted(x, STOP_NAMED) && accepted(x, cancel_body("\"stop\""))
+    while step(x, mut server)? { }
+    assert sent(x)? == ["0 ok", "1 ok", "5 -32601", "\"stop\" ok"]
+}
+
+@tag("native")
+test "documents change in order around cancelled requests" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, change_body(2, "two")) && accepted(x, hover_body("1"))
+    assert accepted(x, change_body(3, "three")) && accepted(x, hover_body("2"))
+    assert accepted(x, "{") && accepted(x, change_body(4, "four")) && accepted(x, hover_body("3"))
+    assert accepted(x, cancel_body("1"))
+    while step(x, mut server)? { }
+    assert server.service.analyzed == ["two", "three", "four"]
+    let names = std.text.join(sent(x)?, ", ").replace("textDocument/publishDiagnostics", "publish")
+    assert names == "1 -32800, publish, publish, 2 ok, null -32700, publish, window/showMessage, publish, 3 ok"
+}
+
+@tag("native")
+test "a full queue refuses work but still takes cancellations" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits { messages: 2 })
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("2"))
+    let .Some(waiting) = offer_at(x, incoming(hover_body("3")), 0) else { assert false; return }
+    assert x.load().queued == 2
+    assert accepted(x, cancel_body("1"))
+    assert offer_at(x, move waiting, 0).is_none() && x.load().queued == 2
+    while step(x, mut server)? { }
+    assert sent(x)? == ["1 -32800", "2 ok", "3 ok"]
+    assert x.load() == ExecutionLoad { queued: 0, queued_bytes: 0, running: false, output_messages: 0, output_bytes: 0 }
+}
+
+@tag("native")
+test "queued bytes are bounded except for one message in an empty queue" {
+    let x = Execution.new(ExecutionLimits { bytes: 400 })
+    defer Execution.close(move x)
+    assert accepted(x, change_body(2, "a".repeat(5000)))
+    assert !accepted(x, hover_body("1"))
+    let .Run(_) = next_job(x) else { assert false; return }
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("2")) && !accepted(x, hover_body("3"))
+    assert x.load().queued_bytes <= 400
+}
+
+@tag("native")
+test "a cancellation waits for output space without losing its request" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits { output_messages: 1 })
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1")) && step(x, mut server)?
+    assert accepted(x, hover_body("2"))
+    let .Some(waiting) = offer_at(x, incoming(cancel_body("2")), 0) else { assert false; return }
+    // An unknown id needs no reply and so no space.
+    assert accepted(x, cancel_body("9"))
+    assert x.load().queued == 1 && sent(x)? == ["1 ok"]
+    assert offer_at(x, move waiting, 0).is_none() && sent(x)? == ["2 -32800"]
+}
+
+@tag("native")
+test "shutdown waits for progress, then cancels what is left" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert expire_at(x, 1000, 10).is_none()
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("2")) && accepted(x, change_body(2, "two"))
+    let .Run(job) = next_job(x) else { assert false; return }
+    assert offer_at(x, incoming(STOP_NAMED), 100).is_none()
+    assert expire_at(x, 105, 10) == .Some(5) && !x.current.is_cancelled()
+    assert expire_at(x, 110, 10).is_none() && x.current.is_cancelled()
+    assert sent(x)? == ["1 -32800", "2 -32800"]
+    assert perform_job(x, mut server, move job)?
+    while step(x, mut server)? { }
+    // Analysis sees the flag too. Shutdown itself always gets its result.
+    assert server.service.analyzed == ["partial"]
+    assert sent(x)? == ["textDocument/publishDiagnostics", "\"stop\" ok"]
+    assert accepted(x, hover_body("3")) && step(x, mut server)?
+    assert sent(x)? == ["3 -32600"]
+    assert accepted(x, EXIT) && !x.accepts_input() && step(x, mut server)?
+    assert server.exit_code() == .Some(0)
+}
+
+@tag("native")
+test "a refused shutdown does not start a time limit" {
+    let server = Server.new(move Probe {}, move Handlers<Probe> { hover: .Some(probe_hover) })
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, STOP_NAMED) && step(x, mut server)?
+    assert sent(x)? == ["\"stop\" -32002"]
+    assert expire_at(x, std.u64.MAX, 1).is_none() && !x.current.is_cancelled()
+    assert accepted(x, START) && step(x, mut server)? && sent(x)? == ["0 ok"]
+}
+
+@tag("native")
+test "an expired disconnect skips stale work and settles every request" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, change_body(2, "two")) && accepted(x, hover_body("1"))
+    x.peer_departed()
+    assert expire_at(x, std.u64.MAX, 1).is_none()
+    // Input the peer sent before it hung up can still arrive.
+    assert accepted(x, hover_body("2")) && accepted(x, change_body(3, "three")) && accepted(x, STOP_NAMED)
+    x.end_input()
+    while step(x, mut server)? { }
+    assert server.service.analyzed.is_empty() && server.service.calls == 0
+    assert sent(x)? == ["1 -32800", "2 -32800", "\"stop\" ok"]
+    assert next_job(x) is .Done
+}
+
+@tag("native")
+test "an abort drops both queues and stops every role" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("2"))
+    let .Run(job) = next_job(x) else { assert false; return }
+    x.abort()
+    assert x.current.is_cancelled() && !x.accepts_input()
+    let _ = perform_job(x, mut server, move job)?
+    assert x.next_output().is_none() && x.run(mut server)? == 1
+    assert accepted(x, hover_body("3")) && x.load().queued == 0
+}
+
+@tag("native")
+test "the synchronous entry point accepts an external flag" {
+    let server = probe_server()?
+    let flag = Cancellation.new()
+    let open = server.handle_cancellable(hover_body("1"), flag)?
+    assert std.json.Cursor.new(open[0]).field("result")?.kind()? is .Object
+    flag.cancel()
+    let replies = server.handle_cancellable(hover_body("\"1\""), flag)?
+    assert replies.len() == 1
+    let reply = std.json.Cursor.new(replies[0])
+    assert reply.field("id")?.as_str()? == "1" && reply.field("error")?.field("code")?.as_i64()? == -32800
+    // Notifications have no reply to replace, and shutdown must complete.
+    assert server.handle_cancellable(change_body(2, "two"), flag)?.len() == 1
+    let stop = server.handle_cancellable(STOP_NAMED, flag)?
+    assert std.json.Cursor.new(stop[0]).field("result")?.kind()? is .Null
+}
+
+test "Intake reports a bad charset after earlier work and then fails" {
+    let intake = Intake.new()
+    intake.push(frame(STOP_NAMED))
+    intake.push("Content-Length: 2\r\nContent-Type: x; charset=latin1\r\n\r\n{}")
+    assert intake.next()?.is_some()
+    let .Some(refusal) = intake.next()? else { assert false; return }
+    assert refusal.work is .Reply(_)
+    assert (try intake.next()) is .Err(FrameError.UnsupportedCharset)
+}
+
+// Compare against a small independent account of who owes which reply.
+@tag("native", "interleaving")
+test "random interleavings answer each admitted request exactly once" (seed: u64, mut t: std.Tape) {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits { messages: 3 })
+    defer Execution.close(move x)
+    let ids = ["1", "\"1\"", "2"]
+    let queue: Vec<str> = []
+    let running: Option<str> = .None
+    let job: Option<Job> = .None
+    let want: Vec<str> = []
+    let got: Vec<str> = []
+    for _ in 0..60 {
+        let id = ids[t.pick(3)]
+        match t.pick(5) {
+            0 | 1 => {
+                let room = queue.len() < 3
+                assert accepted(x, hover_body(id)) == room
+                if room { queue.push(id.clone()) }
+            },
+            2 => {
+                assert accepted(x, cancel_body(id))
+                if running is .Some(active) && active == id {
+                    want.push("$id -32800")
+                    running = .None
+                }
+                let i: u64 = 0
+                while i < queue.len() {
+                    if queue[i] == id { let _ = queue.remove(i)?; want.push("$id -32800") } else { i += 1 }
+                }
+            },
+            3 => if job.is_none() {
+                match next_job(x) {
+                    .Run(next) => { job = .Some(move next); running = .Some(queue.remove(0)?) },
+                    _ => { assert queue.is_empty() },
+                }
+            },
+            _ => {
+                let current = std.mem.replace(mut job, move Option<Job>.None)
+                if move current is .Some(active) {
+                    assert perform_job(x, mut server, move active)?
+                    if running is .Some(value) { want.push("$value ok") }
+                    running = .None
+                }
+            },
+        }
+        if t.pick(3) == 0 { for line in sent(x)? { got.push(line.clone()) } }
+        assert x.load().queued == queue.len()
+    }
+    for line in sent(x)? { got.push(line.clone()) }
+    assert got == want
+}

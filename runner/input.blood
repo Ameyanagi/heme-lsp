@@ -1,0 +1,70 @@
+namespace heme_concurrent
+
+priv enum InputError {
+    Io { error: std.sys.IoError }
+    Frame { error: heme.FrameError }
+}
+
+// Regular files and /dev/null cannot be watched and never block, so read
+// them directly. Any other failure to watch a stream is a real error.
+priv fn watch(mut poller: std.sys.Poller, fd: i32, interest: std.sys.InterestFlag) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    try {
+        std.sys.Poll.register(mut poller, fd, STREAM, std.sys.Interest.of(interest))?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotPermitted, .. } => false,
+        _ => ?,
+    }
+}
+
+priv fn read_input(execution: heme.Execution, options: Options) -> std.Result<(), InputError>
+    needs { std.sys.Stdio, std.sys.Poll } {
+    let result: std.Result<(), InputError> = try {
+        pump(execution, options.grace_ms * MS)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path })),
+        heme.FrameError.BadHeader => .Err(.Frame(.BadHeader)),
+        heme.FrameError.TooLarge => .Err(.Frame(.TooLarge)),
+        heme.FrameError.Truncated => .Err(.Frame(.Truncated)),
+        heme.FrameError.UnsupportedCharset => .Err(.Frame(.UnsupportedCharset)),
+    }
+    execution.end_input()
+    // Stay to enforce the time limit on whatever is still running.
+    while execution.expire(options.grace_ms * MS) is .Some(left) {
+        if std.tasks.scope_cancelled() { break }
+        execution.wait_room(left)
+    }
+    result
+}
+
+priv fn pump(execution: heme.Execution, grace_ns: u64) needs { std.sys.Stdio, std.sys.Poll }
+    fails { std.sys.IoError, heme.FrameError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let watched = watch(mut poller, 0, .Readable)?
+    let intake = heme.Intake.new()
+    let events: Vec<std.sys.PollEvent> = []
+    while execution.accepts_input() && !std.tasks.scope_cancelled() {
+        if watched && std.sys.Poll.wait(mut poller, mut events, execution.expire(grace_ns))? == 0 { continue }
+        if !intake.read_stdin()? {
+            intake.finish()?
+            return
+        }
+        while intake.next()? is .Some(incoming) {
+            let pending = execution.offer(move incoming)
+            while move pending is .Some(waiting) {
+                // The queue is full. Stop reading, but notice a peer that
+                // left and keep enforcing the time limit.
+                if std.tasks.scope_cancelled() { return }
+                if watched && std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0 && events[0].hangup {
+                    execution.peer_departed()
+                }
+                let left = execution.expire(grace_ns) ?? FULL_CHECK_NS
+                execution.wait_room(std.num.min(left, FULL_CHECK_NS))
+                pending = execution.offer(move waiting)
+            }
+        }
+    }
+}

@@ -1,0 +1,58 @@
+namespace heme_concurrent
+
+// A pipe that polls writable has room for one atomic write of this size, and
+// a stream socket has at least as much. Larger writes could block for as long
+// as the editor likes, out of reach of any timeout. macOS promises 512 bytes.
+priv fn write_size() -> u64 { if std.os.target() is .MacOs { 512 } else { 4096 } }
+
+// Combine small messages up to this size before writing.
+priv const FLUSH: u64 = 65536
+
+priv fn write_output(execution: heme.Execution, options: Options) -> std.Result<(), std.sys.IoError>
+    needs { std.sys.Stdio, std.sys.Poll } {
+    let result = try drain(execution, options.stall_ms * MS)
+    if result.is_err() { execution.abort() }
+    result
+}
+
+priv fn drain(execution: heme.Execution, stall_ns: u64) needs { std.sys.Stdio, std.sys.Poll }
+    fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let watched = watch(mut poller, 1, .Writable)?
+    let wire = std.bytes.Bytes.new()
+    while execution.next_output() is .Some(batch) {
+        for message in batch {
+            heme.frame_into(message, mut wire)
+            if wire.len() >= FLUSH { flush(mut poller, watched, mut wire, stall_ns)? }
+        }
+        flush(mut poller, watched, mut wire, stall_ns)?
+    }
+}
+
+priv fn flush(mut poller: std.sys.Poller, watched: bool, mut wire: std.bytes.Bytes, stall_ns: u64)
+    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < wire.len() {
+        let size = wire.len() - at
+        if watched {
+            wait_writable(mut poller, stall_ns)?
+            size = std.num.min(size, write_size())
+        }
+        std.sys.Stdio.write_out_no_sigpipe(wire.view_range(at, at + size))?
+        at += size
+    }
+    // Do not keep the memory of one unusually large reply.
+    if wire.cap() > 4 * FLUSH { wire = std.bytes.Bytes.new() } else { wire.clear() }
+}
+
+priv fn wait_writable(mut poller: std.sys.Poller, stall_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let start = std.perf.now_ns()
+    loop {
+        let waited = std.perf.now_ns() - start
+        if waited >= stall_ns { fail std.sys.io(.TimedOut, "<stdout>") }
+        // A signal can end a wait early. Only elapsed time counts.
+        if std.sys.Poll.wait(mut poller, mut events, .Some(stall_ns - waited))? > 0 { return }
+    }
+}

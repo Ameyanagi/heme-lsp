@@ -8,6 +8,8 @@ export BLOOD_NO_VERDICT_CACHE=1
 blood test --frozen --asan
 blood test --frozen --guard=underflow
 blood build --frozen --asan example.main -o "$work/notes-lsp"
+blood build --frozen --asan cancellation_fixture.main -o "$work/cancellation"
 blood build --frozen --release checks.main -o "$work/checks"
 "$work/checks" protocol "$work/notes-lsp"
 "$work/checks" edits "$work/notes-lsp" 1209 2 100
+"$work/checks" cancellation "$work/cancellation"
