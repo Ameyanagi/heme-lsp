@@ -158,7 +158,7 @@ priv fn finish_snap(mut rig: SnapRig<ProjectSnap>, index: u64, now: u64 = 0) {
         let TakenSnapRead { slot, job, document, snapshot } = move item
         let table = ReadSnapshot.reads<SnapProbe>()
         let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
-        finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, now)
+        finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, now, job.observe)
     }
 }
 
@@ -440,6 +440,80 @@ test "a hook can select an existing cached index without building it again" {
     finish_snap(mut rig, 0)
     assert snap_bodies(rig) == first
     assert s.service.builds.load(.Relaxed) == 1
+}
+
+@tag("native")
+test "indexed observers see the snapshot they selected and the final worker outcome once" {
+    let s = snap_server()?
+    let _ = s.handle(open_msg("file:///use", "file:///use"))?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"messages"}}"#)?
+    s.handlers.observer = Observer {
+        before_request: .Some({ mut state, _w, info, mut trace => {
+            state.hook_log.push("${info.method}")
+            state.epoch += 1
+            let _ = try trace.log("begin")
+        } })
+        after_request: .Some({ mut state, _w, _info, outcome, mut trace => {
+            state.hook_log.push(outcome_name(outcome))
+            let _ = try trace.log("dispatch")
+        } })
+        after_handoff: .Some({ mut state, _w, _info, outcome, mut trace => {
+            state.hook_log.push(if outcome is .Answered { "ok" } else { "cancelled" })
+            let _ = try trace.log("done")
+        } })
+    }
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1, waiting: 1 })
+    defer close_snap_rig(move rig)
+    assert snap_accept(rig, hover_msg("31", "file:///use"))
+    assert snap_accept(rig, hover_msg("32", "file:///use"))
+    assert settle_snap_service(mut rig, mut s)? == 1 && rig.held.is_some()
+    assert s.service.hook_log == ["textDocument/hover", "handed off"]
+    assert begin_snap(mut rig)
+    let first = snap_bodies(rig)
+    assert first.len() == 2 && first[0].contains("begin") && first[1].contains("dispatch")
+    finish_snap(mut rig, 0)
+    // The first completion and the parked retry each get one turn.
+    assert settle_snap_service(mut rig, mut s)? == 2
+    let second = snap_bodies(rig)
+    assert second.len() == 4 && second[0].contains("e2:file:///use") && second[1].contains("done")
+    assert second[2].contains("begin") && second[3].contains("dispatch")
+    assert begin_snap(mut rig)
+    assert snap_accept(rig, cancel_body("32"))
+    assert settle_snap_service(mut rig, mut s)? == 1
+    finish_snap(mut rig, 0)
+    assert settle_snap_service(mut rig, mut s)? == 0
+    let last = snap_bodies(rig)
+    assert last.len() == 2 && last[0].contains("-32800") && last[1].contains("done")
+    assert s.service.hook_log == [
+        "textDocument/hover", "handed off", "ok", "textDocument/hover", "handed off", "cancelled"
+    ]
+}
+
+@tag("native")
+test "an observer can require an inline indexed answer without an extra completion" {
+    let s = snap_server(move SnapProbe { fixed_bytes: .Some(128) })?
+    let _ = s.handle(open_msg("file:///use", "a"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2, snapshot_bytes: 256 })
+    defer close_snap_rig(move rig)
+    assert snap_accept(rig, hover_msg("41", "file:///use"))
+    assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+    s.handlers.observer = Observer {
+        before_request: .Some({ mut state, _w, _info, mut _trace => {
+            state.epoch += 1
+            state.fixed_bytes = .Some(1024)
+        } })
+        after_request: .Some({ mut state, _w, _info, outcome, mut _trace =>
+            state.hook_log.push(outcome_name(outcome))
+        })
+        after_handoff: .Some({ mut state, _w, _info, _outcome, mut _trace => state.hook_log.push("extra") })
+    }
+    assert snap_accept(rig, hover_msg("42", "file:///use"))
+    assert settle_snap_service(mut rig, mut s)? == 1 && !begin_snap(mut rig)
+    assert rig.x.snapshot_load().active_bytes == 128 && s.service.hook_log == ["ok"]
+    let inline = snap_bodies(rig)
+    assert inline.len() == 1 && inline[0].contains("e2:missing")
+    finish_snap(mut rig, 0)
+    assert settle_snap_service(mut rig, mut s)? == 0 && s.service.hook_log == ["ok"]
 }
 
 @tag("native")

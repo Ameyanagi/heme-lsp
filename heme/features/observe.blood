@@ -1,0 +1,214 @@
+namespace heme
+
+/// The handled notification that an observer is looking at.
+@derive(Copy)
+pub struct NotificationInfo {
+    /// The exact wire method, such as "textDocument/didChange".
+    pub method: view str
+}
+
+/// How a request that reported HandedOff ended. The service has committed
+/// to this reply, even if the transport is still writing it.
+@derive(Copy, Eq, Show)
+pub enum ReplyOutcome {
+    /// A successful result, including null.
+    Answered
+    /// An error from a provider or Heme, including input stall relief.
+    Failed { code: i32 }
+    /// Cancellation or the end of a session answered the request with -32800.
+    Cancelled
+}
+
+/// Restricted $/logTrace emitter for Observer callbacks. It can inspect the
+/// negotiated trace level and queue $/logTrace notifications without exposing
+/// requests, progress tokens, diagnostics or other client methods.
+pub struct Trace {
+    priv level: TraceValue = .Off
+    priv messages: Vec<std.bytes.Bytes> = []
+    priv queued_bytes: u64 = 0
+    priv max_messages: u64 = MAX_CLIENT_MESSAGES
+    priv max_bytes: u64 = MAX_MESSAGE_BYTES
+}
+
+/// Check before computing expensive trace details. Disabled (.Off) by default.
+pub fn Trace.level(trace: Trace) -> TraceValue { trace.level }
+
+/// Queue one $/logTrace notification at the level requested by this editor.
+/// No-op when tracing is .Off. Verbose details are omitted unless level is
+/// .Verbose. No document content is attached automatically.
+pub fn Trace.log(mut trace: Trace, message: str, verbose: Option<str> = .None) fails { ClientError } {
+    if trace.level == .Off { return }
+    let wire = encode_trace(trace.level, message, verbose, trace.max_messages - trace.messages.len(),
+        trace.max_bytes - trace.queued_bytes)?
+    trace.queued_bytes += wire.len()
+    trace.messages.push(move wire)
+}
+
+priv fn trace_from_client(client: Client) -> Trace {
+    let max_messages: u64 = if client.messages.len() < MAX_CLIENT_MESSAGES {
+        MAX_CLIENT_MESSAGES - client.messages.len()
+    } else { 0 }
+    let max_bytes: u64 = if client.queued_bytes < MAX_MESSAGE_BYTES {
+        MAX_MESSAGE_BYTES - client.queued_bytes
+    } else { 0 }
+    Trace { level: client.trace, max_messages, max_bytes }
+}
+
+priv fn trace_for_level(level: TraceValue) -> Trace { Trace { level } }
+
+priv fn trace_for_budget(level: TraceValue, max_messages: u64, max_bytes: u64) -> Trace {
+    Trace { level, max_messages, max_bytes }
+}
+
+priv fn drain_trace_to_client(move trace: Trace, mut client: Client) {
+    if client.error.is_some() { return }
+    for wire in move trace.messages {
+        record_notification(mut client, move wire)
+    }
+}
+
+/// Optional service-thread observers for registered requests, handled
+/// notifications and the eventual replies to handed-off requests. Each callback
+/// receives a restricted Trace handle that can emit $/logTrace without
+/// exposing Client. Leave unused fields as None for zero overhead.
+@derive(Copy)
+pub struct Observer<S> {
+    /// Observe a registered request before RequestHooks.before and before
+    /// parameters are parsed.
+    pub before_request: Option<fn(mut S, Workspace, RequestInfo, mut Trace) -> ()> = .None
+    /// Observe the outcome of each registered request after dispatch and
+    /// RequestHooks.after.
+    pub after_request: Option<fn(mut S, Workspace, RequestInfo, RequestOutcome, mut Trace) -> ()> = .None
+    /// Observe a handled Ready-phase notification before Heme applies it.
+    pub before_notification: Option<fn(mut S, Workspace, NotificationInfo, mut Trace) -> ()> = .None
+    /// Observe a handled Ready-phase notification after Heme applies it and
+    /// runs its handlers.
+    pub after_notification: Option<fn(mut S, Workspace, NotificationInfo, mut Trace) -> ()> = .None
+    /// Observe the final outcome of each request reported as HandedOff.
+    /// Runs once on the service thread for a worker read or an entire
+    /// chain of editor calls, unless the connection is aborted.
+    pub after_handoff: Option<fn(mut S, Workspace, RequestInfo, ReplyOutcome, mut Trace) -> ()> = .None
+}
+
+pub fn Observer.new<S: ?Discard>() -> Observer<S> { Observer {} }
+
+pub fn Observer.enabled<S: ?Discard>(observer: Observer<S>) -> bool {
+    observer.before_request.is_some() || observer.after_request.is_some() ||
+        observer.before_notification.is_some() || observer.after_notification.is_some() ||
+        observer.after_handoff.is_some()
+}
+
+priv fn observer_requests_enabled<S: ?Discard>(observer: Observer<S>) -> bool {
+    observer.before_request.is_some() || observer.after_request.is_some()
+}
+
+priv fn wire_outcome(out: std.bytes.Bytes) -> ReplyOutcome {
+    match response_error(out) ?? .Some(jsonrpc.ERR_INTERNAL_ERROR) {
+        .None => .Answered,
+        .Some(code) => .Failed { code },
+    }
+}
+
+// A terminal observation cannot reuse the cancellation flag of the next request.
+priv fn observe_handoff<S: std.Storable>(mut server: Server<S>, method: str, outcome: ReplyOutcome,
+    mut trace: Trace) {
+    let .Some(after) = server.handlers.observer.after_handoff else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, .None)
+    after(mut server.service, workspace, RequestInfo { method }, outcome, mut trace)
+}
+
+priv fn direct_handoff<S: std.Storable>(mut server: Server<S>, method: str, outcome: ReplyOutcome,
+    mut client: Client) {
+    let trace = trace_from_client(client)
+    observe_handoff(mut server, method, outcome, mut trace)
+    drain_trace_to_client(move trace, mut client)
+}
+
+// Cancellable hosts have to claim the reply before reporting which answer
+// won. Append the traces only after any reply replacement has happened.
+priv fn report_handoff<S: std.Storable>(mut server: Server<S>, mut batch: ReplyBatch, cancelled: bool) {
+    let .Some(method) = batch.handoff else { return }
+    let outcome = if cancelled { ReplyOutcome.Cancelled } else { wire_outcome(batch.messages[batch.messages.len() - 1]) }
+    let trace = trace_for_level(server.client.trace)
+    observe_handoff(mut server, method, outcome, mut trace)
+    for message in move trace.messages { batch.messages.push(move message) }
+}
+
+priv fn observer_notifications_enabled<S: ?Discard>(observer: Observer<S>) -> bool {
+    observer.before_notification.is_some() || observer.after_notification.is_some()
+}
+
+priv fn request_hooks_active<S: ?Discard>(handlers: Handlers<S>) -> bool {
+    handlers.requests.enabled() || observer_requests_enabled(handlers.observer)
+}
+
+// Mirror the Ready-phase notification routing in Server.notify.
+// window/workDoneProgress/cancel is handled via observed_cancel_progress
+// so Server.handle and Execution apply the same token validation rule.
+priv fn notification_registered<S: std.Storable>(server: Server<S>, client: Client, method: str) -> bool {
+    let handlers = server.handlers
+    match method {
+        "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" | "$/setTrace" => true,
+        "$/progress" => handlers.progress.is_some(),
+        "notebookDocument/didOpen" | "notebookDocument/didChange" | "notebookDocument/didClose" =>
+            notebook_enabled(handlers.notebooks),
+        "notebookDocument/didSave" => notebook_enabled(handlers.notebooks) && handlers.notebooks.did_save.is_some(),
+        "textDocument/willSave" => handlers.project.will_save.is_some() && provider_enabled(client, method),
+        "textDocument/didSave" => handlers.project.did_save.is_some() && provider_enabled(client, method),
+        "workspace/didChangeConfiguration" =>
+            handlers.project.did_change_configuration.is_some() && provider_enabled(client, method),
+        "workspace/didChangeWorkspaceFolders" =>
+            handlers.project.did_change_workspace_folders.is_some() && provider_enabled(client, method),
+        "workspace/didCreateFiles" =>
+            handlers.project.did_create_files.is_some() && provider_enabled(client, method),
+        "workspace/didRenameFiles" =>
+            handlers.project.did_rename_files.is_some() && provider_enabled(client, method),
+        "workspace/didDeleteFiles" =>
+            handlers.project.did_delete_files.is_some() && provider_enabled(client, method),
+        "workspace/didChangeWatchedFiles" =>
+            handlers.project.did_change_watched_files.is_some() && provider_enabled(client, method),
+        _ => handlers.custom.has_notification(method),
+    }
+}
+
+priv fn observe_request_before<S: std.Storable>(mut server: Server<S>, workspace: Workspace, info: RequestInfo,
+    mut client: Client) {
+    let .Some(before) = server.handlers.observer.before_request else { return }
+    let trace = trace_from_client(client)
+    before(mut server.service, workspace, info, mut trace)
+    drain_trace_to_client(move trace, mut client)
+}
+
+priv fn observe_request_after<S: std.Storable>(mut server: Server<S>, workspace: Workspace, info: RequestInfo,
+    outcome: RequestOutcome, mut client: Client) {
+    let .Some(after) = server.handlers.observer.after_request else { return }
+    let trace = trace_from_client(client)
+    after(mut server.service, workspace, info, outcome, mut trace)
+    drain_trace_to_client(move trace, mut client)
+}
+
+priv fn observe_notification_before<S: std.Storable>(mut server: Server<S>, info: NotificationInfo, mut client: Client,
+    runtime: Option<view CallbackRuntime>) {
+    let .Some(before) = server.handlers.observer.before_notification else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+    let trace = trace_from_client(client)
+    before(mut server.service, workspace, info, mut trace)
+    drain_trace_to_client(move trace, mut client)
+}
+
+priv fn observe_notification_after<S: std.Storable>(mut server: Server<S>, info: NotificationInfo, mut client: Client,
+    runtime: Option<view CallbackRuntime>) {
+    let .Some(after) = server.handlers.observer.after_notification else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+    let trace = trace_from_client(client)
+    after(mut server.service, workspace, info, mut trace)
+    drain_trace_to_client(move trace, mut client)
+}
+
+priv fn observed_cancel_progress<S: std.Storable>(mut server: Server<S>, token: ProgressToken, mut client: Client,
+    runtime: Option<view CallbackRuntime>, polled: bool = false) {
+    let info = NotificationInfo { method: "window/workDoneProgress/cancel" }
+    observe_notification_before(mut server, info, mut client, runtime)
+    cancel_progress(mut server, token, mut client, runtime, polled)
+    observe_notification_after(mut server, info, mut client, runtime)
+}

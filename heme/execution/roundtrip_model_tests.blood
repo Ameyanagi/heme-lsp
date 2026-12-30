@@ -11,6 +11,9 @@ priv struct WaitState {
     // When the editor's reply arrived, until the service handles it.
     queued: Option<u8> = .None
     outcome: WaitOutcome = .Open
+    // Cancellation is answered by the reader. Only the service can run
+    // the terminal observer, sometimes in a later turn.
+    reported: bool = false
     // The continuation has run, so its call has left the pending table.
     ran: bool = false
     // How often the editor was asked to stop working on the call.
@@ -93,9 +96,10 @@ impl verify.Model<WaitState, WaitEvent> for WaitModel {
                         next.cancels += 1
                         next.outcome = .TimedOut
                     }
-                } else { return .None }
+                } else if !(s.outcome is .Cancelled) || s.reported { return .None }
             },
         }
+        if event is .Serve | .Other | .Stop { next.reported = !(next.outcome is .Open) }
         .Some(next)
     }
 
@@ -105,18 +109,21 @@ impl verify.Model<WaitState, WaitEvent> for WaitModel {
             broken.push(verify.FailureId.invariant("wait", .Custom("answered without its continuation")))
         }
         if s.stopped && s.outcome is .Open { broken.push(verify.FailureId.invariant("wait", .Custom("open after shutdown"))) }
+        if (s.reported && s.outcome is .Open) || (!s.reported && (s.ran || s.stopped)) {
+            broken.push(verify.FailureId.invariant("wait", .Custom("final observation out of order")))
+        }
     }
 }
 
 @derive(Copy, Show)
-priv enum WaitGoal { Settled, Informed }
+priv enum WaitGoal { Settled, Informed, Reported }
 
 @derive(Copy, Eq, Show)
 priv enum WaitMover { Clock, Service }
 
 impl verify.Temporal<WaitState, WaitEvent, WaitGoal, WaitMover> for WaitModel {
     fn holds(_m: Self, goal: WaitGoal, s: WaitState) -> bool {
-        match goal { .Settled => !(s.outcome is .Open), .Informed => s.ran || s.stopped }
+        match goal { .Settled => !(s.outcome is .Open), .Informed => s.ran || s.stopped, .Reported => s.reported }
     }
     fn law(_m: Self, event: WaitEvent) -> Option<WaitMover> {
         match event { .Tick => .Some(.Clock), .Serve => .Some(.Service), _ => .None }
@@ -131,6 +138,7 @@ priv struct WaitHost {
     now: u8 = 0
     limited: bool = true
     lose_wait_on_edit: bool = false
+    ignore_observer: bool = false
     other: bool = false
     replies: Vec<str> = []
     cancels: u8 = 0
@@ -144,9 +152,11 @@ priv fn wait_drain(mut host: WaitHost) {
 }
 
 priv fn wait_turn(mut host: WaitHost) -> bool {
+    let before = host.server.service.log.len()
     let ran = (try exec_turn(host.x, mut host.server, mut host.held, host.now.to_u64() * TICK)) is .Ok(.Ran)
     wait_drain(mut host)
-    ran
+    // An otherwise idle service can deliver the last cancellation.
+    ran || host.server.service.log.len() > before
 }
 
 impl verify.Sut<WaitState, WaitEvent> for WaitHost {
@@ -157,9 +167,10 @@ impl verify.Sut<WaitState, WaitEvent> for WaitHost {
             close_read_pool(move reads)
         } }
         let limit: Option<u64> = if host.limited { .Some(WAIT_LIMIT.to_u64()) } else { .None }
-        let fresh: Option<Server<ExecRtState>> = try exec_rt_server(move ExecRtState { timeout_ms: limit })
+        let fresh: Option<Server<ExecRtState>> = try observed_command(move ExecRtState { timeout_ms: limit })
         let .Some(server) = move fresh else { return }
         host.server = move server
+        if host.ignore_observer { host.server.handlers.observer.after_handoff = .None }
         host.held = .None
         host.now = 0
         host.other = false
@@ -208,10 +219,21 @@ impl verify.Sut<WaitState, WaitEvent> for WaitHost {
             (first, t.suspended.len())
         } }
         let runs: u64 = 0
+        let reports: u64 = 0
+        let terminal = WaitOutcome.Open
         let told = false
         for entry in host.server.service.log {
             if entry.starts_with("step1:") { runs += 1 }
             if entry.starts_with("step1:cancelled=true") { told = true }
+            if entry.starts_with("workspace/executeCommand:") {
+                reports += 1
+                terminal = match entry {
+                    "workspace/executeCommand:ok" => .Answered,
+                    "workspace/executeCommand:failed -32803" => .TimedOut,
+                    "workspace/executeCommand:cancelled" => .Cancelled,
+                    _ => .Broken,
+                }
+            }
         }
         let stopped = host.server.phase is .Shutdown
         let outcome: WaitOutcome = if host.replies.is_empty() { .Open } else {
@@ -222,11 +244,12 @@ impl verify.Sut<WaitState, WaitEvent> for WaitHost {
         let expected: u64 = if ran || stopped { 0 } else { 1 }
         let open_slots: u64 = if outcome is .Open { 1 } else { 0 }
         let agree = host.replies.len() <= 1 && runs <= 1 && slots == open_slots &&
+            reports <= 1 && (reports == 0 || terminal == outcome) &&
             host.server.waiting_requests() == expected && host.server.pending_client_requests() == expected &&
             (!ran || told == (outcome is .Cancelled)) && host.x.traffic.with { mut t => t.running.is_none() }
         WaitState {
             now: host.now, queued, outcome: if agree { outcome } else { .Broken }
-            ran, cancels: host.cancels, stopped, other: host.other
+            ran, reported: reports == 1, cancels: host.cancels, stopped, other: host.other
         }
     }
 }
@@ -261,12 +284,23 @@ pub fn deferred_deadline_coverage() -> heme_verify.ReplayCoverage needs { std.te
         ("a late reply loses to a deadline", { s, e, t =>
             e is .Serve && s.queued is .Some(at) && at >= WAIT_LIMIT && t.outcome is .TimedOut && !s.ran
         }),
+        ("the observer learns of a cancellation even if the editor is silent", { s, e, t =>
+            e is .Serve && s.outcome is .Cancelled && !s.reported && t.reported && !t.ran
+        }),
+        ("a late reply cannot report a second outcome", { s, e, t =>
+            e is .Serve && s.outcome is .Cancelled && s.reported && !s.ran && s.queued.is_some() && t.ran && t.reported
+        }),
     ])
-    assert report.states == 150 && report.edges == 568 && report.depth == 8
+    assert report.states == 178 && report.edges == 684 && report.depth == 8
     host.lose_wait_on_edit = true
     let lost = spec.try_conform(space, mut host, .{ name: "edit drops live request" })
     assert lost is .Violated { witness: .Edge { steps, .. }, .. } && steps == [WaitEvent.Other]
     verify.breaks("edit drops live request", lost, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    host.lose_wait_on_edit = false
+    host.ignore_observer = true
+    let missing = spec.try_conform(space, mut host, .{ name: "unreported shutdown" })
+    assert missing is .Violated { witness: .Edge { steps, .. }, .. } && steps == [WaitEvent.Stop]
+    verify.breaks("unreported shutdown", missing, .{ kind: .Some(.ConformDrift) }).assert_caught()
     report
 }
 
@@ -288,14 +322,14 @@ pub fn deferred_liveness() -> heme_verify.LivenessCoverage needs { std.test.Asse
     let x = Execution.new(ExecutionLimits { messages: 1 })
     defer Execution.close(move x)
     let host = WaitHost { x, server: exec_rt_server()? }
-    let promises: Vec<(WaitGoal, str)> = [(.Settled, "Settled"), (.Informed, "Informed")]
+    let promises: Vec<(WaitGoal, str)> = [(.Settled, "Settled"), (.Informed, "Informed"), (.Reported, "Reported")]
     let assumptions: Vec<(WaitMover, str)> = [
         (.Clock, "The clock advances while a tick remains enabled"),
         (.Service, "The service runs while dispatch remains enabled"),
     ]
     let live = heme_verify.liveness_graph(
         "Deferred round-trip deadlines",
-        "A command with a deadline settles and its continuation runs unless the session ends",
+        "A command with a deadline settles, reports its outcome and resumes unless the session ends",
         spec, space, promises, assumptions,
     )
     assert live.fair_components > 0
@@ -304,27 +338,27 @@ pub fn deferred_liveness() -> heme_verify.LivenessCoverage needs { std.test.Asse
     let clock = verify.Fairness<WaitMover>.Weak { law: .Clock }
     let service = verify.Fairness<WaitMover>.Weak { law: .Service }
     let prop_settled: Vec<verify.Property<WaitGoal>> = [.EventuallyAlways { pred: .Settled }]
-    let prop_informed: Vec<verify.Property<WaitGoal>> = [.EventuallyAlways { pred: .Informed }]
-    let variants: Vec<(str, Vec<verify.Fairness<WaitMover>>, bool)> = [
-        ("No service (settled)", [clock], true),
-        ("No service (informed)", [clock], false),
-        ("No clock (settled)", [service], true),
+    let variants: Vec<(str, Vec<verify.Fairness<WaitMover>>, WaitGoal)> = [
+        ("No service (settled)", [clock], .Settled),
+        ("No service (informed)", [clock], .Informed),
+        ("No service (reported)", [clock], .Reported),
+        ("No clock (settled)", [service], .Settled),
     ]
-    for (name, fair, want_waiting) in variants {
-        let prop = if want_waiting { prop_settled } else { prop_informed }
+    for (name, fair, goal) in variants {
+        let prop: Vec<verify.Property<WaitGoal>> = [.EventuallyAlways { pred: goal }]
         let broken = spec.try_liveness_of(space, prop, fair, .{ name: name.clone() })
         let .Violated { id, witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = broken else {
             std.test.fail_msg("Missing counterexample for $name")
             continue
         }
         assert id.kind is .Liveness && !cycle.is_empty()
-        let target = if want_waiting { "Settled" } else { "Informed" }
+        let target = match goal { .Settled => "Settled", .Informed => "Informed", .Reported => "Reported" }
         live.record(name, target, move ["$a" for a in stem], move ["$a" for a in cycle])
         host.limited = true
         host.reset()
         replay_wait(mut host, WaitModel { limited: true }, stem)?
         let stuck = host.observe()
-        assert if want_waiting { stuck.outcome is .Open } else { !stuck.ran }
+        assert !verify.Temporal.holds(WaitModel { limited: true }, goal, stuck)
         for _ in 0..2 {
             replay_wait(mut host, WaitModel { limited: true }, cycle)?
             assert host.observe() == stuck
@@ -351,7 +385,7 @@ pub fn deferred_liveness() -> heme_verify.LivenessCoverage needs { std.test.Asse
         replay_wait(mut host, WaitModel { limited: false }, ucycle)?
         assert host.observe() == ustuck
     }
-    assert live.counterexamples.len() == 4
+    assert live.counterexamples.len() == 5
     live
 }
 

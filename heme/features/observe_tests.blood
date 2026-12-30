@@ -1,0 +1,569 @@
+namespace heme
+
+// Service recording every observer, request-hook and handler event in order.
+priv struct Observed {
+    log: Vec<str> = []
+    ready: bool = true
+    emit_traces: bool = false
+    trace_errors: Vec<ClientError> = []
+    fill_messages: u64 = 0
+    extra_trace_calls: u64 = 0
+    oversize_message: u64 = 0
+    oversize_verbose: u64 = 0
+    escape_expand: u64 = 0
+    level_log: Vec<TraceValue> = []
+}
+
+priv fn obs_outcome_label(outcome: RequestOutcome) -> str {
+    match outcome {
+        .Answered => "ok",
+        .Failed(code) => "failed $code",
+        .Declined(code) => "declined $code",
+        .HandedOff => "handed off",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn obs_before_req(mut s: Observed, _w: Workspace, info: RequestInfo, mut trace: Trace) {
+    s.log.push("obs.before_req ${info.method}")
+    s.level_log.push(trace.level())
+    if s.emit_traces {
+        if (try trace.log("start ${info.method}", .Some("req \"${info.method}\" 🔍\nline"))) is .Err(err) {
+            s.trace_errors.push(err)
+        }
+    }
+    if s.oversize_message > 0 {
+        let big = "a".repeat(s.oversize_message)
+        if (try trace.log(big)) is .Err(err) { s.trace_errors.push(err) }
+    }
+    if s.oversize_verbose > 0 {
+        let big = "b".repeat(s.oversize_verbose)
+        if (try trace.log("ok", .Some(big))) is .Err(err) { s.trace_errors.push(err) }
+    }
+    if s.escape_expand > 0 {
+        let quotes = "\"".repeat(s.escape_expand)
+        if (try trace.log(quotes)) is .Err(err) { s.trace_errors.push(err) }
+    }
+}
+
+priv fn obs_after_req(mut s: Observed, _w: Workspace, info: RequestInfo, outcome: RequestOutcome, mut trace: Trace) {
+    s.log.push("obs.after_req ${info.method} ${obs_outcome_label(outcome)}")
+    if s.emit_traces {
+        if (try trace.log("end ${info.method} ${obs_outcome_label(outcome)}", .Some("done"))) is .Err(err) {
+            s.trace_errors.push(err)
+        }
+    }
+    for i in 0..s.extra_trace_calls {
+        if (try trace.log("extra $i")) is .Err(err) { s.trace_errors.push(err) }
+    }
+}
+
+priv fn obs_before_note(mut s: Observed, w: Workspace, info: NotificationInfo, mut trace: Trace) {
+    let docs = w.documents.len()
+    s.log.push("obs.before_note ${info.method} docs=$docs trace=${w.settings.trace}")
+    s.level_log.push(trace.level())
+    if s.emit_traces {
+        if (try trace.log("note.start ${info.method}", .Some("before docs=$docs"))) is .Err(err) {
+            s.trace_errors.push(err)
+        }
+    }
+}
+
+priv fn obs_after_note(mut s: Observed, w: Workspace, info: NotificationInfo, mut trace: Trace) {
+    let docs = w.documents.len()
+    s.log.push("obs.after_note ${info.method} docs=$docs trace=${w.settings.trace}")
+    s.level_log.push(trace.level())
+    if s.emit_traces {
+        if (try trace.log("note.end ${info.method}", .Some("after docs=$docs"))) is .Err(err) {
+            s.trace_errors.push(err)
+        }
+    }
+}
+
+priv fn obs_gate(mut s: Observed, _w: Workspace, info: RequestInfo) -> Result<(), RequestDecline> {
+    s.log.push("hook.before ${info.method}")
+    if s.ready { return .Ok(()) }
+    .Err(RequestDecline { message: "Index loading", code: SERVER_CANCELLED })
+}
+
+priv fn obs_meter(mut s: Observed, _w: Workspace, info: RequestInfo, outcome: RequestOutcome) {
+    s.log.push("hook.after ${info.method} ${obs_outcome_label(outcome)}")
+}
+
+priv fn obs_hover(mut s: Observed, ctx: Context, at: Position, mut client: Client) -> Answer<Hover> {
+    s.log.push("handler.hover")
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress_begin(token, WorkDoneProgressBegin { title: "Hovering" })
+    }
+    for i in 0..s.fill_messages {
+        client.log_message(.Log, "fill $i")
+    }
+    if at.character == 1 { return .Error { code: -32050, message: "\"result\": bad" } }
+    .Value(Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn obs_ping(mut s: Observed, _w: Workspace, params: CustomParams, mut _c: Client) -> CustomReply {
+    params.reply_empty { =>
+        s.log.push("handler.ping")
+        CustomReply.null()
+    }
+}
+
+priv fn full_observer() -> Observer<Observed> {
+    Observer {
+        before_request: .Some(obs_before_req)
+        after_request: .Some(obs_after_req)
+        before_notification: .Some(obs_before_note)
+        after_notification: .Some(obs_after_note)
+    }
+}
+
+priv fn obs_server(observer: Observer<Observed>, hooks: RequestHooks<Observed> = RequestHooks.new<Observed>(),
+    move state: Observed = Observed {}) -> Server<Observed> fails { CustomRouteError } {
+    let handlers = Handlers<Observed> {
+        hover: .Some(obs_hover)
+        did_open: .Some({ mut s, _x, mut _c => s.log.push("handler.did_open") })
+        did_change: .Some({ mut s, _x, _d, mut _c => s.log.push("handler.did_change") })
+        removed: .Some({ mut s, _w, _u, _r, mut _c => s.log.push("handler.removed") })
+        requests: hooks
+        observer
+    }
+    handlers.custom_request("acme/ping", obs_ping)?
+    handlers.custom_notification("acme/note", { mut s, _w, _p, mut _c => s.log.push("handler.note") })?
+    Server.new(move state, move handlers)
+}
+
+test "trace handles honor editor trace levels, omit verbose outside verbose mode and match client log_trace" {
+    let state = Observed { emit_traces: true }
+    let server = obs_server(full_observer(), RequestHooks.new<Observed>(), move state)?
+    let c = TestClient.with_options(move server, trace: .Off)?
+    let uri = "untitled:trace"
+    let start = Position { line: 0, character: 0 }
+
+    // With tracing Off, Trace.log is a no-op and produces no wire notifications.
+    c.open(uri, "notes", "hello")?
+    assert c.messages().is_empty()
+    assert c.hover(uri, start)?.get()?.contents.value == "hello"
+    assert c.messages().is_empty() && c.state().trace_errors.is_empty()
+
+    // $/setTrace -> Messages: before_notification sees Off, after_notification sees Messages.
+    c.set_trace(.Messages)?
+    assert c.messages().len() == 1 && c.messages()[0].method == "$$/logTrace"
+    let enabled = c.messages()[0].params<TraceMessage>()?
+    assert enabled.message == "note.end $$/setTrace" && enabled.verbose.is_none()
+
+    // At Messages, verbose details are omitted on both requests and notifications.
+    assert c.hover(uri, start)?.get()?.contents.value == "hello"
+    assert c.messages().len() == 2
+    assert c.messages()[0].params<TraceMessage>()? == TraceMessage { message: "start textDocument/hover", verbose: .None }
+    assert c.messages()[1].params<TraceMessage>()? == TraceMessage { message: "end textDocument/hover ok", verbose: .None }
+
+    // $/setTrace -> Verbose: verbose details with Unicode, quotes and newlines appear.
+    c.set_trace(.Verbose)?
+    assert c.messages().len() == 2
+    assert c.messages()[0].params<TraceMessage>()?.verbose.is_none()
+    assert c.messages()[1].params<TraceMessage>()?.verbose == .Some("after docs=1")
+
+    assert c.hover(uri, start)?.get()?.contents.value == "hello"
+    assert c.messages().len() == 2
+    let first = c.messages()[0].params<TraceMessage>()?
+    assert first.message == "start textDocument/hover"
+    assert first.verbose == .Some("req \"textDocument/hover\" 🔍\nline")
+
+    // Exact wire equivalence with Client.log_trace.
+    let direct = Client { phase: .Ready, trace: .Verbose }
+    direct.log_trace("start textDocument/hover", .Some("req \"textDocument/hover\" 🔍\nline"))?
+    let via_trace = trace_for_level(.Verbose)
+    via_trace.log("start textDocument/hover", .Some("req \"textDocument/hover\" 🔍\nline"))?
+    assert via_trace.messages.len() == 1 && direct.messages.len() == 1
+    assert via_trace.messages[0].to_str()? == direct.messages[0].to_str()?
+    let reference = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_typed_into("$$/logTrace", first, mut reference)?
+    assert via_trace.messages[0].to_str()? == reference.to_str()?
+
+    // Invalid $/setTrace keeps current trace level unchanged.
+    for bad in [
+        r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"VERBOSE"}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":null}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"level":"off"}}"#,
+    ] {
+        let replies = c.server.handle(bad)?
+        assert c.workspace().settings.trace == .Verbose
+        // No JSON-RPC response is ever produced for an invalid notification.
+        for reply in replies { assert std.json.Cursor.new(reply).get_field("id")?.is_none() }
+    }
+
+    // $/setTrace -> Off: before_notification still logs at Verbose, after_notification is silent.
+    c.set_trace(.Off)?
+    assert c.messages().len() == 1
+    assert c.messages()[0].params<TraceMessage>()?.message == "note.start $$/setTrace"
+    assert c.messages()[0].params<TraceMessage>()?.verbose == .Some("before docs=1")
+    assert c.hover(uri, start)?.get()?.contents.value == "hello"
+    assert c.messages().is_empty() && c.state().trace_errors.is_empty()
+    c.shutdown()?
+}
+
+test "trace handles enforce per-batch message count limits shared with provider output" {
+    let state = Observed { emit_traces: true, fill_messages: MAX_CLIENT_MESSAGES - 2, extra_trace_calls: 2 }
+    let server = obs_server(full_observer(), RequestHooks.new<Observed>(), move state)?
+    let c = TestClient.with_options(move server, trace: .Messages)?
+    c.open("untitled:cap", "notes", "hi")?
+    c.server.service.trace_errors.clear()
+    let _ = c.hover("untitled:cap", .{ line: 0, character: 0 })?
+    // 1 before trace + (MAX_CLIENT_MESSAGES - 2) provider logs + 1 after trace = MAX_CLIENT_MESSAGES.
+    // The 2 extra trace calls exceed the per-batch cap and fail with QueueFull.
+    assert c.messages().len() == MAX_CLIENT_MESSAGES
+    assert c.state().trace_errors == [ClientError.QueueFull, ClientError.QueueFull]
+
+    // When tracing is Off, extra trace calls are no-ops and never fail with QueueFull.
+    c.set_trace(.Off)?
+    c.server.service.trace_errors.clear()
+    let _ = c.hover("untitled:cap", .{ line: 0, character: 0 })?
+    assert c.state().trace_errors.is_empty()
+    c.shutdown()?
+}
+
+@tag("native")
+test "trace handles reject oversized messages and escape expansion without queueing" {
+    let state = Observed { oversize_message: MAX_MESSAGE_BYTES + 1 }
+    let server = obs_server(full_observer(), RequestHooks.new<Observed>(), move state)?
+    let c = TestClient.with_options(move server, trace: .Messages)?
+    c.open("untitled:big", "notes", "hi")?
+    c.server.service.trace_errors.clear()
+    let _ = c.hover("untitled:big", .{ line: 0, character: 0 })?
+    assert c.messages().is_empty() && c.state().trace_errors == [ClientError.TooLarge]
+
+    // Verbose payload over 16 MiB is ignored at Messages, rejected at Verbose.
+    c.server.service.oversize_message = 0
+    c.server.service.oversize_verbose = MAX_MESSAGE_BYTES + 1
+    c.server.service.trace_errors.clear()
+    let _ = c.hover("untitled:big", .{ line: 0, character: 0 })?
+    assert c.messages().len() == 1 && c.state().trace_errors.is_empty()
+    c.set_trace(.Verbose)?
+    c.server.service.trace_errors.clear()
+    let _ = c.hover("untitled:big", .{ line: 0, character: 0 })?
+    assert c.messages().is_empty() && c.state().trace_errors == [ClientError.TooLarge]
+
+    // Quotes double in size when JSON-escaped, crossing 16 MiB without raw len exceeding it.
+    c.server.service.oversize_verbose = 0
+    c.server.service.escape_expand = MAX_MESSAGE_BYTES / 2 + 128
+    c.server.service.trace_errors.clear()
+    let _ = c.hover("untitled:big", .{ line: 0, character: 0 })?
+    assert c.messages().is_empty() && c.state().trace_errors == [ClientError.TooLarge]
+
+    // Byte budget shared across messages in one Trace fails with QueueFull.
+    let sink = trace_for_budget(.Messages, 10, 100)
+    sink.log("short")?
+    assert (try sink.log("another message that crosses the hundred byte budget")) is .Err(.QueueFull)
+    assert sink.messages.len() == 1
+    c.shutdown()?
+}
+
+test "request observers nest cleanly around request hooks, progress streams and inline reads" {
+    let hooks = RequestHooks<Observed> { before: .Some(obs_gate), after: .Some(obs_meter) }
+    let server = obs_server(full_observer(), hooks, Observed { emit_traces: true })?
+    let _ = server.handle(INIT.replace(r#""capabilities":"#, r#""trace":"messages","capabilities":"#))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server.service.log.clear()
+
+    // Allowed request with workDoneToken: before trace -> progress begin -> progress end -> after trace -> reply.
+    let body = HOVER.replace("\"params\":{", "\"params\":{\"workDoneToken\":\"t\",")
+    let replies = texts(server.handle(body)?)
+    assert replies.len() == 5
+    assert replies[0].contains("$$/logTrace") && replies[0].contains("start textDocument/hover")
+    assert replies[1].contains("$$/progress") && replies[1].contains("\"begin\"")
+    assert replies[2].contains("$$/progress") && replies[2].contains("\"end\"")
+    assert replies[3].contains("$$/logTrace") && replies[3].contains("end textDocument/hover ok")
+    assert replies[4].contains("\"result\"") && replies[4].contains("hello")
+    assert server.service.log == [
+        "obs.before_req textDocument/hover",
+        "hook.before textDocument/hover",
+        "handler.hover",
+        "hook.after textDocument/hover ok",
+        "obs.after_req textDocument/hover ok",
+    ]
+
+    // Declined request: provider never runs, traces precede error response.
+    server.service.log.clear()
+    server.service.ready = false
+    let declined = texts(server.handle(body)?)
+    assert declined.len() == 3
+    assert declined[0].contains("start textDocument/hover")
+    assert declined[1].contains("end textDocument/hover declined -32802")
+    assert declined[2].contains("-32802") && server.client.work.is_empty()
+    assert server.service.log == [
+        "obs.before_req textDocument/hover",
+        "hook.before textDocument/hover",
+        "hook.after textDocument/hover declined -32802",
+        "obs.after_req textDocument/hover declined -32802",
+    ]
+
+    // Provider error, invalid params, custom request, and unregistered method.
+    server.service.ready = true
+    server.service.log.clear()
+    let _ = server.handle(HOVER.replace("\"character\":0", "\"character\":1"))?
+    assert server.service.log[server.service.log.len() - 1] == "obs.after_req textDocument/hover failed -32050"
+    server.service.log.clear()
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":9,"method":"textDocument/hover"}"#)?
+    assert server.service.log == [
+        "obs.before_req textDocument/hover",
+        "hook.before textDocument/hover",
+        "hook.after textDocument/hover failed -32602",
+        "obs.after_req textDocument/hover failed -32602",
+    ]
+    server.service.log.clear()
+    assert server.handle(r#"{"jsonrpc":"2.0","id":"p","method":"acme/ping"}"#)?.len() == 3
+    assert server.service.log == [
+        "obs.before_req acme/ping",
+        "hook.before acme/ping",
+        "handler.ping",
+        "hook.after acme/ping ok",
+        "obs.after_req acme/ping ok",
+    ]
+    server.service.log.clear()
+    assert error_code(server.handle(r#"{"jsonrpc":"2.0","id":10,"method":"textDocument/definition"}"#)?)? == -32601
+    assert server.service.log.is_empty()
+
+    // Either observer hook works alone, and inline reads work without RequestHooks.
+    let solo_after = Server.new(move Observed { emit_traces: true }, move Handlers<Observed> {
+        observer: .{ after_request: .Some(obs_after_req) }
+    })
+    solo_after.register_reads(line_reads)?
+    let _ = solo_after.handle(INIT.replace(r#""capabilities":"#, r#""trace":"messages","capabilities":"#))?
+    let _ = solo_after.handle(READY)?
+    let _ = solo_after.handle(OPEN)?
+    let inline = texts(solo_after.handle(HOVER)?)
+    assert inline.len() == 2 && inline[0].contains("end textDocument/hover ok") && inline[1].contains("hello")
+    assert solo_after.service.log == ["obs.after_req textDocument/hover ok"]
+}
+
+@tag("native")
+test "cancelled requests preserve independent observer traces while dropping progress and replacing the reply" {
+    for ready in [true, false] {
+        let hooks = RequestHooks<Observed> { before: .Some(obs_gate), after: .Some(obs_meter) }
+        let server = obs_server(full_observer(), hooks, Observed { ready, emit_traces: true })?
+        let _ = server.handle(INIT.replace(r#""capabilities":"#, r#""trace":"messages","capabilities":"#))?
+        let _ = server.handle(READY)?
+        let _ = server.handle(OPEN)?
+        server.service.log.clear()
+
+        let flag = Cancellation.new()
+        flag.cancel()
+        let body = HOVER.replace("\"params\":{", "\"params\":{\"workDoneToken\":\"t\",")
+        let replies = texts(server.handle_cancellable(body, flag)?)
+        // Progress begin/end are dropped; both $/logTrace notifications survive ahead of -32800.
+        assert replies.len() == 3
+        assert replies[0].contains("$$/logTrace") && replies[0].contains("start textDocument/hover")
+        assert replies[1].contains("$$/logTrace") && replies[1].contains("end textDocument/hover")
+        assert std.json.Cursor.new(replies[2]).field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+        for text in replies { assert !text.contains("$$/progress") }
+    }
+}
+
+priv fn every_notification_handlers(with_notebook_save: bool = true) -> Handlers<Observed> fails { CustomRouteError } {
+    let files: Vec<FileOperationFilter> = [FileOperationFilter.files("**/*")]
+    let handlers = Handlers<Observed> {
+        progress: .Some({ mut s, _w, _p, mut _c => s.log.push("handler.progress") })
+        work_done_progress_cancel: .Some({ mut s, _w, _t, mut _c => s.log.push("handler.wdp_cancel") })
+        notebooks: .{
+            notebook_types: ["*"]
+            did_open: .Some({ mut s, _n, mut _c => s.log.push("handler.nb_open") })
+            did_change: .Some({ mut s, _n, _d, mut _c => s.log.push("handler.nb_change") })
+            did_save: if with_notebook_save { .Some({ mut s, _n, mut _c => s.log.push("handler.nb_save") }) } else { .None }
+            did_close: .Some({ mut s, _n, mut _c => s.log.push("handler.nb_close") })
+        }
+        project: .{
+            will_save: .Some({ mut s, _x, _r, mut _c => s.log.push("handler.will_save") })
+            did_save: .Some({ mut s, _x, _t, mut _c => s.log.push("handler.did_save") })
+            did_change_configuration: .Some({ mut s, _w, mut _c => s.log.push("handler.config") })
+            did_change_workspace_folders: .Some({ mut s, _w, _e, mut _c => s.log.push("handler.folders") })
+            did_create_files: .Some(FileNotification { filters: files.clone(), run: { mut s, _w, _p, mut _c => s.log.push("handler.did_create") } })
+            did_rename_files: .Some(FileNotification { filters: files.clone(), run: { mut s, _w, _p, mut _c => s.log.push("handler.did_rename") } })
+            did_delete_files: .Some(FileNotification { filters: files.clone(), run: { mut s, _w, _p, mut _c => s.log.push("handler.did_delete") } })
+            did_change_watched_files: .Some({ mut s, _w, _p, mut _c => s.log.push("handler.watched") })
+        }
+        observer: .{
+            before_notification: .Some(obs_before_note)
+            after_notification: .Some(obs_after_note)
+        }
+    }
+    handlers.custom_notification("acme/note", { mut s, _w, _p, mut _c => s.log.push("handler.note") })?
+    handlers
+}
+
+test "notification observers cover every registered notification and skip unregistered or disabled ones" {
+    let notes: Vec<(str, str)> = [
+        ("textDocument/didOpen", r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:n","languageId":"x","version":1,"text":"hi"}}}"#),
+        ("textDocument/didChange", r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:n","version":2},"contentChanges":[{"text":"bye"}]}}"#),
+        ("textDocument/willSave", r#"{"jsonrpc":"2.0","method":"textDocument/willSave","params":{"textDocument":{"uri":"untitled:n"},"reason":1}}"#),
+        ("textDocument/didSave", r#"{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":"untitled:n"}}}"#),
+        ("textDocument/didClose", r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:n"}}}"#),
+        ("$/setTrace", r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"off"}}"#),
+        ("$/progress", r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"t","value":{}}}"#),
+        ("window/workDoneProgress/cancel", r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"t"}}"#),
+        ("notebookDocument/didOpen", r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"untitled:nb","notebookType":"j","version":1,"cells":[]},"cellTextDocuments":[]}}"#),
+        ("notebookDocument/didChange", r#"{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{"notebookDocument":{"uri":"untitled:nb","version":2},"change":{}}}"#),
+        ("notebookDocument/didSave", r#"{"jsonrpc":"2.0","method":"notebookDocument/didSave","params":{"notebookDocument":{"uri":"untitled:nb"}}}"#),
+        ("notebookDocument/didClose", r#"{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{"notebookDocument":{"uri":"untitled:nb"},"cellTextDocuments":[]}}"#),
+        ("workspace/didChangeConfiguration", r#"{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{}}}"#),
+        ("workspace/didChangeWorkspaceFolders", r#"{"jsonrpc":"2.0","method":"workspace/didChangeWorkspaceFolders","params":{"event":{"added":[],"removed":[]}}}"#),
+        ("workspace/didCreateFiles", r#"{"jsonrpc":"2.0","method":"workspace/didCreateFiles","params":{"files":[{"uri":"file:///a"}]}}"#),
+        ("workspace/didRenameFiles", r#"{"jsonrpc":"2.0","method":"workspace/didRenameFiles","params":{"files":[{"oldUri":"file:///a","newUri":"file:///b"}]}}"#),
+        ("workspace/didDeleteFiles", r#"{"jsonrpc":"2.0","method":"workspace/didDeleteFiles","params":{"files":[{"uri":"file:///b"}]}}"#),
+        ("workspace/didChangeWatchedFiles", r#"{"jsonrpc":"2.0","method":"workspace/didChangeWatchedFiles","params":{"changes":[{"uri":"file:///a","type":1}]}}"#),
+        ("acme/note", r#"{"jsonrpc":"2.0","method":"acme/note"}"#),
+    ]
+
+    // Modern profile with all handlers registered observes all 19 notifications cleanly.
+    let all = TestClient.with_options(Server.new(move Observed {}, move every_notification_handlers()?),
+        move TestOptions { profile: .Modern })?
+    for (method, body) in notes {
+        all.server.service.log.clear()
+        assert all.server.handle(body)?.is_empty()
+        let log = all.state().log
+        assert log.len() >= 2
+        assert log[0].starts_with("obs.before_note $method ")
+        assert log[log.len() - 1].starts_with("obs.after_note $method ")
+    }
+    // Check workspace visibility across didOpen -> didClose.
+    all.server.service.log.clear()
+    let _ = all.server.handle(notes[0].1)?
+    assert all.state().log[0].contains("docs=0") && all.state().log[1].contains("docs=1")
+    all.server.service.log.clear()
+    let _ = all.server.handle(notes[4].1)?
+    assert all.state().log[0].contains("docs=1") && all.state().log[1].contains("docs=0")
+
+    // Minimal server with no optional handlers only observes the 5 built-in session notifications.
+    let minimal = TestClient.with_options(Server.new(move Observed {}, move Handlers<Observed> {
+        observer: .{ before_notification: .Some(obs_before_note), after_notification: .Some(obs_after_note) }
+    }), move TestOptions { profile: .Modern })?
+    let builtins: Vec<str> = [
+        "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+        "$$/setTrace", "window/workDoneProgress/cancel",
+    ]
+    for (method, body) in notes {
+        minimal.server.service.log.clear()
+        assert minimal.server.handle(body)?.is_empty()
+        if builtins.contains(method) {
+            assert minimal.state().log.len() == 2
+        } else {
+            assert minimal.state().log.is_empty()
+        }
+    }
+
+    // Notebook sync without did_save skips notebookDocument/didSave.
+    let no_nb_save = TestClient.with_options(Server.new(move Observed {}, move every_notification_handlers(false)?),
+        move TestOptions { profile: .Modern })?
+    no_nb_save.server.service.log.clear()
+    assert no_nb_save.server.handle(notes[10].1)?.is_empty()
+    assert no_nb_save.state().log.is_empty()
+
+    // Minimal client profile disables capability-gated project notifications.
+    let low_client = TestClient.with_options(Server.new(move Observed {}, move every_notification_handlers()?),
+        move TestOptions { profile: .Minimal })?
+    for i in [2u64, 3, 13, 14, 15, 16] {
+        low_client.server.service.log.clear()
+        assert low_client.server.handle(notes[i].1)?.is_empty()
+        assert low_client.state().log.is_empty()
+    }
+
+    // Dynamically registered notifications are observed only while registered.
+    let dyn_handlers = every_notification_handlers()?
+    dyn_handlers.dynamic_providers = [.DidSave, .DidChangeWorkspaceFolders]
+    let dyn_client = TestClient.with_options(Server.new(move Observed {}, move dyn_handlers),
+        move TestOptions { profile: .Modern })?
+    dyn_client.open("untitled:n", "x", "hi")?
+    dyn_client.server.service.log.clear()
+    assert dyn_client.server.handle(notes[3].1)?.is_empty()
+    assert dyn_client.server.handle(notes[13].1)?.is_empty()
+    assert dyn_client.state().log.is_empty()
+    let reg_save = dyn_client.server.client.register_provider("save-1", .DidSave)?
+    let _ = drain_client(mut dyn_client.server.client)?
+    dyn_client.respond_null(reg_save)?
+    dyn_client.server.service.log.clear()
+    assert dyn_client.server.handle(notes[3].1)?.is_empty()
+    assert dyn_client.state().log.len() == 3
+    let unreg_save = dyn_client.server.client.unregister_provider("save-1")?
+    let _ = drain_client(mut dyn_client.server.client)?
+    dyn_client.respond_null(unreg_save)?
+    dyn_client.server.service.log.clear()
+    assert dyn_client.server.handle(notes[3].1)?.is_empty()
+    assert dyn_client.state().log.is_empty()
+    dyn_client.shutdown()?
+}
+
+test "notification observers never see lifecycle, cancellation control, unknown methods or malformed envelopes" {
+    let server = obs_server(full_observer())?
+    let open = OPEN.clone()
+    let note = r#"{"jsonrpc":"2.0","method":"acme/note"}"#
+
+    // New phase: ignored without observing.
+    assert server.handle(open)?.is_empty() && server.handle(note)?.is_empty()
+    assert server.service.log.is_empty()
+
+    // Initializing phase: ignored without observing.
+    assert server.handle(INIT)?.len() == 1
+    assert server.handle(open)?.is_empty() && server.handle(note)?.is_empty()
+    assert server.service.log.is_empty()
+
+    // initialized transitions to Ready without invoking notification observers.
+    assert server.handle(READY)?.is_empty()
+    assert server.service.log.is_empty()
+
+    // Ready phase: silent exclusions.
+    for ignored in [
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":false}}"#,
+        r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":false}}"#,
+        r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel"}"#,
+        r#"{"jsonrpc":"2.0","method":"acme/missing"}"#,
+        r#"{"jsonrpc":"2.0","method":"$/unknown"}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/hover","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0}}}"#,
+        r#"{"jsonrpc":"2.0","method":"acme/ping"}"#,
+        r#"{"jsonrpc":"2.0","method":"acme/note","params":null}"#,
+        r#"{"jsonrpc":"2.0","method":"acme/\ud800"}"#,
+    ] {
+        assert server.handle(ignored)?.is_empty()
+    }
+    assert error_code(server.handle("{")?)? == -32700
+    assert server.service.log.is_empty()
+
+    // Invalid params on a registered notification still pair before/after and send no JSON-RPC response.
+    let _ = server.handle(open)?
+    server.service.log.clear()
+    let bad_change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":1}},"text":"x"}]}}"#
+    let warning = server.handle(bad_change)?
+    assert warning.len() == 1 && warning[0].to_str()?.contains("window/showMessage")
+    assert server.service.log == [
+        "obs.before_note textDocument/didChange docs=1 trace=${TraceValue.Off}",
+        "handler.removed",
+        "obs.after_note textDocument/didChange docs=0 trace=${TraceValue.Off}",
+    ]
+
+    // Shutdown and exit phases: never invoke notification observers.
+    server.service.log.clear()
+    assert server.handle(STOP)?.len() == 1
+    assert server.handle(note)?.is_empty()
+    assert server.handle(EXIT)?.is_empty() && server.exit_code() == .Some(0)
+    assert server.handle(note)?.is_empty()
+    assert server.service.log.is_empty()
+}
+
+@tag("native")
+test "oversized notifications and requests never invoke observers" {
+    let server = obs_server(full_observer())?
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server.service.log.clear()
+
+    let big_req = HOVER.replace("file:///a", "a".repeat(MAX_MESSAGE_BYTES))
+    assert server.handle(big_req)?.len() == 1
+    assert server.service.log.is_empty()
+
+    let big_note = r#"{"jsonrpc":"2.0","method":"acme/note","params":{"data":"X"}}"#.replace("X", "a".repeat(MAX_MESSAGE_BYTES))
+    assert server.handle(big_note)?.is_empty()
+    assert server.service.log.is_empty()
+}

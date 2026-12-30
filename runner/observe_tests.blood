@@ -1,0 +1,320 @@
+namespace heme_concurrent
+
+// Concurrent stress test for Observer.after_handoff + $/logTrace + notifications
+// alongside RequestHooks under real worker threads.
+priv struct ReadAudit {
+    open_req: bool = false
+    open_note: bool = false
+    req_pairs: u64 = 0
+    note_pairs: u64 = 0
+    handed_off: u64 = 0
+    declined: u64 = 0
+    req_cancelled: u64 = 0
+    read_answered: u64 = 0
+    read_failed: u64 = 0
+    read_cancelled: u64 = 0
+    broken: u64 = 0
+}
+
+priv fn audit_gate(mut s: ReadAudit, _w: heme.Workspace, _info: heme.RequestInfo) -> Result<(), heme.RequestDecline> {
+    if !s.open_req { s.broken += 1 }
+    if s.req_pairs % 7 == 6 { .Err(heme.RequestDecline { message: "Every seventh" }) } else { .Ok(()) }
+}
+
+priv fn audit_before_req(mut s: ReadAudit, _w: heme.Workspace, info: heme.RequestInfo, mut trace: heme.Trace) {
+    if s.open_req || s.open_note { s.broken += 1 }
+    s.open_req = true
+    let _ = try trace.log("req.begin ${info.method}")
+}
+
+priv fn audit_after_req(mut s: ReadAudit, _w: heme.Workspace, info: heme.RequestInfo, outcome: heme.RequestOutcome,
+    mut trace: heme.Trace) {
+    if !s.open_req { s.broken += 1 }
+    s.open_req = false
+    s.req_pairs += 1
+    match outcome {
+        .HandedOff => s.handed_off += 1,
+        .Declined(_) => s.declined += 1,
+        .Cancelled => s.req_cancelled += 1,
+        .Answered | .Failed(_) => s.broken += 1,
+    }
+    let _ = try trace.log("req.end ${info.method}")
+}
+
+priv fn audit_before_note(mut s: ReadAudit, _w: heme.Workspace, info: heme.NotificationInfo, mut trace: heme.Trace) {
+    if s.open_req || s.open_note { s.broken += 1 }
+    s.open_note = true
+    let _ = try trace.log("note.begin ${info.method}")
+}
+
+priv fn audit_after_note(mut s: ReadAudit, _w: heme.Workspace, info: heme.NotificationInfo, mut trace: heme.Trace) {
+    if !s.open_note { s.broken += 1 }
+    s.open_note = false
+    s.note_pairs += 1
+    let _ = try trace.log("note.end ${info.method}")
+}
+
+priv fn audit_after_read(mut s: ReadAudit, _w: heme.Workspace, info: heme.RequestInfo, outcome: heme.ReplyOutcome,
+    mut trace: heme.Trace) {
+    if s.open_req || s.open_note { s.broken += 1 }
+    match outcome {
+        .Answered => s.read_answered += 1,
+        .Failed(code) => {
+            if code == -32050 { s.read_failed += 1 } else { s.broken += 1 }
+        },
+        .Cancelled => s.read_cancelled += 1,
+    }
+    let _ = try trace.log("read.done ${info.method}", .Some("$outcome"))
+}
+
+priv fn audit_shutdown(mut s: ReadAudit, _w: heme.Workspace, mut _c: heme.Client) -> Result<(), heme.ShutdownError> {
+    let total_reads = s.read_answered + s.read_failed + s.read_cancelled
+    let total_reqs = s.handed_off + s.declined + s.req_cancelled
+    let ok = s.broken == 0 && !s.open_req && !s.open_note &&
+        s.req_pairs == total_reqs && s.handed_off == total_reads &&
+        s.read_answered > 0 && s.read_failed > 0 && s.read_cancelled > 0 &&
+        s.declined > 0 && s.note_pairs > 0
+    let summary = if ok {
+        "ok ${s.handed_off} ${s.read_answered} ${s.read_failed} ${s.read_cancelled} ${s.note_pairs}"
+    } else {
+        "broken b=${s.broken} handed=${s.handed_off} reads=$total_reads ok=${s.read_answered} fail=${s.read_failed} cancel=${s.read_cancelled}"
+    }
+    .Err(heme.ShutdownError { message: move summary })
+}
+
+priv fn mixed_hover(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    let text = ctx.document.text()
+    if text == "slow" {
+        let pause = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move pause)
+        let started = std.perf.now_ns()
+        while !ctx.is_cancelled() && std.perf.now_ns() - started < 500 * MS {
+            let _ = pause.wait_timeout(MS)
+        }
+        return .Value(heme.Hover { text: "slow" })
+    }
+    for _ in 0..150 { if ctx.is_cancelled() { return .Empty } }
+    if text == "err" { return .Error { code: -32050, message: "bad rev" } }
+    .Value(heme.Hover { text: text.to_owned() })
+}
+
+priv fn mixed_symbols(ctx: heme.ReadContext) -> heme.Answer<Vec<heme.DocumentSymbol>> {
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([heme.DocumentSymbol { name: ctx.document.text().to_owned(), kind: .String, range, selection_range: range }])
+}
+
+priv fn mixed_reads() -> heme.Reads {
+    heme.Reads { hover: .Some(mixed_hover), document_symbols: .Some(mixed_symbols) }
+}
+
+priv fn feed_observed_reads(execution: heme.Execution, count: u64) {
+    deliver_start(execution)
+    // First guarantee running/waiting handed-off reads are cancelled while in the pool.
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":1},"contentChanges":[{"text":"slow"}]}}"#)
+    for id in 0..4u64 { deliver(execution, hover_request("$id")) }
+    let wait_start = std.perf.now_ns()
+    while execution.read_load().running < 2 && std.perf.now_ns() - wait_start < 2000 * MS {
+        execution.wait_room(MS)
+    }
+    for id in 0..4u64 {
+        deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$id"))
+    }
+    for i in 4..count {
+        if i % 5 == 0 {
+            let text = if i % 10 == 0 { "err" } else { "v$i" }
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":"TXT"}]}}"#
+                .replace("VER", "${i + 1}").replace("TXT", text))
+        }
+        if i % 120 == 0 {
+            let level = if (i / 120) % 2 == 0 { "messages" } else { "off" }
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"LVL"}}"#.replace("LVL", level))
+        }
+        if i % 4 == 0 {
+            deliver(execution, r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:a"}}}"#
+                .replace("ID", "$i"))
+        } else {
+            deliver(execution, hover_request("$i"))
+        }
+        if i % 3 != 0 {
+            let target = i - i % 3
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$target"))
+        }
+    }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "parallel read outcomes and trace hooks reconcile cleanly under concurrent workers" {
+    let count: u64 = 600
+    provide { std.tasks.PoolTasks } {
+        let limits = heme.ExecutionLimits { messages: 6, output_messages: 4 }
+        let reads = heme.ReadLimits { workers: 4, waiting: 4, snapshot_bytes: 512 }
+        let execution = heme.Execution.with_reads(limits, reads)
+        defer heme.Execution.close(move execution)
+        let handlers = heme.Handlers<ReadAudit> {
+            requests: .{ before: .Some(audit_gate) }
+            observer: .{
+                before_request: .Some(audit_before_req)
+                after_request: .Some(audit_after_req)
+                before_notification: .Some(audit_before_note)
+                after_notification: .Some(audit_after_note)
+                after_handoff: .Some(audit_after_read)
+            }
+            shutdown: .Some(audit_shutdown)
+        }
+        let server = heme.Server.new(move ReadAudit {}, move handlers)
+        server.register_reads(mixed_reads)?
+        let messages = scope {
+            let output = fork { collect(execution) }
+            let input = fork { feed_observed_reads(execution, count) }
+            let code = run_with_readers(execution, mut server, 4, mixed_reads) ?? 9u8
+            assert code == 0
+            input.join_ok()
+            output.join_ok()
+        }
+        let answers = Vec.filled(count, 0u64)
+        let traces: u64 = 0
+        let shutdown_msg = ""
+        for text in messages {
+            let cursor = std.json.Cursor.new(text)
+            if cursor.get_field("method")? is .Some(method) {
+                assert method.as_str()? == "$$/logTrace"
+                traces += 1
+                continue
+            }
+            let id = cursor.field("id")?.as_i64()?
+            if id == -2 {
+                shutdown_msg = cursor.field("error")?.field("message")?.as_str()?
+            } else if id >= 0 {
+                answers[id.to_u64()] += 1
+            }
+        }
+        for n in answers { assert n == 1 }
+        assert traces > 0
+        if !shutdown_msg.starts_with("ok ") { std.test.fail_msg("shutdown_msg=$shutdown_msg") }
+    }
+}
+
+@derive(Copy)
+priv struct DuplexAudit { notes: u64 = 0, reads: u64 = 0 }
+
+priv fn duplex_before_req(mut _s: DuplexAudit, _w: heme.Workspace, info: heme.RequestInfo, mut trace: heme.Trace) {
+    let _ = try trace.log("start ${info.method}", .Some("verbose-req"))
+}
+
+priv fn duplex_after_note(mut s: DuplexAudit, _w: heme.Workspace, info: heme.NotificationInfo, mut trace: heme.Trace) {
+    s.notes += 1
+    let _ = try trace.log("note ${info.method}", .Some("verbose-note"))
+}
+
+priv fn duplex_after_read(mut s: DuplexAudit, _w: heme.Workspace, info: heme.RequestInfo, outcome: heme.ReplyOutcome,
+    mut trace: heme.Trace) {
+    s.reads += 1
+    let _ = try trace.log("read ${info.method} $outcome", .Some("verbose-read"))
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "duplex transport delivers observer logTrace notifications across requests, notifications and parallel reads" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(8192)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+
+        let handlers = heme.Handlers<DuplexAudit> {
+            observer: .{
+                before_request: .Some(duplex_before_req)
+                after_notification: .Some(duplex_after_note)
+                after_handoff: .Some(duplex_after_read)
+            }
+        }
+        handlers.custom_notification("acme/ping", { mut _s, _w, _p, mut _c => () })?
+        let server = heme.Server.checked_with_reads(move DuplexAudit {}, mixed_reads, move handlers)?
+        let options = ParallelOptions {
+            base: Options { grace_ms: 200, stall_ms: 2000 }
+            reads: heme.ReadLimits { workers: 2, waiting: 4 }
+        }
+        let (status, frames) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                let received: Vec<str> = []
+                let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"trace":"verbose","capabilities":{}}}"#
+                client_end.write_all(heme.frame(init))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                let .Some(r1) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "init") }
+                received.push(move r1)
+
+                // didOpen -> emits $/logTrace with verbose.
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"hello"}}}"#))?
+                // Parallel hover -> emits start trace, hover reply, and after_handoff trace.
+                client_end.write_all(heme.frame(hover_request("2")))?
+                // Wait for didOpen trace, start trace, hover(2) reply, and after_handoff trace before turning trace off.
+                for _ in 0..4 {
+                    let .Some(frame) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else {
+                        fail std.sys.io(.TimedOut, "pre-off")
+                    }
+                    received.push(move frame)
+                }
+                // Switch trace off -> custom notification + hover emit no traces.
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"off"}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"acme/ping"}"#))?
+                client_end.write_all(heme.frame(hover_request("3")))?
+                let .Some(r3) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else {
+                    fail std.sys.io(.TimedOut, "hover3")
+                }
+                received.push(move r3)
+                // Switch trace to messages -> custom notification emits trace without verbose.
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"messages"}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"acme/ping"}"#))?
+                // Shutdown waits for every parallel read + after_handoff trace first.
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#))?
+                loop {
+                    let .Some(frame) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else {
+                        fail std.sys.io(.TimedOut, "frame")
+                    }
+                    let done: Option<bool> = try {
+                        std.json.Cursor.new(frame).get_field("id")? is .Some(id) && (id.as_i64() ?? 0) == 4
+                    }
+                    received.push(move frame)
+                    if done == .Some(true) { break }
+                }
+                client_end.write_all(heme.frame(EXIT))?
+                received
+            }
+            let code: Option<u8> = provide { Transport.Duplex(server_end) } {
+                try serve_transport_registered(mut server, mixed_reads, options)
+            }
+            let got = peer.join()
+            (code, got)
+        }
+        assert status == .Some(0)
+        let received = frames?
+        let log_messages: Vec<str> = []
+        let hover_replies: u64 = 0
+        for text in received {
+            let cur = std.json.Cursor.new(text)
+            if cur.get_field("method")? is .Some(m) && m.as_str()? == "$$/logTrace" {
+                let msg = cur.field("params")?.field("message")?.as_str()?
+                let has_v = cur.field("params")?.get_field("verbose")?.is_some()
+                log_messages.push("$msg|v=$has_v")
+            } else if cur.get_field("id")? is .Some(id) {
+                let n = id.as_i64() ?? 0
+                if n == 2 || n == 3 {
+                    assert cur.field("result")?.field("contents")?.field("value")?.as_str()? == "hello"
+                    hover_replies += 1
+                }
+            }
+        }
+        assert hover_replies == 2
+        let expected: Vec<str> = [
+            "note textDocument/didOpen|v=true",
+            "start textDocument/hover|v=true",
+            "read textDocument/hover ${heme.ReplyOutcome.Answered}|v=true",
+            "note $$/setTrace|v=false",
+            "note acme/ping|v=false",
+        ]
+        if log_messages != expected { std.test.fail_msg("got=$log_messages want=$expected") }
+    }
+}

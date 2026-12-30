@@ -1,0 +1,149 @@
+namespace heme
+
+priv fn record_handoff(mut s: ExecRtState, _w: Workspace, info: RequestInfo, outcome: ReplyOutcome, mut trace: Trace) {
+    s.log.push("${info.method}:${read_outcome_label(outcome)}")
+    let _ = try trace.log("settled")
+}
+
+priv fn observed_command(move state: ExecRtState = ExecRtState {}) -> Server<ExecRtState>
+    fails { ProtocolError, ReadsError } {
+    let server = exec_rt_server(move state)?
+    server.handlers.observer = Observer {
+        before_request: .Some({ mut s, _w, _info, mut trace => {
+            s.log.push("before")
+            let _ = try trace.log("begin")
+        } })
+        after_request: .Some({ mut s, _w, _info, outcome, mut trace => {
+            s.log.push(outcome_name(outcome))
+            let _ = try trace.log("dispatch")
+        } })
+        after_handoff: .Some(record_handoff)
+    }
+    server
+}
+
+// Exercise the portable callbacks without a reference to the native executor.
+test "a custom round trip reports its own method across multiple editor calls" {
+    let s = rt_server()?
+    s.handlers.observer = Observer {
+        after_handoff: .Some({ mut state, _w, info, result, mut _trace =>
+            state.log.push("final:${info.method}:${read_outcome_label(result)}")
+        })
+    }
+    let c = TestClient.with_options(move s, TestOptions { profile: .Modern })?
+    c.open("untitled:a", "notes", "before")?
+    let request = c.start_request("acme/reformat", ReformatParams { uri: "untitled:a" })?
+    let config = c.messages()[0].id.get()?
+    let settings: Vec<ReformatConfig> = [ReformatConfig { width: 40 }]
+    c.respond(config, settings)?
+    let edit = c.messages()[0].id.get()?
+    assert c.state().log == ["reformat_start:untitled:a", "reformat_cfg:untitled:a:40"]
+    c.respond(edit, ApplyWorkspaceEditResult { applied: true })?
+    assert c.take_response(request)?.decode<ReformatResult>()?.width == 40
+    assert c.state().log == [
+        "reformat_start:untitled:a", "reformat_cfg:untitled:a:40", "reformat_done:untitled:a:40:true", "final:acme/reformat:ok"
+    ]
+    let second = c.start_request("acme/reformat", ReformatParams { uri: "untitled:a" })?
+    let pending = c.messages()[0].id.get()?
+    c.cancel_request(second)?
+    assert c.state().log[5] == "final:acme/reformat:cancelled"
+    c.respond_error(pending, REQUEST_CANCELLED, "Cancelled")?
+    assert c.state().log.len() == 6
+    c.shutdown()?
+}
+
+@tag("native")
+test "a deferred observer sees one terminal answer across a chain of editor calls" {
+    let s = observed_command(move ExecRtState { chain_second: true })?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"messages"}}"#)?
+    let first = texts(s.handle(exec_cmd_body("17"))?)
+    assert first.len() == 3 && first[0].contains("begin") && first[1].contains("rt/ask") && first[2].contains("dispatch")
+    assert s.service.log == ["before", "step0:cancelled=false", "handed off"]
+    let second = texts(s.handle(client_result(1, "null"))?)
+    assert second.len() == 1 && second[0].contains("rt/second")
+    assert !s.service.log.contains("workspace/executeCommand:ok")
+    let last = texts(s.handle(client_result(2, "null"))?)
+    assert last.len() == 2 && last[0].contains("chained") && last[1].contains("settled")
+    assert s.service.log == [
+        "before", "step0:cancelled=false", "handed off", "step1:cancelled=false:late=false",
+        "step2:cancelled=false:late=false", "workspace/executeCommand:ok"
+    ]
+    assert s.handle(client_result(2, "null"))?.is_empty() && s.service.log.len() == 6
+}
+
+@tag("native")
+test "a direct handoff reports cancellation once across late calls and shutdown" {
+    let s = observed_command()?
+    assert s.handle(exec_cmd_body("11"))?.len() == 1
+    assert s.handle(cancel_body("11"))?.len() == 2
+    assert s.service.log[s.service.log.len() - 1] == "workspace/executeCommand:cancelled"
+    assert s.handle(exec_cmd_body("11"))?.len() == 1
+    let _ = s.handle(client_result(1, "null"))?
+    assert s.service.log[s.service.log.len() - 1] == "step1:cancelled=true:late=false"
+    assert s.handle(STOP_NAMED)?.len() == 3
+    assert s.service.log[s.service.log.len() - 1] == "workspace/executeCommand:cancelled"
+    assert s.service.log.len() == 9
+}
+
+@tag("native")
+test "the final handoff observer runs after a competing cancellation claims a continuation's reply" {
+    for concurrent in [true, false] {
+        let s = observed_command(move ExecRtState { cancel_during_step1: .Some("3") })?
+        if concurrent {
+            let x = Execution.new(ExecutionLimits {})
+            defer Execution.close(move x)
+            let held: Option<Job> = .None
+            assert accepted(x, exec_cmd_body("3")) && exec_turn(x, mut s, mut held)? is .Ran
+            assert accepted(x, client_result(1, "null")) && exec_turn(x, mut s, mut held)? is .Ran
+            assert sent(x)? == ["rt/ask", "3 -32800", "window/logMessage"]
+        } else {
+            assert s.handle(exec_cmd_body("3"))?.len() == 1
+            let result = handle_cancelled(mut s, client_result(1, "null"))?
+            assert result.len() == 2 && result[1].to_str()?.contains("-32800")
+        }
+        assert s.service.log[s.service.log.len() - 1] == "workspace/executeCommand:cancelled"
+        assert s.service.log.len() == 5
+    }
+}
+
+@tag("native")
+test "suspended work reports cancellation while the editor is silent and preserves post-dispatch traces" {
+    let s = observed_command()?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"messages"}}"#)?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, exec_cmd_body("7")) && exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["$$/logTrace", "rt/ask", "$$/logTrace"]
+    assert accepted(x, cancel_body("7"))
+    while exec_turn(x, mut s, mut held)? is .Ran {}
+    assert sent(x)? == ["7 -32800", "$$/cancelRequest", "$$/logTrace"]
+    assert s.service.log[s.service.log.len() - 1] == "workspace/executeCommand:cancelled"
+    assert accepted(x, client_result(1, "null"))
+    while exec_turn(x, mut s, mut held)? is .Ran {}
+    assert sent(x)? == ["window/logMessage"]
+    assert s.service.log.len() == 5 && s.service.log[s.service.log.len() - 1] == "step1:cancelled=true:late=false"
+}
+
+@tag("native")
+test "an observed wait reports timeout or session cancellation before the host returns" {
+    for mode in 0..3 {
+        let s = observed_command(move ExecRtState { timeout_ms: .Some(1) })?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        let held: Option<Job> = .None
+        assert accepted(x, exec_cmd_body("8")) && exec_turn(x, mut s, mut held)? is .Ran
+        if mode == 0 {
+            assert exec_turn(x, mut s, mut held, 0)? is .Idle
+            assert exec_turn(x, mut s, mut held, 1000000)? is .Ran
+            assert s.service.log[s.service.log.len() - 1] == "workspace/executeCommand:failed -32803"
+            assert s.service.log.len() == 5
+        } else {
+            if mode == 1 { assert accepted(x, STOP_NAMED) }
+            x.end_input()
+            assert x.run(mut s)? == 1u8
+            assert s.service.log[s.service.log.len() - 1] == "workspace/executeCommand:cancelled"
+            assert s.service.log.len() == 4
+        }
+    }
+}

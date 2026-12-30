@@ -227,6 +227,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Color tokens and show inlay hints or debugger values | `semantic` | [Semantic features](docs/semantic.md) |
 | Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |
 | Let a command wait for a prompt or edit acknowledgement | `project.execute_command_roundtrip` | [Editor round trips](docs/roundtrips.md) |
+| Gate requests, trace notifications and count eventual replies | `requests`, `observer` | [Request hooks and observers](docs/request-hooks.md) |
 | Handle saves, commands, workspace symbols and file events | `project` | [Workspace providers](docs/project.md) |
 | Request file change notifications | `client.register_watched_files`, `project.did_change_watched_files` | [Watched files](docs/watched-files.md) |
 | Turn providers on and off during a session | `dynamic_providers`, `client.register_provider`, `client.unregister_provider` | [Dynamic registration](docs/dynamic-registration.md) |

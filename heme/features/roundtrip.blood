@@ -49,6 +49,8 @@ priv struct Waiter<S> {
     state: JsonValue
     then: fn(mut S, Workspace, ClientResponse, JsonValue, mut Client) -> RoundTrip<S>
     tokens: HeldTokens
+    // Only observed waits retain a method name, at most 256 bytes.
+    observed: Option<str> = .None
     // It already has its error. An executor keeps its own record of that.
     cancelled: bool
 }
@@ -82,7 +84,7 @@ priv fn saved_bytes(id: jsonrpc.Id, state: JsonValue) -> u64 {
 
 // Leaves out empty while the request waits. The call has to come from this
 // callback. An earlier one may be answered at any moment.
-priv fn begin_wait<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, first: i64, move wait: Wait<S>,
+priv fn begin_wait<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, method: view str, first: i64, move wait: Wait<S>,
     mut out: std.bytes.Bytes, mut client: Client, runtime: Option<view CallbackRuntime>) {
     let Wait { request, state, then } = move wait
     if request < first || !client.is_pending(request) {
@@ -99,7 +101,12 @@ priv fn begin_wait<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, first
     let sent = suspend_request(runtime, mut client, request)
     let tokens = hold_tokens(mut client)
     if !sent { release_tokens(mut client, tokens) }
-    server.waiting.insert(request, Waiter { id: id.clone(), state, then, tokens: move tokens, cancelled: !sent })
+    let observed: Option<str> = if sent && server.handlers.observer.after_handoff.is_some() && !method.is_empty() {
+        .Some(method.to_owned())
+    } else { .None }
+    server.waiting.insert(request, Waiter {
+        id: id.clone(), state, then, tokens: move tokens, cancelled: !sent, observed: move observed
+    })
     if sent { return }
     // A cancellation came first, so the editor will never see the call.
     let error = ClientResponseError { code: REQUEST_CANCELLED, message: "Cancelled before it was sent", data: .None }
@@ -110,7 +117,7 @@ priv fn begin_wait<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, first
 // The call has left the pending table, so this happens once for each waiter.
 priv fn resume_request<S: std.Storable>(mut server: Server<S>, move waiter: Waiter<S>, reply: ClientResponse,
     mut client: Client, runtime: Option<view CallbackRuntime>) {
-    let Waiter { id, state, then, tokens, cancelled } = move waiter
+    let Waiter { id, state, then, tokens, cancelled, observed } = move waiter
     let owed = !cancelled && reclaim_request(runtime, reply.id)
     // Without an execution nothing leaves early, so all of its progress can go.
     let stopped = cancelled_runtime()
@@ -129,11 +136,21 @@ priv fn resume_request<S: std.Storable>(mut server: Server<S>, move waiter: Wait
     let step = then(mut server.service, workspace, reply, state, mut client)
     let wait = read_step(id, mut step, mut out)
     if owed {
-        if move wait is .Some(next) { begin_wait(mut server, id, first, move next, mut out, mut client, runtime) }
+        if move wait is .Some(next) {
+            let method: view str = if observed is .Some(name) { name } else { "" }
+            begin_wait(mut server, id, method, first, move next, mut out, mut client, runtime)
+        }
         finish_request_progress(mut client)
         if out.is_empty() { return }
         if runtime.is_some() {
-            client.resumed = .Some(ResumedAnswer { id: move id, progress: std.mem.take(mut client.request_progress) })
+            client.resumed = .Some(ResumedAnswer {
+                id: move id, progress: std.mem.take(mut client.request_progress), handoff: move observed
+            })
+        } else if observed is .Some(name) {
+            let outcome = wire_outcome(out)
+            client.messages.push(move out)
+            direct_handoff(mut server, name, outcome, mut client)
+            return
         }
         client.messages.push(move out)
         return
@@ -141,6 +158,20 @@ priv fn resume_request<S: std.Storable>(mut server: Server<S>, move waiter: Wait
     if wait is .Some(next) && next.request >= first { abandon_call(mut client, next.request) }
     finish_request_progress(mut client)
     strip_scoped(mut client.messages, mut client.request_progress, mut client.created)
+    // A reader may have won the race after this service turn started and
+    // before the continuation reclaimed its id.
+    if observed is .Some(name) { direct_handoff(mut server, name, .Cancelled, mut client) }
+}
+
+// Pass the observation to the caller just once. The waiter still receives
+// the eventual response for cleanup, even if another task reuses its id.
+priv fn mark_cancelled<S: std.Storable>(mut server: Server<S>, index: u64) -> Option<str> from {} {
+    let method: Option<str> = .None
+    server.waiting.with_value_mut(index, { mut entry => {
+        entry.cancelled = true
+        method = std.mem.take(mut entry.observed)
+    } })
+    method
 }
 
 // What settle does for an executor. None means every waiting request.
@@ -154,7 +185,7 @@ priv fn cancel_waiting<S: std.Storable>(mut server: Server<S>, target: Option<js
         release_tokens(mut client, waiter.tokens)
         record_notification(mut client, move cancelled_reply(waiter.id))
         emit_client(mut client, "$$/cancelRequest", CancelClientRequest { id: server.waiting.keys_view()[i] })
-        server.waiting.with_value_mut(i, { mut entry => entry.cancelled = true })
+        if mark_cancelled(mut server, i) is .Some(method) { direct_handoff(mut server, method, .Cancelled, mut client) }
     }
 }
 

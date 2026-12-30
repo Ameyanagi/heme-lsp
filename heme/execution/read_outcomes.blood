@@ -1,0 +1,84 @@
+namespace heme
+
+// One handed-off parallel read that has settled (answered, failed, stalled or
+// cancelled). Kept in ReadPool.completions until the service thread delivers
+// Observer.after_handoff. Strictly bounded by ReadLimits.waiting + ReadLimits.workers + 1.
+@derive(Copy)
+priv struct CompletedRead { method: ReadMethod, outcome: ReplyOutcome }
+
+@derive(Copy)
+priv enum CompletionStep { None, Ran, Done }
+
+priv fn read_call_method(call: ReadCall) -> ReadMethod {
+    match call {
+        .Hover(_) => .Hover,
+        .Symbols => .Symbols,
+    }
+}
+
+priv fn read_method_name(method: ReadMethod) -> view str from {} {
+    match method {
+        .Hover => "textDocument/hover",
+        .Symbols => "textDocument/documentSymbol",
+    }
+}
+
+priv fn record_read_outcome(mut t: Traffic, observe: bool, method: ReadMethod, outcome: ReplyOutcome) {
+    if observe && !t.closed { t.reads.completions.push(CompletedRead { method, outcome }) }
+}
+
+priv fn send_traces(execution: Execution, move traces: Vec<std.bytes.Bytes>) -> bool {
+    for wire in move traces {
+        if !send_output(execution, move wire, .Independent) { return false }
+    }
+    true
+}
+
+// Run one popped CompletedRead on the service thread outside the traffic lock.
+// Caller has already set t.busy, t.cancellable = false, t.callback = Some(now)
+// and reset execution.current.
+priv fn run_read_completion<S: std.Storable>(execution: Execution, mut server: Server<S>, done: CompletedRead,
+    now: u64) -> Progress {
+    let traces: Vec<std.bytes.Bytes> = []
+    if server.phase is .Ready && server.handlers.observer.after_handoff is .Some(after_handoff) {
+        let runtime = callback_runtime(execution.current, .Some(execution))
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
+        let info = RequestInfo { method: read_method_name(done.method) }
+        let trace = trace_for_level(server.client.trace)
+        after_handoff(mut server.service, workspace, info, done.outcome, mut trace)
+        traces = move trace.messages
+    }
+    let open: bool = execution.traffic.with { mut t => {
+        t.callback = .None
+        if !t.parked { t.busy = false }
+        renew_grace(mut t, now)
+        !t.aborted
+    } }
+    if !open { return .Done }
+    if !traces.is_empty() && !send_traces(execution, move traces) { return .Done }
+    .Ran
+}
+
+priv fn has_pending_read_completion<S: std.Storable>(execution: Execution, server: Server<S>) -> bool {
+    if server.handlers.observer.after_handoff.is_none() { return false }
+    execution.traffic.with { mut t => !t.closed && !t.reads.completions.is_empty() }
+}
+
+// Used when a read is parked (held.is_some()), so next_job is not called.
+priv fn drain_read_completion<S: std.Storable>(execution: Execution, mut server: Server<S>, now: u64)
+    -> CompletionStep {
+    let taken: Option<CompletedRead> = execution.traffic.with { mut t => {
+        if t.aborted || t.reads.completions.is_empty() { return Option<CompletedRead>.None }
+        let .Ok(done) = try t.reads.completions.remove(0) else { return Option<CompletedRead>.None }
+        t.busy = true
+        t.cancellable = false
+        t.callback = .Some(now)
+        reset_flag(execution.current, t.expired)
+        .Some(done)
+    } }
+    let .Some(done) = taken else { return .None }
+    match run_read_completion(execution, mut server, done, now) {
+        .Done => .Done,
+        _ => .Ran,
+    }
+}

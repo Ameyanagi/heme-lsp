@@ -76,7 +76,7 @@ priv linear struct Traffic {
 // How soon to look again when only the executor can restore a deadline.
 priv const RECHECK_NS: u64 = 50000000
 
-priv enum Step { Run { job: Job }, Idle, Done }
+priv enum Step { Run { job: Job }, ReadDone { done: CompletedRead }, Idle, Done }
 
 /// Runs one connection with cancellation, independent of any transport. Use
 /// one thread for each role. An input thread calls offer, announce, wait_room,
@@ -403,6 +403,7 @@ pub fn Execution.abort(execution: Execution) {
         t.bytes = 0
         settle_reads(mut t, execution.read_flags, .None)
         clear_idle_indexes(mut t.reads)
+        t.reads.completions.clear()
         t.output.clear()
         t.output_bytes = 0
         execution.current.cancel()
@@ -414,6 +415,15 @@ pub fn Execution.abort(execution: Execution) {
 priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u64 = 0) -> Step {
     let step: Step = execution.traffic.with { mut t => {
         if t.aborted { return Step.Done }
+        if !t.reads.completions.is_empty() {
+            if (try t.reads.completions.remove(0)) is .Ok(done) {
+                t.busy = true
+                t.cancellable = false
+                t.callback = .Some(now)
+                reset_flag(execution.current, t.expired)
+                return Step.ReadDone(done)
+            }
+        }
         if t.expired && t.departed {
             // Requests were settled. Only the exit status is still of interest.
             t.queue.retain({ job => is_lifecycle(job.work) || job.id.is_some() })
@@ -510,9 +520,15 @@ priv fn offer_output(execution: Execution, move bytes: std.bytes.Bytes, role: Ou
     }
 }
 
+// On clean EOF an observer can need these outcomes before the writer stops.
+// The finalizer supplies the same replies if the service returned early.
+priv fn settle_at_end(mut t: Traffic) {
+    if !t.closed { settle_suspended(mut t, .None) }
+}
+
 priv fn Execution.finish_output(execution: Execution) {
     execution.traffic.with { mut t => {
-        if !t.closed { settle_suspended(mut t, .None) }
+        settle_at_end(mut t)
         t.ended = true
         t.closed = true
         clear_idle_indexes(mut t.reads)
@@ -571,6 +587,18 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
 
 priv fn advance_with<S: std.Storable>(execution: Execution, mut server: Server<S>, mut held: Option<Job>,
     limit: Option<ReplyLimit>, now: u64, route: |mut Server<S>, Job| -> ReadRoute) -> Progress fails { ProtocolError } {
+    // A cancellation can be the only input. Report it on the service thread
+    // even if the corresponding editor call never gets a response.
+    if server.handlers.observer.after_handoff.is_some() && !server.waiting.is_empty() {
+        release_cancelled_calls(execution, mut server)
+    }
+    if held.is_some() && server.handlers.observer.after_handoff.is_some() {
+        match drain_read_completion(execution, mut server, now) {
+            .Ran => return .Ran,
+            .Done => return .Done,
+            .None => (),
+        }
+    }
     // A parked read still owns its id, but the service thread is available.
     // Never take another input message or complete the read on the timer's behalf.
     if held.is_some() && limit is .Some(next) && next.at <= now {
@@ -593,7 +621,9 @@ priv fn advance_with<S: std.Storable>(execution: Execution, mut server: Server<S
             // holds back every later deadline, so only the limits that were due
             // before it arrived can renew the grace period, once each.
             // The parked read is no closer to its place, so input stays blocked.
-            if !finish_timer(execution, replies.request.is_some(), std.perf.now_ns()) { cancel_batch(mut replies) }
+            let owned = finish_timer(execution, replies.request.is_some(), std.perf.now_ns())
+            if !owned { cancel_batch(mut replies) }
+            if replies.handoff.is_some() { report_handoff(mut server, mut replies, !owned) }
             return if send_replies(execution, move replies) { .Ran } else { .Done }
         }
     }
@@ -602,14 +632,23 @@ priv fn advance_with<S: std.Storable>(execution: Execution, mut server: Server<S
     let job = if move waiting is .Some(old) { move old } else {
         match next_job(execution, limit, now) {
             .Run(next) => move next,
+            .ReadDone(done) => return run_read_completion(execution, mut server, done, now),
             .Idle => return .Idle,
-            .Done => return .Done,
+            .Done => {
+                if server.handlers.observer.after_handoff.is_some() && !server.waiting.is_empty() {
+                    execution.traffic.with { mut t => settle_at_end(mut t) }
+                    wake(execution.output)
+                    release_cancelled_calls(execution, mut server)
+                }
+                return .Done
+            },
         }
     }
     let progress: Progress = match move route(mut server, job) {
         .Handled => .Ran,
         .Full => { held = .Some(move job); .Idle },
-        .Inline(reply) => if send_read_reply(execution, move reply) { .Ran } else { .Done },
+        .Inline { reply, traces } => if send_read_reply(execution, move reply, move traces) { .Ran } else { .Done },
+        .Aborted => return .Done,
         .Ordinary => {
             // A timer can remove a parked request's index or registration.
             // Before falling back to inline dispatch, restore this request's
@@ -629,6 +668,7 @@ priv fn advance_with<S: std.Storable>(execution: Execution, mut server: Server<S
             .Ran
         },
     }
+    if progress is .Idle && has_pending_read_completion(execution, server) { return .Ran }
     // Parking a read may have removed the last message ahead of a deadline that
     // passed during an earlier callback. Nothing else would wake the service for
     // it, so take another turn. Earlier messages still in the queue keep it idle.
@@ -644,9 +684,9 @@ priv fn perform_job<S: std.Storable>(execution: Execution, mut server: Server<S>
     collect_batch(mut replies, mut server.client)
     let refused = !(server.phase is .Shutdown)
     let request = (id.is_some() && !replies.deferred) || replies.request.is_some()
-    if !complete_at(execution, request, shutdown, refused, std.perf.now_ns()) && request {
-        cancel_batch(mut replies)
-    }
+    let owned = complete_at(execution, request, shutdown, refused, std.perf.now_ns())
+    if !owned && request { cancel_batch(mut replies) }
+    if replies.handoff.is_some() { report_handoff(mut server, mut replies, !owned) }
     send_replies(execution, move replies)
 }
 

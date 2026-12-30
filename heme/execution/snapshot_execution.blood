@@ -150,7 +150,7 @@ priv fn submit_snapshot_read(execution: Execution, job: ReadJob, document: Share
         pin_read_document(mut t.reads, job.revision, doc_bytes, document)
         t.reads.waiting.push(ReadJob {
             id: job.id.clone(), call: job.call, revision: job.revision, index_handle: .Some(handle)
-            markdown: job.markdown, prefs: job.prefs
+            markdown: job.markdown, prefs: job.prefs, observe: job.observe
         })
         (SubmitOutcome.Submitted, take_retired_indexes(mut t.reads))
     } }
@@ -161,14 +161,13 @@ priv fn submit_snapshot_read(execution: Execution, job: ReadJob, document: Share
 // A cooperative builder can stop without producing a value. A cancellation
 // or stall may already own the reply. The normal inline path checks ownership
 // once more after the hook, before sending anything.
-priv fn empty_snapshot_reply<S: std.Storable>(mut service: S, hooks: RequestHooks<S>, workspace: Workspace,
-    info: RequestInfo, id: jsonrpc.Id) -> ReadRoute {
+priv fn empty_snapshot_reply<S: std.Storable>(mut service: S, handlers: Handlers<S>, workspace: Workspace,
+    info: RequestInfo, id: jsonrpc.Id, move trace: Trace) -> ReadRoute {
     let reply = std.bytes.Bytes.new()
     jsonrpc.encode_result_null_into(id, mut reply)
-    if hooks.after is .Some(after) {
-        after(mut service, workspace, info, if workspace.is_cancelled() { .Cancelled } else { .Answered })
-    }
-    .Inline(move reply)
+    let outcome = if workspace.is_cancelled() { RequestOutcome.Cancelled } else { RequestOutcome.Answered }
+    after_read_dispatch(mut service, handlers, workspace, info, outcome, mut trace)
+    .Inline { reply: move reply, traces: move trace.messages }
 }
 
 priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable + std.Shareable>(
@@ -183,8 +182,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
     let doc_bytes = snapshot_size(doc)
     let probe_ws = workspace_view(server.documents, server.settings, server.encoding, .None)
     let .Some(key_before) = ReadSnapshot.snapshot_key<S>(server.service, doc, probe_ws) else { return .Ordinary }
-    let hooks = server.handlers.requests
-    let hooked = hooks.enabled()
+    let hooked = request_hooks_active(server.handlers)
     let room = read_room(execution, doc.revision, doc_bytes, .Some(key_before), true)
     match move room {
         .Gone => .Handled,
@@ -193,9 +191,10 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
             let runtime = callback_runtime(execution.current, .Some(execution))
             let info = RequestInfo { method: req.method }
             let ws = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
-            if decline_read(mut server.service, hooks, ws, info, req.id) is .Some(reply) {
+            let trace = trace_for_level(server.client.trace)
+            if before_read(mut server.service, server.handlers, ws, info, req.id, mut trace) is .Some(reply) {
                 if move shared_doc is .Some(held) { Shared.release(move held) }
-                return .Inline(move reply)
+                return .Inline { reply: move reply, traces: move trace.messages }
             }
             let chosen: Option<SnapshotKey> = if ws.is_cancelled() {
                 .None
@@ -204,7 +203,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
             } else { .Some(key_before) }
             let .Some(key) = chosen else {
                 if move shared_doc is .Some(held) { Shared.release(move held) }
-                return empty_snapshot_reply(mut server.service, hooks, ws, info, req.id)
+                return empty_snapshot_reply(mut server.service, server.handlers, ws, info, req.id, move trace)
             }
             // A before hook may update the index. Never park and replay a
             // hook that already ran. Answer inline if the new index no longer
@@ -216,9 +215,13 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
                 let reply = std.bytes.Bytes.new()
                 dispatch_inline_snapshot<S, I>(server.service, ws, plan.call, req.id, doc,
                     server.markdown, server.presentation, .Some(runtime), mut reply)
-                if hooks.after is .Some(after) { after(mut server.service, ws, info, response_outcome(reply, false)) }
-                return .Inline(move reply)
+                if server.handlers.requests.after.is_some() || server.handlers.observer.after_request.is_some() {
+                    let result = response_outcome(reply, false)
+                    after_read_dispatch(mut server.service, server.handlers, ws, info, result, mut trace)
+                }
+                return .Inline { reply: move reply, traces: move trace.messages }
             }
+            flush_read_trace(execution, mut trace)
             let document: Shared<Document> = match move shared_doc {
                 .Some(held) => move held,
                 .None => Shared.new(doc.to_owned()),
@@ -226,6 +229,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
             let next = ReadJob {
                 id: req.id.clone(), call: plan.call, revision: doc.revision
                 markdown: server.markdown, prefs: server.presentation
+                observe: server.handlers.observer.after_handoff.is_some()
             }
             let (outcome, retired) = submit_snapshot_read(execution, next, document, doc_bytes, key, .None)
             x.store.reap(retired)
@@ -233,7 +237,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
                 let built = ReadSnapshot.build_snapshot<S>(server.service, doc, ws)
                 let .Some(snap) = move built else {
                     Shared.release(move document)
-                    return empty_snapshot_reply(mut server.service, hooks, ws, info, req.id)
+                    return empty_snapshot_reply(mut server.service, server.handlers, ws, info, req.id, move trace)
                 }
                 let handle = x.store.stage(Shared.new(move snap))
                 let (second, drops) = submit_snapshot_read(execution, next, document, doc_bytes, key, .Some(handle))
@@ -241,8 +245,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
                 outcome = second
             }
             Shared.release(move document)
-            note_handoff(execution, mut server.service, hooks, ws, info, outcome is .Submitted)
-            .Handled
+            note_handoff(execution, mut server.service, server.handlers, ws, info, outcome is .Submitted, move trace)
         },
     }
 }
@@ -271,9 +274,10 @@ priv fn compute_snapshot_read<I: std.Portable + std.Shareable>(execution: Execut
 }
 
 priv fn finish_snapshot_read<I: std.Portable + std.Shareable>(x: SnapshotExecution<I>, slot: u64,
-    move document: Shared<Document>, move snapshot: Option<Shared<I>>, move out: std.bytes.Bytes, now: u64) {
+    move document: Shared<Document>, move snapshot: Option<Shared<I>>, move out: std.bytes.Bytes, now: u64,
+    observe: bool) {
     if move snapshot is .Some(held) { Shared.release(move held) }
-    finish_read(x.execution, slot, move document, move out, now)
+    finish_read(x.execution, slot, move document, move out, now, observe)
     reap_read_indexes(x)
 }
 
@@ -294,7 +298,7 @@ pub fn SnapshotExecution.run_reads<S: std.Storable + ReadSnapshot<I>, I: std.Por
                     share_snapshot_handle(x.store, handle)
                 } else { .None }
                 let out = compute_snapshot_read(x.execution, table, slot, job, document, snapshot)
-                finish_snapshot_read(x, slot, move document, move snapshot, move out, std.perf.now_ns())
+                finish_snapshot_read(x, slot, move document, move snapshot, move out, std.perf.now_ns(), job.observe)
             },
         }
     }

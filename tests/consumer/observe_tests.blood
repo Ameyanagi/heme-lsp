@@ -1,0 +1,151 @@
+namespace downstream
+
+// Downstream workflow exercising Observer, Trace, NotificationInfo, ReplyOutcome
+// and RequestHooks together through only the public heme API.
+priv struct AuditedService {
+    ready: bool = false
+    requests_ok: u64 = 0
+    requests_declined: u64 = 0
+    notifications: Vec<str> = []
+    parallel_reads: u64 = 0
+}
+
+priv fn audit_gate(mut s: AuditedService, _w: heme.Workspace, _info: heme.RequestInfo)
+    -> Result<(), heme.RequestDecline> {
+    if s.ready { return .Ok(()) }
+    .Err(heme.RequestDecline { message: "Warming up" })
+}
+
+priv fn audit_before_request(mut _s: AuditedService, _w: heme.Workspace, info: heme.RequestInfo, mut trace: heme.Trace) {
+    let _ = try trace.log("begin ${info.method}", .Some("request started"))
+}
+
+priv fn audit_after_request(mut s: AuditedService, _w: heme.Workspace, info: heme.RequestInfo,
+    outcome: heme.RequestOutcome, mut trace: heme.Trace) {
+    match outcome {
+        .Answered => {
+            s.requests_ok += 1
+            let _ = try trace.log("ok ${info.method}")
+        },
+        .Declined(code) => {
+            s.requests_declined += 1
+            let _ = try trace.log("declined ${info.method}", .Some("code $code"))
+        },
+        _ => (),
+    }
+}
+
+priv fn audit_after_notification(mut s: AuditedService, _w: heme.Workspace, info: heme.NotificationInfo,
+    mut trace: heme.Trace) {
+    s.notifications.push(info.method.to_owned())
+    let _ = try trace.log("note ${info.method}", .Some("observed"))
+}
+
+priv fn audit_after_read(mut s: AuditedService, _w: heme.Workspace, info: heme.RequestInfo,
+    outcome: heme.ReplyOutcome, mut trace: heme.Trace) {
+    s.parallel_reads += 1
+    let _ = try trace.log("read ${info.method}", .Some("$outcome"))
+}
+
+priv fn audit_read_hover(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn audit_reads() -> heme.Reads { heme.Reads { hover: .Some(audit_read_hover) } }
+
+priv fn audit_mark_ready(mut s: AuditedService, _w: heme.Workspace, _p: heme.CustomParams, mut _c: heme.Client) {
+    s.ready = true
+}
+
+test "a downstream package traces requests, notifications and inline reads through Observer" {
+    let handlers = heme.Handlers<AuditedService> {
+        requests: .{ before: .Some(audit_gate) }
+        observer: .{
+            before_request: .Some(audit_before_request)
+            after_request: .Some(audit_after_request)
+            after_notification: .Some(audit_after_notification)
+            after_handoff: .Some(audit_after_read)
+        }
+    }
+    handlers.custom_notification("downstream/ready", audit_mark_ready)?
+    let server = heme.Server.checked_with_reads(move AuditedService {}, audit_reads, move handlers)?
+    let client = heme.TestClient.with_options(move server, trace: .Verbose)?
+    let uri = "untitled:audit"
+    let start = heme.Position { line: 0, character: 0 }
+
+    client.open(uri, "sample", "ready")?
+    assert client.messages().len() == 1 && client.messages()[0].method == "$$/logTrace"
+    let open_trace = client.messages()[0].params<heme.TraceMessage>()?
+    assert open_trace.message == "note textDocument/didOpen" && open_trace.verbose == .Some("observed")
+
+    // Declined request emits traces with verbose decline code.
+    assert (try client.hover(uri, start)) is .Err(.Rejected { code, .. }) && code == heme.REQUEST_FAILED
+    assert client.messages().len() == 2
+    assert client.messages()[0].params<heme.TraceMessage>()?.message == "begin textDocument/hover"
+    let declined_trace = client.messages()[1].params<heme.TraceMessage>()?
+    assert declined_trace.message == "declined textDocument/hover" && declined_trace.verbose == .Some("code -32803")
+
+    // Switch trace to Messages: verbose details are stripped automatically.
+    client.set_trace(.Messages)?
+    assert client.messages().len() == 1 && client.messages()[0].params<heme.TraceMessage>()?.verbose.is_none()
+
+    client.notify("downstream/ready", heme.Position { line: 0, character: 0 })?
+    assert client.messages().len() == 1
+    assert client.messages()[0].params<heme.TraceMessage>()? == heme.TraceMessage { message: "note downstream/ready" }
+
+    // Inline read under TestClient reports directly to after_request, not after_handoff.
+    assert client.hover(uri, start)?.get()?.contents.value == "ready"
+    assert client.messages().len() == 2
+    assert client.messages()[0].params<heme.TraceMessage>()?.verbose.is_none()
+    assert client.messages()[1].params<heme.TraceMessage>()?.message == "ok textDocument/hover"
+
+    client.set_trace(.Off)?
+    assert client.messages().is_empty()
+    client.close(uri)?
+    assert client.messages().is_empty()
+    client.shutdown()?
+    assert client.state().requests_ok == 1 && client.state().requests_declined == 1
+    assert client.state().parallel_reads == 0
+    assert client.state().notifications == [
+        "textDocument/didOpen", "$$/setTrace", "downstream/ready", "$$/setTrace", "textDocument/didClose"
+    ]
+}
+
+priv fn audit_completed(mut _s: AuditedService, _w: heme.Workspace, reply: heme.ClientResponse,
+    _data: heme.JsonValue, mut _client: heme.Client) -> heme.RoundTrip<AuditedService> {
+    if reply.error is .Some(err) { return heme.RoundTrip.error(err.code, err.message.clone()) }
+    heme.RoundTrip.value("done")
+}
+
+priv fn audit_request(mut _s: AuditedService, _w: heme.Workspace, _params: heme.CustomParams, mut client: heme.Client)
+    -> heme.RoundTrip<AuditedService> {
+    let .Ok(id) = try client.send_request_no_params("editor/confirm") else {
+        return heme.RoundTrip.error(heme.REQUEST_FAILED, "Could not prompt the editor")
+    }
+    heme.RoundTrip.wait(id, audit_completed)
+}
+
+test "a downstream observer counts settled requests independently of dispatch" {
+    let handlers = heme.Handlers<AuditedService> {
+        observer: .{
+            after_request: .Some(audit_after_request)
+            after_handoff: .Some({ mut s, _w, info, outcome, mut trace => {
+                if outcome is .Answered { s.requests_ok += 1 }
+                let _ = try trace.log("finished ${info.method}")
+            } })
+        }
+    }
+    handlers.custom_roundtrip_request("downstream/confirm", audit_request)?
+    let server = heme.Server.checked(move AuditedService {}, move handlers)?
+    let editor = heme.TestClient.with_options(move server, trace: .Messages)?
+    let pending = editor.start_request("downstream/confirm", heme.Position { line: 0, character: 0 })?
+    assert editor.state().requests_ok == 0 && editor.messages()[0].method == "editor/confirm"
+    let call = editor.messages()[0].id.get()?
+    editor.respond_null(call)?
+    assert editor.take_response(pending)?.decode<str>()? == "done"
+    assert editor.state().requests_ok == 1 && editor.messages().len() == 1
+    assert editor.messages()[0].params<heme.TraceMessage>()?.message == "finished downstream/confirm"
+    editor.respond_null(call)?
+    assert editor.state().requests_ok == 1 && editor.messages().is_empty()
+    editor.shutdown()?
+}

@@ -8,7 +8,7 @@ pub enum TraceValue { Off, Messages, Verbose }
 @derive(Copy, std.Json)
 priv struct SetTraceParams { value: TraceValue }
 
-@derive(std.Json)
+@derive(Eq, Show, std.Json)
 pub struct TraceMessage {
     pub message: str
     @std.Json(omit_empty: true) pub verbose: Option<str> = .None
@@ -22,11 +22,49 @@ pub fn Client.trace_level(client: Client) -> TraceValue { client.trace }
 pub fn Client.log_trace(mut client: Client, message: str, verbose: Option<str> = .None) fails { ClientError } {
     if !(client.phase is .Ready) { fail .NotReady }
     if client.trace == .Off { return }
-    if message.len() > MAX_MESSAGE_BYTES || (client.trace == .Verbose && verbose is .Some(details) &&
+    let slots = MAX_CLIENT_MESSAGES.saturating_sub(client.messages.len())
+    let bytes = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
+    let wire = encode_trace(client.trace, message, verbose, slots, bytes)?
+    record_notification(mut client, move wire)
+}
+
+// Measure one JSON-encoded string without allocating.
+priv fn json_string_len(text: str) -> u64 {
+    let scratch: [u8; 256] = [0u8; 256]
+    let len: u64 = 0
+    std.Json.to_json(text, mut scratch, mut len)
+    len
+}
+
+priv const LOG_TRACE_PREFIX: str = r#"{"jsonrpc":"2.0","method":"$/logTrace","params":{"message":"#
+priv const LOG_TRACE_VERBOSE: str = r#","verbose":"#
+priv const LOG_TRACE_SUFFIX: str = "}}"
+
+// TraceMessage has a fixed envelope. Size both escaped strings before
+// allocating, then write them directly into the notification's buffer.
+priv fn encode_trace(level: TraceValue, message: str, verbose: Option<str>, slots: u64, remaining: u64)
+    -> std.bytes.Bytes from {} fails { ClientError } {
+    let has_verbose = level == .Verbose && verbose is .Some(_)
+    if message.len() > MAX_MESSAGE_BYTES || (has_verbose && verbose is .Some(details) &&
         details.len() > MAX_MESSAGE_BYTES) { fail .TooLarge }
-    let params = TraceMessage { message: message.clone() }
-    if client.trace == .Verbose { params.verbose = verbose.clone() }
-    client.send_notification("$$/logTrace", params)?
+    if slots == 0 || remaining == 0 { fail .QueueFull }
+    let total = LOG_TRACE_PREFIX.len() + json_string_len(message) + LOG_TRACE_SUFFIX.len()
+    if has_verbose && verbose is .Some(details) {
+        total += LOG_TRACE_VERBOSE.len() + json_string_len(details)
+    }
+    if total > MAX_MESSAGE_BYTES { fail .TooLarge }
+    if total > remaining { fail .QueueFull }
+    let wire = std.bytes.Bytes.with_capacity(total)
+    wire.push_str(LOG_TRACE_PREFIX)
+    jsonrpc.write_json_value_into(message, mut wire)
+    if has_verbose && verbose is .Some(details) {
+        wire.push_str(LOG_TRACE_VERBOSE)
+        jsonrpc.write_json_value_into(details, mut wire)
+    }
+    wire.push_str(LOG_TRACE_SUFFIX)
+    if wire.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
+    if wire.len() > remaining { fail .QueueFull }
+    wire
 }
 
 priv fn set_trace(mut settings: Settings, note: jsonrpc.Notification, mut client: Client) {

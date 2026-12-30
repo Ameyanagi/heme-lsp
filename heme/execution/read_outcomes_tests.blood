@@ -1,0 +1,400 @@
+namespace heme
+
+priv struct ReadObs {
+    log: Vec<str> = []
+    refuse: bool = false
+    emit_traces: bool = false
+    cancel_on_before: str = ""
+    cancel_on_after_read: str = ""
+    abort_on_before: bool = false
+    shutdown_log: Vec<str> = []
+}
+
+priv fn read_outcome_label(outcome: ReplyOutcome) -> str {
+    match outcome {
+        .Answered => "ok",
+        .Failed(code) => "failed $code",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn read_obs_before(mut s: ReadObs, w: Workspace, info: RequestInfo, mut trace: Trace) {
+    s.log.push("before ${info.method}${if w.is_cancelled() { " stopped" } else { "" }}")
+    if s.emit_traces { let _ = try trace.log("before ${info.method}") }
+    if s.abort_on_before && hook_execution(w) is .Some(x) { x.abort() }
+    if !s.cancel_on_before.is_empty() && hook_execution(w) is .Some(x) {
+        let _ = offer_at(x, incoming(cancel_body(s.cancel_on_before)), 0)
+        s.log.push(if w.is_cancelled() { "told" } else { "untold" })
+    }
+}
+
+priv fn read_obs_gate(mut s: ReadObs, _w: Workspace, _info: RequestInfo) -> Result<(), RequestDecline> {
+    if s.refuse { .Err(RequestDecline { message: "Declined" }) } else { .Ok(()) }
+}
+
+priv fn read_obs_after(mut s: ReadObs, _w: Workspace, info: RequestInfo, outcome: RequestOutcome, mut trace: Trace) {
+    s.log.push("after ${info.method} ${obs_outcome_label(outcome)}")
+    if s.emit_traces { let _ = try trace.log("after ${info.method} ${obs_outcome_label(outcome)}") }
+}
+
+priv fn read_obs_done(mut s: ReadObs, w: Workspace, info: RequestInfo, outcome: ReplyOutcome, mut trace: Trace) {
+    if !s.cancel_on_after_read.is_empty() && hook_execution(w) is .Some(x) {
+        let _ = offer_at(x, incoming(cancel_body(s.cancel_on_after_read)), 0)
+    }
+    s.log.push("read ${info.method} ${read_outcome_label(outcome)}${if w.is_cancelled() { " stopped" } else { "" }}")
+    if s.emit_traces { let _ = try trace.log("read ${info.method} ${read_outcome_label(outcome)}") }
+}
+
+priv fn read_obs_before_note(mut s: ReadObs, _w: Workspace, info: NotificationInfo, mut _trace: Trace) {
+    s.log.push("note.before ${info.method}")
+}
+
+priv fn read_obs_after_note(mut s: ReadObs, _w: Workspace, info: NotificationInfo, mut _trace: Trace) {
+    s.log.push("note.after ${info.method}")
+}
+
+priv fn read_obs_shutdown(mut s: ReadObs, _w: Workspace, mut _c: Client) -> Result<(), ShutdownError> {
+    s.shutdown_log = s.log.clone()
+    s.log.push("shutdown")
+    .Ok(())
+}
+
+priv fn read_obs_hover(ctx: ReadContext, at: Position) -> Answer<Hover> {
+    let text = ctx.document.text()
+    if text == "error" { return .Error { code: -32050, message: "provider failed" } }
+    if text == "empty" { return .Empty }
+    if text == "bad_range" {
+        let bad = Range { start: at, end: Position { line: 99, character: 0 } }
+        return .Value(Hover { text: "bad", range: .Some(bad) })
+    }
+    .Value(Hover { text: text.to_owned() })
+}
+
+priv fn read_obs_reads() -> Reads {
+    Reads { hover: .Some(read_obs_hover), document_symbols: .Some(text_symbols) }
+}
+
+priv fn read_obs_server(trace: str = "off", with_hooks: bool = true, with_after_read: bool = true,
+    with_notes: bool = false) -> Server<ReadObs> fails { ProtocolError, ReadsError } {
+    let observer = Observer<ReadObs> {
+        before_request: if with_hooks { .Some(read_obs_before) } else { .None }
+        after_request: if with_hooks { .Some(read_obs_after) } else { .None }
+        before_notification: if with_notes { .Some(read_obs_before_note) } else { .None }
+        after_notification: if with_notes { .Some(read_obs_after_note) } else { .None }
+        after_handoff: if with_after_read { .Some(read_obs_done) } else { .None }
+    }
+    let server = Server.new(move ReadObs {}, move Handlers<ReadObs> {
+        requests: if with_hooks { RequestHooks { before: .Some(read_obs_gate) } } else { RequestHooks.new<ReadObs>() }
+        observer
+        shutdown: .Some(read_obs_shutdown)
+    })
+    server.register_reads(read_obs_reads)?
+    let init = START.replace(r#""capabilities":"#, "\"trace\":\"$trace\",\"capabilities\":")
+    let _ = server.handle(init)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"one"}}}"#)?
+    server.service = ReadObs { emit_traces: trace != "off" }
+    server
+}
+
+priv fn run_obs_service(mut rig: Rig, mut server: Server<ReadObs>, now: u64 = 0) -> u64 fails { ProtocolError } {
+    let turns: u64 = 0
+    while advance(rig.x, mut server, mut rig.held, .None, now)? is .Ran { turns += 1 }
+    turns
+}
+
+@tag("native")
+test "parallel read observers report answered, empty, provider error, check error and missing provider outcomes" {
+    let server = read_obs_server("messages")?
+    let rig = new_rig(ReadLimits { workers: 2 })
+    defer close_rig(move rig)
+
+    // Hover answered and outline answered, with trace ordering before worker reply and after_handoff trace after reply.
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, OUTLINE_READ)
+    assert run_obs_service(mut rig, mut server)? == 2
+    // before_request traces are already queued before workers finish.
+    let pre = bodies(rig.x)
+    assert pre.len() == 4
+    assert pre[0].contains("before textDocument/hover") && pre[1].contains("after textDocument/hover handed off")
+    assert pre[2].contains("before textDocument/documentSymbol") && pre[3].contains("after textDocument/documentSymbol handed off")
+
+    assert begin(mut rig) && begin(mut rig)
+    finish(mut rig, 0, 0, read_obs_reads())
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert run_obs_service(mut rig, mut server)? == 2
+    let post = bodies(rig.x)
+    // Both worker replies precede the two after_handoff traces.
+    assert post.len() == 4
+    assert post[0].contains("\"id\":1") && post[0].contains("one")
+    assert post[1].contains("\"outline\"")
+    assert post[2].contains("read textDocument/hover ok")
+    assert post[3].contains("read textDocument/documentSymbol ok")
+
+    // Empty, provider error (-32050), invalid range (-32603), and missing worker provider (-32603).
+    server.service.emit_traces = false
+    server.service.log.clear()
+    let cases: Vec<(u64, str, str, Reads)> = [
+        (2, "empty", "read textDocument/hover ok", read_obs_reads()),
+        (3, "error", "read textDocument/hover failed -32050", read_obs_reads()),
+        (4, "bad_range", "read textDocument/hover failed -32603", read_obs_reads()),
+        (5, "one", "read textDocument/hover failed -32603", Reads {}),
+    ]
+    for (ver, text, want, table) in cases {
+        server.service.log.clear()
+        assert accepted(rig.x, change_body(ver, text)) && accepted(rig.x, hover_body("$ver"))
+        assert run_obs_service(mut rig, mut server)? == 2
+        assert begin(mut rig)
+        finish(mut rig, 0, 0, table)
+        assert run_obs_service(mut rig, mut server)? == 1
+        assert server.service.log == ["before textDocument/hover", "after textDocument/hover handed off", want.clone()]
+        let _ = bodies(rig.x)
+    }
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+}
+
+@tag("native")
+test "cancelled and stalled parallel reads report one outcome and drop late worker results" {
+    let server = read_obs_server()?
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 2 })
+    defer close_rig(move rig)
+
+    // 1) Cancelled while waiting in pool.
+    assert accepted(rig.x, hover_body("1")) && run_obs_service(mut rig, mut server)? == 1
+    assert accepted(rig.x, cancel_body("1"))
+    assert run_obs_service(mut rig, mut server)? == 1
+    assert server.service.log == [
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover cancelled"
+    ]
+    assert sent(rig.x)? == ["1 -32800"]
+
+    // 2) Cancelled while running; reused id runs beside stale worker; late worker return adds no duplicate.
+    server.service.log.clear()
+    assert accepted(rig.x, hover_body("2")) && run_obs_service(mut rig, mut server)? == 1
+    assert begin(mut rig)
+    assert accepted(rig.x, cancel_body("2"))
+    assert run_obs_service(mut rig, mut server)? == 1
+    assert server.service.log == [
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover cancelled"
+    ]
+    // Reused id 2 arrives while stale worker still holds slot 0.
+    assert accepted(rig.x, hover_body("2")) && run_obs_service(mut rig, mut server)? == 1
+    assert begin(mut rig)
+    // Stale worker (index 0) finishes first: must NOT emit a second outcome or reply.
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert run_obs_service(mut rig, mut server)? == 0
+    // Reused worker (now index 0) finishes: emits its own ok outcome.
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert run_obs_service(mut rig, mut server)? == 1
+    assert server.service.log == [
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover cancelled",
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover ok",
+    ]
+    assert sent(rig.x)? == ["2 -32800", "2 ok"]
+
+    // 3) Input stall relief fails oldest running read with REQUEST_FAILED (-32803) once.
+    server.service.log.clear()
+    let tight = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: 1 })
+    defer close_rig(move tight)
+    assert accepted(tight.x, hover_body("10")) && run_obs_service(mut tight, mut server)? == 1 && begin(mut tight)
+    assert accepted(tight.x, hover_body("11")) && run_obs_service(mut tight, mut server)? == 1
+    assert accepted(tight.x, hover_body("12")) && run_obs_service(mut tight, mut server)? == 0 && tight.held.is_some()
+    assert accepted(tight.x, hover_body("13"))
+    let .Some(blocked) = refused(tight.x, hover_body("14")) else { assert false; return }
+    announce_at(tight.x, blocked, 0)
+    assert relieve_at(tight.x, 100, 50) == .Some(50)
+    assert run_obs_service(mut tight, mut server)? == 1
+    assert server.service.log[server.service.log.len() - 1] == "read textDocument/hover failed -32803"
+    // Late return of stalled worker produces no second outcome.
+    finish(mut tight, 0, 100, read_obs_reads())
+    let count_before = server.service.log.len()
+    // Drain only remaining work: read 11 starts on worker, held read 12 admits; no duplicate for read 10.
+    assert begin(mut tight)
+    let _ = run_obs_service(mut tight, mut server)?
+    let failed_count: u64 = 0
+    for entry in server.service.log { if entry == "read textDocument/hover failed -32803" { failed_count += 1 } }
+    assert failed_count == 1 && count_before > 0
+    finish(mut tight, 0, 100, read_obs_reads())
+    finish_all(mut tight)
+    let _ = run_obs_service(mut tight, mut server)?
+}
+
+@tag("native")
+test "declined, pre-handoff cancelled, parked-cancelled and invalid reads never invoke after_handoff" {
+    let server = read_obs_server("messages")?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+
+    // 1) Declined parallel read: traces precede declined error reply, after_handoff never runs.
+    server.service.refuse = true
+    assert accepted(rig.x, hover_body("1")) && run_obs_service(mut rig, mut server)? == 1
+    let out = bodies(rig.x)
+    assert out.len() == 3
+    assert out[0].contains("before textDocument/hover")
+    assert out[1].contains("after textDocument/hover declined -32803")
+    assert out[2].contains("-32803")
+    assert server.service.log == ["before textDocument/hover", "after textDocument/hover declined -32803"]
+
+    // 2) Cancelled during before_request and declined: traces survive, declined error suppressed, no after_handoff.
+    server.service.log.clear()
+    server.service.cancel_on_before = "2"
+    assert accepted(rig.x, hover_body("2")) && run_obs_service(mut rig, mut server)? == 1
+    let cancelled_out = bodies(rig.x)
+    assert cancelled_out.len() == 3
+    assert cancelled_out[0].contains("-32800")
+    assert cancelled_out[1].contains("before textDocument/hover")
+    assert cancelled_out[2].contains("after textDocument/hover declined -32803")
+    assert server.service.log == ["before textDocument/hover", "told", "after textDocument/hover declined -32803"]
+
+    // 3) Cancelled during before_request and allowed: after_request gets Cancelled, no after_handoff.
+    server.service.log.clear()
+    server.service.refuse = false
+    server.service.cancel_on_before = "3"
+    assert accepted(rig.x, hover_body("3")) && run_obs_service(mut rig, mut server)? == 1
+    assert server.service.log == ["before textDocument/hover", "told", "after textDocument/hover cancelled"]
+    let _ = bodies(rig.x)
+
+    // 4) Cancelled while parked: never reaches before_request, after_request or after_handoff.
+    server.service.log.clear()
+    server.service.cancel_on_before = ""
+    server.service.emit_traces = false
+    assert accepted(rig.x, hover_body("4")) && accepted(rig.x, hover_body("5"))
+    assert run_obs_service(mut rig, mut server)? == 1 && rig.held.is_some()
+    assert accepted(rig.x, cancel_body("5"))
+    assert begin(mut rig) && run_obs_service(mut rig, mut server)? == 1 && rig.held.is_none()
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert run_obs_service(mut rig, mut server)? == 1
+    assert server.service.log == [
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover ok"
+    ]
+    assert sent(rig.x)? == ["5 -32800", "4 ok"]
+
+    // 5) Invalid params and missing doc run inline: after_request sees Failed/Answered, never after_handoff.
+    server.service.log.clear()
+    assert accepted(rig.x, hover_body("6").replace("\"line\":0", "\"line\":9"))
+    assert accepted(rig.x, hover_body("7").replace("untitled:a", "untitled:missing"))
+    assert run_obs_service(mut rig, mut server)? == 2
+    assert server.service.log == [
+        "before textDocument/hover", "after textDocument/hover failed -32602",
+        "before textDocument/hover", "after textDocument/hover ok",
+    ]
+    assert sent(rig.x)? == ["6 -32602", "7 ok"]
+}
+
+@tag("native")
+test "parallel read completions drain before shutdown, exit, end of input and grace expiry" {
+    // 1) Normal shutdown + exit: shutdown hook sees all parallel read outcomes first.
+    let server = read_obs_server()?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, STOP_NAMED) && accepted(rig.x, EXIT)
+    assert run_obs_service(mut rig, mut server)? == 1 && begin(mut rig)
+    finish(mut rig, 0, 0, read_obs_reads())
+    // One turn drains after_handoff, next runs shutdown, next runs exit.
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.shutdown_log.is_empty()
+    assert server.service.log[server.service.log.len() - 1] == "read textDocument/hover ok"
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.shutdown_log == [
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover ok"
+    ]
+    assert advance(rig.x, mut server, mut rig.held)? is .Done && server.exit_code() == .Some(0)
+    assert sent(rig.x)? == ["1 ok", "\"stop\" ok"]
+
+    // 2) Grace expiry settles stubborn running read and runs after_handoff(Cancelled, stopped) before shutdown.
+    let expired_srv = read_obs_server()?
+    let exp_rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move exp_rig)
+    assert accepted(exp_rig.x, hover_body("1"))
+    assert run_obs_service(mut exp_rig, mut expired_srv)? == 1 && begin(mut exp_rig)
+    assert offer_at(exp_rig.x, incoming(STOP_NAMED), 100).is_none()
+    assert expire_at(exp_rig.x, 150, 50).is_none()
+    assert run_obs_service(mut exp_rig, mut expired_srv, 150)? == 2
+    assert expired_srv.service.shutdown_log == [
+        "before textDocument/hover", "after textDocument/hover handed off", "read textDocument/hover cancelled stopped"
+    ]
+    finish(mut exp_rig, 0, 150, read_obs_reads())
+    assert run_obs_service(mut exp_rig, mut expired_srv, 150)? == 0
+
+    // 3) End of input without shutdown or exit still drains after_handoff before Done.
+    let eof_srv = read_obs_server()?
+    let eof_rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move eof_rig)
+    assert accepted(eof_rig.x, hover_body("1"))
+    eof_rig.x.end_input()
+    assert run_obs_service(mut eof_rig, mut eof_srv)? == 1 && begin(mut eof_rig)
+    finish(mut eof_rig, 0, 0, read_obs_reads())
+    assert advance(eof_rig.x, mut eof_srv, mut eof_rig.held)? is .Ran
+    assert eof_srv.service.log[eof_srv.service.log.len() - 1] == "read textDocument/hover ok"
+    assert advance(eof_rig.x, mut eof_srv, mut eof_rig.held)? is .Done
+
+    // 4) Abort during before_request or with pending completions leaves output empty and runs no after_handoff.
+    let abort_srv = read_obs_server("messages")?
+    abort_srv.service.abort_on_before = true
+    let ab_rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move ab_rig)
+    assert accepted(ab_rig.x, hover_body("1"))
+    let _ = advance(ab_rig.x, mut abort_srv, mut ab_rig.held)?
+    assert advance(ab_rig.x, mut abort_srv, mut ab_rig.held)? is .Done
+    assert abort_srv.service.log == ["before textDocument/hover", "after textDocument/hover cancelled"]
+    assert ab_rig.x.load().output_messages == 0 && (ab_rig.x.traffic.with { mut t => t.reads.completions.is_empty() })
+}
+
+@tag("native")
+test "a parallel read completion drains beside a parked read without spurious cancellation" {
+    let server = read_obs_server("off", false, true)?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+
+    // Read 1 running, read 2 waiting, read 3 parked.
+    assert accepted(rig.x, hover_body("1")) && run_obs_service(mut rig, mut server)? == 1 && begin(mut rig)
+    assert accepted(rig.x, hover_body("2")) && run_obs_service(mut rig, mut server)? == 1
+    assert accepted(rig.x, hover_body("3")) && run_obs_service(mut rig, mut server)? == 0 && rig.held.is_some()
+
+    // Read 1 finishes; while after_handoff runs, read 3 (parked) gets cancelled.
+    // Cancelling read 3 must NOT mark read 1's after_handoff as cancelled.
+    server.service.cancel_on_after_read = "3"
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    assert server.service.log == ["read textDocument/hover ok"]
+    assert rig.held.is_some()
+
+    // Next turn drops the cancelled parked read 3 cleanly.
+    server.service.cancel_on_after_read = ""
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran && rig.held.is_none()
+    assert begin(mut rig)
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert run_obs_service(mut rig, mut server)? == 1
+    assert server.service.log == ["read textDocument/hover ok", "read textDocument/hover ok"]
+    assert sent(rig.x)? == ["1 ok", "3 -32800", "2 ok"]
+}
+
+@tag("native")
+test "execution dispatches workDoneProgress cancel and ignores cancelRequest consistently with serial hooks" {
+    let server = read_obs_server("off", false, false, true)?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+
+    // Valid window/workDoneProgress/cancel is observed; malformed one and $/cancelRequest are not.
+    assert accepted(x, r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"t"}}"#)
+    assert accepted(x, r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":false}}"#)
+    assert accepted(x, cancel_body("99"))
+    while advance(x, mut server, mut held)? is .Ran { }
+    assert server.service.log == [
+        "note.before window/workDoneProgress/cancel",
+        "note.after window/workDoneProgress/cancel",
+    ]
+}
+
+@tag("native")
+test "an unobserved server records no parallel read completions" {
+    let server = read_obs_server("off", false, false)?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 2 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, hover_body("2"))
+    assert run_obs_service(mut rig, mut server)? == 2 && begin(mut rig)
+    assert accepted(rig.x, cancel_body("2"))
+    finish(mut rig, 0, 0, read_obs_reads())
+    assert (rig.x.traffic.with { mut t => t.reads.completions.is_empty() })
+    assert sent(rig.x)? == ["2 -32800", "1 ok"]
+}

@@ -103,6 +103,10 @@ If the editor cancels the command, Heme ends its visible progress, sends `REQUES
 
 Set a deadline with `client.set_timeout(id, milliseconds)` if the editor may stay silent. The [concurrent runner](architecture.md#scheduling-boundary) drives deadlines. `Server.handle` and synchronous stdio have no clock. `TestClient.timeout(id)` simulates the deadline deterministically. Without a deadline a silent editor can hold a slot until disconnect. A closing session settles outstanding commands while output remains available and drops pending editor calls without invoking further continuations. Keep cleanup of application resources in the session's shutdown path too.
 
+## Observe an entire command
+
+The initial request reports `RequestOutcome.HandedOff` if it waits for the editor. [`Handlers.observer.after_handoff`](request-hooks.md#observers-logtrace-and-notifications) receives the original method and one final `ReplyOutcome`, even across several waits. The editor's later replies do not start another request hook. A cancellation counts once, independently of any cleanup the continuation performs.
+
 ## Drive the exchange in a test
 
 Start a command with `start_execute_command` or use `start_request` for a custom method. Keep the returned `PendingRequest` separate from the numeric ID in `messages()`. They name opposite directions and the numbers can coincide. Capture each editor call's ID before the next action replaces the message list. Use `respond`, `respond_error` or `timeout` on that ID. A result or rejection remains available until `take_response` consumes it, including when other requests complete first. `cancel_request` takes the original handle. `waiting_requests()` includes cancelled commands still waiting for the final editor response.

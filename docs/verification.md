@@ -86,6 +86,8 @@ jq '.matrices[] | select(.name == "Completion promises") | .goals[] | select(.ea
 
 The [pending change model](../heme/execution/pending_change_model_tests.blood) covers 227 states and 605 transitions. It checks newer, stale and empty edits around a hover, including cancellation that removes the hover from the queue. Looking past a live hover gives a three-step counterexample.
 
+The [parallel read outcomes model](../heme/execution/read_outcome_model_tests.blood) covers 2,078 states and 4,482 transitions across worker answers, provider errors, cancellations, input stall relief, reused IDs beside stale workers, parked reads and shutdown ordering. It checks that pending completions never exceed the read pool capacity, late stale worker returns never emit duplicate outcomes and `shutdown` runs only after every handed-off read's `after_handoff` callback has been delivered. Negative controls verify that early shutdown, late duplicate outcomes and dropped observer deliveries are caught.
+
 The [checked reads matrix](../verification/checked_reads_tests.blood) tries 256
 ways to register hover and document symbols across `Handlers` and `Reads`,
 including missing providers, duplicate registrations, labels, batching and
@@ -122,7 +124,7 @@ The [duplex stream model](../verification/duplex_tests.blood) replays both direc
 
 The [timer and progress model](timer-reuse-verification.md) checks what the service does when a full pool holds a read and a progress token is reused. Its negative controls reproduce a missed wake and the stale cancellation that blocked a second timeout.
 
-The [direct round-trip model](../heme/features/roundtrip_model_tests.blood) checks reused numeric and string IDs, cancellation, late responses, shutdown and exit. The [concurrent model](../heme/execution/roundtrip_model_tests.blood) adds an intervening edit, a controlled clock and service scheduling. An editor call with a deadline eventually releases its slot under weak fairness of the clock and service, even when the editor never answers. The negative controls replay a repeating trace without each assumption and without the deadline.
+The [direct round-trip model](../heme/features/roundtrip_model_tests.blood) checks reused numeric and string IDs, cancellation, late responses, shutdown and exit. The [concurrent model](../heme/execution/roundtrip_model_tests.blood) checks 178 states and 684 transitions with a controlled clock. It compares wire replies with provider cleanup and the observer's final outcome. The reader can cancel a command before the service reports it. With a deadline and weak fairness of the clock and service, the command eventually settles, its observer runs and its continuation resumes unless the session ends. The negative controls drop a pending command or an observation and replay counterexamples without each fairness assumption and without the deadline.
 
 The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks the actual queue with a controlled clock. Two requests share a queue of two replies. The first expires at tick two and the second can wait indefinitely. A reply that enters before the deadline wins even if the service runs late. The graph has 608 states and 1,792 transitions. A separate liveness proof requires both the clock and service to keep advancing. Removing either assumption produces a counterexample.
 

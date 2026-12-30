@@ -1,6 +1,6 @@
 # Request hooks
 
-`Handlers.requests` runs one check before, and one observer after, every registered request. Use it for a rule that would otherwise be repeated in each provider, such as refusing work until an index is ready, or for request metrics. Leave it out and nothing changes: Heme only tests two empty fields.
+`Handlers.requests` runs one check before, and one observer after, every registered request. Use it for a rule that would otherwise be repeated in each provider, such as refusing work until an index is ready, or for request metrics. Leave it out and nothing changes: Heme skips these callbacks.
 
 ```blood
 fn wait_for_index(mut s: Service, _workspace: heme.Workspace, _request: heme.RequestInfo)
@@ -42,7 +42,7 @@ Return `.Ok(())` to go on, or a `RequestDecline` to answer with an error instead
 | `HandedOff` | A worker owns this [parallel read](parallel.md) or a [command or extension](roundtrips.md) is waiting for the editor. |
 | `Cancelled` | A read was cancelled or given up between `before` and the handoff, or the connection ended there. |
 
-`HandedOff` counts a transfer of responsibility. Count final successes in the provider or continuation. A continuation runs later and does not enter `before` or `after` a second time.
+`HandedOff` counts a transfer of responsibility. Use `Handlers.observer.after_handoff` to count the final outcomes. A continuation runs later and does not enter `before` or `after` a second time.
 
 `after` runs once for each request that reached `before`. It reports the response that dispatch built, not its delivery. Under a concurrent host, a cancellation can still replace that response with `-32800`. `workspace.is_cancelled()` tells you whether the callback has been asked to stop by then.
 
@@ -55,15 +55,53 @@ A read registered with `Server.register_reads` runs inline on most hosts and end
 - The hooks still run on the service thread. Workers never touch your state.
 - `before` runs when the read has a place, before its document is copied. A read that waits for a place meets it once, however often Heme retries. If it is cancelled while it waits, neither hook runs.
 - A read you would decline waits for a place as well.
-- `after` gets `HandedOff` when the worker takes over. The worker's result and duration are not reported, and its reply may already be on the wire. Do not count `HandedOff` as a success or use it to time the read.
+- `after` gets `HandedOff` when the worker takes over. The worker's result and duration are not reported here, and its reply may already be on the wire. Do not count `HandedOff` as a success or use it to time the read. Use `Handlers.observer.after_handoff` below when you need the worker's final outcome on the service thread.
 
 For [indexed reads](indexed-reads.md), Heme checks the key again after `before`. Changing the index can make the read too large to run beside the active workers. In that case it runs inline and `after` receives the result of the inline dispatch. Cancellation during index construction gives `after` a `Cancelled` outcome.
 
 A read with invalid parameters or without an open document needs no worker. It ends as `Failed` or `Answered`.
 
+## Observers, `$/logTrace` and notifications
+
+Use `Handlers.observer` to record metrics or trace a request across providers. All five callbacks run on the service thread. Each gets the current workspace and a `mut trace: heme.Trace` handle. The handle exposes the negotiated level and can send `$/logTrace` notifications. It has no access to editor requests, progress tokens or diagnostics.
+
+```blood
+fn count_reply(mut s: Service, _w: heme.Workspace, req: heme.RequestInfo,
+    outcome: heme.ReplyOutcome, mut trace: heme.Trace) {
+    match outcome {
+        .Answered => s.answered += 1,
+        .Failed(_) => s.failed += 1,
+        .Cancelled => s.cancelled += 1,
+    }
+    if trace.level() != .Off {
+        let _ = try trace.log("finished ${req.method}", .Some("$outcome"))
+    }
+}
+
+let handlers = heme.Handlers<Service> {
+    observer: .{ after_handoff: .Some(count_reply) }
+}
+```
+
+| Callback | When it runs |
+| --- | --- |
+| `before_request` | Before `requests.before`, on the same registered requests. |
+| `after_request` | After `requests.after`, with the same dispatch outcome, including `HandedOff`. |
+| `after_handoff` | Once a worker read or a chain of [editor requests](roundtrips.md) has its final answer. |
+| `before_notification` | Just before a handled notification takes effect. |
+| `after_notification` | After the notification's handlers, with the updated workspace. |
+
+To count replies, count immediate outcomes in `after_request` and skip `HandedOff` there. Record those requests in `after_handoff`. Its `ReplyOutcome` is `Answered`, `Failed { code }` or `Cancelled`. For example, a command can ask for configuration, send an edit and receive two editor replies. Heme reports one dispatch and one final outcome for the command. If the user cancels, the observer sees cancellation even while the editor call is still pending. A late reply can run cleanup without another observation.
+
+Workers can finish out of order. The callback sees the service's current workspace, which may have changed since the request started. Pending worker outcomes stay bounded by the read pool limits and drain before shutdown, exit or the end of input. If the transport aborts, the service may never see an outstanding outcome.
+
+Notification observers cover text synchronization, `$/setTrace`, valid work-done cancellations and the optional, notebook or custom routes enabled for the connection. They observe dispatch, so a handler can still reject the parameters. Turning tracing on takes effect between the two `$/setTrace` callbacks. A notification never gets a response.
+
+Check `trace.level()` before formatting an expensive message. `trace.log(message, verbose)` skips output at `.Off` and includes details only at `.Verbose`. Provider messages and traces share a batch limit of 256 messages and 16 MiB. Opening traces precede provider output. A worker can reply before an `after_request` trace. See the [installed consumer example](../tests/consumer/observe_tests.blood) for a refusal, a notification and a deferred reply.
+
 ## What hooks never see
 
-- `initialize`, `shutdown`, notifications and replies from the editor.
-- Methods without a registered provider, or that the editor's capabilities disable. These always get `-32601`, whatever `before` would say.
-- Requests refused earlier: wrong session phase, invalid ID or envelope, unreadable JSON or Unicode, or a message over the size limit.
-- Requests cancelled while still in the queue.
+- `initialize`, `shutdown`, replies from the editor, and (for `Handlers.requests`) notifications.
+- Methods without a registered provider, or that the editor's capabilities or dynamic registration state disable. Unregistered requests always get `-32601`, whatever `before` would say.
+- Messages refused earlier: wrong session phase, invalid ID or envelope, unreadable JSON or Unicode, or a message over the size limit.
+- Requests cancelled while still in the queue, `$/cancelRequest`, malformed `window/workDoneProgress/cancel`, and stale progress cancellations dropped when a token is reused.

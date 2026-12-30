@@ -108,7 +108,7 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         run_shutdown(mut server, req.id, mut out, mut client, runtime)
     } else if !provider_enabled(client, req.method) {
         reject(req.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found", mut out)
-    } else if server.handlers.requests.enabled() {
+    } else if request_hooks_active(server.handlers) {
         hooked_request(mut server, req, runtime, mut out, mut client)
     } else {
         answer_request(mut server, req, runtime, mut out, mut client)
@@ -131,7 +131,10 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     runtime: Option<view CallbackRuntime>) {
     // Parse a live text open once, including its claim on a closed path.
     if server.phase is .Ready && note.method == "textDocument/didOpen" {
+        let info = NotificationInfo { method: note.method }
+        observe_notification_before(mut server, info, mut client, runtime)
         sync_open(mut server, raw_params(note.params), mut client, runtime)
+        observe_notification_after(mut server, info, mut client, runtime)
         return
     }
     // A synchronized notebook stages its cells before any callback. It notes
@@ -154,6 +157,10 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
             callback(mut server.service, workspace, mut client)
         }
     } else if server.phase is .Ready {
+        let observed = observer_notifications_enabled(server.handlers.observer) &&
+            notification_registered(server, client, note.method)
+        let info = NotificationInfo { method: note.method }
+        if observed { observe_notification_before(mut server, info, mut client, runtime) }
         match note.method {
             "$/setTrace" => set_trace(mut server.settings, note, mut client),
             "$/progress" => receive_progress(mut server, note, mut client, runtime),
@@ -161,7 +168,7 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
             "$/cancelRequest" => if cancelled_id(note) is .Some(id) { cancel_waiting(mut server, .Some(id), mut client) },
             "window/workDoneProgress/cancel" => {
                 if cancelled_progress_token(note) is .Some(token) {
-                    cancel_progress(mut server, token, mut client, runtime)
+                    observed_cancel_progress(mut server, token, mut client, runtime)
                 }
             },
             "textDocument/didChange" | "textDocument/didClose" => {
@@ -181,6 +188,7 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
             },
             _ => dispatch_custom_notification(mut server, note, mut client, runtime),
         }
+        if observed { observe_notification_after(mut server, info, mut client, runtime) }
     } else {
         observe_ignored(mut server.documents, note.method, .Some(std.json.Cursor.new(raw_params(note.params))))
     }
@@ -259,6 +267,8 @@ priv struct ReplyBatch {
     // A handoff has no response to replace. Any messages after the handoff
     // are independent, even when a cancellation wins before the batch leaves.
     deferred: bool = false
+    // Only set for a resumed answer with a terminal observer.
+    handoff: Option<str> = .None
     // Message indices in increasing order, used only when cancellation wins.
     progress: Vec<u64> = []
     created: Vec<CreatedToken> = []
@@ -271,6 +281,7 @@ priv fn collect_batch(mut batch: ReplyBatch, mut client: Client) {
     if move resumed is .Some(answer) {
         batch.request = .Some(move answer.id)
         batch.progress = move answer.progress
+        batch.handoff = move answer.handoff
     }
 }
 

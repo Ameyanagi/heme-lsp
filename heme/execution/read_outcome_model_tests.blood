@@ -1,0 +1,539 @@
+namespace heme
+
+// Bounded model of parallel read outcome delivery (`Observer.after_handoff`) with
+// one worker and one waiting place.
+// - First (id 1, hover): fails with provider error -32050 if the worker answers,
+//   or settles as Cancelled / input-stall Failed(-32803).
+// - Reused (id 1, documentSymbol): arrives after First has a reply, even while
+//   First's worker is still busy, and succeeds if the worker answers.
+// - Extra (id 2, documentSymbol): can wait or park behind First/Reused.
+// - Shut (shutdown): must wait until every earlier read has both settled and
+//   delivered its after_handoff callback before the shutdown hook runs.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OutcomeWho { First, Reused, Extra }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OutcomeKind { Answered, Failed { code: i32 }, Cancelled }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OutcomeStage {
+    Absent
+    Queued
+    Held
+    Dropped
+    Waiting
+    Running
+    Stale
+    Retired
+    Settled
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum OutcomeQueued { Read { who: OutcomeWho }, Shut }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum ShutStage { Absent, Queued, Replied }
+
+@derive(Eq, std.Hash, Show)
+priv struct OutcomeState {
+    first: OutcomeStage = .Absent
+    reused: OutcomeStage = .Absent
+    extra: OutcomeStage = .Absent
+    shut: ShutStage = .Absent
+    queue: Vec<OutcomeQueued> = []
+    pending: Vec<OutcomeKind> = []
+    delivered: Vec<OutcomeKind> = []
+    handed_off: u8 = 0
+    shutdown_saw: Option<u8> = .None
+    stalled: bool = false
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum OutcomeEvent {
+    Ask { who: OutcomeWho }
+    AskShut
+    Cancel
+    Stall
+    Serve
+    Start
+    Finish
+}
+
+@derive(Copy, Eq)
+priv enum OutcomeFault { None, EarlyShutdown, LateDuplicate }
+
+@derive(Copy)
+priv struct OutcomeModel { fault: OutcomeFault = .None }
+
+priv const OUTCOME_READS: [OutcomeWho; 3] = [.First, .Reused, .Extra]
+
+priv fn outcome_stage(s: OutcomeState, who: OutcomeWho) -> OutcomeStage {
+    match who { .First => s.first, .Reused => s.reused, .Extra => s.extra }
+}
+
+priv fn set_outcome_stage(mut s: OutcomeState, who: OutcomeWho, next: OutcomeStage) {
+    match who { .First => { s.first = next }, .Reused => { s.reused = next }, .Extra => { s.extra = next } }
+}
+
+priv fn outcome_replied(st: OutcomeStage) -> bool {
+    match st { .Dropped | .Stale | .Retired | .Settled => true, _ => false }
+}
+
+priv fn outcome_busy_who(s: OutcomeState) -> Option<OutcomeWho> {
+    for who in OUTCOME_READS {
+        let st = outcome_stage(s, who)
+        if st is .Running | .Stale { return .Some(who) }
+    }
+    .None
+}
+
+priv fn outcome_waiting_who(s: OutcomeState) -> Option<OutcomeWho> {
+    for who in OUTCOME_READS { if outcome_stage(s, who) is .Waiting { return .Some(who) } }
+    .None
+}
+
+priv fn outcome_held_who(s: OutcomeState) -> Option<OutcomeWho> {
+    for who in OUTCOME_READS { if outcome_stage(s, who) is .Held | .Dropped { return .Some(who) } }
+    .None
+}
+
+priv fn outcome_settled(s: OutcomeState, fault: OutcomeFault) -> bool {
+    if outcome_waiting_who(s).is_some() { return false }
+    for who in OUTCOME_READS { if outcome_stage(s, who) is .Running { return false } }
+    if fault is .EarlyShutdown { return true }
+    s.pending.is_empty()
+}
+
+priv fn outcome_id_owner(s: OutcomeState) -> OutcomeWho {
+    if s.reused is .Absent { .First } else { .Reused }
+}
+
+priv fn outcome_serve(m: OutcomeModel, mut s: OutcomeState) {
+    // When a read is held or not, pending completions drain first.
+    if !s.pending.is_empty() && !(m.fault is .EarlyShutdown && !s.queue.is_empty() && s.queue[0] is .Shut && outcome_held_who(s).is_none()) {
+        if (try s.pending.remove(0)) is .Ok(done) { s.delivered.push(done) }
+        return
+    }
+    if outcome_held_who(s) is .Some(who) {
+        if outcome_stage(s, who) is .Dropped {
+            set_outcome_stage(mut s, who, .Settled)
+            return
+        }
+        if outcome_waiting_who(s).is_none() {
+            set_outcome_stage(mut s, who, .Waiting)
+            s.handed_off += 1
+        }
+        return
+    }
+    if s.queue.is_empty() { return }
+    if s.queue[0] is .Shut {
+        if !outcome_settled(s, m.fault) { return }
+        let _ = try s.queue.remove(0)
+        s.shut = .Replied
+        s.shutdown_saw = .Some(s.delivered.len().to_u8())
+        return
+    }
+    let .Ok(.Read(who)) = try s.queue.remove(0) else { return }
+    if outcome_waiting_who(s).is_none() {
+        set_outcome_stage(mut s, who, .Waiting)
+        s.handed_off += 1
+    } else {
+        set_outcome_stage(mut s, who, .Held)
+    }
+}
+
+impl verify.Named<OutcomeEvent> for OutcomeModel {
+    fn action_name(_m: Self, event: OutcomeEvent) -> str { "$event" }
+}
+
+impl verify.Model<OutcomeState, OutcomeEvent> for OutcomeModel {
+    fn init(_m: Self, mut out: Vec<OutcomeState>) { out.push(OutcomeState {}) }
+
+    fn actions(_m: Self, s: OutcomeState, mut out: Vec<OutcomeEvent>) {
+        if s.shut is .Absent && s.queue.len() < 2 {
+            if s.first is .Absent { out.push(.Ask(.First)) }
+            if outcome_replied(s.first) && s.reused is .Absent { out.push(.Ask(.Reused)) }
+            if !(s.first is .Absent) && s.extra is .Absent { out.push(.Ask(.Extra)) }
+            if !(s.first is .Absent) { out.push(.AskShut) }
+        }
+        let target = outcome_id_owner(s)
+        if outcome_stage(s, target) is .Queued | .Held | .Waiting | .Running { out.push(.Cancel) }
+        if !s.stalled && outcome_busy_who(s) is .Some(who) && outcome_stage(s, who) is .Running {
+            out.push(.Stall)
+        }
+        if !s.pending.is_empty() || outcome_held_who(s).is_some() || !s.queue.is_empty() {
+            out.push(.Serve)
+        }
+        if outcome_waiting_who(s).is_some() && outcome_busy_who(s).is_none() { out.push(.Start) }
+        if outcome_busy_who(s).is_some() { out.push(.Finish) }
+    }
+
+    fn step(m: Self, s: OutcomeState, event: OutcomeEvent) -> Option<OutcomeState> {
+        let after = s.clone()
+        match event {
+            .Ask(who) => {
+                set_outcome_stage(mut after, who, .Queued)
+                after.queue.push(.Read(who))
+            },
+            .AskShut => {
+                after.shut = .Queued
+                after.queue.push(.Shut)
+            },
+            .Cancel => {
+                let who = outcome_id_owner(s)
+                match outcome_stage(s, who) {
+                    .Queued => {
+                        after.queue = [item for item in s.queue if item != OutcomeQueued.Read(who)]
+                        set_outcome_stage(mut after, who, .Settled)
+                    },
+                    .Held => set_outcome_stage(mut after, who, .Dropped),
+                    .Waiting => {
+                        set_outcome_stage(mut after, who, .Settled)
+                        after.pending.push(.Cancelled)
+                    },
+                    .Running => {
+                        set_outcome_stage(mut after, who, .Stale)
+                        after.pending.push(.Cancelled)
+                    },
+                    _ => (),
+                }
+            },
+            .Stall => {
+                let .Some(who) = outcome_busy_who(s) else { return .None }
+                if !(outcome_stage(s, who) is .Running) { return .None }
+                after.stalled = true
+                set_outcome_stage(mut after, who, .Stale)
+                after.pending.push(.Failed(REQUEST_FAILED))
+            },
+            .Serve => outcome_serve(m, mut after),
+            .Start => {
+                let .Some(who) = outcome_waiting_who(s) else { return .None }
+                if outcome_busy_who(s).is_some() { return .None }
+                set_outcome_stage(mut after, who, .Running)
+            },
+            .Finish => {
+                let .Some(who) = outcome_busy_who(s) else { return .None }
+                match outcome_stage(s, who) {
+                    .Running => {
+                        set_outcome_stage(mut after, who, .Settled)
+                        let result: OutcomeKind = if who is .First { .Failed(-32050) } else { .Answered }
+                        after.pending.push(result)
+                    },
+                    .Stale => {
+                        set_outcome_stage(mut after, who, .Retired)
+                        if m.fault is .LateDuplicate { after.pending.push(.Answered) }
+                    },
+                    _ => return .None,
+                }
+            },
+        }
+        .Some(move after)
+    }
+
+    fn check(_m: Self, s: OutcomeState, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("read_outcomes", .Custom("implementation diverged"))) }
+        if s.pending.len() > 2 {
+            broken.push(verify.FailureId.invariant("read_outcomes", .Custom("pending outcomes exceeded waiting + workers")))
+        }
+        if s.delivered.len() + s.pending.len() > s.handed_off.to_u64() {
+            broken.push(verify.FailureId.invariant("read_outcomes", .Custom("more outcomes than handed-off reads")))
+        }
+        if s.shut is .Replied && (s.shutdown_saw != .Some(s.handed_off) || !s.pending.is_empty()) {
+            broken.push(verify.FailureId.invariant("read_outcomes", .Custom("shutdown ran before all read outcomes drained")))
+        }
+    }
+}
+
+priv struct ModelObs {
+    handed_off: u8 = 0
+    delivered: Vec<OutcomeKind> = []
+    shutdown_saw: Option<u8> = .None
+}
+
+priv fn to_model_outcome(outcome: ReplyOutcome) -> OutcomeKind {
+    match outcome {
+        .Answered => .Answered,
+        .Failed(code) => .Failed(code),
+        .Cancelled => .Cancelled,
+    }
+}
+
+priv fn outcome_model_server() -> Server<ModelObs> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move ModelObs {}, move Handlers<ModelObs> {
+        observer: .{
+            after_request: .Some({ mut s, _w, _info, outcome, mut _t => {
+                if outcome is .HandedOff { s.handed_off += 1 }
+            } })
+            after_handoff: .Some({ mut s, _w, _info, outcome, mut _t => s.delivered.push(to_model_outcome(outcome)) })
+        }
+        shutdown: .Some({ mut s, _w, mut _c => {
+            s.shutdown_saw = .Some(s.delivered.len().to_u8())
+            .Ok(())
+        } })
+    })
+    server.register_reads(read_obs_reads)?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"error"}}}"#)?
+    server.service = ModelObs {}
+    server
+}
+
+priv struct OutcomeHost {
+    place: view std.sync.Mutex<Option<Rig>>
+    base: Server<ModelObs>
+    server: Server<ModelObs>
+    asked: Vec<OutcomeWho> = []
+    shut_asked: bool = false
+    shut_replied: bool = false
+    holding: Option<OutcomeWho> = .None
+    started: Vec<OutcomeWho> = []
+    taken: Option<OutcomeWho> = .None
+    stalled: bool = false
+    id1_replies: u64 = 0
+    id2_replies: u64 = 0
+    garbled: bool = false
+}
+
+priv fn outcome_body(who: OutcomeWho) -> str {
+    match who {
+        .First => hover_body("1"),
+        .Reused => OUTLINE_READ.replace("\"outline\"", "1"),
+        .Extra => OUTLINE_READ.replace("\"outline\"", "2"),
+    }
+}
+
+priv fn OutcomeHost.owner(host: OutcomeHost, id: jsonrpc.Id) -> OutcomeWho {
+    if id == .Int(2) { return .Extra }
+    if host.asked.contains(.Reused) { .Reused } else { .First }
+}
+
+priv fn OutcomeHost.receive(mut host: OutcomeHost, body: str) fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(body)
+    if msg.get_field("method")?.is_some() { return }
+    match std.text.from_utf8_slice(msg.field("id")?.raw()?) ?? "" {
+        "1" => { host.id1_replies += 1 },
+        "2" => { host.id2_replies += 1 },
+        "\"stop\"" => { host.shut_replied = true },
+        _ => { host.garbled = true },
+    }
+}
+
+priv fn OutcomeHost.stage_of(host: OutcomeHost, rig: Rig, t: Traffic, who: OutcomeWho) -> Option<OutcomeStage> {
+    if !host.asked.contains(who) { return .Some(.Absent) }
+    let replies = if who is .Extra { host.id2_replies } else { host.id1_replies }
+    let turn: u64 = if who is .Reused { 1 } else { 0 }
+    let in_queue = false
+    for job in t.queue { if job.id is .Some(id) && host.owner(id) == who { in_queue = true } }
+    let in_waiting = false
+    for job in t.reads.waiting { if host.owner(job.id) == who { in_waiting = true } }
+    let running_owed = t.reads.slots[0].id is .Some(id) && host.owner(id) == who
+    let held_owed = host.holding == .Some(who) && t.running is .Some(id) && host.owner(id) == who
+    let owed = (if in_queue { 1u64 } else { 0 }) + (if in_waiting { 1u64 } else { 0 }) +
+        (if running_owed { 1u64 } else { 0 }) + (if held_owed { 1u64 } else { 0 })
+    if turn >= replies {
+        if owed != 1 { return .None }
+        if in_queue { return .Some(.Queued) }
+        if held_owed { return .Some(.Held) }
+        if in_waiting { return .Some(.Waiting) }
+        return .Some(.Running)
+    }
+    if owed != 0 { return .None }
+    if host.holding == .Some(who) { return .Some(.Dropped) }
+    if host.taken == .Some(who) {
+        return if t.reads.slots[0].busy && rig.x.read_flags[0].is_cancelled() { .Some(.Stale) } else { .None }
+    }
+    if host.started.contains(who) {
+        return .Some(.Settled)
+    }
+    .Some(.Settled)
+}
+
+priv struct FullOutcomeHost {
+    host: OutcomeHost
+    stale: Vec<OutcomeWho> = []
+    drop_delivered: bool = false
+}
+
+priv fn observe_outcome(full: FullOutcomeHost, rig: Rig) -> OutcomeState {
+    let host = full.host
+    rig.x.traffic.with { mut t => {
+        let delivered = if full.drop_delivered { [] } else { host.server.service.delivered.clone() }
+        let s = OutcomeState {
+            shut: if !host.shut_asked { .Absent } else if host.shut_replied { .Replied } else { .Queued }
+            pending: [to_model_outcome(item.outcome) for item in t.reads.completions]
+            delivered
+            handed_off: host.server.service.handed_off
+            shutdown_saw: host.server.service.shutdown_saw
+            stalled: host.stalled
+            broken: host.garbled
+        }
+        for who in OUTCOME_READS {
+            if host.stage_of(rig, t, who) is .Some(st) {
+                let adjusted = if st is .Settled && full.stale.contains(who) { OutcomeStage.Retired } else { st }
+                set_outcome_stage(mut s, who, adjusted)
+            } else {
+                s.broken = true
+            }
+        }
+        for job in t.queue {
+            if starts_shutdown(job.work) { s.queue.push(.Shut) }
+            else if job.id is .Some(id) { s.queue.push(.Read(host.owner(id))) }
+        }
+        if t.reads.slots[0].busy != host.taken.is_some() { s.broken = true }
+        s
+    } }
+}
+
+priv fn FullOutcomeHost.drive(mut full: FullOutcomeHost, mut rig: Rig, event: OutcomeEvent) -> bool {
+    match event {
+        .Ask(who) => {
+            full.host.asked.push(who)
+            accepted(rig.x, outcome_body(who))
+        },
+        .AskShut => {
+            full.host.shut_asked = true
+            accepted(rig.x, STOP_NAMED)
+        },
+        .Cancel => {
+            let target: OutcomeWho = if full.host.asked.contains(.Reused) { .Reused } else { .First }
+            let was_running: bool = rig.x.traffic.with { mut t =>
+                t.reads.slots[0].id is .Some(id) && full.host.owner(id) == target
+            }
+            if !accepted(rig.x, cancel_body("1")) { return false }
+            if was_running && !full.stale.contains(target) { full.stale.push(target) }
+            true
+        },
+        .Stall => {
+            let target: Option<OutcomeWho> = rig.x.traffic.with { mut t => {
+                let who: Option<OutcomeWho> = if t.reads.slots[0].id is .Some(id) { .Some(full.host.owner(id)) } else { .None }
+                if !fail_oldest_read(mut t, rig.x.read_flags) { return Option<OutcomeWho>.None }
+                who
+            } }
+            let .Some(who) = target else { return false }
+            full.host.stalled = true
+            if !full.stale.contains(who) { full.stale.push(who) }
+            true
+        },
+        .Serve => {
+            if (try advance(rig.x, mut full.host.server, mut rig.held)).is_err() { return false }
+            if rig.held is .Some(job) && job.id is .Some(id) {
+                if full.host.holding.is_none() { full.host.holding = .Some(full.host.owner(id)) }
+            } else { full.host.holding = .None }
+            true
+        },
+        .Start => {
+            if !begin(mut rig) { return false }
+            let who = full.host.owner(rig.taken[0].job.id)
+            full.host.started.push(who)
+            full.host.taken = .Some(who)
+            true
+        },
+        .Finish => {
+            if full.host.taken.is_none() { return false }
+            full.host.taken = .None
+            finish(mut rig, 0, 0, read_obs_reads())
+            true
+        },
+    }
+}
+
+impl verify.Sut<OutcomeState, OutcomeEvent> for FullOutcomeHost {
+    fn reset(mut full: Self) {
+        drop_rig(move swap_rig(full.host.place, .Some(move new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: 2 }))))
+        full.host.server = full.host.base.clone()
+        full.host.asked = []
+        full.host.shut_asked = false
+        full.host.shut_replied = false
+        full.host.holding = .None
+        full.host.started = []
+        full.host.taken = .None
+        full.host.stalled = false
+        full.host.id1_replies = 0
+        full.host.id2_replies = 0
+        full.host.garbled = false
+        full.stale = []
+    }
+
+    fn apply(mut full: Self, event: OutcomeEvent) fails { verify.Refused } {
+        let inside = swap_rig(full.host.place, .None)
+        let done = false
+        if move inside is .Some(rig) {
+            done = full.drive(mut rig, event)
+            for body in bodies(rig.x) { if (try full.host.receive(body)).is_err() { full.host.garbled = true } }
+            drop_rig(move swap_rig(full.host.place, .Some(move rig)))
+        }
+        if !done { fail verify.Refused {} }
+    }
+
+    fn observe(full: Self) -> OutcomeState {
+        let inside = swap_rig(full.host.place, .None)
+        let seen = OutcomeState { broken: true }
+        if move inside is .Some(rig) {
+            seen = observe_outcome(full, rig)
+            drop_rig(move swap_rig(full.host.place, .Some(move rig)))
+        }
+        seen
+    }
+}
+
+/// Test-only. Replays every reachable state of parallel read outcome delivery
+/// against Execution and ReadPool, plus negative controls.
+pub fn read_outcome_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { ProtocolError, ReadsError } {
+    let spec = verify.spec<OutcomeModel, OutcomeState, OutcomeEvent>(OutcomeModel {})
+    let found = spec.explore(.{ name: "parallel read outcomes" })
+    assert found.is_exhausted()
+    assert found.states_len() == 2078 && found.generated_edges() == 4482
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let base = outcome_model_server()?
+    let host = FullOutcomeHost {
+        host: OutcomeHost { place, server: base.clone(), base: move base }
+    }
+    let report = heme_verify.replay_graph("parallel read outcomes", spec, found, mut host, [
+        ("a worker answer delivers Answered to after_handoff", { s, e, t =>
+            e is .Serve && t.delivered.len() == s.delivered.len() + 1 &&
+            t.delivered[t.delivered.len() - 1] == .Answered }),
+        ("a provider error delivers Failed with its wire code", { s, e, t =>
+            e is .Serve && t.delivered.len() == s.delivered.len() + 1 &&
+            t.delivered[t.delivered.len() - 1] == .Failed(-32050) }),
+        ("cancelling a waiting read delivers Cancelled", { s, e, t =>
+            e is .Cancel && (s.first is .Waiting || s.reused is .Waiting) &&
+            t.pending.len() == s.pending.len() + 1 && t.pending[t.pending.len() - 1] == .Cancelled }),
+        ("cancelling a running read delivers Cancelled and drops the late worker result", { s, e, t =>
+            e is .Finish && (s.first is .Stale || s.reused is .Stale) && t.pending == s.pending }),
+        ("input stall relief delivers Failed -32803 and drops the late worker result", { s, e, t =>
+            e is .Stall && t.pending.len() == s.pending.len() + 1 &&
+            t.pending[t.pending.len() - 1] == .Failed(REQUEST_FAILED) }),
+        ("a reused id runs beside a stale worker and reports its own outcome", { s, e, t =>
+            e is .Serve && s.first is .Stale && t.reused is .Waiting && t.handed_off == s.handed_off + 1 }),
+        ("a completion drains while another read is parked", { s, e, t =>
+            e is .Serve && outcome_held_who(s).is_some() && !s.pending.is_empty() &&
+            t.delivered.len() == s.delivered.len() + 1 && outcome_held_who(t) == outcome_held_who(s) }),
+        ("shutdown waits until every read outcome is delivered before running its hook", { s, e, t =>
+            e is .Serve && s.shut is .Queued && t.shut is .Replied &&
+            t.handed_off > 0 && t.shutdown_saw == .Some(t.handed_off) }),
+        ("a read cancelled before handoff never reaches after_handoff", { s, e, t =>
+            e is .Cancel && (s.first is .Queued || s.reused is .Queued) &&
+            t.pending == s.pending && t.handed_off == s.handed_off }),
+    ])
+
+    // Negative controls: both model faults must break invariants, and dropping
+    // delivered outcomes must fail conformance replay.
+    for (fault, label) in [(OutcomeFault.EarlyShutdown, "early shutdown"), (OutcomeFault.LateDuplicate, "late duplicate")] {
+        let bad = verify.spec<OutcomeModel, OutcomeState, OutcomeEvent>(OutcomeModel { fault })
+        let res = bad.try_explore(.{ name: label.clone() })
+        verify.breaks(label, res.verdict, .{}).assert_caught()
+    }
+    host.drop_delivered = true
+    let drift = spec.try_conform(found, mut host, .{ name: "drop delivered read outcomes" })
+    verify.breaks("drop delivered read outcomes", drift, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "parallel read outcome delivery agrees with the model across cancellation, stall and shutdown" {
+    let _ = read_outcome_coverage()?
+}

@@ -32,6 +32,7 @@ priv struct ReadJob {
     index_handle: Option<u64> = .None
     markdown: bool
     prefs: Presentation
+    observe: bool = false
 }
 
 // A worker holds the slot until its provider returns. The id leaves earlier
@@ -42,6 +43,8 @@ priv struct ReadSlot {
     revision: u64 = 0
     index_handle: Option<u64> = .None
     order: u64 = 0
+    method: ReadMethod = .Hover
+    observe: bool = false
 }
 
 // Metadata for a provider-supplied immutable snapshot. The typed Shared<I>
@@ -68,6 +71,7 @@ priv linear struct ReadPool {
     indexes: Vec<IndexSlot> = []
     // Handles evicted or retired from `indexes` waiting for SnapshotStore.reap.
     retired: Vec<u64> = []
+    completions: Vec<CompletedRead> = []
     // Reads started so far. Orders the running ones without a clock.
     started: u64 = 0
     // Monotonic LRU order for idle cached index snapshots.
@@ -295,10 +299,10 @@ priv fn pool_snapshot_load(pool: ReadPool) -> SnapshotLoad {
     load
 }
 
-// True once every admitted read has its reply. A provider that ignored its
-// cancellation may still be running.
+// True once every admitted read has its reply and any observed outcome has
+// been delivered. A provider that ignored its cancellation may still be running.
 priv fn ReadPool.settled(pool: ReadPool) -> bool {
-    if !pool.waiting.is_empty() { return false }
+    if !pool.waiting.is_empty() || !pool.completions.is_empty() { return false }
     for slot in pool.slots { if slot.id.is_some() { return false } }
     true
 }
@@ -315,7 +319,10 @@ priv fn settle_reads(mut t: Traffic, flags: Vec<Cancellation>, target: Option<js
         let hit = if target is .Some(id) { same_id(t.reads.slots[i].id, id) } else { t.reads.slots[i].busy }
         if !hit { continue }
         let owner = std.mem.take(mut t.reads.slots[i].id)
-        if owner is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
+        if owner is .Some(id) {
+            queue_output(mut t, cancelled_reply(id))
+            record_read_outcome(mut t, t.reads.slots[i].observe, t.reads.slots[i].method, .Cancelled)
+        }
         flags[i].cancel()
     }
     let i: u64 = 0
@@ -326,6 +333,7 @@ priv fn settle_reads(mut t: Traffic, flags: Vec<Cancellation>, target: Option<js
             t.reads.release(job.revision)
             release_index_opt(mut t.reads, job.index_handle)
             queue_output(mut t, cancelled_reply(job.id))
+            record_read_outcome(mut t, job.observe, read_call_method(job.call), .Cancelled)
         }
     }
 }
@@ -341,7 +349,10 @@ priv fn fail_oldest_read(mut t: Traffic, flags: Vec<Cancellation>) -> bool {
     }
     let .Some(slot) = oldest else { return false }
     let owner = std.mem.take(mut t.reads.slots[slot].id)
-    if owner is .Some(id) { queue_output(mut t, failed_reply(id)) }
+    if owner is .Some(id) {
+        queue_output(mut t, failed_reply(id))
+        record_read_outcome(mut t, t.reads.slots[slot].observe, t.reads.slots[slot].method, .Failed(REQUEST_FAILED))
+    }
     flags[slot].cancel()
     true
 }
@@ -369,7 +380,13 @@ priv fn snapshot_size(doc: Document) -> u64 {
     doc.text.len() + doc.uri.len() + doc.language_id.len() + 8 * doc.starts.len()
 }
 
-priv enum ReadRoute { Ordinary, Handled, Full, Inline { reply: std.bytes.Bytes } }
+priv enum ReadRoute {
+    Ordinary
+    Handled
+    Full
+    Inline { reply: std.bytes.Bytes, traces: Vec<std.bytes.Bytes> }
+    Aborted
+}
 
 priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>> } }
 
@@ -396,22 +413,41 @@ priv fn read_room(execution: Execution, revision: u64, bytes: u64, index: Option
     } }
 }
 
-priv fn decline_read<S: std.Storable>(mut service: S, hooks: RequestHooks<S>, workspace: Workspace,
-    info: RequestInfo, id: jsonrpc.Id) -> Option<std.bytes.Bytes> from {} {
-    if hooks.before.is_none() { return .None }
+// Both read pools use the same order as hooked_request. Run this only after
+// finding room, so retrying a parked read never duplicates an observation.
+priv fn before_read<S: std.Storable>(mut service: S, handlers: Handlers<S>, workspace: Workspace,
+    info: RequestInfo, id: jsonrpc.Id, mut trace: Trace) -> Option<std.bytes.Bytes> from {} {
+    if handlers.observer.before_request is .Some(before) { before(mut service, workspace, info, mut trace) }
+    if handlers.requests.before.is_none() { return .None }
     let reply = std.bytes.Bytes.new()
-    if !declined(mut service, hooks, workspace, info, id, mut reply) { return .None }
-    if hooks.after is .Some(after) { after(mut service, workspace, info, response_outcome(reply, true)) }
+    if !declined(mut service, handlers.requests, workspace, info, id, mut reply) { return .None }
+    after_read_dispatch(mut service, handlers, workspace, info, response_outcome(reply, true), mut trace)
     .Some(move reply)
 }
 
-priv fn note_handoff<S: std.Storable>(execution: Execution, mut service: S, hooks: RequestHooks<S>,
-    workspace: Workspace, info: RequestInfo, owned: bool) {
-    if hooks.after is .Some(after) {
-        begin_after(execution, std.perf.now_ns())
-        after(mut service, workspace, info, if owned { .HandedOff } else { .Cancelled })
-        execution.traffic.with { mut t => leave_service(mut t) }
-    }
+priv fn after_read_dispatch<S: std.Storable>(mut service: S, handlers: Handlers<S>, workspace: Workspace,
+    info: RequestInfo, outcome: RequestOutcome, mut trace: Trace) {
+    if handlers.requests.after is .Some(after) { after(mut service, workspace, info, outcome) }
+    if handlers.observer.after_request is .Some(after) { after(mut service, workspace, info, outcome, mut trace) }
+}
+
+// A worker can answer as soon as the read is submitted. Its answer must
+// follow the opening traces. Keep one budget across both callbacks.
+priv fn flush_read_trace(execution: Execution, mut trace: Trace) {
+    if trace.messages.is_empty() { return }
+    trace.max_messages -= trace.messages.len()
+    let _ = send_traces(execution, move std.mem.take(mut trace.messages))
+}
+
+priv fn note_handoff<S: std.Storable>(execution: Execution, mut service: S, handlers: Handlers<S>,
+    workspace: Workspace, info: RequestInfo, owned: bool, move trace: Trace) -> ReadRoute {
+    if handlers.requests.after.is_none() && handlers.observer.after_request.is_none() { return .Handled }
+    begin_after(execution, std.perf.now_ns())
+    let outcome = if owned { RequestOutcome.HandedOff } else { RequestOutcome.Cancelled }
+    after_read_dispatch(mut service, handlers, workspace, info, outcome, mut trace)
+    execution.traffic.with { mut t => leave_service(mut t) }
+    if !trace.messages.is_empty() && !send_traces(execution, move trace.messages) { return .Aborted }
+    .Handled
 }
 
 // Invalid input stays on the ordinary path so hooks and wire errors follow
@@ -438,8 +474,7 @@ priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>,
     }
     let doc = plan.document
     let bytes = snapshot_size(doc)
-    let hooks = server.handlers.requests
-    let room = read_room(execution, doc.revision, bytes, .None, hooks.enabled())
+    let room = read_room(execution, doc.revision, bytes, .None, request_hooks_active(server.handlers))
     match move room {
         .Gone => .Handled,
         .Full => .Full,
@@ -447,10 +482,12 @@ priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>,
             let runtime = callback_runtime(execution.current, .Some(execution))
             let info = RequestInfo { method: req.method }
             let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
-            if decline_read(mut server.service, hooks, workspace, info, req.id) is .Some(reply) {
+            let trace = trace_for_level(server.client.trace)
+            if before_read(mut server.service, server.handlers, workspace, info, req.id, mut trace) is .Some(reply) {
                 if move shared is .Some(held) { Shared.release(move held) }
-                return .Inline(move reply)
+                return .Inline { reply: move reply, traces: move trace.messages }
             }
+            flush_read_trace(execution, mut trace)
             let document: Shared<Document> = match move shared {
                 .Some(held) => move held,
                 .None => Shared.new(doc.to_owned()),
@@ -458,10 +495,10 @@ priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>,
             let next = ReadJob {
                 id: req.id.clone(), call: plan.call, revision: doc.revision
                 markdown: server.markdown, prefs: server.presentation
+                observe: server.handlers.observer.after_handoff.is_some()
             }
             let owned = submit_read(execution, move next, move document, bytes)
-            note_handoff(execution, mut server.service, hooks, workspace, info, owned)
-            .Handled
+            note_handoff(execution, mut server.service, server.handlers, workspace, info, owned, move trace)
         },
     }
 }
@@ -495,9 +532,10 @@ priv fn begin_after(execution: Execution, now: u64) {
 }
 
 // The hook's error competes with a cancellation like any other answer.
-priv fn send_read_reply(execution: Execution, move reply: std.bytes.Bytes) -> bool {
-    if !complete_at(execution, true, false, false, std.perf.now_ns()) { return true }
-    send_output(execution, move reply)
+priv fn send_read_reply(execution: Execution, move reply: std.bytes.Bytes, move traces: Vec<std.bytes.Bytes>) -> bool {
+    let send_reply = complete_at(execution, true, false, false, std.perf.now_ns())
+    if !traces.is_empty() && !send_traces(execution, move traces) { return false }
+    !send_reply || send_output(execution, move reply)
 }
 
 // Ownership of the reply moves from running to the pool in one step. False if
@@ -533,6 +571,7 @@ priv fn take_read(execution: Execution) -> ReadStep {
         t.reads.slots[slot] = ReadSlot {
             busy: true, id: .Some(job.id.clone()), revision: job.revision
             index_handle: job.index_handle, order: t.reads.started
+            method: read_call_method(job.call), observe: job.observe
         }
         reset_flag(execution.read_flags[slot], t.expired)
         (ReadStep.Run { slot, job: move job, document: move document }, !t.reads.waiting.is_empty())
@@ -557,7 +596,8 @@ priv fn compute_read(execution: Execution, table: Reads, slot: u64, job: ReadJob
 // Claim the reply under the same lock as a cancellation, then free the slot.
 // The caller's own share of the document keeps a large free out of the lock.
 priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Document>, move out: std.bytes.Bytes,
-    now: u64) {
+    now: u64, observe: bool) {
+    let outcome = if observe { wire_outcome(out) } else { ReplyOutcome.Answered }
     execution.traffic.with { mut t => {
         let done = std.mem.replace(mut t.reads.slots[slot], ReadSlot {})
         t.reads.release(done.revision)
@@ -565,7 +605,10 @@ priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Docum
         if t.closed { clear_idle_indexes(mut t.reads) }
         renew_grace(mut t, now)
         note_progress(mut t, now)
-        if done.id.is_some() && !t.closed { queue_output(mut t, move out) }
+        if done.id.is_some() && !t.closed {
+            queue_output(mut t, move out)
+            record_read_outcome(mut t, done.observe, done.method, outcome)
+        }
         track_output(mut t, now)
     } }
     Shared.release(move document)
@@ -583,7 +626,7 @@ pub fn Execution.run_reads(execution: Execution, reads: fn() -> Reads) {
             .Idle => if (try execution.reads.recv()).is_err() { return },
             .Run { slot, job, document } => {
                 let out = compute_read(execution, table, slot, job, document)
-                finish_read(execution, slot, move document, move out, std.perf.now_ns())
+                finish_read(execution, slot, move document, move out, std.perf.now_ns(), job.observe)
             },
         }
     }

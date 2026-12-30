@@ -124,7 +124,7 @@ Call `client.cancel_request(id)` to send `$/cancelRequest` and retire a pending 
 
 The [trace setting](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_includes/messages/3.17/logTrace.md) starts off unless the editor requests otherwise. A `$/setTrace` notification changes it for the current connection. Check `workspace.settings.trace` or `client.trace_level()` before computing expensive details.
 
-`client.log_trace(message, .Some(details))` uses the negotiated level. At `.Messages` only the message is sent. At `.Verbose` both fields are sent. Heme does not include source text or filenames automatically. Keep secrets out of both fields. Use `TestClient.set_trace(level)` and `TestMessage.params<TraceMessage>()` to check changes mid-session.
+`client.log_trace(message, .Some(details))` uses the negotiated level. At `.Messages` only the message is sent. At `.Verbose` both fields are sent. Heme does not include source text or filenames automatically. Keep secrets out of both fields. Use `TestClient.set_trace(level)` and `TestMessage.params<TraceMessage>()` to check changes mid-session. To emit `$/logTrace` from request, notification or parallel-read observers without exposing `Client`, use [`Handlers.observer`](request-hooks.md#observers-logtrace-and-notifications).
 
 ## Work done progress
 
