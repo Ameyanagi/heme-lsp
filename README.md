@@ -194,6 +194,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | To do this | Use | Guide |
 | --- | --- | --- |
 | Publish warnings as text changes | `analyze`, `removed` | [Notes example](example/main.blood) |
+| Merge results from several analyzers | `DiagnosticSet` | [Diagnostic ownership](docs/diagnostic-set.md) |
 | Answer requests for diagnostics | `pull` | [Pull diagnostics](docs/pull.md) |
 | Offer Quick Fixes | `code_actions` | [Quick Fixes](docs/actions.md) and [actions that run commands](docs/command-actions.md) |
 | Complete text | `completion` | [Completion items and snippets](docs/completion.md) |

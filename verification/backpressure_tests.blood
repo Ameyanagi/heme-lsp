@@ -1,0 +1,357 @@
+namespace conformance
+
+@derive(Copy, Eq, std.Hash)
+priv enum BpSlot { Empty, Num1, Str1 }
+
+@derive(Copy, Eq, std.Hash)
+priv enum BpEffect { Quiet, Admitted, QueueFull, Cancelled, OutputFull, Drained, Aborted, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct BpState {
+    queued: BpSlot = .Empty
+    cancelled: BpSlot = .Empty
+    closed: bool = false
+    last: BpEffect = .Quiet
+}
+
+@derive(Copy, Eq, Show)
+priv enum BpEvent {
+    OfferNum1,
+    OfferStr1,
+    CancelNum1,
+    CancelStr1,
+    CancelUnknown,
+    CancelMalformed,
+    Drain,
+    Abort,
+}
+
+@derive(Copy)
+priv struct BpModel {}
+
+impl verify.Named<BpEvent> for BpModel {
+    fn action_name(_m: Self, event: BpEvent) -> str { "$event" }
+}
+
+priv fn bp_used(s: BpState, slot: BpSlot) -> bool {
+    s.queued == slot || s.cancelled == slot
+}
+
+impl verify.Model<BpState, BpEvent> for BpModel {
+    fn init(_m: Self, mut out: Vec<BpState>) { out.push(BpState {}) }
+
+    fn actions(_m: Self, s: BpState, mut out: Vec<BpEvent>) {
+        if s.closed {
+            for event in [BpEvent.OfferNum1, BpEvent.OfferStr1, BpEvent.CancelNum1,
+                BpEvent.CancelStr1, BpEvent.CancelUnknown, BpEvent.CancelMalformed] {
+                out.push(event)
+            }
+            return
+        }
+        if !bp_used(s, .Num1) { out.push(.OfferNum1) }
+        if !bp_used(s, .Str1) { out.push(.OfferStr1) }
+        for event in [BpEvent.CancelNum1, BpEvent.CancelStr1, BpEvent.CancelUnknown,
+            BpEvent.CancelMalformed] {
+            out.push(event)
+        }
+        // Single-threaded Drain is legal whenever total output fits in output_messages=1.
+        if s.queued is .Empty || s.cancelled is .Empty { out.push(.Drain) }
+        out.push(.Abort)
+    }
+
+    fn step(_m: Self, s: BpState, event: BpEvent) -> Option<BpState> {
+        if s.closed { return .Some(BpState { closed: true, last: .Quiet }) }
+        let next = s
+        match event {
+            .OfferNum1 | .OfferStr1 => {
+                let slot = if event is .OfferNum1 { BpSlot.Num1 } else { BpSlot.Str1 }
+                if next.queued is .Empty {
+                    next.queued = slot
+                    next.last = .Admitted
+                } else {
+                    next.last = .QueueFull
+                }
+            },
+            .CancelNum1 | .CancelStr1 => {
+                let slot = if event is .CancelNum1 { BpSlot.Num1 } else { BpSlot.Str1 }
+                if next.queued == slot {
+                    if next.cancelled is .Empty {
+                        next.queued = .Empty
+                        next.cancelled = slot
+                        next.last = .Cancelled
+                    } else {
+                        // Output queue is full: refusal preserves the queued request.
+                        next.last = .OutputFull
+                    }
+                } else {
+                    // Duplicate or unknown IDs need no output space, even when output is full.
+                    next.last = .Quiet
+                }
+            },
+            .CancelUnknown | .CancelMalformed => { next.last = .Quiet },
+            .Drain => { next = BpState { closed: true, last: .Drained } },
+            .Abort => { next = BpState { closed: true, last: .Aborted } },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: BpState, mut broken: Vec<verify.FailureId>) {
+        if !(s.queued is .Empty) && s.queued == s.cancelled {
+            broken.push(verify.FailureId.invariant("backpressure", .Custom("cancelled-still-queued")))
+        }
+        if s.closed && (!(s.queued is .Empty) || !(s.cancelled is .Empty)) {
+            broken.push(verify.FailureId.invariant("backpressure", .Custom("residual-state")))
+        }
+        if s.last is .Unexpected {
+            broken.push(verify.FailureId.invariant("backpressure", .Custom("unexpected")))
+        }
+    }
+}
+
+priv fn bp_payload(event: BpEvent) -> str {
+    match event {
+        .OfferNum1 => cancel_hover_payload("1"),
+        .OfferStr1 => cancel_hover_payload("\"1\""),
+        .CancelNum1 => cancel_req_payload("1"),
+        .CancelStr1 => cancel_req_payload("\"1\""),
+        .CancelUnknown => cancel_req_payload("9"),
+        .CancelMalformed => cancel_req_payload("null"),
+        .Drain | .Abort => "",
+    }
+}
+
+priv fn item_to_bp_slot(item: QueueItem) -> Option<BpSlot> {
+    match item {
+        .Empty => .Some(.Empty),
+        .Num1 => .Some(.Num1),
+        .Str1 => .Some(.Str1),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BpFault {
+    None,
+    UnboundedOutput,
+    SwallowOutputFull,
+    BlockUnknownOnFullOutput,
+}
+
+priv fn observe_backpressured_pair(x: heme.Execution, last: BpEffect) -> BpState {
+    // Output holds 1 cancellation reply and input holds 1 queued request.
+    // Popping next_output() moves the reply into `writing`, keeping output full
+    // without blocking, and directly reveals the cancelled wire ID.
+    let .Some(batch) = x.next_output() else { return BpState { last: .Unexpected } }
+    if batch.len() != 1 { return BpState { last: .Unexpected } }
+    let cancelled = match classify_queue_wire(batch[0]) ?? WireReply.Unexpected {
+        .Cancelled(.Num1) => BpSlot.Num1,
+        .Cancelled(.Str1) => BpSlot.Str1,
+        _ => return BpState { last: .Unexpected },
+    }
+    // With output still full (`writing == 1`), offering a cancellation returns
+    // Some iff that exact ID is outstanding in the queue.
+    let has_num1 = x.offer(cancel_incoming(cancel_req_payload("1"))).is_some()
+    let has_str1 = x.offer(cancel_incoming(cancel_req_payload("\"1\""))).is_some()
+    if has_num1 == has_str1 { return BpState { last: .Unexpected } }
+    let queued = if has_num1 { BpSlot.Num1 } else { BpSlot.Str1 }
+    if x.load().queued != 1 { return BpState { last: .Unexpected } }
+    BpState { queued, cancelled, closed: false, last }
+}
+
+priv fn replay_bp(initial: heme.Server<Empty>, history: Vec<BpEvent>, fault: BpFault) -> BpState {
+    let out_cap: u64 = if fault is .UnboundedOutput { 2 } else { 1 }
+    let x = heme.Execution.new(heme.ExecutionLimits { messages: 1, output_messages: out_cap })
+    defer heme.Execution.close(move x)
+    let server = initial.clone()
+    let closed = false
+    let last = BpEffect.Quiet
+    let admitted_n1 = false
+    let admitted_s1 = false
+    let zero = heme.ExecutionLoad { queued: 0, queued_bytes: 0, running: false, output_messages: 0, output_bytes: 0 }
+
+    for event in history {
+        if event is .Drain {
+            let .Some(wire) = drain_single_threaded(x, mut server) else {
+                return BpState { closed: true, last: .Unexpected }
+            }
+            let decoded = decode_drain(wire, 1)
+            let exact = decoded.ok &&
+                (decoded.c_num1 || decoded.q0 == .Num1) == admitted_n1 &&
+                (decoded.c_str1 || decoded.q0 == .Str1) == admitted_s1 &&
+                !decoded.c_num2 && decoded.q1 is .Empty
+            closed = true
+            last = if exact { .Drained } else { .Unexpected }
+            if last is .Unexpected { return BpState { closed: true, last: .Unexpected } }
+            continue
+        }
+        if event is .Abort {
+            x.abort()
+            let no_out = x.next_output().is_none()
+            let .Ok(code) = try x.run(mut server) else {
+                return BpState { closed: true, last: .Unexpected }
+            }
+            closed = true
+            last = if no_out && code == 1u8 && !x.accepts_input() && x.load() == zero {
+                .Aborted
+            } else { .Unexpected }
+            if last is .Unexpected { return BpState { closed: true, last: .Unexpected } }
+            continue
+        }
+
+        let open_before = x.accepts_input()
+        let before = x.load()
+        let refused = x.offer(cancel_incoming(bp_payload(event))).is_some()
+        if fault is .BlockUnknownOnFullOutput && open_before && event is .CancelUnknown && before.output_messages >= 1 {
+            refused = true
+        }
+        let after = x.load()
+
+        if !open_before {
+            last = if !refused && !x.accepts_input() && after == zero { .Quiet } else { .Unexpected }
+            if last is .Unexpected { return BpState { closed: true, last: .Unexpected } }
+            continue
+        }
+        if event is .OfferNum1 | .OfferStr1 {
+            if refused {
+                last = if after.queued == before.queued && after.output_messages == before.output_messages {
+                    .QueueFull
+                } else { .Unexpected }
+            } else if after.queued == before.queued + 1 && after.output_messages == before.output_messages {
+                last = .Admitted
+                if event is .OfferNum1 { admitted_n1 = true } else { admitted_s1 = true }
+            } else {
+                last = .Unexpected
+            }
+        } else if refused {
+            if after.queued == before.queued && after.output_messages == before.output_messages {
+                last = if fault is .SwallowOutputFull { .Quiet } else { .OutputFull }
+            } else {
+                last = .Unexpected
+            }
+        } else if after.output_messages == before.output_messages + 1 && after.queued + 1 == before.queued {
+            last = .Cancelled
+        } else if after.queued == before.queued && after.output_messages == before.output_messages {
+            last = .Quiet
+        } else {
+            last = .Unexpected
+        }
+        if last is .Unexpected { return BpState { closed, last: .Unexpected } }
+    }
+
+    if closed {
+        if x.accepts_input() || x.load() != zero {
+            return BpState { closed: true, last: .Unexpected }
+        }
+        return BpState { closed: true, last }
+    }
+
+    let live = x.load()
+    if !x.accepts_input() || live.running {
+        return BpState { last: .Unexpected }
+    }
+    if live.output_messages == 1 && live.queued == 1 {
+        return observe_backpressured_pair(x, last)
+    }
+    let .Some(wire) = drain_single_threaded(x, mut server) else {
+        return BpState { last: .Unexpected }
+    }
+    let decoded = decode_drain(wire, 1)
+    if !decoded.ok || decoded.queue_count != live.queued || decoded.cancel_count != live.output_messages {
+        return BpState { last: .Unexpected }
+    }
+    let .Some(queued) = item_to_bp_slot(decoded.q0) else { return BpState { last: .Unexpected } }
+    let cancelled = if decoded.c_num1 && !decoded.c_str1 {
+        BpSlot.Num1
+    } else if decoded.c_str1 && !decoded.c_num1 {
+        BpSlot.Str1
+    } else if !decoded.c_num1 && !decoded.c_str1 {
+        BpSlot.Empty
+    } else {
+        return BpState { last: .Unexpected }
+    }
+    BpState { queued, cancelled, closed: false, last }
+}
+
+priv struct BpSut {
+    initial: heme.Server<Empty>
+    history: Vec<BpEvent> = []
+    observed: BpState = BpState {}
+    fault: BpFault = .None
+}
+
+impl verify.Sut<BpState, BpEvent> for BpSut {
+    fn reset(mut sut: Self) {
+        sut.history.clear()
+        sut.observed = replay_bp(sut.initial, sut.history, sut.fault)
+    }
+
+    fn apply(mut sut: Self, event: BpEvent) fails { verify.Refused } {
+        sut.history.push(event)
+        sut.observed = replay_bp(sut.initial, sut.history, sut.fault)
+    }
+
+    fn observe(sut: Self) -> BpState { sut.observed }
+}
+
+priv fn backpressure_coverage() -> ReplayCoverage needs { std.test.Asserts } fails { heme.ProtocolError } {
+    let spec = verify.spec<BpModel, BpState, BpEvent>(BpModel {})
+    let space = spec.explore(.{ name: "execution output backpressure", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 20
+    assert space.generated_edges() == 126
+    let server = queue_base_server()?
+    let sut = BpSut { initial: server }
+    replay_graph("execution output backpressure", spec, space, mut sut, [
+        ("full output keeps request", { s, e, t =>
+            s.queued is .Num1 && e is .CancelNum1 && t.last is .OutputFull && t.queued is .Num1
+        }),
+        ("unknown cancel stays silent", { s, e, t =>
+            s.cancelled is .Str1 && e is .CancelUnknown && t.last is .Quiet
+        }),
+        ("abort releases capacity", { s, e, t =>
+            s.cancelled is .Num1 && e is .Abort && t.closed
+        }),
+    ])
+}
+
+@tag("model", "native")
+test "execution output backpressure conforms across full output and silent cancellations" {
+    let _ = backpressure_coverage()?
+}
+
+@tag("model", "native")
+test "execution output backpressure faults produce shortest explicit counterexamples" {
+    let spec = verify.spec<BpModel, BpState, BpEvent>(BpModel {})
+    let space = spec.explore(.{ name: "execution output backpressure", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 20
+    assert space.generated_edges() == 126
+    let server = queue_base_server()?
+
+    let unbounded = BpSut { initial: server.clone(), fault: .UnboundedOutput }
+    let .Violated { id: id1, witness: verify.Witness.Edge { steps: steps1, .. }, .. } =
+        spec.try_conform(space, mut unbounded, .{ name: "unbounded output queue on cancellation" }) else {
+        std.test.fail_msg("Expected unbounded output counterexample")
+        return
+    }
+    assert id1.kind == verify.FailureKind.ConformDrift
+    assert steps1 == [BpEvent.OfferNum1, BpEvent.CancelNum1, BpEvent.OfferStr1]
+
+    let swallow = BpSut { initial: server.clone(), fault: .SwallowOutputFull }
+    let .Violated { id: id2, witness: verify.Witness.Edge { steps: steps2, .. }, .. } =
+        spec.try_conform(space, mut swallow, .{ name: "swallowed output-full cancellation refusal" }) else {
+        std.test.fail_msg("Expected output-full refusal counterexample")
+        return
+    }
+    assert id2.kind == verify.FailureKind.ConformDrift
+    assert steps2 == [BpEvent.OfferNum1, BpEvent.CancelNum1, BpEvent.OfferStr1, BpEvent.CancelStr1]
+
+    let block_unknown = BpSut { initial: server, fault: .BlockUnknownOnFullOutput }
+    let .Violated { id: id3, witness: verify.Witness.Edge { steps: steps3, .. }, .. } =
+        spec.try_conform(space, mut block_unknown, .{ name: "unknown cancellation blocked by full output" }) else {
+        std.test.fail_msg("Expected unknown cancellation backpressure counterexample")
+        return
+    }
+    assert id3.kind == verify.FailureKind.ConformDrift
+    assert steps3 == [BpEvent.OfferNum1, BpEvent.CancelNum1, BpEvent.CancelUnknown]
+}

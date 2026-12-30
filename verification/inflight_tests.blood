@@ -1,0 +1,353 @@
+namespace conformance
+
+@derive(Copy, Eq, std.Hash)
+priv enum InFlightPhase { Ready, Shutdown, ExitedClean, ExitedAbort, Unrecognized }
+
+@derive(Copy, Eq, std.Hash)
+priv enum InFlightEffect {
+    Silent,
+    OkNum1 { edited: bool },
+    OkStr1 { edited: bool },
+    CancelledNum1,
+    CancelledStr1,
+    CancelledAfterShutdown,
+    Edited,
+    Stopped,
+    Rejected,
+    Unexpected,
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct InFlightState {
+    phase: InFlightPhase = .Ready
+    edited: bool = false
+    last: InFlightEffect = .Silent
+}
+
+@derive(Copy, Eq, Show)
+priv enum InFlightEvent {
+    HoverNum1,
+    HoverNum1Cancelled,
+    HoverStr1,
+    HoverStr1Cancelled,
+    EditCancelled,
+    ShutdownCancelled,
+    ExitCancelled,
+}
+
+@derive(Copy)
+priv struct InFlightModel {}
+
+impl verify.Named<InFlightEvent> for InFlightModel {
+    fn action_name(_m: Self, event: InFlightEvent) -> str { "$event" }
+}
+
+impl verify.Model<InFlightState, InFlightEvent> for InFlightModel {
+    fn init(_m: Self, mut out: Vec<InFlightState>) { out.push(InFlightState {}) }
+
+    fn actions(_m: Self, _s: InFlightState, mut out: Vec<InFlightEvent>) {
+        for event in [InFlightEvent.HoverNum1, InFlightEvent.HoverNum1Cancelled,
+            InFlightEvent.HoverStr1, InFlightEvent.HoverStr1Cancelled,
+            InFlightEvent.EditCancelled, InFlightEvent.ShutdownCancelled,
+            InFlightEvent.ExitCancelled] {
+            out.push(event)
+        }
+    }
+
+    fn step(_m: Self, s: InFlightState, event: InFlightEvent) -> Option<InFlightState> {
+        if s.phase is .ExitedClean | .ExitedAbort {
+            return .Some(InFlightState { phase: s.phase, edited: false, last: .Silent })
+        }
+        if event is .ExitCancelled {
+            let phase = if s.phase is .Shutdown { InFlightPhase.ExitedClean } else { InFlightPhase.ExitedAbort }
+            return .Some(InFlightState { phase, edited: false, last: .Silent })
+        }
+        if s.phase is .Shutdown {
+            let last = match event {
+                .HoverNum1 | .HoverStr1 | .ShutdownCancelled => InFlightEffect.Rejected,
+                .HoverNum1Cancelled | .HoverStr1Cancelled => InFlightEffect.CancelledAfterShutdown,
+                .EditCancelled | .ExitCancelled => InFlightEffect.Silent,
+            }
+            return .Some(InFlightState { phase: .Shutdown, edited: false, last })
+        }
+        match event {
+            .HoverNum1 => .Some(InFlightState { phase: .Ready, edited: s.edited, last: .OkNum1(s.edited) }),
+            .HoverNum1Cancelled => .Some(InFlightState { phase: .Ready, edited: s.edited, last: .CancelledNum1 }),
+            .HoverStr1 => .Some(InFlightState { phase: .Ready, edited: s.edited, last: .OkStr1(s.edited) }),
+            .HoverStr1Cancelled => .Some(InFlightState { phase: .Ready, edited: s.edited, last: .CancelledStr1 }),
+            .EditCancelled => .Some(InFlightState {
+                phase: .Ready
+                edited: true
+                last: if s.edited { .Silent } else { .Edited }
+            }),
+            .ShutdownCancelled => .Some(InFlightState { phase: .Shutdown, edited: false, last: .Stopped }),
+            .ExitCancelled => .Some(InFlightState { phase: .ExitedAbort, edited: false, last: .Silent }),
+        }
+    }
+
+    fn check(_m: Self, s: InFlightState, mut broken: Vec<verify.FailureId>) {
+        if s.phase is .Unrecognized || s.last is .Unexpected {
+            broken.push(verify.FailureId.invariant("inflight", .Custom("unexpected")))
+        }
+        if !(s.phase is .Ready) && s.edited {
+            broken.push(verify.FailureId.invariant("inflight", .Custom("non-canonical-edited")))
+        }
+    }
+}
+
+priv fn inflight_hover(mut _s: Empty, ctx: heme.Context, _at: heme.Position, mut client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress(token, "Scanning")
+    }
+    client.log_message(.Info, if ctx.is_cancelled() { "cancelled" } else { "live" })
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn inflight_base_server() -> heme.Server<Empty> fails { heme.ProtocolError } {
+    let handlers = heme.Handlers<Empty> {
+        hover: .Some(inflight_hover)
+        analyze: .Some(queue_analyze)
+    }
+    let server = heme.Server.new(move Empty {}, move handlers)
+    let _ = server.handle(CANCEL_INIT)?
+    let _ = server.handle(CANCEL_READY)?
+    let _ = server.handle(CANCEL_OPEN)?
+    server
+}
+
+priv fn check_progress_kind(raw: std.bytes.Bytes, want_kind: str) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    root.field("jsonrpc")?.as_str()? == "2.0" &&
+        root.get_field("id")?.is_none() &&
+        root.field("method")?.as_str()? == "$$/progress" &&
+        root.field("params")?.field("token")?.as_str()? == "tok" &&
+        root.field("params")?.field("value")?.field("kind")?.as_str()? == want_kind
+}
+
+priv fn check_log_message(raw: std.bytes.Bytes, want: str) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    root.field("jsonrpc")?.as_str()? == "2.0" &&
+        root.get_field("id")?.is_none() &&
+        root.field("method")?.as_str()? == "window/logMessage" &&
+        root.field("params")?.field("message")?.as_str()? == want
+}
+
+priv fn check_error_reply(raw: std.bytes.Bytes, event: InFlightEvent, want_code: i64) -> bool fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    if root.field("jsonrpc")?.as_str()? != "2.0" || root.get_field("method")?.is_some() { return false }
+    if root.get_field("result")?.is_some() { return false }
+    let id = root.field("id")?
+    let id_ok = match event {
+        .HoverNum1 | .HoverNum1Cancelled => id.kind()? is .Number && id.as_i64()? == 1,
+        .HoverStr1 | .HoverStr1Cancelled => id.kind()? is .Str && id.as_str()? == "1",
+        .ShutdownCancelled => id.kind()? is .Str && id.as_str()? == "stop",
+        _ => false,
+    }
+    id_ok && root.field("error")?.field("code")?.as_i64()? == want_code
+}
+
+priv fn classify_inflight(out: Vec<std.bytes.Bytes>, event: InFlightEvent) -> InFlightEffect fails { std.json.Bad } {
+    if out.is_empty() {
+        return match event {
+            .EditCancelled | .ExitCancelled | .HoverNum1 | .HoverNum1Cancelled |
+            .HoverStr1 | .HoverStr1Cancelled | .ShutdownCancelled => .Silent,
+        }
+    }
+    match event {
+        .HoverNum1 => {
+            if out.len() == 1 && check_error_reply(out[0], event, -32600)? { return .Rejected }
+            if out.len() != 4 { return .Unexpected }
+            if !check_progress_kind(out[0], "begin")? || !check_log_message(out[1], "live")? ||
+                !check_progress_kind(out[2], "end")? {
+                return .Unexpected
+            }
+            match classify_queue_wire(out[3])? {
+                .Hover { item: .Num1, edited } => .OkNum1(edited),
+                _ => .Unexpected,
+            }
+        },
+        .HoverNum1Cancelled => {
+            if out.len() == 1 && check_error_reply(out[0], event, -32800)? { return .CancelledAfterShutdown }
+            if out.len() != 2 { return .Unexpected }
+            if check_log_message(out[0], "cancelled")? && check_error_reply(out[1], event, -32800)? {
+                .CancelledNum1
+            } else { .Unexpected }
+        },
+        .HoverStr1 => {
+            if out.len() == 1 && check_error_reply(out[0], event, -32600)? { return .Rejected }
+            if out.len() != 2 || !check_log_message(out[0], "live")? { return .Unexpected }
+            match classify_queue_wire(out[1])? {
+                .Hover { item: .Str1, edited } => .OkStr1(edited),
+                _ => .Unexpected,
+            }
+        },
+        .HoverStr1Cancelled => {
+            if out.len() == 1 && check_error_reply(out[0], event, -32800)? { return .CancelledAfterShutdown }
+            if out.len() != 2 { return .Unexpected }
+            if check_log_message(out[0], "cancelled")? && check_error_reply(out[1], event, -32800)? {
+                .CancelledStr1
+            } else { .Unexpected }
+        },
+        .EditCancelled => {
+            if out.len() == 1 && (classify_queue_wire(out[0])? is .Diagnostics) { .Edited } else { .Unexpected }
+        },
+        .ShutdownCancelled => {
+            if out.len() != 1 { return .Unexpected }
+            if check_error_reply(out[0], event, -32600)? { return .Rejected }
+            let root = std.json.Cursor.new(out[0])
+            let ok = root.field("jsonrpc")?.as_str()? == "2.0" &&
+                root.field("id")?.kind()? is .Str && root.field("id")?.as_str()? == "stop" &&
+                root.field("result")?.kind()? is .Null && root.get_field("error")?.is_none()
+            if ok { .Stopped } else { .Unexpected }
+        },
+        .ExitCancelled => .Unexpected,
+    }
+}
+
+priv fn inflight_payload(event: InFlightEvent) -> str {
+    match event {
+        .HoverNum1 | .HoverNum1Cancelled => cancel_hover_progress_payload("1"),
+        .HoverStr1 | .HoverStr1Cancelled => cancel_hover_payload("\"1\""),
+        .EditCancelled => CANCEL_EDIT,
+        .ShutdownCancelled => CANCEL_SHUTDOWN,
+        .ExitCancelled => CANCEL_EXIT,
+    }
+}
+
+priv fn inflight_wants_cancel(event: InFlightEvent) -> bool {
+    event is .HoverNum1Cancelled | .HoverStr1Cancelled | .EditCancelled | .ShutdownCancelled | .ExitCancelled
+}
+
+@derive(Copy, Eq)
+priv enum InFlightFault {
+    None,
+    CancelShutdown,
+    LeakCancelFlag,
+    LeakScopedProgress,
+}
+
+priv struct InFlightSut {
+    initial: heme.Server<Empty>
+    server: heme.Server<Empty>
+    last: InFlightEffect = .Silent
+    leaked: bool = false
+    fault: InFlightFault = .None
+}
+
+impl verify.Sut<InFlightState, InFlightEvent> for InFlightSut {
+    fn reset(mut sut: Self) {
+        sut.server = sut.initial.clone()
+        sut.last = .Silent
+        sut.leaked = false
+    }
+
+    fn apply(mut sut: Self, event: InFlightEvent) fails { verify.Refused } {
+        let flag = heme.Cancellation.new()
+        let should_cancel = inflight_wants_cancel(event) || (sut.fault is .LeakCancelFlag && sut.leaked)
+        if should_cancel { flag.cancel() }
+        if inflight_wants_cancel(event) { sut.leaked = true }
+        let .Ok(out) = try sut.server.handle_cancellable(inflight_payload(event), flag) else {
+            sut.last = .Unexpected
+            return
+        }
+        if sut.fault is .CancelShutdown && event is .ShutdownCancelled && out.len() == 1 {
+            // Simulate erroneously cancelling a lifecycle shutdown request.
+            let fake = r#"{"jsonrpc":"2.0","id":"stop","error":{"code":-32800,"message":"Request cancelled"}}"#
+            out[0] = std.bytes.Bytes.from_vec(std.bytes.of_str(fake))
+        }
+        if sut.fault is .LeakScopedProgress && event is .HoverNum1Cancelled && out.len() == 2 {
+            // Simulate failing to strip request-scoped progress on cancellation.
+            let leaked_prog = r#"{"jsonrpc":"2.0","method":"$$/progress","params":{"token":"tok","value":{"kind":"begin","title":"Scanning"}}}"#
+            out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(leaked_prog)))
+        }
+        sut.last = classify_inflight(out, event) ?? InFlightEffect.Unexpected
+    }
+
+    fn observe(sut: Self) -> InFlightState {
+        if sut.server.exit_code() is .Some(code) {
+            let phase = match code {
+                0u8 => InFlightPhase.ExitedClean,
+                1u8 => InFlightPhase.ExitedAbort,
+                _ => InFlightPhase.Unrecognized,
+            }
+            return InFlightState { phase, edited: false, last: sut.last }
+        }
+        let probe = sut.server.clone()
+        let flag = heme.Cancellation.new()
+        let .Ok(out) = try probe.handle_cancellable(cancel_hover_payload("\"1\""), flag) else {
+            return InFlightState { phase: .Unrecognized, edited: false, last: sut.last }
+        }
+        match classify_inflight(out, .HoverStr1) ?? InFlightEffect.Unexpected {
+            .OkStr1(edited) => InFlightState { phase: .Ready, edited, last: sut.last },
+            .Rejected => InFlightState { phase: .Shutdown, edited: false, last: sut.last },
+            _ => InFlightState { phase: .Unrecognized, edited: false, last: sut.last },
+        }
+    }
+}
+
+priv fn inflight_coverage() -> ReplayCoverage needs { std.test.Asserts } fails { heme.ProtocolError } {
+    let spec = verify.spec<InFlightModel, InFlightState, InFlightEvent>(InFlightModel {})
+    let space = spec.explore(.{ name: "in-flight cancellation", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 17
+    assert space.generated_edges() == 119
+    let server = inflight_base_server()?
+    let sut = InFlightSut { initial: server.clone(), server }
+    replay_graph("in-flight cancellation", spec, space, mut sut, [
+        ("no cancellation flag leak", { s, e, t =>
+            s.last is .CancelledNum1 && e is .HoverNum1 && t.last == InFlightEffect.OkNum1(s.edited)
+        }),
+        ("shutdown cannot be cancelled", { s, e, t =>
+            s.phase is .Ready && e is .ShutdownCancelled && t.phase is .Shutdown
+        }),
+        ("edit survives cancellation", { s, e, t =>
+            !s.edited && e is .EditCancelled && t.edited
+        }),
+        ("exit after shutdown", { s, e, t =>
+            s.phase is .Shutdown && e is .ExitCancelled && t.phase is .ExitedClean
+        }),
+    ])
+}
+
+@tag("model", "native")
+test "synchronous in-flight cancellation conforms across requests, progress, edits and shutdown" {
+    let _ = inflight_coverage()?
+}
+
+@tag("model", "native")
+test "synchronous in-flight cancellation faults produce shortest explicit counterexamples" {
+    let spec = verify.spec<InFlightModel, InFlightState, InFlightEvent>(InFlightModel {})
+    let space = spec.explore(.{ name: "in-flight cancellation", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 17
+    assert space.generated_edges() == 119
+    let server = inflight_base_server()?
+
+    let cancel_stop = InFlightSut { initial: server.clone(), server: server.clone(), fault: .CancelShutdown }
+    let .Violated { id: id1, witness: verify.Witness.Edge { steps: steps1, .. }, .. } =
+        spec.try_conform(space, mut cancel_stop, .{ name: "cancelled shutdown request" }) else {
+        std.test.fail_msg("Expected shutdown cancellation counterexample")
+        return
+    }
+    assert id1.kind == verify.FailureKind.ConformDrift
+    assert steps1 == [InFlightEvent.ShutdownCancelled]
+
+    let leak_flag = InFlightSut { initial: server.clone(), server: server.clone(), fault: .LeakCancelFlag }
+    let .Violated { id: id2, witness: verify.Witness.Edge { steps: steps2, .. }, .. } =
+        spec.try_conform(space, mut leak_flag, .{ name: "leaked cancellation flag" }) else {
+        std.test.fail_msg("Expected leaked cancellation flag counterexample")
+        return
+    }
+    assert id2.kind == verify.FailureKind.ConformDrift
+    assert steps2 == [InFlightEvent.HoverNum1Cancelled, InFlightEvent.HoverNum1]
+
+    let leak_progress = InFlightSut { initial: server.clone(), server, fault: .LeakScopedProgress }
+    let .Violated { id: id3, witness: verify.Witness.Edge { steps: steps3, .. }, .. } =
+        spec.try_conform(space, mut leak_progress, .{ name: "leaked scoped progress on cancellation" }) else {
+        std.test.fail_msg("Expected leaked scoped progress counterexample")
+        return
+    }
+    assert id3.kind == verify.FailureKind.ConformDrift
+    assert steps3 == [InFlightEvent.HoverNum1Cancelled]
+}

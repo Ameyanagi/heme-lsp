@@ -18,7 +18,7 @@ scripts/verify.sh models
 blood test --frozen --tag model --skip-tag native --engine vm
 ```
 
-The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test needs permission to print the table.
+The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test prints the table. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
 The [reporter](../verification/coverage_tests.blood) uses [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. A successful run has four measurements.
 
@@ -63,6 +63,12 @@ Two more runs enable initialization and shutdown hooks. Each adds an initializat
 Run the public protocol models with `blood test --frozen --tag model`. The lifecycle test lives in [verification/lifecycle_tests.blood](../verification/lifecycle_tests.blood). Read `step` for the rules, `apply` for what goes through the server and `observe` for the checks visible to an editor.
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
+
+## Queue ordering under cancellation
+
+The [three cancellation models](queue-verification.md) use small queues to make full input, full output and cancellation reachable. They check that string and integer IDs remain distinct, a cancelled request produces one reply and a later request can reuse an ID. They also check handling of already-cancelled work during document edits and shutdown.
+
+The [linearizability tests](linear-verification.md) run real readers, callbacks, load observations and writes. Blood checks each recorded history against a reference queue, respecting both client order and non-overlapping calls. This explores all four-message scripts at two capacities. Thread schedules are sampled. A history that exceeds the search budget fails the test. History counts are separate from graph edge counts.
 
 ## When an editor call can stay pending
 

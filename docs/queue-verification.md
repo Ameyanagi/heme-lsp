@@ -1,6 +1,6 @@
 # Execution queue and inbound cancellation models
 
-The [cancellation models](../verification/cancellation_tests.blood) verify Heme's bounded execution queue, capacity backpressure, FIFO ordering, and inbound cancellation through only public APIs (`heme.Execution`, `heme.Incoming`, `heme.Cancellation`, `heme.Server.handle_cancellable`). Blood's `verify` package exhaustively explores each finite `verify.Model`, checks its per-state invariants (`Model.check`), and replays every reachable edge on a fresh production instance without sleeps or wall-clock timing.
+The models check the [request queue](../verification/cancellation_tests.blood), [output backpressure](../verification/backpressure_tests.blood) and [in-flight cancellation](../verification/inflight_tests.blood) through public APIs (`heme.Execution`, `heme.Incoming`, `heme.Cancellation`, `heme.Server.handle_cancellable`). Blood's `verify` package exhaustively explores each finite `verify.Model`, checks its per-state invariants (`Model.check`), and replays every reachable edge on a fresh production instance without sleeps or wall-clock timing.
 
 ```sh
 BLOOD_JOBS=2 blood test --frozen --tag model
