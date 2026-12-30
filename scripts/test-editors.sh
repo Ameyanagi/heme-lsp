@@ -3,12 +3,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=$(mktemp -d)
-trap 'rm -rf "$profile"' EXIT
+cleanup_profile() {
+  # The editor may finish a cache write just after the test host exits.
+  local status=$?
+  if ! rm -rf -- "$profile" 2>/dev/null; then
+    rm -rf -- "$profile" || echo "Could not completely remove the test profile." >&2
+  fi
+  exit "$status"
+}
+trap cleanup_profile EXIT
 export HEME_SERVER="$PWD/notes-lsp"
 export HEME_TEST_NOTES="$profile/sample.notes"
 cp example/sample.notes "$HEME_TEST_NOTES"
 mkdir -p "$profile/vscode/User"
-printf '%s\n' '{"chat.disableAIFeatures":true,"extensions.autoUpdate":false,"update.mode":"none"}' > "$profile/vscode/User/settings.json"
+printf '%s\n' '{"chat.disableAIFeatures":true,"extensions.autoUpdate": "off","update.mode":"none"}' > "$profile/vscode/User/settings.json"
 export XDG_STATE_HOME="$profile/state"
 export XDG_CACHE_HOME="$profile/cache"
 timeout 30s "${NVIM_BIN:-nvim}" --headless -u NONE -i NONE -n -l tests/editors/neovim.lua

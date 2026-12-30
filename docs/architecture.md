@@ -10,6 +10,7 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/session/` | Initialization, negotiated capabilities, ordered document mutations, requests and shutdown | One writer per connection. The in-memory entry point is `Server.handle`. |
 | `heme/text/` | Document snapshots, line index and checked conversion of position encodings | Pure functions over UTF-8 text. |
 | `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
+| `heme/testing/` | A typed in-process editor with its own versions and last-action notifications | Exchanges real protocol messages. The independent native peer stays in `checks/`. |
 | `heme/lib.blood` | Public protocol error | Hosts can handle encoding failures without importing the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
@@ -32,7 +33,11 @@ editor bytes → Decoder → complete payload → Server.handle
               stdio ← frame ← ordered unframed outputs
 ```
 
-Treat a malformed body and a lost frame boundary differently. A complete payload can receive a parse error and the next frame can proceed. A bad length, oversized header or truncated body ends the transport. Process responses separately from requests. A reply to an unknown ID must never elicit another reply.
+Treat a malformed body and a lost frame boundary differently. A complete payload can receive a parse error and the next frame can proceed. A bad length, header larger than 8 KiB or truncated body ends the transport. Process responses separately from requests. A reply to an unknown ID must never elicit another reply.
+
+The dispatch limit is 16 MiB of encoded JSON, including escaping. The standalone decoder rejects anything larger. The stdio runner drains bodies up to 256 MiB when it has a valid frame length. It retains at most 64 KiB of envelope data, replacing long string values with a non-string marker. This summary is used only to route a rejection. It is never delivered to a provider. A skipped open or change with an identifiable target requires a smaller, newer full snapshot or a close and reopen. An unidentifiable lost edit invalidates the overlay conservatively. A declared body above 256 MiB ends the stream.
+
+Some editors split UTF-16 text before JSON encoding. Heme tolerates lone units in document text and code-action diagnostic messages by replacing each with U+FFFD. IDs, method names, keys and URIs stay strict. For a complete but rejected change with a unique target, Heme invalidates only that snapshot. An unrelated rejected request with a readable ID receives an error without changing the overlay.
 
 | Phase | Inputs and outputs |
 | --- | --- |
@@ -44,7 +49,7 @@ Treat a malformed body and a lost frame boundary differently. A complete payload
 
 The [3.18 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/) defines the wire behavior. Heme implements a subset selected by capabilities. An editor never needs to guess which optional methods have handlers.
 
-The connection keeps the editor's initialization metadata, including its preferred locale. `Handlers.server_info` supplies an optional service name and version. During negotiation, Heme records the editor's supported completion and symbol kinds. Extended kinds outside the offered set fall back to a related kind from the initial protocol. Diagnostic tags, related locations and documentation links are filtered independently for each connection. Publish messages that make sense on their own since a client can omit all three features.
+The connection keeps the editor's initialization metadata, including its preferred locale. `Handlers.server_info` supplies an optional service name and version. During negotiation, Heme records the editor's supported completion and symbol kinds. Extended kinds outside the offered set fall back to a related kind from the initial protocol. Diagnostic tags, related locations, diagnostic data and documentation links are filtered independently for each connection. Check `client.diagnostic_support()` before constructing expensive fields. Treat diagnostic data returned by clients as untrusted. Publish messages that make sense without optional fields.
 
 ## Document contract
 
