@@ -127,14 +127,15 @@ test "four reads overlap and one deadline stops them all" {
 }
 
 // Offer in order as the reader does, on the same wait but without stdin.
-priv fn deliver_waiting(execution: heme.Execution, text: str, grace_ns: u64) -> bool {
+priv fn deliver_waiting(execution: heme.Execution, text: str, grace_ns: u64,
+    stall_ns: Option<u64> = .None) -> bool {
     let pending = execution.offer(heme.Incoming.new(payload(text)))
     let refused = pending.is_some()
     let started = std.perf.now_ns()
     while move pending is .Some(incoming) {
         // Let a broken reader fail the assertions instead of hanging.
         if std.perf.now_ns() - started > 4000 * MS { execution.abort(); return refused }
-        await_room(execution, incoming, grace_ns)
+        await_room(execution, incoming, grace_ns, stall_ns)
         pending = execution.offer(move incoming)
     }
     refused
@@ -182,4 +183,51 @@ test "a stop behind a full queue of reads ends them on a connection that stays o
         assert status == 1 && held && replies.len() == 6
         for i in 1..6 { assert std.json.Cursor.new(replies[i]).field("error")?.field("code")?.as_i64()? == -32800 }
     }
+}
+
+// The editor sends one read too many and then an ordinary stop. Without the
+// stall limit the stop would wait forever behind that read.
+priv fn stall_then_stop(execution: heme.Execution, hovers: u64) -> bool {
+    deliver_start(execution)
+    let grace_ns = 100 * MS
+    let stall_ns: Option<u64> = .Some(100 * MS)
+    let refused = false
+    for id in 1..hovers + 1 { if deliver_waiting(execution, hover_request("$id"), grace_ns, stall_ns) { refused = true } }
+    let _ = deliver_waiting(execution, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#, grace_ns, stall_ns)
+    let _ = deliver_waiting(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#, grace_ns, stall_ns)
+    refused
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "an input stall gives up reads one at a time until the stop behind them is read" {
+    provide { std.tasks.PoolTasks } {
+        // One running, one waiting, one held, two queued and two more to read.
+        let hovers: u64 = 7
+        let reads = heme.ReadLimits { workers: 1, waiting: 1 }
+        let execution = heme.Execution.with_reads(heme.ExecutionLimits { messages: 2 }, reads)
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.new(move Counter {}, move heme.Handlers<Counter> {})
+        server.register_reads(meeting_reads)?
+        let (code, refused, messages) = scope {
+            let output = fork { collect(execution) }
+            let input = fork { stall_then_stop(execution, hovers) }
+            let code = run_with_readers(execution, mut server, 1, meeting_reads) ?? 9u8
+            (code, input.join_ok(), output.join_ok())
+        }
+        assert code == 0 && refused && messages.len() == hovers + 2
+        for i in 1..hovers + 1 {
+            let reply = std.json.Cursor.new(messages[i])
+            assert reply.field("id")?.as_u64()? == i
+            assert reply.field("error")?.field("code")?.as_i64()? == (if i <= 2 { -32803i64 } else { -32800i64 })
+        }
+        assert std.json.Cursor.new(messages[hovers + 1]).field("id")?.as_i64()? == -2
+    }
+}
+
+test "the input stall limit can be turned off and never becomes zero" {
+    assert input_stall_ns(Options {}) == .Some(30000 * MS)
+    assert input_stall_ns(Options { input_stall_ms: .None }).is_none()
+    assert input_stall_ns(Options { input_stall_ms: .Some(0) }) == .Some(MS)
+    assert input_stall_ns(Options { input_stall_ms: .Some(std.u64.MAX) }) == .Some(std.u64.MAX)
 }

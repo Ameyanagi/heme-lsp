@@ -1,0 +1,389 @@
+namespace heme
+
+// The clock is an argument here. Every test fills the queue and leaves the
+// reader holding one ordinary message, behind which nothing can be seen.
+priv const LIMIT: u64 = 100
+
+priv fn accept_at(x: Execution, body: str, now: u64) -> bool { offer_at(x, incoming(body), now).is_none() }
+
+// Offer a message that does not fit, and report it as the runner does.
+priv fn hold(x: Execution, body: str, now: u64) -> Option<Incoming> {
+    let left = offer_at(x, incoming(body), now)
+    if left is .Some(message) { announce_at(x, message, now) }
+    left
+}
+
+// When the current wait began, after a step that read the real clock.
+priv fn blocked_since(x: Execution) -> u64 {
+    x.traffic.with { mut t => if t.blocked is .Some(held) { held.at } else { 0u64 } }
+}
+
+// The locked part of next_output, which would block on an empty queue.
+priv fn take_output(x: Execution, now: u64) {
+    x.traffic.with { mut t => {
+        t.writing = t.output.len()
+        t.writing_bytes = t.output_bytes
+        t.output_bytes = 0
+        t.output.clear()
+        track_output(mut t, now)
+    } }
+}
+
+@tag("native")
+test "a stalled request fails once and everything behind it runs in order" {
+    for limits in [ExecutionLimits { messages: 2 }, ExecutionLimits { bytes: 340 }] {
+        let server = probe_server()?
+        let x = Execution.new(limits)
+        defer Execution.close(move x)
+        assert accept_at(x, hover_body("1"), 0)
+        let .Run(job) = next_job(x, .None, 0) else { assert false; return }
+        assert accept_at(x, hover_body("2"), 0) && accept_at(x, change_body(2, "two"), 0)
+        let .Some(held) = hold(x, change_body(3, "three"), 50) else { assert false; return }
+        // Time before the queue was full does not count, and trying again
+        // neither extends nor shortens the limit.
+        assert relieve_at(x, 60, LIMIT) == .Some(90)
+        let .Some(again) = offer_at(x, move held, 100) else { assert false; return }
+        announce_at(x, again, 100)
+        assert relieve_at(x, 149, LIMIT) == .Some(1) && !x.current.is_cancelled()
+        let before = x.load()
+        assert relieve_at(x, 150, LIMIT) == .Some(LIMIT) && x.current.is_cancelled()
+        assert x.load().queued == before.queued && x.load().queued_bytes == before.queued_bytes
+        assert x.accepts_input() && expire_at(x, std.u64.MAX, 1).is_none()
+        assert sent(x)? == ["1 -32803"]
+        // The callback was told. Repeating that helps nobody and fails nothing else.
+        for now in [250u64, 1000, std.u64.MAX] { assert relieve_at(x, now, LIMIT) == .Some(RECHECK_NS) }
+        assert sent(x)?.is_empty()
+        assert perform_job(x, mut server, move job)? && sent(x)?.is_empty()
+        assert step(x, mut server)? && !x.current.is_cancelled() && sent(x)? == ["2 ok"]
+        assert offer_at(x, move again, 0).is_none() && step(x, mut server)?
+        assert accept_at(x, hover_body("1"), 0)
+        while step(x, mut server)? { }
+        assert server.service.analyzed == ["two", "three"]
+        assert sent(x)? == ["textDocument/publishDiagnostics", "textDocument/publishDiagnostics", "1 ok"]
+        assert relieve_at(x, std.u64.MAX, LIMIT).is_none()
+    }
+}
+
+@tag("native")
+test "a stalled notification callback is only told to stop and its edit remains" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert accept_at(x, change_body(2, "two"), 0)
+    let .Run(job) = next_job(x, .None, 0) else { assert false; return }
+    assert accept_at(x, hover_body("1"), 0)
+    let .Some(held) = hold(x, change_body(3, "three"), 0) else { assert false; return }
+    assert relieve_at(x, LIMIT, LIMIT) == .Some(LIMIT) && x.current.is_cancelled()
+    assert sent(x)?.is_empty() && x.load().queued == 1
+    assert perform_job(x, mut server, move job)? && server.service.analyzed == ["partial"]
+    assert step(x, mut server)? && sent(x)? == ["textDocument/publishDiagnostics", "1 ok"]
+    assert offer_at(x, move held, 0).is_none() && step(x, mut server)?
+    assert server.service.analyzed == ["partial", "three"]
+}
+
+@tag("native")
+test "work that completes restarts the input stall clock and a later callback gets its own" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits { messages: 2 })
+    defer Execution.close(move x)
+    for id in ["1", "2"] { assert accept_at(x, hover_body(id), 0) }
+    let .Some(held) = hold(x, hover_body("3"), 0) else { assert false; return }
+    // Nothing runs, so there is nobody to blame, however late it is.
+    assert relieve_at(x, 5000, LIMIT) == .Some(RECHECK_NS) && x.load().output_messages == 0
+    let .Run(job) = next_job(x, .None, 5000) else { assert false; return }
+    // There is room now. The reader may be slow to use it.
+    assert relieve_at(x, std.u64.MAX, LIMIT).is_none()
+    assert offer_at(x, move held, 5001).is_none()
+    let .Some(next) = hold(x, hover_body("4"), 5090) else { assert false; return }
+    // The old wait is over. This one starts when the queue is full again.
+    assert relieve_at(x, 5189, LIMIT) == .Some(1)
+    assert perform_job(x, mut server, move job)?
+    // perform_job reads the real clock.
+    let since = blocked_since(x)
+    assert since > 5090 && relieve_at(x, since + 99, LIMIT) == .Some(1)
+    assert relieve_at(x, since + 500, LIMIT) == .Some(RECHECK_NS)
+    assert step(x, mut server)? && offer_at(x, move next, 0).is_none()
+    while step(x, mut server)? { }
+    assert sent(x)? == ["1 ok", "2 ok", "3 ok", "4 ok"]
+}
+
+@tag("native")
+test "a stop or a cancellation at the front never triggers the input stall limit" {
+    for body in [STOP_NAMED, EXIT] {
+        let x = Execution.new(ExecutionLimits { messages: 1 })
+        defer Execution.close(move x)
+        assert accept_at(x, hover_body("1"), 0) && next_job(x, .None, 0) is .Run { .. }
+        assert accept_at(x, hover_body("2"), 0)
+        assert hold(x, body, 0).is_some()
+        assert relieve_at(x, std.u64.MAX, LIMIT).is_none() && !x.current.is_cancelled()
+        assert expire_at(x, 10, 10).is_none() && sent(x)? == ["1 -32800", "2 -32800"]
+    }
+    // The same for a stop that found a place ahead of the refused message.
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert accept_at(x, hover_body("1"), 0) && next_job(x, .None, 0) is .Run { .. }
+    assert accept_at(x, STOP_NAMED, 0) && hold(x, hover_body("2"), 0).is_some()
+    assert relieve_at(x, std.u64.MAX, LIMIT).is_none() && !x.current.is_cancelled()
+    // A cancellation that waits for output is not short of queue space.
+    let y = Execution.new(ExecutionLimits { messages: 1, output_messages: 1 })
+    defer Execution.close(move y)
+    for id in ["1", "2"] {
+        assert accept_at(y, hover_body(id), 0)
+        if id == "1" { assert next_job(y, .None, 0) is .Run { .. } }
+    }
+    assert accept_at(y, cancel_body("2"), 0) && accept_at(y, hover_body("3"), 0)
+    assert hold(y, cancel_body("1"), 0).is_some()
+    take_output(y, 10)
+    take_output(y, 10)
+    assert relieve_at(y, std.u64.MAX, LIMIT).is_none() && !y.current.is_cancelled()
+}
+
+@tag("native")
+test "a refused shutdown gives the input stall limit a fresh start" {
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    let server = Server.new(move Probe {}, move Handlers<Probe> {})
+    assert accept_at(x, STOP_NAMED, 0)
+    let .Run(job) = next_job(x, .None, 0) else { assert false; return }
+    assert accept_at(x, READY, 0)
+    let .Some(held) = hold(x, START, 0) else { assert false; return }
+    assert relieve_at(x, 5000, LIMIT).is_none()
+    assert perform_job(x, mut server, move job)? && sent(x)? == ["\"stop\" -32002"]
+    let since = blocked_since(x)
+    assert since > 5000 && relieve_at(x, since + 1, LIMIT) == .Some(99)
+    assert step(x, mut server)? && offer_at(x, move held, 0).is_none() && step(x, mut server)?
+    assert sent(x)? == ["0 ok"]
+}
+
+@tag("native")
+test "time spent on full output does not count as an input stall" {
+    let x = Execution.new(ExecutionLimits { messages: 1, output_messages: 1 })
+    defer Execution.close(move x)
+    assert accept_at(x, hover_body("9"), 0) && accept_at(x, cancel_body("9"), 0)
+    // The cancellation reply fills the output from the start.
+    assert accept_at(x, hover_body("1"), 0) && next_job(x, .None, 10) is .Run { .. }
+    assert accept_at(x, hover_body("2"), 10) && hold(x, hover_body("3"), 20).is_some()
+    assert relieve_at(x, 4000, LIMIT) == .Some(RECHECK_NS)
+    // The writer took the reply, but it still occupies its space.
+    take_output(x, 5000)
+    assert relieve_at(x, 6000, LIMIT) == .Some(RECHECK_NS) && !x.current.is_cancelled()
+    take_output(x, 7000)
+    assert relieve_at(x, 7060, LIMIT) == .Some(40)
+    // Another pause is left out as well, without a restart from zero.
+    x.traffic.with { mut t => { queue_output(mut t, std.bytes.Bytes.new()); track_output(mut t, 7070) } }
+    take_output(x, 7080)
+    take_output(x, 8070)
+    assert relieve_at(x, 8099, LIMIT) == .Some(1) && !x.current.is_cancelled()
+    assert relieve_at(x, 8100, LIMIT) is .Some(_) && x.current.is_cancelled()
+    assert sent(x)? == ["1 -32803"]
+}
+
+@tag("native")
+test "the writer resumes the input stall clock when it frees output space" {
+    let x = Execution.new(ExecutionLimits { messages: 1, output_messages: 2 })
+    defer Execution.close(move x)
+    for id in ["8", "9"] { assert accept_at(x, hover_body(id), 0) && accept_at(x, cancel_body(id), 0) }
+    assert accept_at(x, hover_body("1"), 0) && next_job(x, .None, 0) is .Run { .. }
+    assert accept_at(x, hover_body("2"), 0) && hold(x, hover_body("3"), 0).is_some()
+    // The batch still occupies its space while it is being written.
+    assert x.next_output().is_some() && blocked_since(x) == 0
+    x.traffic.with { mut t => queue_output(mut t, std.bytes.Bytes.new()) }
+    let before = std.perf.now_ns()
+    assert x.next_output().is_some() && blocked_since(x) >= before
+    assert relieve_at(x, blocked_since(x) + 99, LIMIT) == .Some(1) && !x.current.is_cancelled()
+}
+
+@tag("native")
+test "a stalled request closes its visible progress before it fails" {
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert accept_at(x, hover_body("1"), 0) && next_job(x, .None, 0) is .Run { .. }
+    x.traffic.with { mut t => { t.live_work = .Some(ProgressToken.Integer(7)) } }
+    assert accept_at(x, hover_body("2"), 0) && hold(x, hover_body("3"), 0).is_some()
+    assert relieve_at(x, LIMIT, LIMIT).is_some()
+    assert sent(x)? == ["$$/progress", "1 -32803"]
+}
+
+@tag("native")
+test "stalled reads fail oldest first and then the parked one makes way for an edit" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 1 }, ExecutionLimits { messages: 1 })
+    defer close_rig(move rig)
+    // The first worker finishes, so the longest running read has the second slot.
+    for id in ["0", "1"] {
+        assert accept_at(rig.x, hover_body(id), 0) && settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+    }
+    finish(mut rig, 0)
+    assert accept_at(rig.x, hover_body("2"), 0) && settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+    for id in ["3", "4"] { assert accept_at(rig.x, hover_body(id), 0); let _ = settle_service(mut rig, mut server)? }
+    assert rig.held.is_some() && sent(rig.x)? == ["0 ok"]
+    assert accept_at(rig.x, change_body(2, "two"), 0)
+    let .Some(held) = hold(rig.x, hover_body("5"), 0) else { assert false; return }
+    assert relieve_at(rig.x, 99, LIMIT) == .Some(1) && sent(rig.x)?.is_empty()
+    assert relieve_at(rig.x, 100, LIMIT) == .Some(LIMIT) && sent(rig.x)? == ["1 -32803"]
+    assert rig.x.read_flags[1].is_cancelled() && !rig.x.read_flags[0].is_cancelled()
+    assert !rig.x.current.is_cancelled()
+    assert relieve_at(rig.x, 199, LIMIT) == .Some(1)
+    assert relieve_at(rig.x, 200, LIMIT) == .Some(LIMIT) && sent(rig.x)? == ["2 -32803"]
+    // Neither provider returns. Only the parked read can still make way.
+    assert advance(rig.x, mut server, mut rig.held)? is .Idle && rig.held.is_some()
+    assert relieve_at(rig.x, 300, LIMIT) == .Some(LIMIT) && sent(rig.x)? == ["4 -32803"]
+    assert settle_service(mut rig, mut server)? == 2 && rig.held.is_none()
+    assert server.service.analyzed == ["two"] && !rig.x.current.is_cancelled()
+    assert offer_at(rig.x, move held, 300).is_none()
+    // The read that was waiting keeps its place and its older text.
+    finish(mut rig, 0)
+    finish(mut rig, 0)
+    let _ = settle_service(mut rig, mut server)?
+    finish_all(mut rig)
+    let _ = settle_service(mut rig, mut server)?
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["textDocument/publishDiagnostics", "3 ok", "5 ok"]
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+}
+
+@tag("native")
+test "a read that returns restarts the input stall clock" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 1 }, ExecutionLimits { messages: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2"] {
+        assert accept_at(rig.x, hover_body(id), 0) && settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+    }
+    for id in ["3", "4"] { assert accept_at(rig.x, hover_body(id), 0); let _ = settle_service(mut rig, mut server)? }
+    assert rig.held.is_some() && accept_at(rig.x, hover_body("5"), 0)
+    assert hold(rig.x, hover_body("6"), 0).is_some()
+    finish(mut rig, 1, 90)
+    assert relieve_at(rig.x, 189, LIMIT) == .Some(1) && sent(rig.x)? == ["2 ok"]
+    assert relieve_at(rig.x, 190, LIMIT) == .Some(LIMIT) && sent(rig.x)? == ["1 -32803"]
+}
+
+// Checks from inside a timeout callback beside a parked read, where another
+// thread could look at any moment. The log names what the callback observed.
+priv fn stall_during_timer(mut state: Asker, w: Workspace, reply: ClientResponse, mut client: Client) {
+    let inherited = w.is_cancelled()
+    if w.runtime is .Some(host) && host.execution is .Some(x) {
+        // A callback that has just started is not why input is blocked.
+        if reply.id == 1 { let _ = relieve_at(x, 4 * TICK, TICK) }
+        let young = w.is_cancelled()
+        // Then this one hangs too. The read above started a new period.
+        let _ = relieve_at(x, 40 * TICK, TICK)
+        let late = w.is_cancelled()
+        let _ = relieve_at(x, 80 * TICK, TICK)
+        client.log_message(.Info, "$inherited $young $late")
+    }
+    note_finish(mut state, w, reply, mut client)
+}
+
+priv fn answers_to(messages: Vec<str>, id: i64) -> u64 fails { std.json.Bad } {
+    let count: u64 = 0
+    for body in messages {
+        let message = std.json.Cursor.new(body)
+        if message.get_field("method")?.is_none() && message.field("id")?.as_i64()? == id { count += 1 }
+    }
+    count
+}
+
+@tag("native")
+test "a timer beside a parked read neither postpones the stall limit nor takes the blame early" {
+    let server = read_asker(move Handlers<Asker> { initialized: .Some(ask_limited), response: .Some(stall_during_timer) })?
+    assert server.client.set_timeout(2, 3)
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: 1 })
+    defer close_rig(move rig)
+    start_limits(mut server.client, 0)
+    assert fill_pool(mut rig, mut server, 0)? && accept_at(rig.x, hover_body("9"), 0)
+    assert advance(rig.x, mut server, mut rig.held)? is .Idle && rig.held.is_some()
+    // This message is later than the limit, so the timer does not wait for it.
+    assert accept_at(rig.x, change_body(2, "two"), 3 * TICK)
+    let .Some(held) = hold(rig.x, hover_body("10"), 3 * TICK) else { assert false; return }
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 4 * TICK)? is .Ran
+    let first = bodies(rig.x)
+    // Read 7 fails first, then the callback is stopped once. Read 9 is spared.
+    assert first.len() == 4 && answers_to(first, 7)? == 1 && first[0].contains("-32803")
+    assert first[2].contains("\"message\":\"false false true\"")
+    // The timer callback did not count as progress on the blocked input.
+    assert blocked_since(rig.x) == 40 * TICK && rig.held.is_some()
+    // A second timer beside the same read starts with a clean flag.
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 41 * TICK)? is .Ran
+    assert server.service.finished.len() == 2
+    let second = bodies(rig.x)
+    let logged = false
+    for body in second { if body.contains("\"message\":\"false false false\"") { logged = true } }
+    assert logged
+    finish(mut rig, 0)
+    finish_all(mut rig)
+    while advance(rig.x, mut server, mut rig.held)? is .Ran { finish_all(mut rig) }
+    let _ = offer_at(rig.x, move held, 0)
+    while advance(rig.x, mut server, mut rig.held)? is .Ran { finish_all(mut rig) }
+    finish_all(mut rig)
+    let last = second.clone()
+    for body in bodies(rig.x) { last.push(body.clone()) }
+    for id in [8i64, 9, 10] { assert answers_to(last, id)? == 1 }
+}
+
+@tag("native")
+test "an abort forgets a blocked message" {
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert accept_at(x, hover_body("1"), 0) && next_job(x, .None, 0) is .Run { .. }
+    assert accept_at(x, hover_body("2"), 0)
+    let .Some(held) = hold(x, hover_body("3"), 0) else { assert false; return }
+    x.abort()
+    announce_at(x, held, 1)
+    assert relieve_at(x, std.u64.MAX, LIMIT).is_none() && x.load().output_messages == 0
+}
+
+// Model the reader, the service and the clock in random order. No limit may
+// lose, repeat or reorder anything, whoever was given up along the way.
+@tag("native", "interleaving")
+test "random stalls answer each request once and keep every edit in order" (seed: u64, mut t: std.Tape) {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 1 }, ExecutionLimits { messages: 2 })
+    defer close_rig(move rig)
+    let pending: Option<Incoming> = .None
+    let now: u64 = 0
+    let asked: u64 = 0
+    let version: u64 = 1
+    for _ in 0..80 {
+        now += t.pick(60)
+        match t.pick(5) {
+            0 | 1 => {
+                let next = std.mem.replace(mut pending, move Option<Incoming>.None)
+                let message = if move next is .Some(old) { move old } else if t.pick(3) == 0 {
+                    version += 1
+                    incoming(change_body(version, "v$version"))
+                } else {
+                    asked += 1
+                    incoming(hover_body("$asked"))
+                }
+                pending = offer_at(rig.x, move message, now)
+                if pending is .Some(held) { announce_at(rig.x, held, now) }
+            },
+            2 => { let _ = advance(rig.x, mut server, mut rig.held, .None, now)? },
+            3 => if !begin(mut rig) && !rig.taken.is_empty() { finish(mut rig, t.pick(rig.taken.len()), now) },
+            _ => if pending is .Some(held) {
+                announce_at(rig.x, held, now)
+                let _ = relieve_at(rig.x, now, LIMIT)
+            },
+        }
+        assert rig.x.load().queued <= 2 && rig.x.accepts_input()
+    }
+    // Let everything finish.
+    for _ in 0..40 {
+        while !rig.taken.is_empty() { finish(mut rig, 0, now) }
+        finish_all(mut rig)
+        let _ = settle_service(mut rig, mut server)?
+        let next = std.mem.replace(mut pending, move Option<Incoming>.None)
+        if move next is .Some(message) { pending = offer_at(rig.x, move message, now) }
+    }
+    assert pending.is_none() && rig.held.is_none() && rig.x.load().queued == 0
+    assert server.service.analyzed == ["v$n" for n in 2..version + 1]
+    let answers = Vec.filled(asked + 1, 0u64)
+    for body in bodies(rig.x) {
+        let message = std.json.Cursor.new(body)
+        if message.get_field("method")?.is_some() { continue }
+        answers[message.field("id")?.as_u64()?] += 1
+        if message.get_field("error")? is .Some(error) { assert error.field("code")?.as_i64()? == -32803 }
+    }
+    for id in 1..asked + 1 { assert answers[id] == 1 }
+}

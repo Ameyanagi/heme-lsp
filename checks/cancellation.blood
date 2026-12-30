@@ -267,6 +267,143 @@ priv fn stop_while_full(mut s: Session, hovers: u64, exits: bool) fails { Failur
     expect(receive(mut s, 20 * MS)?.is_none(), "Unexpected output after the last reply")?
 }
 
+// One ordinary message more than every place holds. Whatever follows it stays
+// unread, so only the input stall limit of 300 ms can let the server see it.
+priv fn recover_from_stall(binary: str, hovers: u64) needs { std.sys.Process }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    for mode in ["stall-count", "stall-bytes"] {
+        for behind in ["shutdown", "exit", "cancel"] {
+            let s = Session { child: spawn(binary, .Some(mode.clone()))? }
+            try { stall_before(mut s, hovers, behind)? } catch {
+                Failure { message } => {
+                    finish_session(move s)
+                    fail Failure { message: "Unread $behind on $mode: $message" }
+                },
+                err => { finish_session(move s); fail err },
+            }
+            finish_session(move s)
+        }
+        let s = Session { child: spawn(binary, .Some(mode.clone()))? }
+        try { stall_before_edit(mut s, hovers - 3)? } catch {
+            Failure { message } => { finish_session(move s); fail Failure { message: "Held edit on $mode: $message" } },
+            err => { finish_session(move s); fail err },
+        }
+        finish_session(move s)
+    }
+    // Without the limit the same input stays blocked, as documented.
+    let s = Session { child: spawn(binary, .Some("full-count"))? }
+    try {
+        begin_stall(mut s, ["wait"])?
+        for id in 1..hovers + 1 { request(mut s, "$id", "wait")? }
+        send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+        expect(receive(mut s, 600 * MS)?.is_none(), "A disabled input stall limit gave up a callback")?
+        // Closing the pipe still ends it.
+        s.child.close_stdin()
+        for id in 1..hovers + 1 { let _ = expect_reply(mut s, "$id", -32800)? }
+        expect_exit(mut s, 1, 2000 * MS)?
+    } catch { err => { finish_session(move s); fail err } }
+    finish_session(move s)
+}
+
+// Quick hovers between edits show the order, on both sides of the stall.
+priv fn stall_before_edit(mut s: Session, hovers: u64) fails { Failure, std.sys.IoError, std.json.Bad } {
+    begin_stall(mut s, ["wait", "quick"])?
+    for id in 1..hovers + 1 { request(mut s, "$id", "wait")? }
+    for version in 2..8 {
+        let edit = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:quick","version":VER},"contentChanges":[{"text":"text VER"}]}}"#
+        send(mut s, edit.replace("VER", "$version"))?
+        request(mut s, "10$version", "quick")?
+    }
+    for id in 1..hovers + 1 { let _ = expect_reply(mut s, "$id", -32803)? }
+    for version in 2..8 {
+        let body = next_reply(mut s)?
+        expect(std.json.Cursor.new(body).field("id")?.as_u64()? == 100 + version && body.contains("text $version"),
+               "Expected the answer for version $version, received $body")?
+    }
+    send(mut s, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)?
+    expect(next_reply(mut s)?.contains("\"stop\""), "Missing shutdown reply")?
+    send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    expect_exit(mut s, 0, 2000 * MS)?
+}
+
+// Skip the diagnostics that the serial fixture publishes after each edit.
+priv fn next_reply(mut s: Session) -> str fails { Failure, std.sys.IoError } {
+    loop {
+        let .Some(body) = receive(mut s, LIMIT)? else { fail Failure { message: "Missing reply" } }
+        if !body.contains("publishDiagnostics") { return body }
+    }
+}
+
+// Analysis has no request to fail. It is told to stop, and every request
+// behind it gets its ordinary answer although nothing else arrives.
+priv fn recover_from_analysis(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let s = Session { child: spawn(binary, .Some("stall-count"))? }
+    try {
+        begin_stall(mut s, ["quick"])?
+        let wire = std.bytes.Bytes.new()
+        open_document(mut wire, "untitled:analyze", "analyze")
+        s.child.write_all(wire)?
+        for id in 1..6 { request(mut s, "$id", "quick")? }
+        send(mut s, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)?
+        let .Some(body) = receive(mut s, LIMIT)? else { fail Failure { message: "The analysis never stopped" } }
+        expect(body.contains("publishDiagnostics"), "Unexpected $body")?
+        for id in 1..6 { let _ = expect_reply(mut s, "$id", 0)? }
+        let _ = expect_reply(mut s, "\"stop\"", 0)?
+        send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+        expect_exit(mut s, 0, 2000 * MS)?
+    } catch { err => { finish_session(move s); fail err } }
+    finish_session(move s)
+}
+
+// Open documents without depending on the diagnostics of the serial fixture.
+priv fn begin_stall(mut s: Session, documents: Vec<str>) fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    for text in documents { open_document(mut wire, "untitled:$text", text) }
+    s.child.write_all(wire)?
+    let _ = expect_reply(mut s, "\"init\"", 0)?
+    while receive(mut s, 50 * MS)? is .Some(body) {
+        expect(body.contains("publishDiagnostics"), "Unexpected $body")?
+    }
+}
+
+priv fn stall_before(mut s: Session, hovers: u64, behind: str) fails { Failure, std.sys.IoError, std.json.Bad } {
+    begin_stall(mut s, ["wait", "quick"])?
+    let start = std.perf.now_ns()
+    for id in 1..hovers + 1 { request(mut s, "$id", "wait")? }
+    if behind == "shutdown" {
+        send(mut s, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)?
+    } else if behind == "exit" {
+        send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    } else {
+        for id in 2..hovers + 1 { cancel(mut s, "$id")? }
+    }
+    // Only the oldest callback is given up. The rest see what the editor sent.
+    let _ = expect_reply(mut s, "1", -32803)?
+    expect(std.perf.now_ns() - start >= 300 * MS, "The input stall limit was skipped")?
+    let settled = Vec.filled(hovers, false)
+    for _ in 1..hovers {
+        let .Some(body) = receive(mut s, 2000 * MS)? else { fail Failure { message: "The message behind the queue was never read" } }
+        let id = std.json.Cursor.new(body).field("id")?.as_u64()?
+        expect(code(body)? == -32800 && id > 1 && !settled[id - 1], "Unexpected $body")?
+        settled[id - 1] = true
+    }
+    if behind == "cancel" {
+        // The connection works on, and no later callback inherits a flag.
+        for id in ["1", "2"] {
+            request(mut s, id, "quick")?
+            expect(expect_reply(mut s, id, 0)?.contains("quick"), "Wrong answer after the stall")?
+        }
+        send(mut s, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)?
+    }
+    if behind != "exit" {
+        let _ = expect_reply(mut s, "\"stop\"", 0)?
+        send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    }
+    expect_exit(mut s, if behind == "exit" { 1u8 } else { 0u8 }, 2000 * MS)?
+    expect(receive(mut s, 20 * MS)?.is_none(), "Unexpected output after the last reply")?
+}
+
 priv fn finish_session(move s: Session) needs { std.sys.Process } {
     let Session { child, .. } = move s
     child.abort()
@@ -318,5 +455,7 @@ priv fn cancellation(binary: str) needs { std.sys.Process } fails { Failure, std
     rearm_deadline(binary)?
     // One running and two queued.
     stop_on_full_queue(binary, 3)?
+    recover_from_stall(binary, 4)?
+    recover_from_analysis(binary)?
     stalled_output(binary)?
 }

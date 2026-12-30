@@ -1,0 +1,106 @@
+namespace heme
+
+// A full queue stops the reader, so it cannot see a stop or a cancellation
+// behind the message it holds. This releases callbacks that wait for one.
+// Everything here runs under the traffic lock and takes the time as an argument.
+
+// The message that offer refused and announce reported. Its clock restarts when
+// work completes, never because of the reader, a timer or output.
+@derive(Copy)
+priv struct Blocked { at: u64, size: u64 }
+
+priv fn lacks_room(t: Traffic, size: u64) -> bool {
+    t.queue.len() >= t.limits.messages || (!t.queue.is_empty() && t.bytes + size > t.limits.bytes)
+}
+
+// Notice that output became full or has space again, and leave the time in
+// between out of both input stall clocks.
+priv fn track_output(mut t: Traffic, now: u64) {
+    if output_full(t) {
+        if t.full_at.is_none() { t.full_at = .Some(now) }
+        return
+    }
+    let .Some(since) = t.full_at else { return }
+    t.full_at = .None
+    if t.blocked is .Some(held) { t.blocked = .Some(Blocked { at: resumed(held.at, since, now), size: held.size }) }
+    if t.callback is .Some(at) { t.callback = .Some(resumed(at, since, now)) }
+}
+
+priv fn resumed(at: u64, since: u64, now: u64) -> u64 {
+    at.saturating_add(now.saturating_sub(std.num.max(at, since)))
+}
+
+// Only work that brings the queue closer to accepting input restarts the clock.
+priv fn note_progress(mut t: Traffic, now: u64) {
+    if t.blocked is .Some(held) { t.blocked = .Some(Blocked { at: std.num.max(held.at, now), size: held.size }) }
+}
+
+priv fn failed_reply(id: jsonrpc.Id) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    reject(id, REQUEST_FAILED, "Stopped because it kept the server from reading further input", mut out)
+    out
+}
+
+/// Give up one callback if the message passed to announce has waited for
+/// stall_ns while no message or parallel read completed. A shutdown, exit or
+/// cancellation may be unread behind it, and a callback that waits for one
+/// would otherwise wait forever. A request gets RequestFailed (-32803) at once
+/// and its flag is set. A callback without a request, such as one for an edit,
+/// only has its flag set. If parallel reads hold up the queue, the read that
+/// has run longest is given up. If all of those were already answered but
+/// have not returned, the read waiting for their space is rejected instead.
+/// Nothing else is affected, and no message is dropped or reordered.
+///
+/// Time while output is full does not count. After shutdown, exit or a
+/// disconnect only the limit in expire applies. Each further callback takes
+/// another full stall_ns. Returns how long to wait before calling again, or
+/// None if there is nothing to time. Hosts that never call this wait forever.
+pub fn Execution.relieve(execution: Execution, stall_ns: u64) -> Option<u64> {
+    relieve_at(execution, std.perf.now_ns(), stall_ns)
+}
+
+priv fn relieve_at(execution: Execution, now: u64, stall_ns: u64) -> Option<u64> {
+    let (left, relieved): (Option<u64>, bool) = execution.traffic.with { mut t => {
+        track_output(mut t, now)
+        let held = if t.blocked is .Some(value) { value } else { return (.None, false) }
+        if t.closed || t.stopping.is_some() || !lacks_room(t, held.size) { return (.None, false) }
+        if output_full(t) { return (.Some(RECHECK_NS), false) }
+        let waited = now.saturating_sub(held.at)
+        if waited < stall_ns { return (.Some(stall_ns - waited), false) }
+        if !give_up_one(mut t, execution, now, stall_ns) { return (.Some(RECHECK_NS), false) }
+        // The next victim gets the whole period to finish by itself.
+        t.blocked = .Some(Blocked { at: now, size: held.size })
+        track_output(mut t, now)
+        (.Some(stall_ns), true)
+    } }
+    if relieved {
+        wake(execution.output)
+        // A rejected parked read lets the service thread go on.
+        wake(execution.work)
+    }
+    left
+}
+
+// False if nothing can help yet: the service thread is between callbacks, runs
+// one that started recently, or waits for one that was already told to stop.
+priv fn give_up_one(mut t: Traffic, execution: Execution, now: u64, stall_ns: u64) -> bool {
+    if t.callback is .Some(started) && now.saturating_sub(started) >= stall_ns {
+        if execution.current.is_cancelled() { return false }
+        // During a timer callback, running names the parked read instead.
+        if t.cancellable { fail_running(mut t) }
+        execution.current.cancel()
+        return true
+    }
+    // A short timer callback beside a parked read is not what holds up input.
+    if !t.parked { return false }
+    if fail_oldest_read(mut t, execution.read_flags) { return true }
+    if t.running.is_none() { return false }
+    fail_running(mut t)
+    true
+}
+
+priv fn fail_running(mut t: Traffic) {
+    end_live_work(mut t)
+    let running = std.mem.replace(mut t.running, move Option<jsonrpc.Id>.None)
+    if move running is .Some(id) { queue_output(mut t, failed_reply(id)) }
+}

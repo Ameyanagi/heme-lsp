@@ -83,14 +83,14 @@ If `main` and the tests share a function that builds the server, leave `register
 
 Reads of the same revision share one copy, which is freed after the last of them. An idle server holds none. A read with a larger document than the budget runs only when no other snapshot is held.
 
-A read that finds no room waits on the service thread, and everything behind it waits too. That keeps documents in order. The bounded input queue then fills and the transport stops reading. Nothing is dropped. A `shutdown` or `exit` that finds the queue full still starts the grace period, but only if no other message is waiting ahead of it for space. See [stopping behind a full queue](architecture.md#scheduling-boundary). No read starts while the output queue is full, but each running one may still add its reply, so output can exceed its limit by one reply per worker.
+A read that finds no room waits on the service thread, and everything behind it waits too. That keeps documents in order. The bounded input queue then fills and the transport stops reading. Nothing is dropped. A `shutdown` or `exit` that finds the queue full still starts the grace period. If another message is waiting ahead of it for space, `ParallelOptions.base.input_stall_ms` applies first: after 30 seconds without a completed message or read, the oldest running read fails with `-32803`. See [input stalls](architecture.md#scheduling-boundary). No read starts while the output queue is full, but each running one may still add its reply, so output can exceed its limit by one reply per worker.
 
 ## Providers that ignore cancellation
 
 Blood cannot stop a running thread. A provider that does not poll `ctx.is_cancelled()` has these effects:
 
 - The editor still gets its `-32800` at once, but the worker and the snapshot stay occupied until the provider returns.
-- Once every worker is occupied, new reads wait. Once the waiting places are full too, edits wait as well.
+- Once every worker is occupied, new reads wait. Once the waiting places are full too, edits wait as well. If input then stays blocked, one read fails per `input_stall_ms`, which lets the edits behind it through.
 - After `shutdown`, `exit` or a disconnect, all requests Heme has accepted are settled within `grace_ms` of the last completed one. The process still cannot exit until every provider returns. One that never returns keeps it alive.
 
 ## Not included

@@ -97,7 +97,8 @@ Heme ends an unfinished progress stream just before the reply. Under
 `heme_concurrent`, `workspace.flush(mut client)` delivers messages while the
 hook is still running. Other runners send them in order with the reply.
 `initialize` cannot be cancelled, but `workspace.is_cancelled()` turns true
-when a departed editor's grace period expires.
+when a departed editor's grace period expires. It also does if the editor fills the
+input queue during the hook and `input_stall_ms` passes. The reply is still sent.
 
 After a rejection or an invalid result, the messages already sent precede the
 error. Heme then forgets the prompts, the token and the offered capabilities,

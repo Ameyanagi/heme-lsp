@@ -34,7 +34,7 @@ priv struct ReadJob {
 
 // A worker holds the slot until its provider returns. The id leaves earlier
 // if a cancellation answers it, so the late result has no request to answer.
-priv struct ReadSlot { busy: bool = false, id: Option<jsonrpc.Id> = .None, revision: u64 = 0 }
+priv struct ReadSlot { busy: bool = false, id: Option<jsonrpc.Id> = .None, revision: u64 = 0, order: u64 = 0 }
 
 // Lives exactly as long as a waiting or running read needs it.
 priv linear struct Snapshot { revision: u64, bytes: u64, readers: u64, document: Shared<Document> }
@@ -45,6 +45,8 @@ priv linear struct ReadPool {
     waiting: Vec<ReadJob> = []
     slots: Vec<ReadSlot> = []
     snapshots: Vec<Snapshot>
+    // Reads started so far. Orders the running ones without a clock.
+    started: u64 = 0
 }
 
 // No slots means that every request runs on the service thread.
@@ -141,6 +143,22 @@ priv fn settle_reads(mut t: Traffic, flags: Vec<Cancellation>, target: Option<js
     }
 }
 
+// Give up the read that has run longest and still owes a reply. Its worker and
+// snapshot stay occupied until the provider returns.
+priv fn fail_oldest_read(mut t: Traffic, flags: Vec<Cancellation>) -> bool {
+    let oldest: Option<u64> = .None
+    for i in 0..t.reads.slots.len() {
+        if t.reads.slots[i].id.is_none() { continue }
+        if oldest is .Some(best) && t.reads.slots[best].order <= t.reads.slots[i].order { continue }
+        oldest = .Some(i)
+    }
+    let .Some(slot) = oldest else { return false }
+    let owner = std.mem.take(mut t.reads.slots[slot].id)
+    if owner is .Some(id) { queue_output(mut t, failed_reply(id)) }
+    flags[slot].cancel()
+    true
+}
+
 // Shutdown and the end of the connection come after the replies to every
 // earlier read, as they would on one thread.
 priv fn waits_for_reads(t: Traffic) -> bool {
@@ -183,8 +201,15 @@ priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job
     let bytes = snapshot_size(doc)
     let room: ReadRoom = execution.traffic.with { mut t => {
         // A cancellation or an abort already settled the request.
-        if t.closed || t.running.is_none() { t.busy = false; return ReadRoom.Gone }
-        if !t.reads.has_room(doc.revision, bytes) { return ReadRoom.Full }
+        if t.closed || t.running.is_none() {
+            leave_service(mut t)
+            return ReadRoom.Gone
+        }
+        if !t.reads.has_room(doc.revision, bytes) {
+            t.callback = .None
+            t.parked = true
+            return ReadRoom.Full
+        }
         let i = t.reads.find(doc.revision)
         ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
     } }
@@ -206,11 +231,18 @@ priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job
     }
 }
 
+// The service thread is done with a read that it routed.
+priv fn leave_service(mut t: Traffic) {
+    t.busy = false
+    t.callback = .None
+    t.parked = false
+}
+
 // Ownership of the reply moves from running to the pool in one step.
 priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shared<Document>, bytes: u64) {
     execution.traffic.with { mut t => {
         let owned = !t.closed && t.running.is_some()
-        t.busy = false
+        leave_service(mut t)
         t.running = .None
         if !owned { return }
         let i = t.reads.find(job.revision)
@@ -237,7 +269,10 @@ priv fn take_read(execution: Execution) -> ReadStep {
         if slot == t.reads.slots.len() { return (ReadStep.Idle, false) }
         let .Ok(job) = try t.reads.waiting.remove(0) else { return (ReadStep.Idle, false) }
         let document = t.reads.snapshots[t.reads.find(job.revision)].document.share()
-        t.reads.slots[slot] = ReadSlot { busy: true, id: .Some(job.id.clone()), revision: job.revision }
+        t.reads.started += 1
+        t.reads.slots[slot] = ReadSlot {
+            busy: true, id: .Some(job.id.clone()), revision: job.revision, order: t.reads.started
+        }
         reset_flag(execution.read_flags[slot], t.expired)
         (ReadStep.Run { slot, job: move job, document: move document }, !t.reads.waiting.is_empty())
     } }
@@ -266,7 +301,9 @@ priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Docum
         let done = std.mem.replace(mut t.reads.slots[slot], ReadSlot {})
         t.reads.release(done.revision)
         renew_grace(mut t, now)
+        note_progress(mut t, now)
         if done.id.is_some() && !t.closed { queue_output(mut t, move out) }
+        track_output(mut t, now)
     } }
     Shared.release(move document)
     wake(execution.output)

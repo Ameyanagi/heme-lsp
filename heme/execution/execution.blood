@@ -40,6 +40,14 @@ priv linear struct Traffic {
     // True when cancellation of running should interrupt the current callback.
     // A read waiting for space may own running during an unrelated timeout.
     cancellable: bool = false
+    // When the callback on the service thread started. None while that thread is
+    // idle, holds a parked read or sends finished replies.
+    callback: Option<u64> = .None
+    // A read without room keeps running and busy, also during a timer callback.
+    parked: bool = false
+    blocked: Option<Blocked> = .None
+    // Since when output has been full. That time counts against nobody.
+    full_at: Option<u64> = .None
     live_work: Option<ProgressToken> = .None
     // Tokens of creations in output, which the editor cannot have seen yet.
     unseen: Vec<ProgressToken> = []
@@ -69,8 +77,9 @@ priv enum Step { Run { job: Job }, Idle, Done }
 
 /// Runs one connection with cancellation, independent of any transport. Use
 /// one thread for each role. An input thread calls offer, announce, wait_room,
-/// expire and end_input. The thread that owns the service calls run. An output
-/// thread calls next_output. With read limits, more threads call run_reads.
+/// expire, relieve and end_input. The thread that owns the service calls run.
+/// An output thread calls next_output. With read limits, more threads call
+/// run_reads.
 /// The heme_concurrent package does this for stdio.
 pub struct Execution {
     priv traffic: std.sync.Mutex<Traffic>
@@ -225,7 +234,12 @@ pub fn Execution.offer(execution: Execution, move incoming: Incoming) -> Option<
 }
 
 priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
-    let left = execution.traffic.with { mut t => admit(mut t, execution, move incoming, now) }
+    let left = execution.traffic.with { mut t => {
+        let refused = admit(mut t, execution, move incoming, now)
+        if refused.is_none() { t.blocked = .None }
+        track_output(mut t, now)
+        refused
+    } }
     if left.is_none() {
         wake(execution.work)
         wake(execution.output)
@@ -248,8 +262,7 @@ priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now
         queue_output(mut t, cancelled_reply(id))
         return .None
     }
-    let crowded = t.queue.len() >= t.limits.messages ||
-        (!t.queue.is_empty() && t.bytes + incoming.size > t.limits.bytes)
+    let crowded = lacks_room(t, incoming.size)
     if crowded { return .Some(move incoming) }
     let exits = is_exit(incoming.work)
     if exits {
@@ -276,17 +289,26 @@ priv fn renew_grace(mut t: Traffic, now: u64) {
 /// again before any other. A shutdown or exit then starts the time limit
 /// applied by expire, though it still waits for its turn outside the queue.
 /// Without this, callbacks that only a stop can end would keep the queue full.
-/// Any other message has no effect. Call this before every expire and
-/// wait_room while holding the message. Repeating it never extends the limit,
-/// and restores one that the refusal of an earlier shutdown has cleared.
+/// Any message without queue space starts the clock used by relieve. Call this
+/// before every expire, relieve and wait_room while holding the message.
+/// Repeating it never extends a limit, and restores one that the refusal of an
+/// earlier shutdown has cleared.
 pub fn Execution.announce(execution: Execution, incoming: Incoming) {
     announce_at(execution, incoming, std.perf.now_ns())
 }
 
 priv fn announce_at(execution: Execution, incoming: Incoming, now: u64) {
     let exits = is_exit(incoming.work)
-    if !exits && !starts_shutdown(incoming.work) { return }
+    let stops = exits || starts_shutdown(incoming.work)
+    // A cancellation needs no queue space. It only ever waits for output.
+    let queues = !(incoming.work is .Cancel(_))
     execution.traffic.with { mut t => {
+        if !queues || !lacks_room(t, incoming.size) {
+            t.blocked = .None
+        } else if t.blocked.is_none() {
+            t.blocked = .Some(Blocked { at: now, size: incoming.size })
+        }
+        if !stops { return }
         // Nothing can take back an exit. A server can still refuse a shutdown,
         // and complete then withdraws the limit as for any queued one.
         if exits { t.departed = true }
@@ -358,6 +380,9 @@ pub fn Execution.abort(execution: Execution) {
         t.closed = true
         t.running = .None
         t.live_work = .None
+        t.callback = .None
+        t.parked = false
+        t.blocked = .None
         t.unseen.clear()
         t.queue.clear()
         t.shutdowns = 0
@@ -386,9 +411,11 @@ priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u
             if waits_for_reads(t) { return Step.Idle }
             let .Ok(next) = try t.queue.remove(0) else { return if t.ended { Step.Done } else { Step.Idle } }
             t.bytes -= next.size
+            note_progress(mut t, now)
             move next
         }
         t.busy = true
+        t.callback = .Some(now)
         t.running = job.id.clone()
         t.cancellable = job.id.is_some()
         execution.current.flag.store(t.expired, .Release)
@@ -407,7 +434,9 @@ priv fn Execution.complete(execution: Execution, request: bool, shutdown: bool, 
         t.busy = false
         t.running = .None
         t.live_work = .None
+        t.callback = .None
         renew_grace(mut t, now)
+        note_progress(mut t, now)
         if shutdown && t.shutdowns > 0 { t.shutdowns -= 1 }
         if shutdown && refused && !t.departed {
             t.stopping = .None
@@ -425,6 +454,7 @@ priv fn send_output(execution: Execution, move bytes: std.bytes.Bytes, role: Out
     let pending: Option<std.bytes.Bytes> = .Some(move bytes)
     loop {
         let item = std.mem.replace(mut pending, move Option<std.bytes.Bytes>.None)
+        let now = std.perf.now_ns()
         let (left, open) = execution.traffic.with { mut t => {
             if t.closed { return (Option<std.bytes.Bytes>.None, false) }
             // Retest after any wait for output space. A cancellation may
@@ -438,6 +468,7 @@ priv fn send_output(execution: Execution, move bytes: std.bytes.Bytes, role: Out
             if role is .End { t.live_work = .None }
             if role is .Create(token) { queue_creation(mut t, token) }
             if move item is .Some(value) { queue_output(mut t, move value) }
+            track_output(mut t, now)
             (Option<std.bytes.Bytes>.None, true)
         } }
         if !open { return false }
@@ -504,6 +535,11 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
             // Cancelling the parked read must not cancel this unrelated callback.
             // next_job sets the flag again for the next ordinary request.
             if id.is_some() { t.cancellable = false }
+            // An earlier timer may have been told to stop. This one was not.
+            if id.is_some() {
+                t.callback = .Some(now)
+                reset_flag(execution.current, t.expired)
+            }
             id
         } }
         if due is .Some(id) {
@@ -512,7 +548,11 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
             // This is progress like any other callback. A shutdown in the queue
             // holds back every later deadline, so only the limits that were due
             // before it arrived can renew the grace period, once each.
-            execution.traffic.with { mut t => renew_grace(mut t, std.perf.now_ns()) }
+            // The parked read is no closer to its place, so input stays blocked.
+            execution.traffic.with { mut t => {
+                t.callback = .None
+                renew_grace(mut t, std.perf.now_ns())
+            } }
             return if send_replies(execution, move replies) { .Ran } else { .Done }
         }
     }
@@ -571,12 +611,16 @@ priv fn send_replies(execution: Execution, move replies: ReplyBatch) -> bool {
 /// as written and releases its space.
 pub fn Execution.next_output(execution: Execution) -> Option<Vec<std.bytes.Bytes>> {
     loop {
+        let now = std.perf.now_ns()
         let (batch, closed): (Vec<std.bytes.Bytes>, bool) = execution.traffic.with { mut t => {
             t.writing = t.output.len()
             t.writing_bytes = t.output_bytes
             t.output_bytes = 0
             t.unseen.clear()
-            (std.mem.take(mut t.output), t.closed)
+            let taken = std.mem.take(mut t.output)
+            // The batch now counts as writing, so look only after it has moved.
+            track_output(mut t, now)
+            (move taken, t.closed)
         } }
         wake(execution.input_room)
         wake(execution.output_room)
