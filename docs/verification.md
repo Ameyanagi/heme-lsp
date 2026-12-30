@@ -162,6 +162,14 @@ The [edit model](../verification/rename_tests.blood) proposes a two-file rename,
 
 The model covers the effects of these seven editor operations on two named targets and a third independent buffer. The client tests also exercise arbitrary positions, encodings, fallback edits and refusal cases. Each mutation test explicitly sets `BLOOD_NO_VERDICT_CACHE=1` for both executions so a reused baseline cannot count as a new run.
 
+## Edits that include a closed file
+
+The [closed-file model](closed-verification.md) exercises a rename across
+an open buffer and a file whose text the provider supplied. It checks that
+an alias, a newer open, a hidden buffer or an inconsistent input cannot
+leave the test client with half a rename. Disk writes and buffers the
+editor never announced are [outside this model](closed-files.md).
+
 ## Server-initiated progress
 
 The [work-done progress model](progress-verification.md) covers 34 states and 400 transitions, including cancellation, token reuse and replies to an earlier creation. The verification checks the exact counterexamples for two deliberately faulty adapters. Progress delivered during a running callback is covered separately by native execution tests. The [token reuse tests](../heme/execution/progress_reuse_tests.blood) replay all 8,192 combinations of polling, flushing, writing, recreating a stream and cancelling it at each of seven points.
