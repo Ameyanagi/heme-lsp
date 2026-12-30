@@ -263,7 +263,9 @@ The wire tests exercise all 95 distinct method names in the [LSP 3.18 model](htt
 - [Eight further incoming methods](verification/lsp_incoming_tests.blood) include inline completion, multi-range formatting, virtual documents, cancellation, progress, tracing and exit.
 - The editor-facing suite checks [requests](verification/server_to_client_requests_tests.blood) and [notifications](verification/server_to_client_notifications_tests.blood) for [22 outgoing methods](verification/server_to_client_inventory_tests.blood).
 
-Method coverage says which conversations were exercised. Some optional fields and capability combinations remain unsupported. By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy. For expensive hovers, completions, outlines or navigation queries, [parallel reads](docs/parallel.md) and [indexed reads](docs/indexed-reads.md) let later edits proceed while workers answer from immutable snapshots.
+The [coverage report](docs/protocol-coverage.md) measures successful conversations. Some optional fields and capability combinations remain unsupported.
+
+By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy. For expensive hovers, completions, outlines or navigation queries, [parallel reads](docs/parallel.md) and [indexed reads](docs/indexed-reads.md) let later edits proceed while workers answer from immutable snapshots. See [how to run a provider](docs/architecture.md#choose-how-to-run-a-provider) to choose a callback and driver.
 
 ## Verify a change
 

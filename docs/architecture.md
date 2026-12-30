@@ -90,9 +90,13 @@ Changing one line can affect later lexical state, references elsewhere or diagno
 
 An editor reports sequential changes through `didChange`. A [text document edit](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocumentEdit) travels in the other direction. All of its ranges refer to the same original snapshot. The framework keeps these two operations separate.
 
-A handler builds a `WorkspaceEdit` from one or more open documents. Each proposal retains a connection-local revision as well as the editor's version. The revision changes on a new open, committed content change or full recovery. Before serialization, `Workspace.prepare_edit` checks every target and rejects duplicate document groups. It sorts each group stably by start position and walks the sorted endpoints once. A second insert at the same point preserves its order. A replacement may follow these inserts. Any overlap with an earlier replacement fails. Endpoints must be exact scalar boundaries within the line. The output limit applies to the edited document as well.
+A handler builds a `WorkspaceEdit`. For an open document the proposal keeps a connection-local revision as well as the editor's version. The revision changes on a new open, a committed change or full recovery. `Workspace.prepare_edit` rechecks it before serialization. For a [closed file](closed-files.md), the provider supplies the original text so Heme can check ranges. The editor receives a null version. The provider is responsible for checking whether the file on disk changed.
 
-The [code action handler](actions.md) returns edit literals. An edit can be [resolved later](resolution.md) against the same snapshot. A prepared response contains only standard `documentChanges` with URI and version. Neither document lifetimes nor the application of an action can be enforced on a remote client by a server after it replies. A client should discard actions when their target closes or changes. The test client retains revisions for actions it obtains and checks all versions before applying the first change. The VS Code Notes example also drops late provider responses.
+Heme rejects duplicate document groups. Within a group it orders edits stably by start position and checks the sorted endpoints against the original text. Inserts at the same point keep their order. A replacement may follow them, and no edit may overlap an earlier replacement. Endpoints must be scalar boundaries within the line. The edited text must fit the document limit.
+
+A prepared response preserves the requested order of text groups and [file operations](resource-edits.md) in `documentChanges`. Annotations can describe a group or require confirmation. A [snippet edit](snippet-edits.md) can carry placeholders for the editor to expand. Heme checks editor support and uses a plain fallback only when the provider supplied one.
+
+A [code action](actions.md) can contain the edit or [resolve it later](resolution.md) against the same snapshot. The editor controls application after the reply. It should discard an action if its target changes or closes. The test client retains the revisions for actions it obtains, checks every version before applying the first change and refuses edits that need an interactive snippet session.
 
 ## Lessons from other servers
 
@@ -100,6 +104,21 @@ The [code action handler](actions.md) returns edit literals. An edit can be [res
 - [async-lsp](https://docs.rs/async-lsp/latest/async_lsp/) and [rust-analyzer](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/architecture.md) illustrate how to keep changes ordered and let readers analyze stable revisions.
 - The [Node LSP implementation](https://github.com/microsoft/vscode-languageserver-node) and [pygls](https://pygls.readthedocs.io/) are useful references for position handling and registration-driven capabilities.
 - Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/jsonrpc) and [verify](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) packages supply a codec and a separate way to explore finite models. Only the codec belongs to the runtime dependency graph.
+
+## Choose how to run a provider
+
+Heme keeps mutable state in one service per connection. You can change where work runs without changing how the editor sends requests.
+
+| What the provider needs | Starting point | What can happen while it runs |
+| --- | --- | --- |
+| Ordered access to service state | [`Handlers<S>`](provider-design.md) and `Server.serve_stdio` | The next message waits for the callback to return. |
+| A cancellation flag, progress or a different stream | [`heme_concurrent.serve_transport`](transports.md) | The driver can read cancellation and drain flushed output. Service callbacks stay ordered. |
+| An editor answer in the middle of a command | [`RoundTrip<S>`](roundtrips.md) | The service handles edits and other requests before resuming the command. Recheck any saved document identity. |
+| A slow read over a single document | [`Reads`](parallel.md) | A worker borrows an immutable revision. Later edits can commit before the answer arrives. |
+| A read over a shared project index | [`SnapshotReads<I>`](indexed-reads.md) | Workers share a pinned index revision. The provider decides when its key changes. |
+| Fast reads while diagnostics run | [`ctx.offer_reads()`](parallel.md#serve-reads-during-a-slow-analysis) | Eligible same-document reads can use the just-committed text during analysis. An intervening edit closes the offer. |
+
+A [request observer](request-hooks.md#observers-logtrace-and-notifications) can measure dispatch and the eventual outcome separately. [Partial results](partial-results.md) let a service provider send validated pages. Worker callbacks return one answer.
 
 ## Scheduling boundary
 
