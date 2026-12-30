@@ -1,0 +1,199 @@
+namespace conformance
+
+// A line is empty or contains one scalar. The abstract model only knows
+// which lines have text. Refinement must retain every actual scalar and
+// separator, including ones a shortest path to a shape would never use.
+@derive(Copy, Eq, Show)
+priv enum Glyph { Empty, Latin, Water, Scope }
+
+@derive(Copy, Eq, Show)
+priv enum BreakKind { Lf, Cr, CrLf }
+
+@derive(Copy, Eq, Show)
+priv enum LineOp { Left { glyph: Glyph }, Right { glyph: Glyph }, Between { kind: BreakKind } }
+
+@derive(Copy, Eq, std.Hash)
+priv struct Shape { left: bool = false, right: bool = false, corrupt: bool = false }
+
+@derive(Copy)
+priv struct TwoLines {}
+
+impl verify.Named<LineOp> for TwoLines {
+    fn action_name(_m: Self, op: LineOp) -> str { "$op" }
+}
+
+impl verify.Model<Shape, LineOp> for TwoLines {
+    fn init(_m: Self, mut out: Vec<Shape>) { out.push(Shape {}) }
+    fn actions(_m: Self, _s: Shape, mut out: Vec<LineOp>) {
+        for glyph in [Glyph.Latin, Glyph.Water, Glyph.Scope, Glyph.Empty] {
+            out.push(.Left(glyph))
+            out.push(.Right(glyph))
+        }
+        for kind in [BreakKind.Lf, BreakKind.Cr, BreakKind.CrLf] { out.push(.Between(kind)) }
+    }
+    fn step(_m: Self, s: Shape, op: LineOp) -> Option<Shape> {
+        let next = s
+        match op {
+            .Left(g) => { next.left = g != Glyph.Empty },
+            .Right(g) => { next.right = g != Glyph.Empty },
+            .Between(_) => (),
+        }
+        .Some(next)
+    }
+}
+
+priv fn letter(g: Glyph) -> str {
+    match g { .Empty => "", .Latin => "a", .Water => "水", .Scope => "🔬" }
+}
+
+priv fn separator(k: BreakKind) -> str {
+    match k { .Lf => "\n", .Cr => "\r", .CrLf => "\r\n" }
+}
+
+// Deliberately independent of Encoding.units and Document.position_at.
+priv fn width(g: Glyph, encoding: heme.Encoding) -> u64 {
+    match g {
+        .Empty => 0,
+        .Latin => 1,
+        .Water => if encoding is .Utf8 { 3 } else { 1 },
+        .Scope => match encoding { .Utf8 => 4, .Utf16 => 2, .Utf32 => 1 },
+    }
+}
+
+priv struct LineImage {
+    doc: heme.Document
+    left: Glyph = .Empty
+    right: Glyph = .Empty
+    split: BreakKind = .Lf
+}
+
+// Every accepted image has already passed the exact byte, line and
+// position checks below. The URI, version and encoding are fixed per run.
+impl std.Eq for LineImage {
+    fn eq(a: Self, b: Self) -> bool {
+        a.left == b.left && a.right == b.right && a.split == b.split && a.doc.text() == b.doc.text()
+    }
+}
+
+priv fn empty_lines(encoding: heme.Encoding) -> LineImage {
+    LineImage { doc: heme.Document.new("untitled:pair", "test", 1, "\n", encoding) }
+}
+
+priv struct LineEditor {
+    image: LineImage
+    encoding: heme.Encoding
+    short_column: bool = false
+    reach: verify.ReachTracker = verify.ReachTracker.new()
+}
+
+impl verify.Snapshot<LineImage> for LineEditor {
+    fn save(editor: Self) -> LineImage { editor.image.clone() }
+    fn restore(mut editor: Self, move snap: LineImage) { editor.image = move snap }
+}
+
+priv fn line_edge(i: u64, g: Glyph, encoding: heme.Encoding) -> heme.Position {
+    heme.Position { line: i, character: width(g, encoding) }
+}
+
+priv fn exact_lines(image: LineImage, encoding: heme.Encoding) -> bool {
+    let left = letter(image.left)
+    let right = letter(image.right)
+    let middle = separator(image.split)
+    let doc = image.doc
+    if doc.text() != "$left$middle$right" || doc.line_count() != 2 || doc.encoding() != encoding { return false }
+    if doc.line(0) != .Some(left) || doc.line(1) != .Some(right) { return false }
+    let start = heme.Position { line: 1, character: 0 }
+    for (point, offset) in [
+        (line_edge(0, image.left, encoding), left.len()),
+        (start, left.len() + middle.len()),
+        (line_edge(1, image.right, encoding), doc.text().len()),
+    ] {
+        if doc.offset_at(point) != .Some(offset) || doc.position_at(offset) != .Some(point) { return false }
+    }
+    true
+}
+
+impl verify.Sut<Shape, LineOp> for LineEditor {
+    fn reset(mut editor: Self) {
+        editor.image = empty_lines(editor.encoding)
+        editor.reach = verify.ReachTracker.new()
+        editor.reach.expect(.Reachable, "break after an emoji")
+        editor.reach.expect(.Reachable, "delete after CRLF")
+        editor.reach.expect(.Reachable, "extend CR before text")
+    }
+    fn observe(editor: Self) -> Shape {
+        Shape {
+            left: editor.image.left != Glyph.Empty, right: editor.image.right != Glyph.Empty,
+            corrupt: !exact_lines(editor.image, editor.encoding)
+        }
+    }
+    fn apply(mut editor: Self, op: LineOp) fails { verify.Refused } {
+        let a = heme.Position { line: 0, character: 0 }
+        let b = heme.Position { line: 1, character: 0 }
+        let end_a = line_edge(0, editor.image.left, editor.encoding)
+        let end_b = line_edge(1, editor.image.right, editor.encoding)
+        // Negative control. Only replacing a separator after a non-BMP
+        // scalar exposes an implementation that counts this scalar as one.
+        if editor.short_column && editor.image.left is .Scope && op is .Between(_) { end_a.character = 1 }
+        let (span, replacement) = match op {
+            .Left(g) => (heme.Range { start: a, end: end_a }, letter(g)),
+            .Right(g) => (heme.Range { start: b, end: end_b }, letter(g)),
+            .Between(k) => (heme.Range { start: end_a, end: b }, separator(k)),
+        }
+        let .Some(next) = editor.image.doc.replace(span, replacement, 1) else { fail verify.Refused {} }
+        // These observations span snapshots and never influence an edit.
+        if editor.image.left is .Scope && op is .Between(_) {
+            editor.reach.reachable("break after an emoji")
+        }
+        if editor.image.split is .CrLf && editor.image.right is .Water && op is .Right(.Empty) {
+            editor.reach.reachable("delete after CRLF")
+        }
+        if editor.image.split is .Cr && editor.image.right is .Scope && op is .Between(.CrLf) {
+            editor.reach.reachable("extend CR before text")
+        }
+        editor.image.doc = move next
+        match op {
+            .Left(g) => { editor.image.left = g },
+            .Right(g) => { editor.image.right = g },
+            .Between(k) => { editor.image.split = k },
+        }
+    }
+}
+
+priv fn line_refinement(encoding: heme.Encoding) -> ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<TwoLines, Shape, LineOp>(TwoLines {})
+    let space = spec.explore(.{ name: "two lines", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 4 && space.generated_edges() == 44
+    let editor = LineEditor { image: empty_lines(encoding), encoding }
+    let proof = spec.try_refine(space, mut editor, .{ name: "two line edits" }, |s: Shape| -> Shape { s })
+    proof.assert_proved()
+    let .Proved { stats: verify.ProofStats.Graph { states, edges, depth, folded, .. } } = proof else {
+        std.test.fail_msg("Expected a completed snapshot graph")
+        return ReplayCoverage { states: 0, edges: 0, depth: 0, goals: 0 }
+    }
+    assert states == 48 && edges == 528 && folded == 0
+    editor.reach.assert_all()
+    ReplayCoverage { states, edges, depth, goals: editor.reach.sites_len() }
+}
+
+@tag("model")
+test "editing two lines refines every scalar and line ending in all position encodings" {
+    for encoding in [heme.Encoding.Utf8, heme.Encoding.Utf16, heme.Encoding.Utf32] {
+        let _ = line_refinement(encoding)
+    }
+}
+
+@tag("model")
+test "refinement finds a UTF-16 counterexample beyond the shortest abstract prefixes" {
+    let spec = verify.spec<TwoLines, Shape, LineOp>(TwoLines {})
+    let space = spec.explore(.{ name: "two lines", deadlock: true })
+    let editor = LineEditor { image: empty_lines(.Utf16), encoding: .Utf16, short_column: true }
+    // The shortest path to each non-empty line uses ASCII.
+    spec.try_conform(space, mut editor, .{ name: "representative only" }).assert_proved()
+    let proof = spec.try_refine(space, mut editor, .{ name: "split scalar" }, |s: Shape| -> Shape { s })
+    let .Violated { witness: verify.Witness.Edge { steps, .. }, .. } = proof else {
+        std.test.fail_msg("Expected a concrete UTF-16 counterexample")
+        return
+    }
+    assert steps == [LineOp.Left(.Scope), LineOp.Between(.Lf)]
+}

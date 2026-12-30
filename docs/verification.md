@@ -20,10 +20,10 @@ blood test --frozen --tag model --skip-tag native --engine vm
 
 The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test prints the table. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
-The [reporter](../verification/coverage_tests.blood) uses [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. A successful run has four measurements.
+The [reporter](../verification/coverage_tests.blood) uses [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
 
-- **States** counts the distinct abstract states the implementation replay reached.
-- **Transitions** counts the legal directed edges actually checked by `try_conform`. It must agree with the exhausted model graph. Unknown, bounded and sampled verdicts fail this gate.
+- **States** counts the distinct states the implementation replay reached. A refinement row counts concrete snapshots.
+- **Transitions** counts the directed edges checked by `try_conform` or `try_refine`. In a conformance row this must agree with the exhausted model graph. Each refinement checks the expected number of concrete states and edges. Unknown, bounded and sampled verdicts fail this gate.
 - **Depth** is the longest shortest path to a state. An edge check also takes the next action.
 - **Goals** counts named behaviors witnessed on those edges. A `verify.ReachTracker` registers each goal before the scan. If a goal never occurs the test fails, even when the state and edge counts stay constant. For instance, the overlay model must hide a broken edit and recover on a full replacement.
 
@@ -63,6 +63,14 @@ Two more runs enable initialization and shutdown hooks. Each adds an initializat
 Run the public protocol models with `blood test --frozen --tag model`. The lifecycle test lives in [verification/lifecycle_tests.blood](../verification/lifecycle_tests.blood). Read `step` for the rules, `apply` for what goes through the server and `observe` for the checks visible to an editor.
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
+
+## When two lines look the same to the model
+
+The [edit refinement](../verification/refinement_tests.blood) describes two lines. Each can be empty or contain text. The four abstract states have eleven possible edits each. A shortest path to a non-empty line inserts `a`. A bug limited to the line break after an emoji could pass all 44 of those checks.
+
+Blood's `verify.Snapshot` saves the actual document, including its line index. `try_refine` visits all combinations of two line contents (empty, `a`, `水` or `🔬`) and one line ending (LF, CR or CRLF). This gives 48 concrete states and 528 transitions per position encoding. The test compares exact text, line contents, byte offsets and positions to an independent table. It holds document version constant and exercises `Document.replace` directly. Version ordering and stale edits belong to the overlay and rename models.
+
+The negative control counts the emoji as one UTF-16 unit when replacing a line break. Conformance must miss this particular fault. Refinement must find exactly `Left(Scope)`, `Between(Lf)`. Run `blood test --frozen -k 'refinement finds'` to check the counterexample.
 
 ## Queue ordering under cancellation
 
