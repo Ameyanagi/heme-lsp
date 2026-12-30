@@ -12,7 +12,10 @@ if [[ $suite != underflow ]]; then
     blood test --frozen --asan
 fi
 if [[ $suite != asan ]]; then
-    blood test --frozen --guard=underflow
+    # The report replays every model in one test. Guarding each allocation
+    # takes several minutes here. Keep normal and per-model limits intact.
+    blood test --frozen --guard=underflow \
+        --timeout='conformance.report successful graph replays and named transition coverage=600'
 fi
 if [[ $suite == underflow ]]; then
     exit 0
