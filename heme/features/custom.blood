@@ -1,0 +1,434 @@
+namespace heme
+
+/// Maximum number of custom incoming methods per server.
+pub const MAX_CUSTOM_METHODS: u64 = 256
+/// Maximum UTF-8 byte length of a custom method name.
+pub const MAX_CUSTOM_METHOD_BYTES: u64 = 256
+
+/// Reason a custom incoming request or notification registration was rejected.
+@derive(Copy, Eq, Show)
+pub enum CustomRouteError {
+    InvalidName
+    ReservedMethod
+    BuiltinMethod
+    DuplicateMethod
+    TooManyMethods
+}
+
+/// Typed parameter decoding error for a custom incoming method.
+/// Custom requests report this as JSON-RPC `-32602` (`Invalid params`).
+@derive(Eq, Show)
+pub struct InvalidParams {
+    pub message: str
+}
+
+pub fn InvalidParams.new(move message: str) -> InvalidParams {
+    InvalidParams { message }
+}
+
+/// Borrowed JSON-RPC parameters for a custom incoming request or notification.
+/// Decode values with `std.Json` types instead of parsing raw JSON directly.
+@derive(Copy)
+pub struct CustomParams {
+    priv raw: Option<view str> = .None
+}
+
+pub fn CustomParams.empty() -> CustomParams { CustomParams {} }
+
+pub fn CustomParams.is_present(params: CustomParams) -> bool {
+    params.raw.is_some()
+}
+
+priv fn invalid_params_from_json(bad: std.json.Bad) -> InvalidParams {
+    let message = if bad.field is .Some(name) {
+        if bad.found is .Missing {
+            "Missing parameter field '$name'"
+        } else {
+            "Invalid parameter field '$name': expected ${bad.expected}"
+        }
+    } else {
+        "Invalid parameters: expected ${bad.expected}"
+    }
+    InvalidParams { message }
+}
+
+/// Decode required JSON-RPC parameters into a typed `std.Json` value.
+pub fn CustomParams.decode<T: std.Json>(params: CustomParams) -> T from {} fails { InvalidParams } {
+    let .Some(raw) = params.raw else { fail InvalidParams { message: "Missing parameters" } }
+    try {
+        std.json.Cursor.new(raw).decode<T>()?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            fail invalid_params_from_json(std.json.Bad { at, field, expected, found })
+        },
+    }
+}
+
+/// Decode optional JSON-RPC parameters, returning `None` when omitted on the wire.
+pub fn CustomParams.decode_optional<T: std.Json>(params: CustomParams) -> Option<T> from {} fails { InvalidParams } {
+    if params.raw.is_none() { return .None }
+    .Some(params.decode<T>()?)
+}
+
+/// Require omitted parameters or an empty object/array (`{}` or `[]`).
+pub fn CustomParams.expect_empty(params: CustomParams) fails { InvalidParams } {
+    let .Some(raw) = params.raw else { return }
+    let cursor = std.json.Cursor.new(raw)
+    let ok = try {
+        match cursor.kind()? {
+            .Object => cursor.next_field()?.is_none(),
+            .Array => cursor.next_elem()?.is_none(),
+            _ => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok { fail InvalidParams { message: "Expected no parameters" } }
+}
+
+/// Encode a typed JSON-RPC parameter container (object or array) and pass it
+/// to a callback as `CustomParams`, keeping direct handler tests free of raw JSON.
+pub fn CustomParams.with<T: std.Json, R>(value: T, body: CustomParams -> R fails E)
+    -> R fails { InvalidParams, E } {
+    let encoded = std.json.encode(value)
+    if (try jsonrpc.validate_params_bytes(encoded)).is_err() {
+        fail InvalidParams { message: "Custom parameters must encode as a JSON object or array" }
+    }
+    body(CustomParams { raw: .Some(encoded) })?
+}
+
+/// Run a custom request body with required decoded parameters, turning any
+/// `InvalidParams` failure into a JSON-RPC `-32602` reply.
+pub fn CustomParams.reply<T: std.Json>(params: CustomParams, body: T -> CustomReply) -> CustomReply {
+    let value = params.decode<T>() catch { e => return CustomReply.from_invalid(move e) }
+    body(value)
+}
+
+/// Run a custom request body with optional decoded parameters, turning any
+/// `InvalidParams` failure into a JSON-RPC `-32602` reply.
+pub fn CustomParams.reply_optional<T: std.Json>(params: CustomParams, body: Option<T> -> CustomReply) -> CustomReply {
+    let value = params.decode_optional<T>() catch { e => return CustomReply.from_invalid(move e) }
+    body(value)
+}
+
+/// Run a parameterless custom request body, rejecting non-empty parameters with `-32602`.
+pub fn CustomParams.reply_empty(params: CustomParams, body: () -> CustomReply) -> CustomReply {
+    params.expect_empty() catch { e => return CustomReply.from_invalid(move e) }
+    body()
+}
+
+/// Run a custom notification body with required decoded parameters, staying
+/// silent when parameters are missing or invalid.
+pub fn CustomParams.handle<T: std.Json>(params: CustomParams, body: T -> ()) {
+    if (try params.decode<T>()) is .Ok(value) { body(value) }
+}
+
+/// Run a custom notification body with optional decoded parameters, staying
+/// silent when parameters are invalid.
+pub fn CustomParams.handle_optional<T: std.Json>(params: CustomParams, body: Option<T> -> ()) {
+    if (try params.decode_optional<T>()) is .Ok(value) { body(value) }
+}
+
+/// Run a parameterless custom notification body, staying silent when unexpected
+/// parameters are supplied.
+pub fn CustomParams.handle_empty(params: CustomParams, body: () -> ()) {
+    if (try params.expect_empty()).is_ok() { body() }
+}
+
+priv enum CustomOutcome {
+    Value { json: str }
+    Null
+    Error { code: i32, message: str, data: Option<str> = .None }
+}
+
+/// Typed result or JSON-RPC error returned by a custom request handler.
+pub struct CustomReply {
+    priv outcome: CustomOutcome
+}
+
+pub fn CustomReply.value<T: std.Json>(value: T) -> CustomReply {
+    CustomReply { outcome: .Value(std.json.encode(value)) }
+}
+
+pub fn CustomReply.null() -> CustomReply {
+    CustomReply { outcome: .Null }
+}
+
+pub fn CustomReply.error(code: i32, move message: str) -> CustomReply {
+    let text = if message.is_empty() { "Custom request failed" } else { move message }
+    CustomReply { outcome: .Error { code, message: text } }
+}
+
+pub fn CustomReply.error_with_data<D: std.Json>(code: i32, move message: str, data: D) -> CustomReply {
+    let text = if message.is_empty() { "Custom request failed" } else { move message }
+    CustomReply { outcome: .Error { code, message: text, data: .Some(std.json.encode(data)) } }
+}
+
+pub fn CustomReply.invalid_params(move message: str) -> CustomReply {
+    let text = if message.is_empty() { "Invalid parameters" } else { move message }
+    CustomReply.error(INVALID_PARAMS, move text)
+}
+
+pub fn CustomReply.from_invalid(move error: InvalidParams) -> CustomReply {
+    CustomReply.invalid_params(move error.message)
+}
+
+pub fn CustomReply.answer<T: std.Json>(move answer: Answer<T>) -> CustomReply {
+    match move answer {
+        .Value(value) => CustomReply.value(value),
+        .Empty => CustomReply.null(),
+        .Error { code, message } => CustomReply.error(code, move message),
+    }
+}
+
+pub fn CustomReply.is_null(reply: CustomReply) -> bool {
+    reply.outcome is .Null
+}
+
+pub fn CustomReply.error_code(reply: CustomReply) -> Option<i32> {
+    match reply.outcome {
+        .Error { code, .. } => .Some(code),
+        _ => .None,
+    }
+}
+
+pub fn CustomReply.error_message(reply: CustomReply) -> Option<view str> from { reply } {
+    match reply.outcome {
+        .Error { message, .. } => .Some(message),
+        _ => .None,
+    }
+}
+
+/// Decode typed error `data` from an error reply in direct unit tests.
+pub fn CustomReply.error_data<D: std.Json>(reply: CustomReply) -> Option<D> from {} fails { std.json.Bad } {
+    match reply.outcome {
+        .Error { data: .Some(raw), .. } => .Some(std.json.Cursor.new(raw).decode<D>()?),
+        _ => .None,
+    }
+}
+
+/// Decode a successful `CustomReply` (including `null` via `Option<T>`) in direct unit tests.
+pub fn CustomReply.decode<T: std.Json>(reply: CustomReply) -> T from {} fails { std.json.Bad } {
+    match reply.outcome {
+        .Value(json) => std.json.Cursor.new(json).decode<T>()?,
+        .Null => std.json.Cursor.new("null").decode<T>()?,
+        .Error { .. } => fail std.json.Bad { at: 0, field: .None, expected: "result", found: .Missing },
+    }
+}
+
+@derive(Copy)
+priv enum CustomRoute<S> {
+    Request { run: fn(mut S, Workspace, CustomParams, mut Client) -> CustomReply }
+    Notification { run: fn(mut S, Workspace, CustomParams, mut Client) -> () }
+}
+
+/// Validated registry of custom incoming requests and notifications for a server.
+pub struct CustomMethods<S> {
+    priv routes: Map<str, CustomRoute<S>> = Map.new<str, CustomRoute<S>>()
+}
+
+pub fn CustomMethods.new<S: ?Discard>() -> CustomMethods<S> {
+    CustomMethods { routes: Map.new<str, CustomRoute<S>>() }
+}
+
+pub fn CustomMethods.len<S: ?Discard>(routes: CustomMethods<S>) -> u64 {
+    routes.routes.len()
+}
+
+pub fn CustomMethods.is_empty<S: ?Discard>(routes: CustomMethods<S>) -> bool {
+    routes.routes.is_empty()
+}
+
+pub fn CustomMethods.has_request<S: ?Discard>(routes: CustomMethods<S>, method: str) -> bool {
+    routes.routes.get_view_str(method) is .Some(.Request(_))
+}
+
+pub fn CustomMethods.has_notification<S: ?Discard>(routes: CustomMethods<S>, method: str) -> bool {
+    routes.routes.get_view_str(method) is .Some(.Notification(_))
+}
+
+priv fn is_builtin_lsp_method(method: str) -> bool {
+    match method {
+        // Lifecycle
+        "initialize" | "initialized" | "shutdown" | "exit" => true,
+        // Client, window and telemetry
+        "client/registerCapability" | "client/unregisterCapability"
+        | "window/showMessage" | "window/showMessageRequest" | "window/showDocument"
+        | "window/logMessage" | "window/workDoneProgress/create" | "window/workDoneProgress/cancel"
+        | "telemetry/event" => true,
+        // Text document synchronization
+        "textDocument/didOpen" | "textDocument/didChange" | "textDocument/willSave"
+        | "textDocument/willSaveWaitUntil" | "textDocument/didSave" | "textDocument/didClose"
+        | "textDocument/publishDiagnostics" => true,
+        // Notebook document synchronization
+        "notebookDocument/didOpen" | "notebookDocument/didChange"
+        | "notebookDocument/didSave" | "notebookDocument/didClose" => true,
+        // Language features and resolve/hierarchy methods (LSP 3.18)
+        "textDocument/declaration" | "textDocument/definition" | "textDocument/typeDefinition"
+        | "textDocument/implementation" | "textDocument/references"
+        | "textDocument/prepareCallHierarchy" | "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls"
+        | "textDocument/prepareTypeHierarchy" | "typeHierarchy/supertypes" | "typeHierarchy/subtypes"
+        | "textDocument/documentHighlight" | "textDocument/documentLink" | "documentLink/resolve"
+        | "textDocument/hover" | "textDocument/codeLens" | "codeLens/resolve"
+        | "textDocument/foldingRange" | "textDocument/selectionRange" | "textDocument/documentSymbol"
+        | "textDocument/semanticTokens/full" | "textDocument/semanticTokens/full/delta"
+        | "textDocument/semanticTokens/range"
+        | "textDocument/inlayHint" | "inlayHint/resolve"
+        | "textDocument/inlineValue" | "textDocument/moniker"
+        | "textDocument/diagnostic" | "textDocument/signatureHelp"
+        | "textDocument/completion" | "completionItem/resolve"
+        | "textDocument/codeAction" | "codeAction/resolve"
+        | "textDocument/documentColor" | "textDocument/colorPresentation"
+        | "textDocument/formatting" | "textDocument/rangeFormatting"
+        | "textDocument/rangesFormatting" | "textDocument/onTypeFormatting"
+        | "textDocument/rename" | "textDocument/prepareRename"
+        | "textDocument/linkedEditingRange" | "textDocument/inlineCompletion" => true,
+        // Workspace features (LSP 3.18)
+        "workspace/symbol" | "workspaceSymbol/resolve"
+        | "workspace/configuration" | "workspace/didChangeConfiguration"
+        | "workspace/workspaceFolders" | "workspace/didChangeWorkspaceFolders"
+        | "workspace/willCreateFiles" | "workspace/didCreateFiles"
+        | "workspace/willRenameFiles" | "workspace/didRenameFiles"
+        | "workspace/willDeleteFiles" | "workspace/didDeleteFiles"
+        | "workspace/didChangeWatchedFiles"
+        | "workspace/executeCommand" | "workspace/applyEdit"
+        | "workspace/textDocumentContent" | "workspace/textDocumentContent/refresh"
+        | "workspace/codeLens/refresh" | "workspace/semanticTokens/refresh"
+        | "workspace/inlineValue/refresh" | "workspace/inlayHint/refresh"
+        | "workspace/diagnostic" | "workspace/diagnostic/refresh"
+        | "workspace/foldingRange/refresh" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_custom_method(method: str) fails { CustomRouteError } {
+    if method.starts_with("$/") || method.starts_with("rpc.") {
+        fail CustomRouteError.ReservedMethod
+    }
+    if method.is_empty() || method.len() > MAX_CUSTOM_METHOD_BYTES
+        || method.starts_with("/") || method.ends_with("/") || method.contains("//") {
+        fail CustomRouteError.InvalidName
+    }
+    for c in method.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 || std.text.is_whitespace(c) {
+            fail CustomRouteError.InvalidName
+        }
+    }
+    if is_builtin_lsp_method(method) {
+        fail CustomRouteError.BuiltinMethod
+    }
+}
+
+priv fn CustomMethods.register<S: ?Discard>(mut routes: CustomMethods<S>, method: str, route: CustomRoute<S>)
+    fails { CustomRouteError } {
+    validate_custom_method(method)?
+    if routes.routes.contains(method) { fail CustomRouteError.DuplicateMethod }
+    if routes.routes.len() >= MAX_CUSTOM_METHODS { fail CustomRouteError.TooManyMethods }
+    routes.routes.insert(method.clone(), route)
+}
+
+/// Register a custom incoming JSON-RPC request handler.
+pub fn CustomMethods.request<S: ?Discard>(
+    mut routes: CustomMethods<S>,
+    method: str,
+    handler: fn(mut S, Workspace, CustomParams, mut Client) -> CustomReply,
+) fails { CustomRouteError } {
+    routes.register(method, .Request(handler))?
+}
+
+/// Register a custom incoming JSON-RPC notification handler.
+pub fn CustomMethods.notification<S: ?Discard>(
+    mut routes: CustomMethods<S>,
+    method: str,
+    handler: fn(mut S, Workspace, CustomParams, mut Client) -> (),
+) fails { CustomRouteError } {
+    routes.register(method, .Notification(handler))?
+}
+
+/// Register a custom incoming JSON-RPC request handler on `Handlers<S>`.
+pub fn Handlers.custom_request<S: ?Discard>(
+    mut handlers: Handlers<S>,
+    method: str,
+    handler: fn(mut S, Workspace, CustomParams, mut Client) -> CustomReply,
+) fails { CustomRouteError } {
+    handlers.custom.request(method, handler)?
+}
+
+/// Register a custom incoming JSON-RPC notification handler on `Handlers<S>`.
+pub fn Handlers.custom_notification<S: ?Discard>(
+    mut handlers: Handlers<S>,
+    method: str,
+    handler: fn(mut S, Workspace, CustomParams, mut Client) -> (),
+) fails { CustomRouteError } {
+    handlers.custom.notification(method, handler)?
+}
+
+priv fn encode_custom_reply(id: jsonrpc.Id, reply: CustomReply, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    match reply.outcome {
+        .Value(json) => {
+            if json.len() > MAX_MESSAGE_BYTES {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Custom response exceeds maximum message size", mut out)
+                return
+            }
+            if (try jsonrpc.encode_result_raw_into(id, json, mut out)).is_err() {
+                out.truncate(start)
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid custom response", mut out)
+                return
+            }
+            if out.len() - start > MAX_MESSAGE_BYTES {
+                out.truncate(start)
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Custom response exceeds maximum message size", mut out)
+            }
+        },
+        .Null => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message, data } => {
+            let text = if message.is_empty() { "Custom request failed" } else { message.clone() }
+            let too_big = text.len() > MAX_MESSAGE_BYTES
+                || (data is .Some(d) && d.len() > MAX_MESSAGE_BYTES)
+            if too_big {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Custom error exceeds maximum message size", mut out)
+                return
+            }
+            jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: text, data: data.clone() }, mut out)
+            if out.len() - start > MAX_MESSAGE_BYTES {
+                out.truncate(start)
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Custom error exceeds maximum message size", mut out)
+            }
+        },
+    }
+}
+
+// Dispatch custom requests only after built-in lifecycle and opt-in LSP methods.
+priv fn dispatch_custom_request<S: std.Storable>(
+    mut server: Server<S>,
+    req: jsonrpc.Request,
+    mut out: std.bytes.Bytes,
+    mut client: Client,
+) -> bool {
+    let .Some(.Request(run)) = server.handlers.custom.routes.get_view_str(req.method) else { return false }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding)
+    let params = match req.params {
+        .Some(raw) => CustomParams { raw: .Some(raw) },
+        .None => CustomParams {},
+    }
+    let reply = run(mut server.service, workspace, params, mut client)
+    encode_custom_reply(req.id, reply, mut out)
+    true
+}
+
+// Dispatch custom notifications only in Ready phase after built-in notifications.
+// Invalid parameters stay silent on the wire.
+priv fn dispatch_custom_notification<S: std.Storable>(
+    mut server: Server<S>,
+    note: jsonrpc.Notification,
+    mut client: Client,
+) {
+    let .Some(.Notification(run)) = server.handlers.custom.routes.get_view_str(note.method) else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding)
+    let params = match note.params {
+        .Some(raw) => CustomParams { raw: .Some(raw) },
+        .None => CustomParams {},
+    }
+    run(mut server.service, workspace, params, mut client)
+}
