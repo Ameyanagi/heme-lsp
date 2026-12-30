@@ -112,6 +112,144 @@ priv fn summary_of(body: str) -> EnvelopeSummary from {} {
     summary
 }
 
+test "malformed skipped members never turn a request into a close" {
+    let prefix = CLOSE[..CLOSE.len() - 1]
+    for suffix in [
+        r#","id":42, 123: "ignored"}"#,
+        r#","id":42, []: "ignored"}"#,
+        r#","id":"answer": "ignored"}"#,
+        r#","id":42 "extra":0}"#,
+        r#","extra":,"id":42}"#,
+        r#","extra":{"nested":[true,]}}"#,
+        r#","extra":{"key":0, 123:[]}}"#,
+        r#","extra":"\z"}"#,
+        r#","extra":"\u002x"}"#,
+        r#","extra":[1.2.3]}"#,
+        r#","extra":001}"#,
+        r#","extra":tru e}"#,
+        r#","extra":{"a":true]}"#,
+        r#","extra":0,}"#
+    ] {
+        let s = open_index()?
+        let summary = EnvelopeSummary {}
+        summarize(mut summary, prefix)
+        for i in 0..suffix.len() { summarize(mut summary, suffix[i..i + 1]) }
+        let replies = skipped_message(mut s, summary)?
+        assert replies.len() == 3 && error_code(replies)? == -32700
+        std.json.Cursor.new(replies[0]).field("id")?.as_null()?
+        assert s.service.closed.is_empty() && s.documents().needs_refresh("file:///a")
+    }
+}
+
+test "discarded data still observes UTF-8 and JSON depth limits" {
+    let s = ready_server()?
+    let prefix = r#"{"method":"x","ignored":"#
+    let suffix = r#","jsonrpc":"2.0","id":-7}"#
+    let summary = EnvelopeSummary {}
+    let valid = r#"[{"escaped":"\\\"\u003a","文":"🔬"},false,null,-0.1e+23]"#
+    let body: [u8] = "$prefix$valid$suffix"
+    for i in 0..body.len() { summarize(mut summary, body[i..i + 1]) }
+    let answer = skipped_message(mut s, summary)?
+    assert error_code(answer)? == -32602 && std.json.Cursor.new(answer[0]).field("id")?.as_i64()? == -7
+    let broken = EnvelopeSummary {}
+    summarize(mut broken, "$prefix\"")
+    summarize(mut broken, [0xf0u8, 0x9fu8])
+    summarize(mut broken, [0x80u8, 0xffu8])
+    summarize(mut broken, "\"$suffix")
+    assert error_code(skipped_message(mut s, broken)?)? == -32700
+    for depth in [std.json.MAX_DEPTH - 1, std.json.MAX_DEPTH] {
+        let nested = "[".repeat(depth)
+        nested.push("]".repeat(depth))
+        let result = skipped_message(mut s, summary_of("$prefix$nested$suffix"))?
+        let expected: i64 = if depth < std.json.MAX_DEPTH { -32602 } else { -32700 }
+        assert error_code(result)? == expected
+    }
+}
+
+@tag("property")
+test "fragmented omission preserves JSON syntax and a trailing request id" (seed: u64, mut t: std.Tape) {
+    let value = r#"[{"data":TEXT,"more":[true,false,null,{},-12.34e+5]}]"#.replace("TEXT", std.json.encode(t.utf8(32)))
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(r#"{"method":"test","jsonrpc":"2.0","ignored":"#)
+    let start = raw.len()
+    raw.push_str(value)
+    if t.pick(2) == 0 { raw.set(start + t.pick(value.len()), t.pick(256).to_u8()) }
+    raw.push_str(r#","\u0069d":"late"}"#)
+    let summary = EnvelopeSummary {}
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = std.num.min(raw.len(), at + t.pick(16) + 1)
+        summarize(mut summary, raw.view_range(at, end))
+        at = end
+    }
+    let s = ready_server()?
+    let answer = skipped_message(mut s, summary)?
+    assert answer.len() == 1
+    let id = std.json.Cursor.new(answer[0]).field("id")?
+    if complete_json(raw) ?? false {
+        assert error_code(answer)? == -32602 && id.as_str()? == "late"
+    } else {
+        assert error_code(answer)? == -32700
+        id.as_null()?
+    }
+}
+
+test "long skipped methods remain silent without hiding duplicate methods or request ids" {
+    let s = open_index()?
+    let method = "textDocument/didClose".repeat(250)
+    let note = CLOSE.replace(r#""method":"textDocument/didClose""#, r#""m\u0065thod":"LONG""#)
+    assert skipped_message(mut s, summary_of(note.replace("LONG", method)))?.is_empty()
+    let duplicate = note.replace(r#""LONG""#, r#""LONG","method":"textDocument/didClose""#)
+    assert skipped_message(mut s, summary_of(duplicate.replace("LONG", method)))?.is_empty()
+    let request = HOVER.replace("textDocument/hover", method)
+    let reply = skipped_message(mut s, summary_of(request))?
+    assert reply.len() == 1 && error_code(reply)? == -32600
+    assert std.json.Cursor.new(reply[0]).field("id")?.as_u64()? == 3
+    assert s.service.closed.is_empty() && s.documents().get("file:///a").get()?.text() == "hello"
+}
+
+test "skipped routing strings allow exactly four KiB of encoded content" {
+    let s = open_index()?
+    let prefix = "x".repeat(SUMMARY_STRING - 6)
+    for tail in ["abcdef", r#"\u0066"#, "🔬ab", r#"abcd\""#] {
+        let id = "$prefix$tail"
+        let raw = HOVER.replace(r#""id":3"#, r#""\u0069d":"ID""#.replace("ID", id))
+        let split = raw.find("xxxx")? + SUMMARY_STRING
+        let summary = EnvelopeSummary {}
+        summarize(mut summary, raw[..split])
+        summarize(mut summary, raw[split..])
+        let reply = skipped_message(mut s, summary)?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == std.json.key_str(id)?
+        let over = skipped_message(mut s, summary_of(raw.replace(id, "x$id")))?
+        assert over.len() == 1 && error_code(over)? == -32600
+        std.json.Cursor.new(over[0]).field("id")?.as_null()?
+    }
+}
+
+test "trailing whitespace does not consume space in a full routing summary" {
+    let prefix = r#"{"jsonrpc":"2.0","id":1,"result":"#
+    let number = "1".repeat(SUMMARY_LIMIT - prefix.len() - 1)
+    let summary = summary_of("$prefix$number}")
+    assert !summary.lost && summary.bytes.len() == SUMMARY_LIMIT
+    summarize(mut summary, " \r\n")
+    let s = index_server()
+    assert skipped_message(mut s, summary)?.is_empty()
+}
+
+test "a skipped null shutdown follows lifecycle checks without changing phase" {
+    let s = index_server()
+    let stop = r#"{"par\u0061ms" : null,"jsonrpc":"2.0","method":"shutdown","id":"stop"}"#
+    let before = skipped_message(mut s, summary_of(stop))?
+    assert before.len() == 1 && error_code(before)? == -32002
+    assert std.json.Cursor.new(before[0]).field("id")?.as_str()? == "stop"
+    let _ = s.handle(INIT)?
+    assert error_code(skipped_message(mut s, summary_of(stop))?)? == -32602
+    assert error_code(skipped_message(mut s, summary_of(stop.replace("null", r#"null,"params":{}"#)))?)? == -32600
+    let _ = s.handle(READY)?
+    assert s.handle(OPEN)?.len() == 1
+}
+
 test "the same request state rules apply to skipped bodies" {
     let s = index_server()
     let rejected = summary_of(HOVER)

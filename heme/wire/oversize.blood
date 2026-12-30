@@ -9,25 +9,31 @@ priv const SUMMARY_LIMIT: u64 = 65536
 priv const SUMMARY_STRING: u64 = 4096
 priv const SIZE_WARNING: str = "Heme skipped a message larger than 16 MiB. Reduce the document size and reopen it."
 
+@derive(Copy)
+priv enum SummaryStep { Value, FirstItem, FirstKey, Key, Colon, Scalar, Separator }
+
 priv struct EnvelopeSummary {
     bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    quoted: bool = false
-    start: u64 = 0
-    escaped: bool = false
-    omitted: bool = false
     lost: bool = false
-    depth: u64 = 0
-    arrays: u64 = 0
+    // Expected closing delimiters. A discarded member or array suppresses
+    // output until its own separator, even across nested containers.
+    stack: std.bytes.Bytes = std.bytes.Bytes.new()
     discard: u64 = 0
+    expect: SummaryStep = .Value
+    start: u64 = 0
+    quoted: bool = false
+    escaped: bool = false
+    hex: u8 = 0
+    omitted: bool = false
+    method_key: bool = false
+    omitted_method: bool = false
+    utf8: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-// Only routing fields are useful. Compare the unquoted key without
-// allocating, including for escaped keys such as "text\u0044ocument".
-priv fn routing_key(summary: EnvelopeSummary) -> bool {
-    let bytes: [u8] = summary.bytes
-    if summary.omitted || summary.start + 2 > bytes.len() || bytes[bytes.len() - 1] != '"' { return false }
-    let key = bytes[summary.start + 1..bytes.len() - 1]
-    match summary.depth {
+// Compare the unquoted key without allocating, including escaped keys such
+// as "text\u0044ocument". Only a completed key can start a discarded member.
+priv fn routing_key(key: [u8], depth: u64) -> bool {
+    match depth {
         1 => std.json.key_eq(key, "jsonrpc") || std.json.key_eq(key, "id") ||
             std.json.key_eq(key, "method") || std.json.key_eq(key, "params") ||
             std.json.key_eq(key, "result") || std.json.key_eq(key, "error"),
@@ -37,83 +43,176 @@ priv fn routing_key(summary: EnvelopeSummary) -> bool {
     }
 }
 
+// An incomplete UTF-8 scalar may straddle any two reads. Keep at most its
+// three leading bytes between chunks, including inside discarded strings.
+priv fn valid_utf8_chunk(mut tail: std.bytes.Bytes, chunk: [u8]) -> bool {
+    let i: u64 = 0
+    while !tail.is_empty() && i < chunk.len() {
+        tail.push_byte(chunk[i])
+        i += 1
+        if std.bytes.utf8_safe_prefix_len(tail, tail.len()) == 0 { continue }
+        if !std.bytes.is_valid_utf8(tail) { return false }
+        tail.clear()
+    }
+    let end = i + std.bytes.utf8_safe_prefix_len(chunk[i..], chunk.len() - i)
+    if end < chunk.len() { tail.push_bytes(chunk[end..]) }
+    std.bytes.is_valid_utf8_range(chunk, i, end)
+}
+
+priv fn EnvelopeSummary.end_string(mut s: EnvelopeSummary) {
+    s.quoted = false
+    if !s.omitted { s.bytes.push_byte('"') }
+    if s.expect is .Key {
+        s.expect = .Colon
+        if s.discard != 0 { return }
+        let depth = s.stack.len()
+        if !s.omitted {
+            let key = s.bytes.view_range(s.start + 1, s.bytes.len() - 1)
+            if routing_key(key, depth) {
+                s.method_key = depth == 1 && std.json.key_eq(key, "method")
+                return
+            }
+        }
+        s.bytes.truncate(s.start)
+        s.discard = depth
+    } else {
+        s.expect = .Separator
+    }
+}
+
+priv fn EnvelopeSummary.read_string(mut s: EnvelopeSummary, chunk: [u8], mut i: u64) -> bool {
+    while i < chunk.len() {
+        let b = chunk[i]
+        i += 1
+        let n = s.bytes.len()
+        if n >= SUMMARY_LIMIT { return false }
+        if s.hex != 0 {
+            if !std.text.is_ascii_hexdigit(b) { return false }
+            s.hex -= 1
+        } else if s.escaped {
+            s.escaped = false
+            if b == 'u' { s.hex = 4 }
+            else if !std.json.is_simple_escape(b) { return false }
+        } else if b == '"' {
+            s.end_string()
+            return true
+        } else if b == '\\' { s.escaped = true }
+        else if b < 32 { return false }
+        else if s.omitted {
+            i = std.json.find_escape(chunk, i)
+            continue
+        }
+        if s.omitted { continue }
+        if n - s.start - 1 >= SUMMARY_STRING {
+            // Never alias an id, URI or method to a shorter string.
+            s.bytes.truncate(s.start)
+            if s.expect is .Value {
+                if s.method_key && s.stack.len() == 1 { s.omitted_method = true }
+                s.bytes.push_str("false")
+            }
+            s.omitted = true
+        } else { s.bytes.push_byte(b) }
+    }
+    true
+}
+
+// Use the standard lexer for primitive tokens. In omitted data we only
+// need number syntax. Two consecutive digits retain even a leading-zero
+// error, so an arbitrarily long run of digits need not fill the summary.
+priv fn EnvelopeSummary.end_scalar(mut s: EnvelopeSummary) -> bool {
+    let end = s.start
+    let token = std.json.lex(s.bytes, mut end)
+    if end != s.bytes.len() || !(token is .True | .False | .Null | .Number) { return false }
+    if s.discard != 0 { s.bytes.truncate(s.start) }
+    s.expect = .Separator
+    true
+}
+
 priv fn summary_last(bytes: [u8]) -> u8 {
     if bytes.is_empty() { return 0 }
     bytes[bytes.len() - 1]
 }
 
-// This is a projection, not a second parser. The JSON-RPC decoder still
-// classifies the result, which must only be used for rejection. Preserve
-// duplicate routing keys, short scalar values and envelope field order.
-// Elide arrays and unrelated fields without buffering their contents.
-priv fn summarize(mut summary: EnvelopeSummary, chunk: [u8]) {
-    if summary.lost { return }
-    for b in chunk {
-        if summary.bytes.len() >= SUMMARY_LIMIT {
-            summary.lost = true
-            summary.bytes.clear()
-            return
-        }
-        if summary.quoted {
-            if !summary.omitted {
-                if summary.bytes.len() - summary.start > SUMMARY_STRING {
-                    // A long id or URI must never alias a shorter string.
-                    summary.bytes.truncate(summary.start)
-                    summary.bytes.push_str("false")
-                    summary.omitted = true
-                } else {
-                    summary.bytes.push_byte(b)
-                }
-            }
-            if summary.escaped { summary.escaped = false }
-            else if b == '\\' { summary.escaped = true }
-            else if b == '"' { summary.quoted = false }
+// Check punctuation even inside omitted data. Otherwise erasing a bad
+// member could erase a request id or make an invalid close look actionable.
+// The JSON-RPC decoder still owns envelope validation and classification.
+priv fn scan_summary(mut s: EnvelopeSummary, chunk: [u8]) -> bool {
+    if !valid_utf8_chunk(mut s.utf8, chunk) { return false }
+    let i: u64 = 0
+    while i < chunk.len() {
+        if s.quoted {
+            if !s.read_string(chunk, mut i) { return false }
             continue
         }
-        if b == '"' {
-            summary.quoted = true
-            summary.omitted = summary.discard != 0 || summary.arrays != 0
-            if !summary.omitted {
-                summary.start = summary.bytes.len()
-                summary.bytes.push_byte(b)
-            }
-            continue
-        }
-        if summary.arrays != 0 {
-            if b == '[' { summary.arrays += 1 }
-            if b == ']' {
-                summary.arrays -= 1
-                if summary.arrays == 0 && summary.discard == 0 { summary.bytes.push_byte(b) }
-            }
-            continue
-        }
-        if b == '[' { summary.arrays = 1 }
-        if summary.discard != 0 {
-            if summary.depth == summary.discard && (b == ',' || b == '}') {
-                summary.discard = 0
-                if b == ',' { continue }
-                // A discarded final member leaves the previous separator.
-                if summary_last(summary.bytes) == ',' { summary.bytes.truncate(summary.bytes.len() - 1) }
-            } else {
-                if b == '{' { summary.depth += 1 }
-                if b == '}' { summary.depth -= 1 }
+        let b = chunk[i]
+        i += 1
+        if s.expect is .Scalar {
+            if !std.json.is_ws(b) && b != ',' && b != '}' && b != ']' {
+                let n = s.bytes.len()
+                if s.discard != 0 && n - s.start >= 2 && std.text.is_ascii_digit(b) &&
+                    std.text.is_ascii_digit(s.bytes.byte(n - 1)) && std.text.is_ascii_digit(s.bytes.byte(n - 2)) { continue }
+                if n >= SUMMARY_LIMIT { return false }
+                s.bytes.push_byte(b)
                 continue
             }
+            if !s.end_scalar() { return false }
         }
-        if b == ' ' || b == '\r' || b == '\n' || b == '\t' {
-            // Keep a separator between adjacent numbers on malformed input.
-            let last = summary_last(summary.bytes)
-            if last >= '0' && last <= '9' { summary.bytes.push_byte(' ') }
+        if std.json.is_ws(b) {
+            i = std.json.skip_ws(chunk, i)
             continue
         }
-        if b == ':' && summary.depth != 0 && !routing_key(summary) {
-            summary.discard = summary.depth
-            summary.bytes.truncate(std.num.min(summary.start, summary.bytes.len()))
-            continue
+        if s.bytes.len() >= SUMMARY_LIMIT { return false }
+        let depth = s.stack.len()
+        if b == '}' || b == ']' {
+            if depth == 0 || summary_last(s.stack) != b ||
+                !(s.expect is .FirstItem | .FirstKey | .Separator) { return false }
+            if s.discard == depth {
+                s.discard = 0
+                // A discarded final member leaves the previous separator.
+                if b == '}' && summary_last(s.bytes) == ',' { s.bytes.truncate(s.bytes.len() - 1) }
+            }
+            if s.discard == 0 { s.bytes.push_byte(b) }
+            s.stack.truncate(depth - 1)
+            s.expect = .Separator
+        } else if s.expect is .Separator {
+            if b != ',' || depth == 0 { return false }
+            let object = summary_last(s.stack) == '}'
+            if s.discard == 0 { s.bytes.push_byte(b) }
+            else if object && s.discard == depth { s.discard = 0 }
+            s.expect = if object { .Key } else { .Value }
+        } else if s.expect is .Colon {
+            if b != ':' { return false }
+            if s.discard == 0 { s.bytes.push_byte(b) }
+            s.expect = .Value
+        } else if b == '"' {
+            s.expect = if s.expect is .FirstKey | .Key { .Key } else { .Value }
+            s.quoted = true
+            s.omitted = s.discard != 0
+            s.start = s.bytes.len()
+            if !s.omitted { s.bytes.push_byte(b) }
+        } else if s.expect is .FirstKey | .Key { return false }
+        else if b == '{' || b == '[' {
+            if depth >= std.json.MAX_DEPTH { return false }
+            s.stack.push_byte(if b == '{' { '}' } else { ']' })
+            s.expect = if b == '{' { .FirstKey } else { .FirstItem }
+            if s.discard == 0 {
+                s.bytes.push_byte(b)
+                if b == '[' { s.discard = depth + 1 }
+            }
+        } else {
+            if !(std.text.is_ascii_digit(b) || b == '-' || b == 't' || b == 'f' || b == 'n') { return false }
+            s.expect = .Scalar
+            s.start = s.bytes.len()
+            s.bytes.push_byte(b)
         }
-        if b == '{' { summary.depth += 1 }
-        if b == '}' && summary.depth != 0 { summary.depth -= 1 }
-        summary.bytes.push_byte(b)
+    }
+    true
+}
+
+priv fn summarize(mut summary: EnvelopeSummary, chunk: [u8]) {
+    if !summary.lost && !scan_summary(mut summary, chunk) {
+        summary.lost = true
+        summary.bytes.clear()
     }
 }
 
@@ -150,12 +249,15 @@ priv fn oversized_update<S: std.Storable>(mut server: Server<S>, method: str,
 
 priv fn skipped_message<S: std.Storable>(mut server: Server<S>, summary: EnvelopeSummary)
     -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    if summary.lost || summary.quoted || !summary.stack.is_empty() || !summary.utf8.is_empty() {
+        return reject_parse_error(mut server)?
+    }
     let client = Client { diagnostics: server.presentation.diagnostics }
     let reply = std.bytes.Bytes.new()
     let packet = try {
-        jsonrpc.parse_message_bytes(summary.bytes)?
+        parse_input(summary.bytes, false)?
     } catch {
-        jsonrpc.Error { kind, .. } => return reject_unreadable(mut server, summary.bytes, kind)?,
+        jsonrpc.Error { kind, .. } => return reject_unreadable(mut server, summary.bytes, kind, summary.omitted_method)?,
     }
     match packet {
         .Request(request) => {

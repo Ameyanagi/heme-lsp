@@ -12,10 +12,78 @@ priv fn protocol(binary: str) needs { std.sys.Process } fails { Failure, std.sys
     oversized_open(binary)?
     oversized_changes(binary)?
     rejected_requests(binary)?
+    ambiguous_documents(binary)?
+    oversized_routes(binary)?
     recover(binary)?
     early_exit(binary)?
     burst(binary)?
     broken_output(binary)?
+}
+
+priv fn ambiguous_documents(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    open_document(mut wire, "untitled:peer", "TODO")
+    open_document(mut wire, "untitled:draft", "TODO")
+    let target = r#"{"uri":"untitled:peer","u\u0072i":"untitled:draft"}"#
+    append(mut wire, r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":ITEM}}"#.replace("ITEM", target))
+    append(mut wire, r#"{"jsonrpc":"1.0","id":"bad","method":"textDocument/hover","params":{"x":"\ud800"}}"#)
+    let query = r#"{"jsonrpc":"2.0","method":"textDocument/hover","id":51,"params":{"textDocument":ITEM,"position":{"line":0,"character":0}}}"#
+    append(mut wire, query.replace("ITEM", target))
+    append(mut wire, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+        "contentChanges":[{"text":"first"}],"content\u0043hanges":[{"text":"second"}],
+        "textDocument":{"uri":"untitled:draft","version":4}}}"#)
+    hover(mut wire, "untitled:draft", Point { line: 0, character: 0 }, 52)
+    hover(mut wire, "untitled:peer", Point { line: 0, character: 0 }, 53)
+    finish(mut wire)
+    let replies = output(binary, wire, 0, false)?
+    expect(replies.len() == 10, "Unexpected output for duplicate document fields")?
+    expect(std.json.Cursor.new(replies[3]).get_field("id")?.is_some(), "Ambiguous close emitted a notification")?
+    expect(code(replies[3])? == -32600 && std.json.Cursor.new(replies[3]).field("id")?.as_str()? == "bad",
+           "Unicode damage masked a bad JSON-RPC version")?
+    expect(code(replies[4])? == -32602 && std.json.Cursor.new(replies[4]).field("id")?.as_u64()? == 51,
+           "Ambiguous hover reached the provider")?
+    let clear = std.json.Cursor.new(replies[5]).field("params")?
+    expect(clear.field("uri")?.as_str()? == "untitled:draft" && clear.field("version")?.as_u64()? == 4,
+           "Ambiguous batch lost its unique target")?
+    expect(std.json.Cursor.new(replies[6]).field("method")?.as_str()? == "window/showMessage",
+           "Missing synchronization warning")?
+    expect(code(replies[7])? == -32801 && std.json.Cursor.new(replies[7]).field("id")?.as_u64()? == 52,
+           "Ambiguous edit left readable text")?
+    let peer = std.json.Cursor.new(replies[8])
+    expect(peer.field("id")?.as_u64()? == 53 && peer.field("result")?.kind()? is .Object,
+           "Ambiguous close released a peer")?
+    check_stop(replies[9])?
+}
+
+priv fn oversized_routes(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    let large = "x".repeat(16777216)
+    let id = "y".repeat(4096)
+    append(mut wire, r#"{"jsonrpc":"2.0","id":61,"method":"shutdown","par\u0061ms":null,"pad":"BIG"}"#.replace("BIG", large))
+    start(mut wire, "utf-16")
+    open_document(mut wire, "untitled:draft", "TODO")
+    append(mut wire, r#"{"jsonrpc":"2.0","m\u0065thod":"BIG"}"#.replace("BIG", large))
+    let query = r#"{"jsonrpc":"2.0","method":"textDocument/hover","pad":"BIG","\u0069d":"ID"}"#
+    append(mut wire, query.replace("ID", id).replace("BIG", large))
+    let bad = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:draft"}},"id":62,123:"BIG"}"#
+    append(mut wire, bad.replace("BIG", large))
+    hover(mut wire, "untitled:draft", Point { line: 0, character: 0 }, 63)
+    finish(mut wire)
+    let replies = output(binary, wire, 0, false)?
+    expect(replies.len() == 9, "Missing or unsolicited oversized reply")?
+    expect(code(replies[0])? == -32002 && std.json.Cursor.new(replies[0]).field("id")?.as_u64()? == 61,
+           "Skipped null shutdown bypassed the lifecycle check")?
+    expect(code(replies[3])? == -32602 && std.json.Cursor.new(replies[3]).field("id")?.as_str()? == id,
+           "Skipped request lost its four KiB ID")?
+    expect(code(replies[4])? == -32700, "Malformed skipped member was erased")?
+    std.json.Cursor.new(replies[4]).field("id")?.as_null()?
+    expect(std.json.Cursor.new(replies[5]).field("method")?.as_str()? == "textDocument/publishDiagnostics" &&
+           std.json.Cursor.new(replies[6]).field("method")?.as_str()? == "window/showMessage",
+           "Missing invalidation after a malformed body")?
+    expect(code(replies[7])? == -32801 && std.json.Cursor.new(replies[7]).field("id")?.as_u64()? == 63,
+           "Malformed oversized request released the document or lost the next frame")?
+    check_stop(replies[8])?
 }
 
 // Errors must answer the right caller even after draining an oversized

@@ -53,9 +53,10 @@ priv fn Documents.put(mut store: Documents, move doc: Document) {
 
 priv enum Update { Applied { previous: Option<Document> }, Unchanged, Invalid, Ignored }
 
-priv fn Documents.change(mut store: Documents, uri: str, version: i32, params: std.json.Cursor) -> Update {
+priv fn Documents.change(mut store: Documents, uri: str, version: i32, batch: Option<[u8]>) -> Update {
     if !store.accepts(uri, version) { return .Ignored }
-    let edits = try { params.field("contentChanges")?.decode<Vec<Change>>()? }
+    let .Some(raw) = batch else { return .Invalid }
+    let edits = try std.json.decode_bytes<Vec<Change>>(raw)
     if edits is .Ok(changes) {
         if changes.is_empty() && !store.needs_refresh(uri) {
             if store.open.index_of_str_opt(uri) is .Some(i) {
@@ -146,17 +147,45 @@ priv fn accepts_language<S>(handlers: Handlers<S>, id: str) -> bool {
     handlers.language_ids.is_empty() || handlers.language_ids.contains(id)
 }
 
+// Locate both fields in one pass over a potentially large batch. Borrow the
+// exact value slices and defer decoding edits until the version is accepted.
+// A duplicate target is unroutable. Missing or repeated changes invalidate
+// only the identified document, even when the batch arrives first.
+priv fn sync_fields(raw: [u8]) -> (std.json.Cursor, Option<[u8]>) from { raw } fails { std.json.Bad } {
+    let params = std.json.Cursor.new(raw)
+    let item: Option<std.json.Cursor> = .None
+    let changes: Option<[u8]> = .None
+    let duplicate = false
+    while params.next_field()? is .Some(member) {
+        let end = params.offset()
+        let value = raw[end - member.value.raw()?.len()..end]
+        if member.key_eq("textDocument") {
+            if item.is_some() {
+                fail std.json.Bad { at: end, field: .Some("textDocument"), expected: "a unique field", found: .Str }
+            }
+            item = .Some(std.json.Cursor.new(value))
+        } else if member.key_eq("contentChanges") {
+            if changes.is_some() { duplicate = true }
+            changes = .Some(value)
+        }
+    }
+    let .Some(document) = item else {
+        fail std.json.Bad { at: params.offset(), field: .Some("textDocument"), expected: "field", found: .Missing }
+    }
+    if duplicate { changes = .None }
+    (document, changes)
+}
+
 priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
     fails { std.json.Bad } {
     let raw = note.params ?? ""
-    let params = std.json.Cursor.new(raw)
-    let item = params.field("textDocument")?
-    let uri = item.field("uri")?.as_str()?
+    let (item, changes) = sync_fields(raw)?
+    let uri = required_member(item, "uri")?.as_str()?
     if note.method == "textDocument/didClose" {
         close_document(mut server, uri, mut client)
         return
     }
-    let .Ok(version) = try { item.field("version")?.decode<i32>()? } else {
+    let .Ok(version) = try { required_member(item, "version")?.decode<i32>()? } else {
         if note.method == "textDocument/didChange" && invalidate(mut server, uri, .None, mut client) {
             warn_refresh(mut client, uri)
         }
@@ -165,12 +194,12 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     let previous: Option<Document> = .None
     if note.method == "textDocument/didOpen" {
         if server.documents.open.contains(uri) || server.documents.needs_refresh(uri) { return }
-        let language_id = item.field("languageId")?.as_str()?
+        let language_id = required_member(item, "languageId")?.as_str()?
         if !accepts_language(server.handlers, language_id) { return }
-        let text = item.field("text")?.as_str()?
+        let text = required_member(item, "text")?.as_str()?
         server.documents.put(Document.new(uri.clone(), move language_id, version, move text, server.encoding))
     } else {
-        let update = server.documents.change(uri, version, params)
+        let update = server.documents.change(uri, version, changes)
         match move update {
             .Applied(old) => { previous = move old },
             .Invalid => {

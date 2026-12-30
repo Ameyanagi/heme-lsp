@@ -17,6 +17,49 @@ priv fn reject(id: jsonrpc.Id, code: i32, message: str, mut out: std.bytes.Bytes
     jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
 }
 
+// Like derived JSON records, reject a duplicate of any field we consume.
+// Look up the validated field on the original cursor to keep its offsets
+// into the source, including when Unicode recovery has to splice the input.
+priv fn unique_member(object: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { object }
+    fails { std.json.Bad } {
+    let fields = object
+    let seen = false
+    while fields.next_field()? is .Some(member) {
+        if !member.key_eq(name) { continue }
+        if seen {
+            fail std.json.Bad { at: fields.offset(), field: .Some(name.clone()), expected: "a unique field", found: .Str }
+        }
+        seen = true
+    }
+    if !seen { return .None }
+    object.get_field(name)?
+}
+
+priv fn required_member(object: std.json.Cursor, name: str) -> std.json.Cursor from { object }
+    fails { std.json.Bad } {
+    let .Some(value) = unique_member(object, name)? else {
+        fail std.json.Bad { at: object.offset(), field: .Some(name.clone()), expected: "field", found: .Missing }
+    }
+    value
+}
+
+priv fn optional_member(object: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { object }
+    fails { std.json.Bad } {
+    let .Some(value) = unique_member(object, name)? else { return .None }
+    if value.kind()? is .Null { .None } else { .Some(value) }
+}
+
+priv fn parse_empty_params(body: [u8], params: std.json.Cursor) -> jsonrpc.Message
+    fails { std.json.Bad, jsonrpc.Error } {
+    let start = std.json.skip_ws(body, params.offset())
+    let size = params.raw()?.len()
+    let fixed = std.bytes.Bytes.with_capacity(body.len() - size + 2)
+    fixed.push_bytes(body[..start])
+    fixed.push_str("{}")
+    fixed.push_bytes(body[start + size..])
+    jsonrpc.parse_message_bytes(fixed)?
+}
+
 // A complete JSON value may still be a rejected JSON-RPC envelope. Accept
 // null only on parameterless lifecycle calls. Reparse the entire envelope so
 // escaped keys, duplicate keys and every other JSON-RPC constraint still apply.
@@ -29,12 +72,7 @@ priv fn normalize_null(body: [u8]) -> jsonrpc.Message fails { std.json.Bad, json
     }
     let params = envelope.field("params")?
     params.as_null()?
-    let start = std.json.skip_ws(body, params.offset())
-    let fixed = std.bytes.Bytes.with_capacity(body.len())
-    fixed.push_bytes(body[..start])
-    fixed.push_str("{}")
-    fixed.push_bytes(body[start + 4..])
-    jsonrpc.parse_message_bytes(fixed)?
+    parse_empty_params(body, params)?
 }
 
 // JavaScript permits unpaired UTF-16 units in editor text. The JSON-RPC
@@ -55,7 +93,7 @@ priv fn append_editor_text(raw: [u8], field: std.json.Cursor, mut out: std.bytes
 // just this item if a foreign extension sent an unusable value.
 priv fn append_diagnostic(item: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
     let start = out.len()
-    append_editor_text(item.raw()?, item.field("message")?, mut out)?
+    append_editor_text(item.raw()?, required_member(item, "message")?, mut out)?
     let check = std.json.Pull.with_surrogates(out.view_range(start, out.len()), .Reject)
     check.skip_value()?
 }
@@ -63,19 +101,19 @@ priv fn append_diagnostic(item: std.json.Cursor, mut out: std.bytes.Bytes) fails
 priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad } {
     if body.len() > MAX_MESSAGE_BYTES { return .None }
     let root = std.json.Cursor.new(body)
-    let method = root.field("method")?.as_str()?
+    let method = required_member(root, "method")?.as_str()?
     let diagnostic = method == "textDocument/codeAction"
     if !diagnostic && method != "textDocument/didOpen" && method != "textDocument/didChange" { return .None }
     if root.get_field("id")?.is_some() != diagnostic { return .None }
-    let params = root.field("params")?
+    let params = required_member(root, "params")?
     let fixed = std.bytes.Bytes.with_capacity(body.len())
     if method == "textDocument/didOpen" {
-        let text = params.field("textDocument")?.field("text")?
+        let text = required_member(required_member(params, "textDocument")?, "text")?
         append_editor_text(body, text, mut fixed)?
     } else {
         let changes = if diagnostic {
-            params.field("context")?.field("diagnostics")?
-        } else { params.field("contentChanges")? }
+            required_member(required_member(params, "context")?, "diagnostics")?
+        } else { required_member(params, "contentChanges")? }
         let start = changes.offset()
         let end = start + changes.raw()?.len()
         fixed.push_bytes(body[..start])
@@ -90,7 +128,7 @@ priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad
                     continue
                 }
             } else {
-                append_editor_text(item.raw()?, item.field("text")?, mut fixed)?
+                append_editor_text(item.raw()?, required_member(item, "text")?, mut fixed)?
             }
             first = false
         }
@@ -111,18 +149,23 @@ priv fn complete_json(body: [u8]) -> bool fails { std.json.Bad } {
     std.json.skip_ws(body, end) == body.len()
 }
 
-priv fn strict_method(body: [u8]) -> Option<str> fails { std.json.Bad } {
-    let .Some(name) = unique_member(std.json.Cursor.new(body), "method")? else { return .None }
-    let strict = std.json.Pull.with_surrogates(name.raw()?, .Reject)
-    .Some(strict.read_str()?)
+// Blame parameter Unicode only if the complete envelope with just that
+// container removed is a valid request. Never dispatch the repaired packet.
+priv fn rejected_request_method(body: [u8]) -> Option<str> fails { std.json.Bad } {
+    let params = std.json.Cursor.new(body).field("params")?
+    let kind = params.kind()?
+    if !(kind is .Object || kind is .Array) { return .None }
+    let message: Option<jsonrpc.Message> = try parse_empty_params(body, params)
+    let .Some(.Request(request)) = move message else { return .None }
+    .Some(move request.method)
 }
 
-priv fn parse_input(body: [u8]) -> jsonrpc.Message fails { jsonrpc.Error } {
+priv fn parse_input(body: [u8], allow_text: bool) -> jsonrpc.Message fails { jsonrpc.Error } {
     try {
         jsonrpc.parse_message_bytes(body)?
     } catch {
         jsonrpc.Error { kind: .ParseError, .. } => {
-            if (try recover_text(body)) is .Ok(candidate) && candidate is .Some(message) { return message }
+            if allow_text && (try recover_text(body)) is .Ok(candidate) && candidate is .Some(message) { return message }
             fail jsonrpc.Error { kind: .ParseError, message: "Parse error" }
         },
         jsonrpc.Error { kind: .InvalidMessage, .. } => try {
@@ -143,12 +186,14 @@ priv enum InvalidInput {
 
 // Inspect only failed envelopes. A unique request id lets the caller finish
 // its pending operation. Never send a reply to a notification or a response.
-priv fn classify_invalid(body: [u8]) -> InvalidInput fails { std.json.Bad } {
+priv fn classify_invalid(body: [u8], omitted_method: bool) -> InvalidInput fails { std.json.Bad } {
     let cursor = std.json.Cursor.new(body)
     let id = jsonrpc.Id.Null
     let ids: u64 = 0
     let has_method = false
-    let named = false
+    // A drained method may exceed the string limit. Preserve only the fact
+    // that it was a string so a notification still receives no response.
+    let named = omitted_method
     let change = false
     let has_response = false
     while cursor.next_field()? is .Some(member) {
@@ -171,20 +216,6 @@ priv fn classify_invalid(body: [u8]) -> InvalidInput fails { std.json.Bad } {
     .Request(id)
 }
 
-// Only try to recover a target after the envelope was rejected. A valid,
-// unique identifier lets us leave every unrelated document intact.
-priv fn unique_member(object: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { object }
-    fails { std.json.Bad } {
-    let fields = object
-    let seen = false
-    while fields.next_field()? is .Some(member) {
-        if !member.key_eq(name) { continue }
-        if seen { return .None }
-        seen = true
-    }
-    object.get_field(name)?
-}
-
 priv struct ChangeTarget { uri: str, version: Option<i32> }
 
 priv fn change_target(body: [u8]) -> Option<ChangeTarget> fails { std.json.Bad } {
@@ -194,7 +225,7 @@ priv fn change_target(body: [u8]) -> Option<ChangeTarget> fails { std.json.Bad }
     let strict = std.json.Pull.with_surrogates(raw.raw()?, .Reject)
     let uri = strict.read_str()?
     let version: Option<i32> = .None
-    if unique_member(item, "version")? is .Some(field) && (try field.decode<i32>()) is .Ok(n) {
+    if (unique_member(item, "version") ?? .None) is .Some(field) && (try field.decode<i32>()) is .Ok(n) {
         version = .Some(n)
     }
     .Some(ChangeTarget { uri, version })
