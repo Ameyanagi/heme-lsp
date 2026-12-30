@@ -124,8 +124,10 @@ leaves the server waiting for `initialize`.
 ## Shutdown
 
 The hook can read the final settings and every readable open document.
-Messages sent through `client` precede the reply. It also runs when the editor
-shuts down before sending `initialized`.
+Use `client.log_message` or `client.show_message` for a final message before
+the shutdown reply. The hook also runs if an editor shuts down before sending
+`initialized`. Heme suppresses diagnostic publications during cleanup.
+Requests and generic notifications return `ClientError.NotReady`.
 
 The session enters its stopping phase before cleanup starts, so cleanup runs at
 most once. A `ShutdownError` replaces the null result with an error, `-32803` by
