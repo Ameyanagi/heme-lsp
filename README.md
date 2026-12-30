@@ -6,6 +6,8 @@ Build a Language Server Protocol server in Blood. Write a handler against a docu
 
 **Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
 
+**Try the four [VS Code examples](docs/demo.md).** Open US and Japanese patent claims and law drafts, or navigate a small Blood or Python program. The [workflow study](docs/workflows.md) records what happened in real editor sessions and where the framework can help.
+
 ## Build your first server
 
 With Blood 0.0.26, Git and Clang 16 or newer installed, create a package and add the `heme` subdirectory from GitHub.
@@ -65,7 +67,7 @@ test "hover counts Unicode scalars after a change" {
 }
 ```
 
-Use `client.change` for sequential ranged edits. Inspect `client.messages()` or `client.diagnostics(uri)` immediately after an operation. They contain the side effects of **that operation**, so you can distinguish clearing the warnings from sending no update. With `TestClient.with_options` you can exercise a different position encoding, locale, root, workspace folders or initialization options. See the [typed examples](heme/testing/client_tests.blood).
+Use `client.change` for sequential ranged edits. Inspect `client.messages()` or `client.diagnostics(uri)` immediately after an operation. They contain the side effects of **that operation**, so you can distinguish clearing the warnings from sending no update. With `TestClient.with_options` you can exercise a different position encoding, locale, client identity, root, workspace folders or initialization options. `TestOptions.set_capabilities` replaces the whole capability set for testing minimal editors. See the [typed examples](heme/testing/client_tests.blood).
 
 ## Try the included VS Code example
 
@@ -101,11 +103,11 @@ The return type `Answer<T>` separates a value, an empty result and an applicatio
 - During analysis, `ctx.previous` borrows the last readable snapshot when one exists. Use `ctx.document.changes_since(old)` for the affected lines. Rebuild from the current snapshot on open or after a lost change.
 - Use `doc.location(range)` for an owned definition or reference. Use `ctx.workspace.documents.get(uri)` to consult another open file. The framework does not read paths from editor URIs.
 - Set `Handlers.server_info` to a `ServerInfo` with a name and optional version. Read `ctx.workspace.settings.client_info` and `locale` for editor metadata.
-- Add `RelatedInformation` to a [diagnostic](heme/features/diagnostics.blood) to link to another location. Heme only sends tags, related locations and documentation links the client supports. For application-managed files outside the open overlay, use `client.publish_unversioned(uri, move diagnostics)`.
+- Add `RelatedInformation` to a [diagnostic](heme/features/diagnostics.blood) to link to another location. Heme only sends tags, related locations and documentation links the client supports. Call `client.diagnostic_support()` before constructing costly related locations. `diagnostic.set_data(value)` attaches typed data for supporting editors. For application-managed files outside the open overlay, use `client.publish_unversioned(uri, move diagnostics)`.
 - Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
 - For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
 
-Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). The standard runner processes one callback at a time. A long synchronous handler can delay later input. The current document store represents open documents only.
+Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). The standard runner processes one callback at a time. A long synchronous handler can delay later input. The current document store represents open documents only. The limit is 16 MiB per JSON body including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages).
 
 ## Verify a change
 
