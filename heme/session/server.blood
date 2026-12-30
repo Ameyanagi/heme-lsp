@@ -30,10 +30,27 @@ pub fn Server.exit_code<S: std.Storable>(server: Server<S>) -> Option<u8> {
     }
 }
 
-priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request, mut out: std.bytes.Bytes) {
-    if !valid_id(req.id) {
+// Apply the same lifecycle rules even when a large or malformed request
+// cannot reach a handler. This check never changes the phase.
+priv fn request_allowed(phase: Phase, id: jsonrpc.Id, method: str, mut out: std.bytes.Bytes) -> bool {
+    if !valid_id(id) {
         reject(.Null, jsonrpc.ERR_INVALID_REQUEST, "Expected a signed 32-bit integer or string id", mut out)
-    } else if server.phase is .New && req.method == "initialize" {
+    } else if phase is .New {
+        if method == "initialize" { return true }
+        reject(id, -32002, "Server not initialized", mut out)
+    } else if phase is .Shutdown || method == "initialize" {
+        reject(id, jsonrpc.ERR_INVALID_REQUEST, "Invalid request for server state", mut out)
+    } else if phase is .Initializing && method != "shutdown" {
+        reject(id, -32002, "Waiting for initialized", mut out)
+    } else {
+        return true
+    }
+    false
+}
+
+priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request, mut out: std.bytes.Bytes) {
+    if !request_allowed(server.phase, req.id, req.method, mut out) { return }
+    if req.method == "initialize" {
         let raw = req.params ?? ""
         let .Ok(encoding) = try select_encoding(raw) else {
             reject(req.id, jsonrpc.ERR_INVALID_PARAMS, "Expected initialize capabilities", mut out)
@@ -50,15 +67,9 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         let result = initialization(server.handlers, encoding, server.presentation)
         jsonrpc.encode_result_into(req.id, result, mut out)
         server.phase = .Initializing
-    } else if server.phase is .New {
-        reject(req.id, -32002, "Server not initialized", mut out)
-    } else if server.phase is .Shutdown || req.method == "initialize" {
-        reject(req.id, jsonrpc.ERR_INVALID_REQUEST, "Invalid request for server state", mut out)
     } else if req.method == "shutdown" {
         server.phase = .Shutdown
         jsonrpc.encode_result_null_into(req.id, mut out)
-    } else if server.phase is .Initializing {
-        reject(req.id, -32002, "Waiting for initialized", mut out)
     } else if resolve_query(server.handlers, req.method, server.presentation) is .Some(query) {
         try {
             query_document(mut server, query, req, mut out)?
@@ -95,6 +106,34 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     }
 }
 
+// A malformed envelope can often still identify the affected document
+// or request. Only an unreadable message requires invalidating all overlays.
+priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], kind: jsonrpc.ErrorKind)
+    -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    let out = std.bytes.Bytes.new()
+    if kind is .ParseError && !(complete_json(body) ?? false) {
+        reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error", mut out)
+        let client = Client { messages: [move out], diagnostics: server.presentation.diagnostics }
+        invalidate_all(mut server, mut client)
+        return finish_client(move client)?
+    }
+    let invalid = classify_invalid(body) ?? InvalidInput.Request(.Null)
+    if invalid is .Notification(change) {
+        let client = Client { diagnostics: server.presentation.diagnostics }
+        rejected_notification(mut server, body, change, mut client)
+        return finish_client(move client)?
+    }
+    let .Request(id) = invalid else { return [] }
+    if kind is .ParseError && valid_id(id) && (strict_method(body) ?? .None) is .Some(method) {
+        if request_allowed(server.phase, id, method, mut out) {
+            reject(id, INVALID_PARAMS, "Invalid Unicode in request parameters", mut out)
+        }
+    } else {
+        reject(id, jsonrpc.ERR_INVALID_REQUEST, "Invalid request", mut out)
+    }
+    [move out]
+}
+
 /// Dispatch a single unframed JSON-RPC payload, returning unframed messages in send order.
 pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<std.bytes.Bytes> from {}
     fails { ProtocolError } {
@@ -108,37 +147,7 @@ pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<
     let message = try {
         parse_input(body)?
     } catch {
-        jsonrpc.Error { kind: .ParseError, .. } => {
-            if (try classify_unicode_error(body)) is .Ok(kind) && kind is .Some(input) {
-                if input is .Notification(change) {
-                    let client = Client { diagnostics: server.presentation.diagnostics }
-                    rejected_notification(mut server, body, change, mut client)
-                    return finish_client(move client)?
-                }
-                let .Request(id) = input else { return [] }
-                if valid_id(id) {
-                    reject(id, INVALID_PARAMS, "Invalid Unicode in request parameters", mut out)
-                } else {
-                    reject(.Null, jsonrpc.ERR_INVALID_REQUEST, "Invalid request", mut out)
-                }
-                return [move out]
-            }
-            reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error", mut out)
-            let client = Client { messages: [move out], diagnostics: server.presentation.diagnostics }
-            invalidate_all(mut server, mut client)
-            return finish_client(move client)?
-        },
-        jsonrpc.Error { .. } => {
-            let invalid = classify_invalid(body) ?? InvalidInput.Request(.Null)
-            if invalid is .Notification(change) {
-                let client = Client { diagnostics: server.presentation.diagnostics }
-                rejected_notification(mut server, body, change, mut client)
-                return finish_client(move client)?
-            }
-            let .Request(id) = invalid else { return [] }
-            reject(id, jsonrpc.ERR_INVALID_REQUEST, "Invalid request", mut out)
-            return [move out]
-        },
+        jsonrpc.Error { kind, .. } => return reject_unreadable(mut server, body, kind)?,
     }
     match message {
         .Request(req) => {
