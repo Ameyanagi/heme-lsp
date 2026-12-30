@@ -1,0 +1,444 @@
+namespace heme
+
+priv const PULL_DOC: str = r#"{"jsonrpc":"2.0","id":"d.1","method":"textDocument/diagnostic","params":{"textDocument":{"uri":"file:///a"}}}"#
+priv const PULL_ALL: str = r#"{"jsonrpc":"2.0","id":-2147483648,"method":"workspace/diagnostic","params":{"previousResultIds":[]}}"#
+priv const PULL_CAPS: str = r#"{"textDocument":{"diagnostic":{"relatedDocumentSupport":true,"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[2]}}}}"#
+
+priv struct PullFixture {
+    calls: u64 = 0
+    saved: Option<DocumentDiagnostics> = .None
+}
+
+priv fn pull_finding(doc: Document) -> Diagnostic from {} {
+    let start = Position { line: 0, character: 0 }
+    let range = Range { start, end: start }
+    let item = Diagnostic {
+        range, message: doc.text().to_owned(), code: .Some("test")
+        code_description: .Some(CodeDescription { href: "https://example.invalid/test" })
+        related_information: [RelatedInformation { location: Location { uri: doc.uri.clone(), range }, message: "here" }]
+        tags: [.Unnecessary, .Deprecated]
+    }
+    item.set_data(doc.version)
+    item
+}
+
+priv fn pull_fixture_doc(mut s: PullFixture, ctx: Context, params: DocumentDiagnosticParams)
+    -> PullAnswer<DocumentDiagnosticReport> {
+    s.calls += 1
+    let doc = ctx.document
+    let id = "v${doc.version}"
+    let primary: DiagnosticReport = if params.previous_result_id is .Some(value) && value == id {
+        .Unchanged(id)
+    } else { .Full { items: [pull_finding(doc)], result_id: .Some(id) } }
+    let answer = DocumentDiagnosticReport { report: move primary }
+    if ctx.workspace.documents.get("file:///b") is .Some(peer) {
+        answer.related_documents.push(peer.diagnostics(move .Full { items: [pull_finding(peer)], result_id: .Some("b") }))
+    }
+    .Value(move answer)
+}
+
+priv fn pull_fixture_workspace(mut s: PullFixture, workspace: Workspace, params: WorkspaceDiagnosticParams)
+    -> PullAnswer<WorkspaceDiagnosticReport> {
+    s.calls += 1
+    let answer = WorkspaceDiagnosticReport {}
+    for uri in workspace.documents.uris() {
+        let .Some(doc) = workspace.documents.get(uri) else { continue }
+        let report: DiagnosticReport = if params.previous_result_ids.get_view(uri) is .Some(previous) && previous == "same" {
+            .Unchanged("still")
+        } else { .Full { items: [pull_finding(doc)], result_id: .None } }
+        answer.items.push(doc.diagnostics(move report))
+    }
+    answer.items.push(DocumentDiagnostics.unversioned("file:///closed", move .Full { items: [], result_id: .None }))
+    .Value(move answer)
+}
+
+priv fn pull_fixture() -> Handlers<PullFixture> {
+    Handlers<PullFixture> {
+        pull: PullHandlers {
+            identifier: .Some("proof")
+            inter_file_dependencies: true
+            document: .Some(pull_fixture_doc)
+            workspace: .Some(pull_fixture_workspace)
+        }
+    }
+}
+
+test "pull diagnostics advertise both handlers and separate push and pull support" {
+    let handlers = pull_fixture()
+    handlers.analyze = .Some({ mut _s, ctx, mut client =>
+        client.publish_diagnostics(ctx.document, move [pull_finding(ctx.document)])
+    })
+    let server = Server.new(move PullFixture {}, move handlers)
+    let initialized = server.handle(INIT.replace("{}", PULL_CAPS))?
+    let caps = std.json.Cursor.new(initialized[0]).field("result")?.field("capabilities")?.field("diagnosticProvider")?
+    assert caps.field("identifier")?.as_str()? == "proof"
+    assert caps.field("interFileDependencies")?.as_bool()?
+    assert caps.field("workspaceDiagnostics")?.as_bool()?
+    assert server.handle(READY)?.is_empty()
+    let pushed = server.handle(OPEN)?
+    assert pushed.len() == 1
+    let push = std.json.Cursor.new(pushed[0]).field("params")?.decode<PublishedDiagnostics>()?
+    assert push.diagnostics.len() == 1 && push.diagnostics[0].data_json.is_empty()
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b"))?
+    let response = server.handle(PULL_DOC)?
+    assert response.len() == 1
+    let decoded = std.json.Cursor.new(response[0])
+    assert decoded.field("id")?.as_str()? == "d.1"
+    let result = decoded.field("result")?
+    assert result.field("kind")?.as_str()? == "full"
+    assert result.field("resultId")?.as_str()? == "v1"
+    let findings = result.field("items")?.decode<Vec<Diagnostic>>()?
+    assert findings.len() == 1 && findings[0].message == "hello"
+    assert findings[0].data_json == "1" && findings[0].code_description.is_some()
+    assert findings[0].tags == [DiagnosticTag.Deprecated] && findings[0].related_information.len() == 1
+    let peer = result.field("relatedDocuments")?.field("file:///b")?
+    assert peer.field("resultId")?.as_str()? == "b" && peer.get_field("uri")?.is_none()
+    let request = PULL_DOC.replace(r#""textDocument":"#, r#""previousResultId":"v1","textDocument":"#)
+    let again = server.handle(request)?
+    let same = std.json.Cursor.new(again[0]).field("result")?
+    assert same.field("kind")?.as_str()? == "unchanged"
+    assert same.field("resultId")?.as_str()? == "v1"
+    assert same.get_field("items")?.is_none() && same.get_field("relatedDocuments")?.is_some()
+    assert server.service.calls == 2
+}
+
+test "pull diagnostics unavailable methods skip parsing and notifications stay silent" {
+    let disabled = echo_server()
+    let reply = disabled.handle(INIT)?
+    assert std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.get_field("diagnosticProvider")?.is_none()
+    let _ = disabled.handle(READY)?
+    let handlers = pull_fixture()
+    handlers.pull.workspace = .None
+    handlers.pull.identifier = .None
+    let doc_only = Server.new(move PullFixture {}, move handlers)
+    let hello = doc_only.handle(INIT)?
+    let options = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.field("diagnosticProvider")?
+    assert !options.field("workspaceDiagnostics")?.as_bool()? && options.get_field("identifier")?.is_none()
+    let _ = doc_only.handle(READY)?
+    let _ = doc_only.handle(OPEN)?
+    for method in ["textDocument/diagnostic", "workspace/diagnostic"] {
+        let invalid = HOVER.replace("textDocument/hover", method).replace("textDocument\"", "notADocument\"")
+        assert error_code(disabled.handle(invalid)?)? == -32601
+        let response = doc_only.handle(invalid)?
+        assert std.json.Cursor.new(response[0]).field("id")?.as_i64()? == 3
+        if method == "workspace/diagnostic" { assert error_code(response)? == -32601 }
+        else { assert error_code(response)? == -32602 }
+    }
+    assert doc_only.handle(PULL_DOC.replace(r#""id":"d.1","#, ""))?.is_empty()
+    assert doc_only.handle(PULL_ALL.replace(r#""id":-2147483648,"#, ""))?.is_empty()
+    assert doc_only.service.calls == 0
+}
+
+priv fn pull_ready(move handlers: Handlers<PullFixture>) -> Server<PullFixture> fails { ProtocolError } {
+    let server = Server.new(move PullFixture {}, move handlers)
+    let _ = server.handle(INIT.replace("{}", PULL_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server
+}
+
+priv fn pull_more(request: str, fields: str) -> str from {} {
+    request.replace(r#""params":{"#, "\"params\":{$fields,")
+}
+
+test "pull diagnostics workspace versions null and unchanged results preserve previous IDs" {
+    let server = pull_ready(move pull_fixture())?
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b"))?
+    let previous = r#"[{"uri":"file:///a","value":"same"},{"uri":"file:///b","value":"other"}]"#
+    let response = server.handle(PULL_ALL.replace("[]", previous))?
+    assert response.len() == 1
+    let root = std.json.Cursor.new(response[0])
+    assert root.field("id")?.as_i64()? == -2147483648i64
+    let items = root.field("result")?.field("items")?
+    let .Some(a) = items.next_elem()? else { assert false; return }
+    assert a.field("uri")?.as_str()? == "file:///a" && a.field("version")?.as_i64()? == 1
+    assert a.field("kind")?.as_str()? == "unchanged" && a.field("resultId")?.as_str()? == "still"
+    assert a.get_field("items")?.is_none()
+    let .Some(b) = items.next_elem()? else { assert false; return }
+    assert b.field("uri")?.as_str()? == "file:///b" && b.field("version")?.as_i64()? == 1
+    assert b.field("kind")?.as_str()? == "full" && b.get_field("resultId")?.is_none()
+    assert b.field("items")?.decode<Vec<Diagnostic>>()?[0].message == "hello"
+    let .Some(closed) = items.next_elem()? else { assert false; return }
+    assert closed.field("uri")?.as_str()? == "file:///closed"
+    closed.field("version")?.as_null()?
+    assert closed.field("items")?.decode<Vec<Diagnostic>>()?.is_empty()
+    assert items.next_elem()?.is_none()
+}
+
+test "pull diagnostics reject malformed fields before lookup and preserve exact request IDs" {
+    let server = pull_ready(move pull_fixture())?
+    for request in [
+        PULL_DOC.replace("uri", "u"),
+        PULL_DOC.replace(r#""uri":"#, r#""uri":"file:///b","u\u0072i":"#),
+        pull_more(PULL_DOC, r#""textDocument":{}"#),
+        pull_more(PULL_DOC, r#""previousResultId":33"#),
+        pull_more(PULL_DOC, r#""previousResultId":"a","previousResult\u0049d":"b""#),
+        pull_more(PULL_DOC, r#""identifier":null"#),
+        pull_more(PULL_DOC, r#""partialResultToken":2147483648"#),
+        pull_more(PULL_DOC, r#""workDoneToken":1.5"#),
+        pull_more(PULL_DOC, r#""workDoneToken":"x","workDoneToken":"y""#)
+    ] {
+        let result = server.handle(request)?
+        assert result.len() == 1 && error_code(result)? == -32602
+        assert std.json.Cursor.new(result[0]).field("id")?.as_str()? == "d.1"
+    }
+    for request in [
+        PULL_ALL.replace("previousResultIds", "absent"),
+        PULL_ALL.replace("[]", "null"),
+        PULL_ALL.replace("[]", "{}"),
+        PULL_ALL.replace("[]", r#"[{"uri":"x"}]"#),
+        PULL_ALL.replace("[]", r#"[{"uri":1,"value":"v"}]"#),
+        PULL_ALL.replace("[]", r#"[{"uri":"x","value":"v","va\u006cue":"z"}]"#),
+        PULL_ALL.replace("[]", r#"[{"uri":"x","value":"v"},{"uri":"x","value":"w"}]"#),
+        pull_more(PULL_ALL, r#""previousResultIds":[]"#),
+        pull_more(PULL_ALL, r#""partialResultToken":-2147483649"#),
+        pull_more(PULL_ALL, r#""partialResultToken":false"#),
+        pull_more(PULL_ALL, r#""identifier":1"#)
+    ] {
+        let result = server.handle(request)?
+        assert result.len() == 1 && error_code(result)? == -32602
+        assert std.json.Cursor.new(result[0]).field("id")?.as_i64()? == -2147483648i64
+    }
+    assert server.handle(PULL_DOC.replace(r#""id":"d.1","#, ""))?.is_empty()
+    assert server.handle(PULL_ALL.replace(r#""id":-2147483648,"#, ""))?.is_empty()
+    assert server.service.calls == 0
+}
+
+test "pull diagnostics ignore unavailable text and recover after synchronization loss" {
+    let handlers = pull_fixture()
+    handlers.language_ids = ["test"]
+    let server = pull_ready(move handlers)?
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b").replace("test", "unrelated"))?
+    let absent = server.handle(PULL_DOC.replace("file:///a", "file:///b"))?
+    std.json.Cursor.new(absent[0]).field("result")?.as_null()?
+    let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"text":false}]}}"#
+    let _ = server.handle(change)?
+    let stale = server.handle(PULL_DOC)?
+    assert error_code(stale)? == -32801 && server.service.calls == 0
+    assert std.json.Cursor.new(stale[0]).field("id")?.as_str()? == "d.1"
+    let fixed = change.replace(r#""version":2"#, r#""version":3"#).replace("false", r#""hi 🔔""#)
+    assert server.handle(fixed)?.is_empty()
+    let current = server.handle(pull_more(PULL_DOC, r#""previousResultId":"v1""#))?
+    let report = std.json.Cursor.new(current[0]).field("result")?
+    assert report.field("resultId")?.as_str()? == "v3"
+    assert report.field("items")?.decode<Vec<Diagnostic>>()?[0].message == "hi 🔔"
+    assert server.service.calls == 1
+}
+
+test "pull diagnostics partial results carry typed tokens and end with one empty reply" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 2
+    let server = pull_ready(move handlers)?
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b"))?
+    assert server.handle(PULL_ALL)?.len() == 1
+    let response = server.handle(pull_more(PULL_ALL, r#""workDoneToken":"t","partialResultToken":-9"#))?
+    assert response.len() == 3
+    for i in 0..2 {
+        let note = std.json.Cursor.new(response[i])
+        assert note.get_field("id")?.is_none() && note.field("method")?.as_str()? == "$/progress"
+        let params = note.field("params")?
+        assert params.field("token")?.as_i64()? == -9
+        let items = params.field("value")?.field("items")?
+        let .Some(first) = items.next_elem()? else { assert false; return }
+        if i == 0 {
+            assert first.field("uri")?.as_str()? == "file:///a"
+            let .Some(second) = items.next_elem()? else { assert false; return }
+            assert second.field("uri")?.as_str()? == "file:///b"
+        } else { assert first.field("uri")?.as_str()? == "file:///closed" }
+        assert items.next_elem()?.is_none()
+    }
+    let final = std.json.Cursor.new(response[2])
+    assert final.field("id")?.as_i64()? == -2147483648i64
+    final.field("result")?.as_null()?
+    let doc = server.handle(pull_more(PULL_DOC, r#""partialResultToken":"1","previousResultId":"v1""#))?
+    assert doc.len() == 3
+    let main = std.json.Cursor.new(doc[0]).field("params")?
+    assert main.field("token")?.as_str()? == "1"
+    let first = main.field("value")?
+    assert first.field("kind")?.as_str()? == "unchanged" && first.get_field("relatedDocuments")?.is_none()
+    let more = std.json.Cursor.new(doc[1]).field("params")?
+    assert more.field("token")?.as_str()? == "1"
+    let related = more.field("value")?
+    assert related.get_field("kind")?.is_none()
+    assert related.field("relatedDocuments")?.field("file:///b")?.field("kind")?.as_str()? == "full"
+    let done = std.json.Cursor.new(doc[2])
+    assert done.field("id")?.as_str()? == "d.1"
+    done.field("result")?.as_null()?
+}
+
+test "pull diagnostics with no client support strip optional fields and do not stream" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 1
+    let server = Server.new(move PullFixture {}, move handlers)
+    let _ = server.handle(INIT.replace("{}", r#"{"textDocument":{"publishDiagnostics":{"dataSupport":true}}}"#))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b"))?
+    let doc = server.handle(pull_more(PULL_DOC, r#""partialResultToken":"ignored""#))?
+    assert doc.len() == 1
+    let result = std.json.Cursor.new(doc[0]).field("result")?
+    assert result.get_field("relatedDocuments")?.is_none()
+    let items = result.field("items")?
+    let .Some(item) = items.next_elem()? else { assert false; return }
+    for name in ["data", "tags", "relatedInformation", "codeDescription"] {
+        assert item.get_field(name)?.is_none()
+    }
+}
+
+test "pull diagnostics cancellation error and empty reports are distinct" {
+    let handlers = pull_fixture()
+    handlers.pull.document = .Some({ mut _s, _ctx, params =>
+        if params.request.identifier is .Some(name) && name == "proof" {
+            return PullAnswer.Cancelled { message: "Later", retrigger_request: false }
+        }
+        PullAnswer.Empty
+    })
+    handlers.pull.workspace = .Some({ mut _s, _workspace, params =>
+        if params.request.work_done_token is .Some(.Number(17)) {
+            return PullAnswer.Error { code: REQUEST_CANCELLED, message: "Stopped" }
+        }
+        PullAnswer.Empty
+    })
+    let server = pull_ready(move handlers)?
+    let cancelled = server.handle(pull_more(PULL_DOC, r#""identifier":"proof""#))?
+    assert cancelled.len() == 1 && error_code(cancelled)? == -32802
+    let root = std.json.Cursor.new(cancelled[0])
+    assert root.field("id")?.as_str()? == "d.1"
+    let error = root.field("error")?
+    assert error.field("message")?.as_str()? == "Later"
+    assert !error.field("data")?.field("retriggerRequest")?.as_bool()?
+    let stopped = server.handle(pull_more(PULL_ALL, r#""workDoneToken":17"#))?
+    assert error_code(stopped)? == -32800
+    assert std.json.Cursor.new(stopped[0]).field("error")?.field("message")?.as_str()? == "Stopped"
+    let doc = server.handle(PULL_DOC)?
+    let full = std.json.Cursor.new(doc[0]).field("result")?
+    assert full.field("kind")?.as_str()? == "full" && full.field("items")?.decode<Vec<Diagnostic>>()?.is_empty()
+    let all = server.handle(PULL_ALL)?
+    assert std.json.Cursor.new(all[0]).field("result")?.field("items")?.decode<Vec<Diagnostic>>()?.is_empty()
+}
+
+test "pull diagnostics recheck revisions before sending any workspace progress" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 1
+    handlers.pull.document = .Some({ mut s, ctx, _params =>
+        s.saved = .Some(ctx.document.diagnostics(move .Full { items: [], result_id: .None }))
+        PullAnswer.Empty
+    })
+    handlers.pull.workspace = .Some({ mut s, _workspace, _params =>
+        let saved = move s.saved
+        s.saved = .None
+        let .Some(item) = move saved else { return PullAnswer.Empty }
+        let external = DocumentDiagnostics.unversioned("untitled:external", move .Full { items: [], result_id: .None })
+        PullAnswer.Value(WorkspaceDiagnosticReport { items: [move external, move item] })
+    })
+    let server = pull_ready(move handlers)?
+    let _ = server.handle(PULL_DOC)?
+    let close = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#
+    let _ = server.handle(close)?
+    let _ = server.handle(OPEN.replace("hello", "different snapshot"))?
+    let failed = server.handle(pull_more(PULL_ALL, r#""partialResultToken":"peers""#))?
+    assert failed.len() == 1 && error_code(failed)? == -32801
+    assert std.json.Cursor.new(failed[0]).field("id")?.as_i64()? == -2147483648i64
+}
+
+test "pull diagnostics reject unchanged without previous IDs and unversioned open text" {
+    let handlers = pull_fixture()
+    handlers.pull.document = .Some({ mut _s, _ctx, _params =>
+        PullAnswer.Value(DocumentDiagnosticReport { report: .Unchanged("unearned") })
+    })
+    handlers.pull.workspace = .Some({ mut _s, _workspace, params =>
+        let uri = if params.request.identifier.is_some() { "file:///a" } else { "file:///closed" }
+        let stale = DocumentDiagnostics.unversioned(uri, move .Unchanged("missing"))
+        PullAnswer.Value(WorkspaceDiagnosticReport { items: [move stale] })
+    })
+    let server = pull_ready(move handlers)?
+    assert error_code(server.handle(PULL_DOC)?)? == -32603
+    assert error_code(server.handle(PULL_ALL)?)? == -32603
+    assert error_code(server.handle(pull_more(PULL_ALL, r#""identifier":"proof""#))?)? == -32801
+}
+
+test "pull diagnostics related keys are escaped and duplicate targets never produce partial results" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 1
+    handlers.pull.document = .Some({ mut _s, _ctx, params =>
+        let key = "untitled:β\"\\🔬"
+        let answer = DocumentDiagnosticReport {
+            report: .Full { items: [], result_id: .Some("") }
+            related_documents: [DocumentDiagnostics.unversioned(key.clone(), move .Unchanged("cached"))]
+        }
+        if params.request.identifier.is_some() {
+            answer.related_documents.push(DocumentDiagnostics.unversioned(move key, move .Unchanged("duplicate")))
+        }
+        PullAnswer.Value(move answer)
+    })
+    let server = pull_ready(move handlers)?
+    let first = server.handle(PULL_DOC)?
+    let result = std.json.Cursor.new(first[0]).field("result")?
+    assert result.field("resultId")?.as_str()?.is_empty()
+    let item = result.field("relatedDocuments")?.field("untitled:β\"\\🔬")?
+    assert item.field("kind")?.as_str()? == "unchanged" && item.field("resultId")?.as_str()? == "cached"
+    assert item.get_field("items")?.is_none() && item.get_field("version")?.is_none()
+    let duplicate = server.handle(pull_more(PULL_DOC, r#""identifier":"proof","partialResultToken":"x""#))?
+    assert duplicate.len() == 1 && error_code(duplicate)? == -32603
+}
+
+test "pull diagnostics repeated workspace reports are allowed only in progress order" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 1
+    handlers.pull.workspace = .Some({ mut _s, _workspace, _params =>
+        let result = WorkspaceDiagnosticReport {}
+        for id in ["a", "b"] {
+            let report: DiagnosticReport = .Full { items: [], result_id: .Some(id.clone()) }
+            result.items.push(DocumentDiagnostics.unversioned("file:///other", move report))
+        }
+        PullAnswer.Value(move result)
+    })
+    let server = pull_ready(move handlers)?
+    assert error_code(server.handle(PULL_ALL)?)? == -32603
+    let stream = server.handle(pull_more(PULL_ALL, r#""partialResultToken":0"#))?
+    assert stream.len() == 3
+    for i in 0..2 {
+        let params = std.json.Cursor.new(stream[i]).field("params")?
+        assert params.field("token")?.as_i64()? == 0
+        let items = params.field("value")?.field("items")?
+        let .Some(first) = items.next_elem()? else { assert false; return }
+        assert items.next_elem()?.is_none()
+        let expected = if i == 0 { "a" } else { "b" }
+        assert first.field("resultId")?.as_str()? == expected
+    }
+    std.json.Cursor.new(stream[2]).field("result")?.as_null()?
+}
+
+test "pull diagnostics workspace handler alone cannot register a document provider" {
+    let handlers = pull_fixture()
+    handlers.pull.document = .None
+    let server = Server.new(move PullFixture {}, move handlers)
+    let hello = server.handle(INIT)?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    assert caps.get_field("diagnosticProvider")?.is_none()
+    let _ = server.handle(READY)?
+    assert error_code(server.handle(PULL_ALL)?)? == -32601
+    assert error_code(server.handle(PULL_DOC)?)? == -32601
+    assert server.service.calls == 0
+}
+
+test "pull diagnostics require a live snapshot and its exact editor version" {
+    let handlers = pull_fixture()
+    handlers.pull.workspace = .Some({ mut s, ws, _params =>
+        let saved = move s.saved
+        s.saved = .None
+        if move saved is .Some(item) {
+            return PullAnswer.Value(WorkspaceDiagnosticReport { items: [move item] })
+        }
+        let .Some(current) = ws.documents.get("file:///a") else { return PullAnswer.Empty }
+        let detached = Document.new("file:///a", "test", current.version, "hello", .Utf16)
+        s.saved = .Some(current.diagnostics(move .Full { items: [], result_id: .None }))
+        let stale = detached.diagnostics(move .Full { items: [], result_id: .None })
+        PullAnswer.Value(WorkspaceDiagnosticReport { items: [move stale] })
+    })
+    let server = pull_ready(move handlers)?
+    assert error_code(server.handle(PULL_ALL)?)? == -32801
+    let bump = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[]}}"#
+    assert server.handle(bump)?.is_empty()
+    assert error_code(server.handle(PULL_ALL)?)? == -32801
+}
