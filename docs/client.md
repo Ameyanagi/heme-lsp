@@ -112,7 +112,7 @@ The [trace setting](https://github.com/microsoft/language-server-protocol/blob/g
 
 If you send `$/progress` through `client.send_notification` for a known work-done token, Heme checks the same begin, report and end rules. This also lets Heme close unfinished request progress when the provider returns.
 
-An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. Unknown or repeated cancellations are silent.
+An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. If a long callback is still running on the concurrent host, poll `workspace.is_progress_cancelled(token)` or `ctx.is_progress_cancelled(token)` between chunks and return early. The hook runs in arrival order once that callback returns. Pass the token you obtained from `create_work_done_progress`. For work tied to the editor's current request, use `is_cancelled()` instead. Unknown or repeated cancellations are silent.
 
 For a client-provided `workDoneToken`, any request provider can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response.
 

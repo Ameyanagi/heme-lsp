@@ -3,7 +3,7 @@ namespace heme
 test "portable handlers can flush and check for cancellation in a VM session" {
     let handlers = Handlers<Probe> { hover: .Some(probe_hover) }
     handlers.analyze = .Some({ mut state, ctx, mut client =>
-        if !ctx.is_cancelled() { state.calls += 1 }
+        if !ctx.is_cancelled() && !ctx.is_progress_cancelled(.Integer(1)) { state.calls += 1 }
         client.log_message(.Info, "a")
         ctx.flush(mut client)
         client.log_message(.Info, "b")
@@ -138,4 +138,65 @@ test "cancellation before a first flush discards all scoped messages and keeps e
     assert perform_job(x, mut server, move job)?
     assert sent(x)? == ["1 -32800", "window/logMessage", "test/inspect"]
     assert server.client.work.is_empty() && server.pending_client_requests() == 1
+}
+
+// Only a server-initiated operation uses window/workDoneProgress/cancel.
+// Its cancellation is independent of the JSON-RPC id of a running request.
+priv const CANCEL_STREAM: str = r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"7"}}"#
+
+priv fn cancel_server_stream(x: Execution) -> Vec<std.bytes.Bytes> {
+    let messages = x.next_output() ?? []
+    let _ = accepted(x, CANCEL_STREAM)
+    let _ = accepted(x, CANCEL_STREAM)
+    x.end_input()
+    while x.next_output() is .Some(batch) {
+        for message in move batch { messages.push(move message) }
+    }
+    messages
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "a long callback sees cancellation of its server-created token before returning" {
+    provide { std.tasks.PoolTasks } {
+        let handlers = Handlers<Probe> {}
+        handlers.initialized = .Some({ mut _probe, _w, mut client =>
+            let _ = try client.create_work_done_progress(.String("7"))
+        })
+        handlers.response = .Some({ mut probe, w, reply, mut client =>
+            let .Some(token) = reply.progress_token else { return }
+            let begin = WorkDoneProgressBegin { title: "Catalog", cancellable: true }
+            if (try client.progress_begin(token, begin)).is_err() { return }
+            w.flush(mut client)
+            let start = std.perf.now_ns()
+            while !w.is_progress_cancelled(token) && std.perf.now_ns() - start < 2000000000 {}
+            if w.is_progress_cancelled(token) && !w.is_progress_cancelled(.Integer(7)) && !w.is_cancelled() {
+                probe.analyzed.push("stopped")
+            }
+        })
+        handlers.work_done_progress_cancel = .Some({ mut probe, _w, _token, mut _client =>
+            probe.analyzed.push("cleanup")
+        })
+        let server = Server.new(move Probe {}, move handlers)
+        let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+        assert server.handle(READY)?.len() == 1
+        let x = Execution.new(ExecutionLimits { output_messages: 2 })
+        defer Execution.close(move x)
+        assert accepted(x, client_result(1, "null"))
+        let frames = scope {
+            let peer = fork { cancel_server_stream(x) }
+            let _ = x.run(mut server) ?? 9u8
+            peer.join_ok()
+        }
+        assert server.service.analyzed == ["stopped", "cleanup"]
+        assert frames.len() == 2
+        for i in 0..2 {
+            let note = std.json.Cursor.new(frames[i])
+            assert note.field("method")?.as_str()? == "$$/progress"
+            let params = note.field("params")?
+            assert params.field("token")?.as_str()? == "7"
+            let kind = params.field("value")?.field("kind")?.as_str()?
+            if i == 0 { assert kind == "begin" } else { assert kind == "end" }
+        }
+    }
 }
