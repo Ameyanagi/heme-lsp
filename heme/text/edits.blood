@@ -19,6 +19,17 @@ priv fn valid_change_shape(change: Change) -> bool {
     }
 }
 
+// Coordinates up to an edit's start remain valid on the same line.
+// Keep the resolved column because the client may have requested a point
+// past the line end. All offsets here are absolute byte offsets.
+@derive(Copy)
+priv struct LineAnchor {
+    line: u64
+    column: u64
+    offset: u64
+    end: u64
+}
+
 // Keep a single, private, contiguous buffer for an entire transaction. Retain
 // line starts only through the last known unchanged line. Never expose partial
 // results to a service or use UTF-16 units as byte indices.
@@ -26,19 +37,34 @@ priv struct Staged {
     data: std.bytes.Bytes
     starts: Vec<u64> = [0]
     encoding: Encoding
+    anchor: Option<LineAnchor> = .None
 }
 
-priv fn Staged.offset(mut edit: Staged, pos: Position) -> Option<u64> {
+priv fn stage_offset(mut edit: Staged, pos: Position) -> Option<u64> {
     if !pos.valid() { return .None }
     index_through(edit.data, mut edit.starts, pos.line)
     if pos.line >= edit.starts.len() {
+        edit.anchor = .None
         // Accept a common spelling of EOF, column zero on the next line.
         if pos.line == edit.starts.len() && pos.character == 0 { return .Some(edit.data.len()) }
         return .None
     }
     let at = edit.starts[pos.line]
-    let end = std.bytes.find_byte2(edit.data, at, edit.data.len(), '\r', '\n')
-    .Some(at + column_bytes(edit.data.view_range(at, end), pos.character, edit.encoding)?)
+    let column: u64 = 0
+    let end: u64 = 0
+    if edit.anchor is .Some(previous) && previous.line == pos.line {
+        end = previous.end
+        if previous.column <= pos.character {
+            at = previous.offset
+            column = previous.column
+        }
+    } else {
+        end = std.bytes.find_byte2(edit.data, at, edit.data.len(), '\r', '\n')
+    }
+    let (bytes, units) = resolve_column(edit.data.view_range(at, end), pos.character - column, edit.encoding)?
+    let offset = at + bytes
+    edit.anchor = .Some(LineAnchor { line: pos.line, column: column + units, offset, end })
+    .Some(offset)
 }
 
 // The limit applies after every input change, even if the batch later shrinks.
@@ -49,19 +75,31 @@ priv fn changed_size(old: u64, start: u64, end: u64, inserted: u64) -> Option<u6
     .Some(size)
 }
 
-priv fn Staged.apply(mut edit: Staged, range: Range, text: str) -> Option<()> {
+priv fn stage_replace(mut edit: Staged, range: Range, text: str) -> Option<()> {
     if range.start.line > range.end.line ||
         (range.start.line == range.end.line && range.start.character > range.end.character) {
         return .None
     }
-    let start = edit.offset(range.start)?
-    let end = edit.offset(range.end)?
+    let start = stage_offset(mut edit, range.start)?
+    let anchor = edit.anchor
+    let end = if range.start == range.end { start } else { stage_offset(mut edit, range.end)? }
     let old = edit.data.len()
     let size = changed_size(old, start, end, text.len())?
     if size > old { edit.data.resize(size, 0) }
     if size != old { edit.data.copy_within(start + text.len(), end, old - end) }
     if size < old { edit.data.truncate(size) }
     edit.data.copy_from_str(start, text, 0, text.len())
+    // No line break entered or left this span. A deletion can still
+    // join the CR on its left to the LF on its right.
+    let joined = start > 0 && start < size && edit.data.byte(start - 1) == '\r' && edit.data.byte(start) == '\n'
+    if !joined && anchor is .Some(prefix) && range.start.line == range.end.line &&
+        std.bytes.find_byte2(text, 0, text.len(), '\r', '\n') == text.len() {
+        let limit = prefix.end - (end - start) + text.len()
+        edit.anchor = .Some(LineAnchor { line: prefix.line, column: prefix.column, offset: start, end: limit })
+        if size != old { edit.starts.truncate(prefix.line + 1) }
+        return .Some(())
+    }
+    edit.anchor = .None
     // Adjacent CR and LF may merge across either side of the replacement.
     // Rescan from the preceding line's start when another edit needs it.
     let first = std.num.min(range.start.line, edit.starts.len() - 1)
@@ -69,7 +107,7 @@ priv fn Staged.apply(mut edit: Staged, range: Range, text: str) -> Option<()> {
     .Some(())
 }
 
-priv fn Staged.new(text: str, encoding: Encoding) -> Staged {
+priv fn stage_text(text: str, encoding: Encoding) -> Staged {
     let data = std.bytes.Bytes.with_capacity(text.len())
     data.push_str(text)
     Staged { data, encoding }
@@ -138,14 +176,14 @@ priv fn stage_changes(doc: Document, version: i32, move changes: Vec<Change>, ne
 priv fn sequential_changes(doc: Document, version: i32, changes: Vec<Change>, full: bool, begin: u64)
     -> Option<Document> {
     let edit = if full {
-        Staged.new(changes[begin].text, doc.encoding)
+        stage_text(changes[begin].text, doc.encoding)
     } else {
-        Staged.new(doc.text, doc.encoding)
+        stage_text(doc.text, doc.encoding)
     }
     let first = if full { begin + 1 } else { begin }
     for i in first..changes.len() {
         let .Set(range) = changes[i].range else { return .None }
-        edit.apply(range, changes[i].text)?
+        stage_replace(mut edit, range, changes[i].text)?
     }
     finish_edit(move edit, doc, version)
 }
