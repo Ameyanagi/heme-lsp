@@ -166,6 +166,14 @@ extract_example "$(dirname "$readme")/docs/dynamic-registration.md" 1 dynamic_te
 extract_example "$(dirname "$readme")/docs/provider-design.md" 1 counts_tests.blood
 extract_example "$(dirname "$readme")/docs/roundtrips.md" 1 preview_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 1 pages_tests.blood
+timeouts="$(dirname "$readme")/docs/editor-timeouts.md"
+extract_example "$timeouts" 1 timeout_tests.blood
+extract_example "$timeouts" 2 "$work/late.blood"
+cat "$work/late.blood" >> timeout_tests.blood
+resources="$(dirname "$readme")/docs/resource-edits.md"
+extract_example "$resources" 1 resource_tests.blood
+extract_example "$resources" 3 "$work/rename.blood"
+cat "$work/rename.blood" >> resource_tests.blood
 blood check --frozen
 # Resolve the method table against the installed dependency as a reader would.
 mapfile -t methods < <(awk -F '|' '

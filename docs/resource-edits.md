@@ -3,19 +3,25 @@
 A `WorkspaceEdit` can mix text edits with file operations. The editor applies the steps in the order you add them. Heme checks the proposal and encodes it. It never reads, writes, moves or deletes a file.
 
 ```blood
-priv fn rename(mut _service: Notes, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
+namespace greeting
+
+priv struct NoteFiles {}
+
+priv fn rename(mut _service: NoteFiles, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
     -> heme.Answer<heme.WorkspaceEdit> {
+    if name.contains("/") || name.contains("\\") { return .Empty }
+    let .Ok(target) = try heme.file_uri("/notes/$name", .Posix) else { return .Empty }
     let .Some(title) = ctx.document.range(0, 5) else { return .Empty }
     let edit = heme.WorkspaceEdit.new()
     edit.add(ctx.document, move [heme.TextEdit { range: title, new_text: name.clone() }])
-    edit.rename_file(ctx.document.uri(), "file:///notes/$name")
+    edit.rename_file(ctx.document.uri(), target)
     edit.create_file("file:///notes/index", contents: "See $name")
     edit.delete_file("file:///notes/cache", recursive: true, ignore_missing: true)
     .Value(edit)
 }
 ```
 
-The same value works for renames, code actions, resolved code actions and the `will_create_files`, `will_rename_files` and `will_delete_files` callbacks.
+The example accepts a single file name and uses [`file_uri`](file-uris.md) to encode spaces, `%` and `#`. The same value works for renames, code actions, resolved code actions and the `will_create_files`, `will_rename_files` and `will_delete_files` callbacks.
 
 | Method | Options | Default |
 | --- | --- | --- |
@@ -71,8 +77,19 @@ A before callback has one more rule. Its edit runs before the operation the user
 `TestClient` advertises all three operations by default. Inspect `resources` in a test. `TestClient.apply` has no file tree, so it refuses an edit with file operations before it sends any change.
 
 ```blood
-let edit = client.rename("file:///a", point, "b")?.get()?
-assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "file:///notes/b"
+test "a note name stays one file name in the rename target" {
+    let server = heme.Server.new(move NoteFiles {}, rename: .Some(rename))
+    let client = heme.TestClient.new(move server)?
+    let point = heme.Position { line: 0, character: 0 }
+    client.open("file:///a", "notes", "Title")?
+    for item in [("100%", "100%25"), ("50% done", "50%25%20done"), ("C#", "C%23")] {
+        let edit = client.rename("file:///a", point, item.0)?.get()?
+        let escaped = item.1
+        assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "file:///notes/$escaped"
+    }
+    assert client.rename("file:///a", point, "other/note")?.is_none()
+    client.shutdown()?
+}
 ```
 
 ## Limits

@@ -34,27 +34,36 @@ struct State {
     bytes: u64 = 0
 }
 
+fn entry_bytes(index: Counts, uri: str) -> u64 {
+    if !index.lines.contains(uri) { return 0 }
+    let entry = 128 + uri.len()
+    let bytes = 2 * entry
+    if index.links.lookup(uri) is .Some(link) { bytes += entry + link.0.len() }
+    bytes
+}
+
 fn remember(mut s: State, ctx: heme.Context, mut _client: heme.Client) {
     let uri = ctx.document.uri().to_owned()
-    if !s.index.lines.contains(uri) { s.bytes += uri.len() + 256 }
+    s.bytes -= entry_bytes(s.index, uri)
     s.index.lines.insert(uri.clone(), ctx.document.line_count())
     if ctx.document.line(0) is .Some(first) &&
         ctx.document.line_range(0, 0, first.len()) is .Some(span) {
         s.index.first_lines.insert(uri.clone(), span)
         if first.starts_with("file:///") {
-            s.index.links.insert(move uri, (first.to_owned(), span))
+            s.index.links.insert(uri.clone(), (first.to_owned(), span))
         } else {
             let _ = s.index.links.remove(uri)
         }
     }
+    s.bytes += entry_bytes(s.index, uri)
     s.revision += 1
 }
 
 fn forget(mut s: State, _workspace: heme.Workspace, uri: str, _reason: heme.Removal, mut _client: heme.Client) {
+    s.bytes -= entry_bytes(s.index, uri)
     if s.index.lines.remove(uri).is_some() {
         let _ = s.index.first_lines.remove(uri)
         let _ = s.index.links.remove(uri)
-        s.bytes -= uri.len() + 256
         s.revision += 1
     }
 }
@@ -155,6 +164,8 @@ test "an edit to the referenced document changes hover, definition and reference
     let target = "file:///chapter"
     let at = heme.Position { line: 0, character: 0 }
     editor.open(uri, "links", target)?
+    let linked = 3 * (128 + uri.len()) + target.len()
+    assert editor.state().bytes == linked
     assert editor.hover(uri, at)?.is_none()
     assert editor.definition(uri, at)?.is_none()
     editor.open(target, "text", "one\ntwo")?
@@ -171,6 +182,14 @@ test "an edit to the referenced document changes hover, definition and reference
     editor.close(target)?
     assert editor.hover(uri, at)?.is_none()
     assert editor.definition(uri, at)?.is_none()
+    assert editor.state().bytes == linked
+    let long = "file:///chapter/".repeat(128)
+    editor.replace(uri, long)?
+    assert editor.state().bytes == 3 * (128 + uri.len()) + long.len()
+    editor.replace(uri, "plain text")?
+    assert editor.state().bytes == 2 * (128 + uri.len())
+    editor.close(uri)?
+    assert editor.state().bytes == 0
     editor.shutdown()?
 }
 ```
@@ -209,9 +228,11 @@ connection. A connection owns its own cache.
 ## Bound the retained data
 
 `bytes` is the provider's estimate of the index, including memory it owns.
-The example allows 128 bytes per map entry plus the URI. Measure your own
-representation. Heme can enforce the reported cost but cannot measure an
-arbitrary provider's heap.
+The example allows 128 bytes and a URI copy for each of two map entries.
+A link adds a third entry, a third URI copy and the target text. Replacing
+the first line updates the estimate even when the number of files stays
+the same. Measure your own representation. Heme enforces the reported cost
+and has no way to measure an arbitrary provider's heap.
 
 `ParallelOptions.reads.snapshot_bytes` covers both documents and indexes.
 Active readers pin their revisions. A cancelled worker keeps its pin until

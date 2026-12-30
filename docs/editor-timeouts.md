@@ -3,6 +3,10 @@
 A request to the editor waits indefinitely by default. This suits `show_message_request`, where a person may take minutes to answer. Use `client.set_timeout` to limit the wait for an automatic reply such as `configuration`.
 
 ```blood
+namespace greeting
+
+priv struct Formatter { pending: Option<i64> = .None }
+
 priv fn load_format(mut service: Formatter, _workspace: heme.Workspace, mut client: heme.Client) {
     let item = heme.ConfigurationItem { section: .Some("example.format") }
     let .Ok(id) = try client.configuration(move [move item]) else { return }
@@ -41,18 +45,25 @@ After `shutdown`, `exit` or a disconnect, pending requests are discarded without
 
 ## Testing
 
-Use `editor.timeout(id)?` on `heme.TestClient` to exercise `Handlers.response` on timeout without waiting on a wall clock. It runs in both VM and native unit tests and calls the same timeout path as `Execution.run`:
+Use `editor.timeout(id)?` on `heme.TestClient` to exercise `Handlers.response` without waiting on a wall clock. Put this test below the callbacks in a `*_tests.blood` file. It runs in both VM and native unit tests and calls the same timeout path as `Execution.run`.
 
 ```blood
-let editor = heme.TestClient.with_options(move server, profile: .Modern)?
-let id = editor.messages()[0].id.get()?
-editor.timeout(id)?
-assert editor.messages()[0].method == "$/cancelRequest"
-let warning = editor.messages()[1].params<heme.WindowMessage>()?
-assert warning.level == .Warning
-// A late answer is ignored.
-editor.respond(id, [Format { width: 100 }])?
-assert editor.messages().is_empty()
+@derive(std.Json)
+priv struct Format { width: u32 }
+
+test "a timed out formatter ignores the late settings" {
+    let server = heme.Server.new(move Formatter {}, initialized: .Some(load_format), response: .Some(receive_format))
+    let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+    let id = editor.messages()[0].id.get()?
+    editor.timeout(id)?
+    assert editor.messages()[0].method == "$/cancelRequest"
+    let warning = editor.messages()[1].params<heme.WindowMessage>()?
+    assert warning.level == .Warning && editor.state().pending.is_none()
+    let late: Vec<Format> = [Format { width: 100 }]
+    editor.respond(id, late)?
+    assert editor.messages().is_empty()
+    editor.shutdown()?
+}
 ```
 
 - `editor.advance(ms)` lets time pass and expires every limit that comes due, in the order of time and together with any [alarms](background-work.md). Use it to check that nothing happens too early.

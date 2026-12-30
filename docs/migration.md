@@ -1,6 +1,6 @@
 # Migrate a prototype server
 
-These notes are for applications written against [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb17d6ca482dddbe6fd755289e4db646bbf4c0e1) or a nearby revision. After changing Heme’s `rev` in `package.blood`, refresh the lock file before fetching. Fetching with the old lock can report that the commit pin exceeds the package edge.
+After changing Heme’s `rev` in `package.blood`, refresh the lock file before fetching. Fetching with the old lock can report that the commit pin exceeds the package edge.
 
 ```sh
 blood pkg lock
@@ -8,7 +8,23 @@ blood pkg fetch --frozen
 blood check --all-errors
 ```
 
-Review the lock file diff and work through the table. Run `blood test` once the server builds.
+Review the lock file diff and use the section for your starting revision. Run `blood test` once the server builds.
+
+## From `9c306de`
+
+Providers keep their function signatures. Check these points when updating a server or its tests.
+
+| If your code uses | What to check |
+| --- | --- |
+| A whole `ClientFeatures` literal in a test | Assert the individual flags your provider needs, such as `client.support().reads.definition_links`. Equality includes the negotiated symbol kinds, which are private. Use `reads.symbol_kind(.Struct)` to check how the editor will see a kind. |
+| Hand-built file URIs | Use [`heme.file_uri`](file-uris.md) for a path. A bare `%` in a file operation now fails with `EditError.InvalidUri`. A literal `#` starts a fragment. See the [rename example](resource-edits.md). |
+| `Reads` stored by value | Remove `@derive(Copy)` from a struct that holds this table. Use `reads.clone()` for a second owner. See [reusing a table](#reuse-a-read-provider-table). |
+| `serve_registered` | The worker factory and the server must provide the same methods. A mismatch fails with `ReadsError.Empty` before the transport starts, even for two nonempty tables. In a custom host call `require_matching_reads(reads)`. |
+| A loop over prepared text edits | If you enable [snippet edits](snippet-edits.md), check `edit.has_snippets()` and handle `change.snippets` alongside `edits` and `annotated`. The test editor cannot expand placeholders. |
+
+## From `cb17d6c`
+
+For a server based on [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb17d6ca482dddbe6fd755289e4db646bbf4c0e1) or a nearby revision, also update the provider and test signatures below.
 
 | Prototype | Now |
 | --- | --- |
@@ -129,7 +145,7 @@ Providers can keep returning full items. Heme now [shares repeated item fields](
 
 ## Reuse a read provider table
 
-`Reads` and `SnapshotReads<I>` now hold up to nine callbacks, including completion. Both tables follow `Handlers` and move on assignment. Passing a table to a function that borrows it is unchanged. If you used an implicit copy to supply two owners, call the named factory twice, for example `let first = reads()` and `let second = reads()`. The worker entry points already take this factory.
+`Reads` and `SnapshotReads<I>` hold up to nine callbacks, including completion. Both tables follow `Handlers` and move on assignment. Borrowing is unchanged. If you need two owners, use `let second = first.clone()` or call the named factory twice. The worker entry points already take this factory.
 
 ## Optional changes
 
