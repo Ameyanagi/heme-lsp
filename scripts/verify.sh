@@ -7,14 +7,14 @@ export BLOOD_NO_VERDICT_CACHE=1
 verify_native() {
     blood check --frozen
     blood lint --frozen
-    blood test --frozen
-    blood test --frozen --release
-    blood test --frozen --release --seeds 256 --tag property
+    blood test --frozen --slowest 10
+    blood test --frozen --release --slowest 10
+    blood test --frozen --release --seeds 256 --tag property --slowest 10
 }
 
 verify_vm() {
-    blood test --frozen --engine vm --skip-tag native
-    blood test --frozen --engine vm --tag property --fuzz 256
+    blood test --frozen --engine vm --skip-tag native --slowest 10
+    blood test --frozen --engine vm --tag property --fuzz 256 --slowest 10
 }
 
 report_models() {
@@ -78,7 +78,7 @@ report_models() {
 }
 
 verify_concurrency() {
-    blood test --frozen --release --seeds 2048 --tag interleaving
+    blood test --frozen --release --seeds 2048 --tag interleaving --slowest 10
     blood test --frozen --tsan --tag threads
 }
 
@@ -130,7 +130,7 @@ case "${1-all}" in
     native) verify_native ;;
     vm) verify_vm ;;
     models)
-        blood test --frozen --tag model
+        blood test --frozen --tag model --slowest 10
         report_models
         ;;
     concurrency) verify_concurrency ;;

@@ -11,6 +11,8 @@ blood test --engine vm --skip-tag native
 blood test --release
 ```
 
+For quick feedback, run a single test with `blood test -k 'changed-line detection'`. The native, VM and model groups in `scripts/verify.sh` disable the verdict cache and print their ten slowest tests. To time only the portable VM tests, run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm --skip-tag native --slowest 10`. Test durations include fixture setup. Use the [benchmarks](#benchmarks) to measure a single operation.
+
 ## Measure model coverage
 
 ```sh
@@ -240,6 +242,8 @@ The [Quick Fix probe](../checks/actions.blood) negotiates edit support over stdi
 Both editors also accept an entry from the [completion fixture](../tests/completion/main.blood) in an unsaved buffer, next to an emoji and with text after the cursor. The [Neovim test](../tests/editors/neovim-completion.lua) types into an embedded instance, and the [VS Code test](../editors/vscode/completion.cjs) drives the suggest widget. They check the final text, the documentation and the [list defaults](completion.md#large-lists) in the reply. VS Code resolves imports when an entry gets focus and receives the command in the list. Neovim resolves an accepted entry after inserting the word. Its test requires the import and the command [in the original list](resolution.md#editors-that-cannot-resolve-a-property).
 
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
+
+## Benchmarks
 
 The [benchmark](../checks/benchmark.blood) times one pre-encoded request at a time through the complete response. It includes Notes analysis and pipe I/O and excludes JSON response validation and editor rendering. The peer checks the diagnostic version, count and exact marker range after each change. It drops ten warm-ups and reports p50, p95, p99 and maximum latency in nanoseconds as a JSON array. For a paired comparison, run the same client once per server executable with the same final batch size argument (default 1,000).
 
