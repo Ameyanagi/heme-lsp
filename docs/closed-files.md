@@ -55,6 +55,7 @@ A file counts as open in each of these cases:
 The whole edit is refused when it is sent if:
 
 - The editor lacks `workspace.workspaceEdit.documentChanges` (`Unsupported`, sent as `-32803`). Heme never falls back to the `changes` map.
+- The receiving workspace has the target open or uses a different position encoding. Revision counters are local to one connection, so Heme checks the target again even when the counter matches (`Stale`).
 - Any document was opened or changed after `closed_document` (`Stale`, sent as `-32801`). Closed contents are meant for one callback.
 - A range is outside the contents, splits a character or overlaps another (`InvalidRange`, `Overlap`).
 - A file occurs twice, under any spelling (`DuplicateDocument`), or annotated groups were computed from different contents (`Stale`).
@@ -73,7 +74,7 @@ let files = client.apply_external(move edit, [index])?
 assert files.lookup("file:///notes/index") == .Some("See final")
 ```
 
-It refuses edits with file operations or a required confirmation.
+It refuses edits with file operations or a required confirmation. Supply one reading per file, using exactly the URI from the edit and the test client’s current encoding. The test client checks for open buffers and duplicate aliases before changing any text.
 
 ## Limits
 
