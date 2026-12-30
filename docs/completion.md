@@ -88,13 +88,13 @@ Heme uses `applyKind` Merge for `data`, and for commit characters if the items s
 
 List defaults do not affect the [identity checks](resolution.md#identity-checks). Only the document's revision and version are shared. Each item keeps its own checksum and value. An editor must return an item with the defaults applied, as VS Code and Neovim do. Heme rejects an incomplete or mixed-up item with `-32602` and does not call the resolver.
 
-These are the sizes in bytes of a reply with 1,000 items. Neovim does not declare `applyKindSupport` or default commit characters.
+The test measures one JSON reply with 1,000 items. Its Neovim profile accepts default edit ranges, modes, formats and data. It omits `applyKindSupport` and default commit characters. The final column compares all defaults with none, rounded to the nearest percent.
 
 | 1,000 items | No defaults | Neovim's list | All defaults | Smaller by |
 | --- | ---: | ---: | ---: | ---: |
 | Snippets, two ranges | 373,812 | 175,034 | 121,120 | 68% |
-| Plain text, one range | 279,812 | 154,055 | 117,166 | 59% |
-| Half without an edit | 242,312 | 223,348 | 169,434 | 31% |
+| Plain text, one range | 279,812 | 154,055 | 117,166 | 58% |
+| Half without an edit | 242,312 | 223,348 | 169,434 | 30% |
 
 ```sh
 blood test -k 'completion list defaults reduce' --show-output
