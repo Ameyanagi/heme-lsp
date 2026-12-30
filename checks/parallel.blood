@@ -4,7 +4,7 @@ namespace checks
 // for four waiting reads and a grace period of 200 ms.
 priv fn begin_reads(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
     let wire = std.bytes.Bytes.new()
-    start(mut wire, "utf-16")
+    start(mut wire, "utf-16", true)
     for text in ["wait", "quick", "stubborn", "large"] { open_document(mut wire, "untitled:$text", text) }
     s.child.write_all(wire)?
     let caps = std.json.Cursor.new(expect_reply(mut s, "\"init\"", 0)?).field("result")?.field("capabilities")?
@@ -98,6 +98,42 @@ priv fn crowd(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
     expect_exit(mut s, 0, 2000 * MS)?
 }
 
+priv fn read_method(mut s: Session, method: str, id: u64) -> str fails { Failure, std.sys.IoError, std.json.Bad } {
+    let .Some(body) = receive(mut s, LIMIT)? else { fail Failure { message: "No $method for client call $id while the pool was full" } }
+    expect(std.json.Cursor.new(body).field("method")?.as_str()? == method, "Expected $method for client call $id, got $body")?
+    body
+}
+
+// Keep every worker busy and leave one read waiting outside the full pool.
+// Only the reader and the service timer can make progress. In particular the
+// peer sends nothing to wake the service between creation and the second limit.
+priv fn held_deadlines(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    for id in 1..8 { request(mut s, "$id", "wait")? }
+    send(mut s, r#"{"jsonrpc":"2.0","method":"test/arm"}"#)?
+    request(mut s, "8", "wait")?
+    for id in 1..=2 {
+        let creation = std.json.Cursor.new(read_method(mut s, "window/workDoneProgress/create", id)?)
+        expect(creation.field("id")?.as_u64()? == id && creation.field("params")?.field("token")?.as_str()? == "retry",
+               "Wrong progress creation $id")?
+        let stop = std.json.Cursor.new(read_method(mut s, "$$/cancelRequest", id)?)
+        expect(stop.field("params")?.field("id")?.as_u64()? == id, "Wrong deadline $id")?
+        if id == 1 {
+            send(mut s, r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"retry"}}"#)?
+        }
+    }
+    let log = std.json.Cursor.new(read_method(mut s, "window/logMessage", 2)?)
+    expect(log.field("params")?.field("message")?.as_str()? == "timeout 2", "Missing second timeout callback")?
+    for id in 1..=8 {
+        cancel(mut s, "$id")?
+        let _ = expect_reply(mut s, "$id", -32800)?
+    }
+    let end = std.bytes.Bytes.new()
+    finish(mut end)
+    s.child.write_all(end)?
+    let _ = expect_reply(mut s, "\"stop\"", 0)?
+    expect_exit(mut s, 0, 2000 * MS)?
+}
+
 // Large replies from several workers arrive whole at a slow client.
 priv fn large_replies(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
     for id in 0..12 { request(mut s, "$id", "large")? }
@@ -113,7 +149,7 @@ priv fn large_replies(mut s: Session) fails { Failure, std.sys.IoError, std.json
 }
 
 @derive(Copy, Show)
-priv enum ReadScenario { Overtake, IgnoreFlags, Crowd, LargeReplies, EndOfInput, Exit, BadFrame }
+priv enum ReadScenario { Overtake, IgnoreFlags, Crowd, Deadlines, LargeReplies, EndOfInput, Exit, BadFrame }
 
 priv fn play_reads(mut s: Session, scenario: ReadScenario) needs { std.sys.Process }
     fails { Failure, std.sys.IoError, std.json.Bad } {
@@ -122,6 +158,7 @@ priv fn play_reads(mut s: Session, scenario: ReadScenario) needs { std.sys.Proce
         .Overtake => overtake(mut s)?,
         .IgnoreFlags => ignore_flags(mut s)?,
         .Crowd => crowd(mut s)?,
+        .Deadlines => held_deadlines(mut s)?,
         .LargeReplies => large_replies(mut s)?,
         .EndOfInput => disconnect(mut s, trailer, 1)?,
         .Exit => {
@@ -136,7 +173,7 @@ priv fn play_reads(mut s: Session, scenario: ReadScenario) needs { std.sys.Proce
 }
 
 priv fn parallel(binary: str) needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.json.Bad } {
-    for scenario in [ReadScenario.Overtake, .IgnoreFlags, .Crowd, .LargeReplies, .EndOfInput, .Exit, .BadFrame] {
+    for scenario in [ReadScenario.Overtake, .IgnoreFlags, .Crowd, .Deadlines, .LargeReplies, .EndOfInput, .Exit, .BadFrame] {
         let s = Session { child: spawn(binary)? }
         try { begin_reads(mut s)?; play_reads(mut s, scenario)? } catch {
             Failure { message } => { finish_session(move s); fail Failure { message: "$scenario: $message" } },
