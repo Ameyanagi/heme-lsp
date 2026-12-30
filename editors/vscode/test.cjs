@@ -19,6 +19,22 @@ async function testLateActions() {
   }
 }
 
+// The workbench can cancel a provider command as other extensions finish
+// registering. Only repeat a read-only lookup on the same document version.
+// A nonempty response is checked immediately, even if its contents are wrong.
+async function quickFixes(doc, range) {
+  const { version, languageId } = doc
+  return waitFor(async () => {
+    assert.ok(!doc.isClosed && doc.version === version && doc.languageId === languageId)
+    try {
+      const items = await vscode.commands.executeCommand('vscode.executeCodeActionProvider', doc.uri, range, 'quickfix')
+      if (items?.length) return items
+    } catch (error) {
+      if (!(error instanceof vscode.CancellationError) && error.name !== 'Canceled') throw error
+    }
+  }, 'No Quick Fixes for ' + doc.uri + ' version ' + version)
+}
+
 async function testUnsaved(source) {
   const peer = await vscode.workspace.openTextDocument({ content: '日本語 🔬 TODO', language: 'heme-notes' })
   const editor = await vscode.window.showTextDocument(peer)
@@ -26,7 +42,7 @@ async function testUnsaved(source) {
   await waitFor(() => warnings().length === 1, 'Unsaved notes should work before the first save')
   const { range } = warnings()[0]
   assert.equal(peer.getText(range), 'TODO')
-  const fixes = await vscode.commands.executeCommand('vscode.executeCodeActionProvider', peer.uri, range, 'quickfix')
+  const fixes = await quickFixes(peer, range)
   const fix = fixes.find(item => item.title === 'Mark task as done')
   assert.equal(fix.edit.get(peer.uri)[0].newText, 'DONE')
   // Simulate a delayed cross-file answer with real VS Code document objects.
@@ -51,7 +67,8 @@ async function testUnsaved(source) {
 
 async function waitFor(check, message) {
   for (let i = 0; i < 100; i++) {
-    if (check()) return
+    const value = await check()
+    if (value) return value
     await new Promise(resolve => setTimeout(resolve, 100))
   }
   assert.fail(message)
@@ -78,9 +95,7 @@ exports.run = async function () {
   assert.ok(hovers.some(hover => hover.contents.some(item => item.value.includes('unfinished') && item.value.includes('TODO'))))
   try {
     const original = doc.getText()
-    const actions = await vscode.commands.executeCommand(
-      'vscode.executeCodeActionProvider', doc.uri, warning.range, 'quickfix'
-    )
+    const actions = await quickFixes(doc, warning.range)
     const task = actions.find(action => action.title === 'Mark task as done')
     assert.ok(task?.edit && task.kind?.value === 'quickfix', 'Expected a task Quick Fix')
     assert.ok(!task.isPreferred && !task.disabled)

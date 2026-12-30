@@ -13,7 +13,12 @@ pub struct CodeAction {
 
 /// Explain an unavailable action. It never carries changes or becomes preferred.
 pub fn CodeAction.disabled(move title: str, move reason: str) -> CodeAction {
-    CodeAction { title, disabled_reason: .Some(move reason), edit: WorkspaceEdit.new() }
+    CodeAction.disabled_for("quickfix", move title, move reason)
+}
+
+/// Explain why a refactoring, source action or custom action is unavailable.
+pub fn CodeAction.disabled_for(move kind: str, move title: str, move reason: str) -> CodeAction {
+    CodeAction { title, kind, disabled_reason: .Some(move reason), edit: WorkspaceEdit.new() }
 }
 
 @derive(std.Json)
@@ -34,24 +39,87 @@ pub struct CodeActionResult {
     @std.Json(omit_empty: true) pub disabled: Option<DisabledAction> = .None
 }
 
+// A kind is a nonempty hierarchy. Empty segments must not accidentally
+// act as the wildcard accepted in a client's selection filter.
+priv fn valid_action_kind(kind: str) -> bool {
+    if kind.is_empty() || kind.starts_with(".") || kind.ends_with(".") || kind.contains("..") { return false }
+    for c in kind.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn configure_actions<S>(mut handlers: Handlers<S>) {
+    if handlers.code_actions.is_none() { return }
+    if handlers.code_action_kinds.is_empty() {
+        handlers.code_action_kinds.push("quickfix")
+        return
+    }
+    let seen = Map.new<str, bool>()
+    let kinds: Vec<str> = []
+    for kind in handlers.code_action_kinds {
+        if !valid_action_kind(kind) || seen.contains(kind) { continue }
+        seen.insert(kind.clone(), true)
+        kinds.push(kind.clone())
+    }
+    if kinds.is_empty() { handlers.code_actions = .None }
+    handlers.code_action_kinds = move kinds
+}
+
 priv fn advertised_kind(kinds: Vec<str>, kind: str) -> bool {
-    if kinds.is_empty() { return action_kind_matches("quickfix", kind) }
+    if !valid_action_kind(kind) { return false }
     for family in kinds {
         if action_kind_matches(family, kind) { return true }
     }
     false
 }
 
-priv fn reject_edit(id: jsonrpc.Id, reason: EditError, mut out: std.bytes.Bytes) {
-    if reason is .Stale {
-        reject(id, CONTENT_MODIFIED, "An edit target changed or closed", mut out)
-    } else {
-        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid workspace edit ($reason)", mut out)
+priv fn action_label(text: str) -> bool {
+    let visible = false
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 0x2028 || c == 0x2029 { return false }
+        if !std.text.is_whitespace(c) { visible = true }
     }
+    visible
+}
+
+priv struct ActionFailure {
+    code: i32 = jsonrpc.ERR_INTERNAL_ERROR
+    message: str
+}
+
+priv fn prepare_action(move action: CodeAction, context: CodeActionContext, workspace: Workspace,
+    kinds: Vec<str>, prefs: Presentation) -> Option<CodeActionResult> fails { ActionFailure } {
+    if !action_label(action.title) { fail ActionFailure { message: "Expected a single-line title" } }
+    if !advertised_kind(kinds, action.kind) { fail ActionFailure { message: "Expected an advertised kind" } }
+    let disabled: Option<DisabledAction> = .None
+    if action.disabled_reason is .Some(reason) {
+        if !action_label(reason) { fail ActionFailure { message: "Expected a single-line disabled reason" } }
+        if !prefs.actions.disabled { return .None }
+        disabled = .Some(DisabledAction { reason: reason.clone() })
+    }
+    if !context.allows(action.kind) { return .None }
+    // Disabled literals still satisfy the edit-or-command contract with
+    // an empty edit. A disabled choice must never carry live replacements.
+    let edit = try {
+        if disabled.is_some() { PreparedEdit { changes: [] } }
+        else { workspace.prepare_edit(move action.edit)? }
+    } catch {
+        EditError.Stale => fail ActionFailure { code: CONTENT_MODIFIED, message: "An edit target changed or closed" },
+        error => fail ActionFailure { message: "Invalid workspace edit ($error)" },
+    }
+    let preferred = action.is_preferred && prefs.actions.preferred && disabled.is_none()
+    let diagnostics = move action.diagnostics
+    adapt_diagnostics(mut diagnostics, prefs.diagnostics)
+    .Some(CodeActionResult {
+        title: move action.title, kind: move action.kind, diagnostics, edit
+        is_preferred: if preferred { .Some(true) } else { .None }
+        disabled
+    })
 }
 
 priv fn encode_actions(id: jsonrpc.Id, mut answer: Answer<Vec<CodeAction>>, context: CodeActionContext,
-    workspace: Workspace, kinds: Vec<str>, prefs: Presentation, mut out: std.bytes.Bytes) {
+    workspace: Workspace, kinds: Vec<str>, prefs: Presentation, mut out: std.bytes.Bytes, mut client: Client) {
     let result = move answer
     answer = .Empty
     match move result {
@@ -59,44 +127,32 @@ priv fn encode_actions(id: jsonrpc.Id, mut answer: Answer<Vec<CodeAction>>, cont
         .Error { code, message } => reject(id, code, message, mut out),
         .Value(actions) => {
             let results: Vec<CodeActionResult> = []
+            let first: Option<ActionFailure> = .None
+            let index: u64 = 0
+            let rejected: u64 = 0
             for action in move actions {
-                if !context.allows(action.kind) { continue }
-                if action.disabled_reason.is_some() && !prefs.actions.disabled { continue }
-                if action.title.trim().is_empty() || action.title.contains("\n") || action.title.contains("\r") ||
-                    action.kind.is_empty() || !advertised_kind(kinds, action.kind) {
-                    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Expected a short action title and an advertised kind", mut out)
+                index += 1
+                match try prepare_action(move action, context, workspace, kinds, prefs) {
+                    .Ok(.Some(prepared)) => results.push(move prepared),
+                    .Ok(.None) => (),
+                    .Err(problem) => {
+                        rejected += 1
+                        if first.is_none() {
+                            first = .Some(ActionFailure { code: problem.code, message: "${problem.message} in action $index" })
+                        }
+                    },
+                }
+            }
+            if first is .Some(problem) {
+                if results.is_empty() {
+                    reject(id, problem.code, problem.message, mut out)
                     return
                 }
-                let disabled: Option<DisabledAction> = .None
-                if action.disabled_reason is .Some(reason) {
-                    if reason.trim().is_empty() {
-                        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Missing disabled action reason", mut out)
-                        return
-                    }
-                    disabled = .Some(DisabledAction { reason: reason.clone() })
-                }
-                // LSP requires an edit or command even for a disabled
-                // literal. Use an empty edit, never live replacements.
-                let edit = try {
-                    if disabled.is_some() { PreparedEdit { changes: [] } }
-                    else { workspace.prepare_edit(move action.edit)? }
-                }
-                match move edit {
-                    .Err(error) => {
-                        reject_edit(id, error, mut out)
-                        return
-                    },
-                    .Ok(prepared) => {
-                        let preferred = action.is_preferred && prefs.actions.preferred && disabled.is_none()
-                        let diagnostics = move action.diagnostics
-                        adapt_diagnostics(mut diagnostics, prefs.diagnostics)
-                        results.push(CodeActionResult {
-                            title: move action.title, kind: move action.kind, diagnostics, edit: move prepared
-                            is_preferred: if preferred { .Some(true) } else { .None }
-                            disabled
-                        })
-                    },
-                }
+                // Retain usable choices, but don't auto-apply a survivor
+                // when the complete set could not be offered.
+                for i in 0..results.len() { results[i].is_preferred = .None }
+                let noun = if rejected == 1 { "action" } else { "actions" }
+                client.log_message(.Warning, "Skipped $rejected invalid $noun. ${problem.message}.")
             }
             jsonrpc.encode_result_into(id, results, mut out)
         },

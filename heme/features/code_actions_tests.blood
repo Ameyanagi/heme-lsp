@@ -216,6 +216,12 @@ priv fn guarded_action(mut _state: Index, ctx: Context, range: Range, _actions: 
             move action,
             CodeAction.disabled("No change", "Not available")
         ]),
+        "mixed" => return .Value([
+            CodeAction { title: "Broken", edit: WorkspaceEdit.new() },
+            move action,
+            CodeAction.disabled("Unclear", "two\nlines")
+        ]),
+        "multiline" => { action.disabled_reason = .Some("first\rsecond") },
         "missing" => { action.disabled_reason = .Some(" ") },
         "unregistered" => { action.kind = "refactor" },
         "outside" => { action.edit = ctx.document.edit(Range { start: pos(1, 1), end: pos(1, 2) }, "") },
@@ -263,7 +269,7 @@ test "malformed code action results are rejected without breaking the connection
     let uri = "untitled:invalid"
     let span = Range { start: pos(0, 0), end: pos(0, 1) }
     c.open(uri, "text", "example")?
-    for mode in ["title", "missing", "unregistered", "outside", "empty", "overlap"] {
+    for mode in ["title", "missing", "multiline", "unregistered", "outside", "empty", "overlap"] {
         c.replace(uri, mode)?
         let result = try c.code_actions(uri, span)
         assert result is .Err(.Rejected { code, message }) && code == -32603 && !message.is_empty()
@@ -274,4 +280,72 @@ test "malformed code action results are rejected without breaking the connection
     c.replace(uri, "null")?
     assert c.code_actions(uri, span)?.is_none()
     c.shutdown()?
+}
+
+test "one malformed choice does not hide a valid fix or cause automatic selection" {
+    let c = TestClient.new(guarded_server())?
+    let uri = "untitled:mixed"
+    c.open(uri, "text", "mixed")?
+    let choices = c.code_actions(uri, Range { start: pos(0, 0), end: pos(0, 1) })?.get()?
+    assert choices.len() == 1 && choices[0].title == "Change one word"
+    assert choices[0].is_preferred.is_none()
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/logMessage"
+    let warning = c.messages()[0].params<WindowMessage>()?
+    assert warning.level is .Warning && warning.message.contains("2") && warning.message.contains("Empty")
+    assert !warning.message.contains(uri) && !warning.message.contains("Broken")
+    c.apply_action(choices[0])?
+    assert c.workspace().documents.get(uri).get()?.text() == "doneixed"
+    c.shutdown()?
+}
+
+test "minimal clients also catch malformed disabled reasons" {
+    for text in ["missing", "multiline"] {
+        let s = guarded_server()
+        let _ = s.handle(INIT.replace("{}", ACTION_CAPS))?
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN.replace("hello", text))?
+        let out = s.handle(ACTION_REQUEST)?
+        assert out.len() == 1 && error_code(out)? == -32603
+        assert std.json.Cursor.new(out[0]).field("id")?.as_str()? == "act"
+    }
+}
+
+priv fn explain_refactor(mut _state: Index, _ctx: Context, _range: Range, _request: CodeActionContext)
+    -> Answer<Vec<CodeAction>> {
+    .Value([CodeAction.disabled_for("refactor.extract", "Extract paragraph", "Select a paragraph")])
+}
+
+test "disabled refactoring keeps its declared kind and never becomes a Quick Fix" {
+    let s = Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some(explain_refactor), code_action_kinds: ["refactor"]
+    })
+    let c = TestClient.new(move s)?
+    let uri = "untitled:extract"
+    let span = Range { start: pos(0, 0), end: pos(0, 0) }
+    c.open(uri, "text", "Text")?
+    let filters = CodeActionContext { only: .Some(["refactor"]) }
+    let result = c.code_actions_with(uri, span, move filters)?.get()?
+    assert result.len() == 1 && result[0].kind == "refactor.extract"
+    assert result[0].disabled is .Some(reason) && reason.reason == "Select a paragraph"
+    assert result[0].edit.changes.is_empty() && result[0].is_preferred.is_none()
+    let quick = CodeActionContext { only: .Some(["quickfix"]) }
+    assert c.code_actions_with(uri, span, move quick)?.get()?.is_empty()
+    c.shutdown()?
+}
+
+test "an invalid or duplicate code action kind cannot widen an advertised family" {
+    let s = Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some(fix_word)
+        code_action_kinds: ["", "refactor", ".", ".x", "refactor", "source..edit", "space here", "a.", "foo.bar"]
+    })
+    let hello = s.handle(INIT.replace("{}", ACTION_CAPS))?
+    let cap = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.field("codeActionProvider")?
+    assert cap.field("codeActionKinds")?.decode<Vec<str>>()? == ["refactor", "foo.bar"]
+    let off = Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some(fix_word), code_action_kinds: ["", "x.", "\n"]
+    })
+    let reply = off.handle(INIT.replace("{}", ACTION_CAPS))?
+    assert std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.get_field("codeActionProvider")?.is_none()
+    let _ = off.handle(READY)?
+    assert error_code(off.handle(ACTION_REQUEST)?)? == -32601
 }

@@ -11,7 +11,7 @@ The [complete Notes service](../example/main.blood) registers `code_actions: .So
 3. Construct a `heme.CodeAction` with a short `title` and `edit: ctx.document.edit(range, "DONE")`. Attach the current diagnostics the choice resolves. Leave `is_preferred` false when the user must decide.
 4. Return `.Value([])` when no choice is appropriate. Applying an action is the editor's decision. Wait for the next `analyze` call before updating any index.
 
-The default advertised kind is `quickfix`. To implement other kinds, list the families in `Handlers.code_action_kinds` and set each action's `kind`. Heme filters responses by `context.only`. File-wide `source` and `notebook` actions need an explicit filter. A client may ask automatically as the caret moves. Check `request.trigger` and avoid expensive analysis for speculative requests.
+The default advertised kind is `quickfix`. To implement other kinds, list the families in `Handlers.code_action_kinds` and set each action's `kind`. Use dot-separated names such as `refactor.extract`. Names with empty segments, whitespace or control characters are invalid. Heme removes duplicate and malformed registrations. An explicit list with no valid entries disables the provider. Heme filters responses by `context.only`. File-wide `source` and `notebook` actions need an explicit filter. A client may ask automatically as the caret moves. Check `request.trigger` and avoid expensive analysis for speculative requests.
 
 ## Build and verify edits
 
@@ -31,7 +31,13 @@ Read `request.diagnostics` as optional hints. Other extensions can supply a nume
 
 Use the [executable service test](../example/main_tests.blood) as a template. Open text that includes an emoji and two identical markers. Request actions at the second one with a diagnostic hint for the first one. Check the replacement, call `editor.apply_action(actions[0])?` and inspect both the document and the remaining warning. Also test a changed or reopened document between selecting and applying the fix.
 
-Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with eager, versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). The editor must advertise `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. Missing support leaves other providers available. Use `heme.CodeAction.disabled("Fix spelling", "Read-only draft")` when the operation is unavailable. Supporting editors get an explanation and an empty edit. Other editors get no disabled choice. Commands, lazy resolution, edits to closed files and file creation, deletion or renaming are outside this API.
+Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with eager, versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). The editor must advertise `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. Missing support leaves other providers available. Use `heme.CodeAction.disabled("Fix spelling", "Read-only draft")` when the operation is unavailable. For other kinds, use `heme.CodeAction.disabled_for("refactor.extract", "Extract paragraph", "Select a paragraph")`. Supporting editors get an explanation and an empty edit. Other editors get no disabled choice. Commands, lazy resolution, edits to closed files and file creation, deletion or renaming are outside this API.
+
+### Recovering from a provider mistake
+
+Heme checks titles, advertised kinds and disabled reasons even when the client hides disabled actions. Use short single-line labels. An invalid edit cannot change part of a document. When another choice is valid, Heme keeps it and removes the preferred flag from all remaining choices. The client gets one `window/logMessage` warning with a count and the first invalid action's one-based index. The warning omits titles, paths and replacement text. Check `editor.messages()` in tests.
+
+If no usable choices remain after an error, the request returns `-32801` for a stale edit target or `-32603` for a malformed result. Return `.Value([])` when there is simply nothing to offer.
 
 ## Editor integration
 
