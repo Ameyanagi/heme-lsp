@@ -10,6 +10,7 @@ priv struct Missing {
 /// An editor's open-document overlay. A missed edit invalidates subsequent
 /// ranges until the client provides a fresh full snapshot.
 pub struct Documents {
+    priv notebooks: Notebooks = Notebooks {}
     priv open: Map<str, Document> = Map.new<str, Document>()
     priv invalid: Map<str, Missing> = Map.new<str, Missing>()
     priv revision: u64 = 0
@@ -44,11 +45,11 @@ priv fn Documents.accepts(store: Documents, uri: str, version: i32) -> bool {
     version > doc.version
 }
 
-priv fn Documents.put(mut store: Documents, move doc: Document) {
+priv fn overlay_commit(mut store: Documents, move doc: Document) -> Option<Document> {
     let _ = store.invalid.remove(doc.uri)
     store.revision += 1
     doc.revision = store.revision
-    store.open.insert(doc.uri.clone(), move doc)
+    store.open.replace(doc.uri.clone(), move doc)
 }
 
 priv enum Update { Applied { previous: Option<Document> }, Unchanged, Invalid, Ignored }
@@ -79,10 +80,7 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i32, batch: Op
             stage_changes(doc, version, move changes, false)
         }
         if move result is .Some(next) {
-            let _ = store.invalid.remove(uri)
-            store.revision += 1
-            next.revision = store.revision
-            return .Applied(store.open.replace(uri.clone(), move next))
+            return .Applied(overlay_commit(mut store, move next))
         }
     }
     .Invalid
@@ -111,6 +109,7 @@ priv fn removed<S: std.Storable>(mut server: Server<S>, uri: str, reason: Remova
 }
 
 priv fn invalidate<S: std.Storable>(mut server: Server<S>, uri: str, version: Option<i32>, mut client: Client) -> bool {
+    if server.documents.notebooks.owners.contains(uri) { return false }
     if !server.documents.discard(uri, version) { return false }
     report_invalidation(mut client, uri, version, server.handlers.analyze.is_some())
     removed(mut server, uri, .Invalidated, mut client)
@@ -126,9 +125,15 @@ priv fn warn_refresh(mut client: Client, uri: str) {
     client.show_message(.Warning, "Document synchronization lost. Save your changes and reopen $name.")
 }
 
-priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Client) {
+priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Client, include_cells: bool = false) {
     if !(server.phase is .Ready) { return }
-    let uris = server.documents.open.keys()
+    // A recognized textDocument change cannot target a notebook-owned cell.
+    // An unreadable body, on the other hand, could have changed either kind.
+    let uris = if include_cells || server.documents.notebooks.len() == 0 {
+        server.documents.open.keys()
+    } else {
+        [uri.clone() for uri in server.documents.uris() if !server.documents.notebooks.owners.contains(uri)]
+    }
     if uris.is_empty() { return }
     // Clear every affected snapshot before asking the service to refresh peers.
     for uri in uris {
@@ -143,10 +148,18 @@ priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Clien
     }
 }
 
+// Notebook operations detach every removed cell before invoking any callback.
+priv fn overlay_detach(mut store: Documents, uri: str, clear: bool, mut client: Client) -> bool {
+    if store.open.remove(uri) is .Some(doc) {
+        if clear { client.publish_diagnostics(doc, move []) }
+        return true
+    }
+    store.invalid.remove(uri).is_some()
+}
+
 priv fn close_document<S: std.Storable>(mut server: Server<S>, uri: str, mut client: Client) {
-    if server.documents.open.remove(uri) is .Some(doc) {
-        if server.handlers.analyze.is_some() { client.publish_diagnostics(doc, move []) }
-    } else if server.documents.invalid.remove(uri).is_none() { return }
+    if server.documents.notebooks.owners.contains(uri) { return }
+    if !overlay_detach(mut server.documents, uri, server.handlers.analyze.is_some(), mut client) { return }
     removed(mut server, uri, .Closed, mut client)
 }
 
@@ -192,6 +205,8 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         close_document(mut server, uri, mut client)
         return
     }
+    // In notebook sync mode only notebookDocument/did* can write cell text.
+    if server.documents.notebooks.owners.contains(uri) { return }
     let .Ok(version) = try { required_member(item, "version")?.decode<i32>()? } else {
         if note.method == "textDocument/didChange" && invalidate(mut server, uri, .None, mut client) {
             warn_refresh(mut client, uri)
@@ -204,7 +219,8 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         let language_id = required_member(item, "languageId")?.as_str()?
         if !accepts_language(server.handlers, language_id) { return }
         let text = required_member(item, "text")?.as_str()?
-        server.documents.put(Document.new(uri.clone(), move language_id, version, move text, server.encoding))
+        let doc = Document.new(uri.clone(), move language_id, version, move text, server.encoding)
+        let _ = overlay_commit(mut server.documents, move doc)
     } else {
         let update = server.documents.change(uri, version, changes)
         match move update {
@@ -218,6 +234,10 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
             .Unchanged | .Ignored => return,
         }
     }
+    overlay_analyze(mut server, uri, previous, mut client)
+}
+
+priv fn overlay_analyze<S: std.Storable>(mut server: Server<S>, uri: str, previous: Option<Document>, mut client: Client) {
     if server.documents.get(uri) is .Some(doc) {
         if server.handlers.analyze is .Some(analyze) {
             let workspace = workspace_view(server.documents, server.settings, server.encoding)

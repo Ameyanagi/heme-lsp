@@ -1,0 +1,229 @@
+namespace heme
+
+priv const NOTEBOOK_OPEN: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{
+    "notebookDocument":{"uri":"file:///book","notebookType":"lab","version":4,
+        "metadata":{"name":"book"},"cells":[{"kind":1,"document":"untitled:title"},
+            {"kind":2,"document":"cell:code","metadata":{"name":"code"},
+                "executionSummary":{"executionOrder":2,"success":false}}]},
+    "cellTextDocuments":[{"uri":"cell:code","version":7,"languageId":"test","text":"a🔬b"},
+        {"uri":"untitled:title","version":1,"languageId":"markup","text":"Title"}]}}"#
+
+priv const NOTEBOOK_SAVE: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didSave","params":{
+    "notebookDocument":{"uri":"file:///book"}}}"#
+
+priv const NOTEBOOK_CLOSE: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{
+    "notebookDocument":{"uri":"file:///book"},"cellTextDocuments":[{"uri":"cell:code"},{"uri":"untitled:title"}]}}"#
+
+priv fn notebook_edit(version: i64, patch: str) -> str {
+    let body = r#"{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{
+        "notebookDocument":{"uri":"file:///book","version":V},"change":PATCH}}"#
+    body.replace(":V", ":$version").replace("PATCH", patch)
+}
+
+test "notebook notifications are opt in and never answer a request as a notification" {
+    let s = echo_server()
+    let init = s.handle(INIT)?
+    assert std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?.get_field("notebookDocumentSync")?.is_none()
+    let _ = s.handle(READY)?
+    for note in [NOTEBOOK_OPEN, notebook_edit(5, "{}"), NOTEBOOK_SAVE, NOTEBOOK_CLOSE] {
+        assert s.handle(note)?.is_empty() && s.documents().len() == 0
+        let request = note.replace(r#""method":"#, r#""id":"book-01","method":"#)
+        let reply = s.handle(request)?
+        assert reply.len() == 1 && error_code(reply)? == -32601
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "book-01"
+    }
+}
+
+@derive(std.Json)
+priv struct NotebookTestOpen {
+    @std.Json(rename: "notebookDocument") book: NotebookTestItem
+    @std.Json(rename: "cellTextDocuments") documents: Vec<TestOpenItem>
+}
+
+@derive(std.Json)
+priv struct NotebookTestItem {
+    uri: str
+    @std.Json(rename: "notebookType") name: str
+    version: i32
+    cells: Vec<NotebookTestCell>
+}
+
+@derive(std.Json)
+priv struct NotebookTestCell { kind: u64, document: str }
+
+test "notebook wildcard options and typed client calls reuse ordinary provider queries" {
+    let handlers = Handlers<Echo> {
+        notebooks: NotebookHandlers { did_open: .Some({ mut _s, ctx, mut client =>
+            client.log_message(.Info, ctx.notebook.notebook_type())
+        }) }
+        hover: .Some({ mut _s, ctx, _pos =>
+            let .Some(book) = ctx.workspace.notebooks().for_cell(ctx.document.uri()) else { return .Empty }
+            Answer.Value(Hover { text: "${book.uri()} ${ctx.document.text()}" })
+        })
+    }
+    let client = TestClient.new(Server.new(move Echo {}, move handlers))?
+    let options = client.capabilities().notebooks.clone().get()?
+    assert !options.save && options.selector.len() == 1
+    assert options.selector[0].notebook == "*" && options.selector[0].cells.is_empty()
+    let cell = NotebookTestCell { kind: 2, document: "cell:1" }
+    let book = NotebookTestItem { uri: "book:x", name: "unknown-type", version: 0, cells: [move cell] }
+    let text = TestOpenItem { uri: "cell:1", language_id: "x", text: "body", version: 5 }
+    client.notify("notebookDocument/didOpen", NotebookTestOpen { book, documents: [move text] })?
+    assert client.messages().len() == 1 && client.messages()[0].id.is_none()
+    assert client.messages()[0].params<WindowMessage>()?.message == "unknown-type"
+    assert client.workspace().notebooks().for_cell("cell:1").get()?.version() == 0
+    assert client.hover("cell:1", pos(0, 0))?.get()?.contents.value == "book:x body"
+    client.shutdown()?
+}
+
+test "notebook hooks only receive ready notifications and requests preserve numeric ids" {
+    let s = notebook_server()?
+    for note in [NOTEBOOK_OPEN, notebook_edit(6, NOTEBOOK_MIXED), NOTEBOOK_SAVE, NOTEBOOK_CLOSE] {
+        let request = note.replace(r#""method":"#, r#""id":-7,"method":"#)
+        let answer = s.handle(request)?
+        assert answer.len() == 1 && error_code(answer)? == -32601
+        assert std.json.Cursor.new(answer[0]).field("id")?.as_i64()? == -7
+    }
+    assert s.service.calls.is_empty() && s.documents().len() == 0
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let _ = s.handle(STOP)?
+    for note in [NOTEBOOK_SAVE, notebook_edit(6, NOTEBOOK_MIXED), NOTEBOOK_CLOSE, NOTEBOOK_OPEN] {
+        assert s.handle(note)?.is_empty() && s.service.calls.len() == 3
+        assert s.notebooks().get("file:///book").get()?.version() == 4
+    }
+    assert s.handle(EXIT)?.is_empty() && s.exit_code() == .Some(0)
+}
+
+test "notebook save alone requests synchronization and borrows a committed snapshot" {
+    let handlers = Handlers<Index> {
+        language_ids: ["test"]
+        notebooks: NotebookHandlers {
+            notebook_types: ["lab"]
+            did_save: .Some({ mut index, ctx, mut _client => index.visited.push(ctx.notebook.uri().to_owned()) })
+        }
+    }
+    let s = Server.new(move Index {}, move handlers)
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty()
+    let init = s.handle(INIT)?
+    let root = std.json.Cursor.new(init[0])
+    assert root.field("id")?.as_str()? == "1"
+    let sync = root.field("result")?.field("capabilities")?.field("notebookDocumentSync")?
+    assert sync.field("save")?.as_bool()?
+    let selector = sync.field("notebookSelector")?.decode<Vec<NotebookSelector>>()?
+    assert selector.len() == 1 && selector[0].notebook == "lab"
+    assert selector[0].cells.len() == 1 && selector[0].cells[0].language == "test"
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty()
+    let _ = s.handle(READY)?
+    assert s.handle(NOTEBOOK_OPEN.replace("lab", "Lab"))?.is_empty()
+    assert s.handle(NOTEBOOK_SAVE)?.is_empty() && s.service.visited.is_empty()
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty()
+    assert s.documents().len() == 1 && s.documents().get("cell:code").get()?.text() == "a🔬b"
+    assert s.handle(NOTEBOOK_SAVE)?.is_empty() && s.service.visited == ["file:///book"]
+    assert s.handle(NOTEBOOK_CLOSE)?.is_empty() && s.documents().len() == 0
+    assert s.handle(NOTEBOOK_SAVE)?.is_empty() && s.service.visited.len() == 1
+}
+
+@derive(std.Json)
+priv struct NotebookMetadata { name: str }
+
+priv struct NotebookLog {
+    calls: Vec<str> = []
+    changes: Vec<NotebookChange> = []
+}
+
+priv fn notebook_analyze(mut log: NotebookLog, ctx: Context, mut client: Client) {
+    let uri = ctx.document.uri()
+    let .Some(book) = ctx.workspace.notebooks().for_cell(uri) else { return }
+    let previous = if ctx.previous is .Some(old) { old.text().to_owned() } else { "-" }
+    let known = ctx.workspace.documents.len()
+    log.calls.push("analyze $uri $previous ${ctx.document.text()} $known ${book.version()}")
+    client.publish_diagnostics(ctx.document, move [])
+}
+
+priv fn notebook_removed(mut log: NotebookLog, workspace: Workspace, uri: str, reason: Removal, mut _client: Client) {
+    if reason is .Closed && workspace.notebooks().for_cell(uri).is_none() {
+        log.calls.push("removed $uri ${workspace.documents.len()}")
+    }
+}
+
+priv fn notebook_record(mut log: NotebookLog, ctx: NotebookContext, event: NotebookChange, mut _client: Client) {
+    log.calls.push("change ${ctx.notebook.version()} ${ctx.workspace.documents.len()}")
+    log.changes.push(event.clone())
+}
+
+priv fn notebook_server() -> Server<NotebookLog> fails { ProtocolError } {
+    let hooks = NotebookHandlers<NotebookLog> {
+        did_open: .Some({ mut log, ctx, mut _c =>
+            log.calls.push("open ${ctx.notebook.version()} ${ctx.workspace.documents.len()}")
+        })
+        did_change: .Some(notebook_record)
+        did_save: .Some({ mut log, ctx, mut _c => log.calls.push("save ${ctx.notebook.version()}") })
+        did_close: .Some({ mut log, ctx, mut _c =>
+            log.calls.push("close ${ctx.notebook.version()} ${ctx.workspace.notebooks().len()} ${ctx.workspace.documents.len()}")
+        })
+    }
+    let handlers = Handlers<NotebookLog> {
+        notebooks: hooks, analyze: .Some(notebook_analyze), removed: .Some(notebook_removed)
+        hover: .Some({ mut _s, ctx, _pos => Answer.Value(Hover { text: ctx.document.text().to_owned() }) })
+    }
+    let server = Server.new(move NotebookLog {}, move handlers)
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    server
+}
+
+priv const NOTEBOOK_MIXED: str = r#"{"metadata":{"name":"new"},"cells":{
+    "structure":{"array":{"start":0,"deleteCount":1,"cells":[{"document":"cell:new","kind":2}]},
+        "didClose":[{"uri":"untitled:title"}],
+        "didOpen":[{"uri":"cell:new","languageId":"test","version":1,"text":"start"}]},
+    "data":[{"kind":1,"document":"cell:code","executionSummary":{"executionOrder":3}}],
+    "textContent":[
+        {"document":{"uri":"cell:code","version":9},"changes":[
+            {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"rangeLength":2,"text":"\r\n🔬"},
+            {"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":3}},"text":"!"}]},
+        {"document":{"uri":"cell:new","version":2},"changes":[{"text":"ready"}]},
+        {"document":{"uri":"cell:code","version":11},"changes":[
+            {"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}},"text":"猫"}]}
+    ]}}"#
+
+test "notebook changes commit structure data and sequential content before callbacks" {
+    let s = notebook_server()?
+    assert s.handle(NOTEBOOK_OPEN)?.len() == 2
+    let original = s.notebooks().get("file:///book").get()?
+    assert original.uri() == "file:///book" && original.notebook_type() == "lab"
+    assert original.metadata<NotebookMetadata>()?.get()?.name == "book"
+    assert original.cells()[0].kind == .Markup && original.cells()[1].kind == .Code
+    let cell = original.cell("cell:code").get()?
+    assert cell.execution_summary.get()?.success == .Some(false)
+    assert cell.metadata<NotebookMetadata>()?.get()?.name == "code"
+    assert s.service.calls == ["analyze cell:code - a🔬b 2 4", "analyze untitled:title - Title 2 4", "open 4 2"]
+    s.service.calls.clear()
+    let messages = s.handle(notebook_edit(8, NOTEBOOK_MIXED))?
+    assert messages.len() == 3
+    for message in messages { assert std.json.Cursor.new(message).get_field("id")?.is_none() }
+    assert s.service.calls == ["removed untitled:title 2", "analyze cell:new - ready 2 8",
+        "analyze cell:code a🔬b a\r\n猫! 2 8", "change 8 2"]
+    let event = s.service.changes[0]
+    assert event.previous_version == 4 && event.metadata_changed
+    assert event.structure == .Some(NotebookSplice { start: 0, delete_count: 1, insert_count: 1 })
+    assert event.opened == ["cell:new"] && event.closed == ["untitled:title"] && event.data == ["cell:code"]
+    assert event.text_content.len() == 3 && event.text_content[0].edits.len() == 2
+    let first = Range { start: pos(0, 1), end: pos(0, 3) }
+    assert event.text_content[0].edits[0] == .Ranged { range: first, range_length: .Some(2), text: "\r\n🔬" }
+    assert event.text_content[1].edits[0] == .Full("ready")
+    assert event.text_content[1].document == "cell:new" && event.text_content[2].version == 11
+    let current = s.workspace().notebooks().for_cell("cell:new").get()?
+    assert current.version() == 8 && current.index_of("cell:code") == .Some(1)
+    assert current.metadata<NotebookMetadata>()?.get()?.name == "new"
+    let changed = current.cells()[1]
+    assert changed.kind == .Markup && changed.execution_summary.get()?.execution_order == 3
+    assert changed.execution_summary.get()?.success.is_none() && changed.metadata<NotebookMetadata>()?.is_none()
+    assert s.documents().get("cell:code").get()?.version() == 11
+    assert s.documents().version("untitled:title").is_none() && s.notebooks().for_cell("untitled:title").is_none()
+    let result = s.handle(HOVER.replace("file:///a", "cell:code"))?
+    assert std.json.Cursor.new(result[0]).field("id")?.as_i64()? == 3
+    assert std.json.Cursor.new(result[0]).field("result")?.field("contents")?.field("value")?.as_str()? == "a\r\n猫!"
+    assert s.handle(NOTEBOOK_SAVE)?.is_empty()
+    assert s.handle(NOTEBOOK_CLOSE.replace("untitled:title", "cell:new"))?.len() == 2
+    assert s.service.calls[4] == "save 8" && s.service.calls[7] == "close 8 0 0"
+}

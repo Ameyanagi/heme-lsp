@@ -1,0 +1,172 @@
+namespace heme
+
+/// Register any hook, or specify notebook types to synchronize cells for
+/// existing text providers alone. An empty group disables notebook sync.
+pub struct NotebookHandlers<S> {
+    /// Exact notebook types. "*" or an empty list with a hook accepts all.
+    /// Handlers.language_ids selects the cell text to synchronize.
+    pub notebook_types: Vec<str> = []
+    pub did_open: Option<fn(mut S, NotebookContext, mut Client) -> ()> = .None
+    pub did_change: Option<fn(mut S, NotebookContext, NotebookChange, mut Client) -> ()> = .None
+    pub did_save: Option<fn(mut S, NotebookContext, mut Client) -> ()> = .None
+    pub did_close: Option<fn(mut S, NotebookContext, mut Client) -> ()> = .None
+}
+
+@derive(std.Json)
+pub struct NotebookCellLanguage { pub language: str }
+
+@derive(std.Json)
+pub struct NotebookSelector {
+    pub notebook: str
+    @std.Json(omit_empty: true) pub cells: Vec<NotebookCellLanguage> = []
+}
+
+@derive(std.Json)
+pub struct NotebookSyncOptions {
+    @std.Json(rename: "notebookSelector") pub selector: Vec<NotebookSelector>
+    pub save: bool = false
+}
+
+// Blood 0.0.26 needs a closed initializer for a generic field default.
+priv fn notebook_defaults<S: ?Discard>() -> NotebookHandlers<S> { NotebookHandlers {} }
+
+priv fn notebook_enabled<S>(hooks: NotebookHandlers<S>) -> bool {
+    !hooks.notebook_types.is_empty() || hooks.did_open.is_some() || hooks.did_change.is_some() ||
+        hooks.did_save.is_some() || hooks.did_close.is_some()
+}
+
+priv fn notebook_sync_options<S>(handlers: Handlers<S>) -> Option<NotebookSyncOptions> {
+    let hooks = handlers.notebooks
+    if !notebook_enabled(hooks) { return .None }
+    let cells: Vec<NotebookCellLanguage> = []
+    for id in handlers.language_ids { cells.push(NotebookCellLanguage { language: id.clone() }) }
+    let selector: Vec<NotebookSelector> = []
+    if hooks.notebook_types.is_empty() || hooks.notebook_types.contains("*") {
+        selector.push(NotebookSelector { notebook: "*", cells })
+    } else {
+        for name in hooks.notebook_types {
+            selector.push(NotebookSelector { notebook: name.clone(), cells: cells.clone() })
+        }
+    }
+    .Some(NotebookSyncOptions { selector, save: hooks.did_save.is_some() })
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotebookCellKind { Markup, Code }
+
+@derive(Copy, Eq, Show)
+pub struct ExecutionSummary {
+    pub execution_order: u64
+    pub success: Option<bool>
+}
+
+/// A cell's document URI is opaque. Use workspace.documents.get(uri) to
+/// read its text if the language was selected and the overlay is current.
+pub struct NotebookCell {
+    pub document: str
+    pub kind: NotebookCellKind
+    pub execution_summary: Option<ExecutionSummary> = .None
+    priv metadata_json: str = ""
+}
+
+/// Decode application-specific metadata, distinguishing absence from {}.
+pub fn NotebookCell.metadata<T: std.Json>(cell: NotebookCell) -> Option<T> fails { std.json.Bad } {
+    if cell.metadata_json.is_empty() { return .None }
+    .Some(std.json.Cursor.new(cell.metadata_json).decode<T>()?)
+}
+
+/// Ordered cell descriptors. Text lives only in the workspace overlay.
+pub struct NotebookDocument {
+    priv uri: str
+    priv notebook_type: str
+    priv version: i32
+    priv metadata_json: str = ""
+    priv cells: Map<str, NotebookCell> = Map.new<str, NotebookCell>()
+}
+
+pub fn NotebookDocument.uri(book: NotebookDocument) -> view str from { book } { book.uri }
+pub fn NotebookDocument.notebook_type(book: NotebookDocument) -> view str from { book } { book.notebook_type }
+pub fn NotebookDocument.version(book: NotebookDocument) -> i32 { book.version }
+pub fn NotebookDocument.cells(book: NotebookDocument) -> [NotebookCell] from { book } { book.cells.values_view() }
+
+pub fn NotebookDocument.cell(book: NotebookDocument, uri: str) -> Option<view NotebookCell> from { book } {
+    book.cells.get_view(uri)
+}
+
+pub fn NotebookDocument.index_of(book: NotebookDocument, uri: str) -> Option<u64> {
+    book.cells.index_of_str_opt(uri)
+}
+
+pub fn NotebookDocument.metadata<T: std.Json>(book: NotebookDocument) -> Option<T> fails { std.json.Bad } {
+    if book.metadata_json.is_empty() { return .None }
+    .Some(std.json.Cursor.new(book.metadata_json).decode<T>()?)
+}
+
+/// All open notebooks in one connection, including their cell ownership.
+pub struct Notebooks {
+    priv open: Map<str, NotebookDocument> = Map.new<str, NotebookDocument>()
+    // Index into open. Avoid copying a potentially long notebook URI per cell.
+    priv owners: Map<str, u64> = Map.new<str, u64>()
+}
+
+pub fn Notebooks.len(books: Notebooks) -> u64 { books.open.len() }
+pub fn Notebooks.uris(books: Notebooks) -> [str] from { books } { books.open.keys_view() }
+
+pub fn Notebooks.get(books: Notebooks, uri: str) -> Option<view NotebookDocument> from { books } {
+    books.open.get_view(uri)
+}
+
+pub fn Notebooks.for_cell(books: Notebooks, uri: str) -> Option<view NotebookDocument> from { books } {
+    let index = books.owners.lookup(uri)?
+    let entries = books.open.values_view()
+    .Some(entries[index])
+}
+
+pub fn Server.notebooks<S: std.Storable>(server: Server<S>) -> view Notebooks from { server } {
+    server.documents.notebooks
+}
+
+pub fn Workspace.notebooks(workspace: Workspace) -> view Notebooks from { workspace } {
+    workspace.documents.notebooks
+}
+
+/// The committed notebook and workspace. On close, notebook borrows the
+/// last snapshot and the workspace already excludes it and its cell text.
+@derive(Copy)
+pub struct NotebookContext {
+    pub notebook: view NotebookDocument
+    pub workspace: Workspace
+}
+
+@derive(Copy, Eq, Show)
+pub struct NotebookSplice {
+    pub start: u64
+    pub delete_count: u64
+    pub insert_count: u64
+}
+
+/// Edits within a cell are sequential. Ranges use the negotiated encoding.
+@derive(Eq, Show)
+pub enum NotebookTextEdit {
+    Full { text: str }
+    Ranged { range: Range, range_length: Option<u64>, text: str }
+}
+
+/// One nested content batch. A cell may occur more than once in wire order.
+pub struct NotebookTextChange {
+    pub document: str
+    pub version: i32
+    pub edits: Vec<NotebookTextEdit>
+}
+
+/// Changes from the prior version to the snapshot in NotebookContext.
+/// URI lists distinguish new and removed cells from moves within a splice.
+pub struct NotebookChange {
+    pub previous_version: i32
+    pub metadata_changed: bool = false
+    pub structure: Option<NotebookSplice> = .None
+    pub opened: Vec<str> = []
+    pub closed: Vec<str> = []
+    pub data: Vec<str> = []
+    pub text_content: Vec<NotebookTextChange> = []
+}

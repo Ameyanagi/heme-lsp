@@ -1,0 +1,152 @@
+namespace heme
+
+test "notebook malformed opens and duplicate fields cannot reserve a URI or leak an analysis" {
+    let s = notebook_server()?
+    for bad in [
+        NOTEBOOK_OPEN.replace("notebookDocument", "unknown"),
+        NOTEBOOK_OPEN.replace(r#""notebookDocument":"#, r#""notebookDocument":{},"notebookDoc\u0075ment":"#),
+        NOTEBOOK_OPEN.replace(r#""uri":"file:///book""#, r#""uri":"file:///book","ur\u0069":"other""#),
+        NOTEBOOK_OPEN.replace(r#""version":4"#, r#""version":4,"version":5"#),
+        NOTEBOOK_OPEN.replace(r#""version":4"#, r#""version":-2147483649"#),
+        NOTEBOOK_OPEN.replace(r#""version":1"#, r#""version":2147483648"#),
+        NOTEBOOK_OPEN.replace(r#""notebookType":"lab""#, r#""notebookType":null"#),
+        NOTEBOOK_OPEN.replace(r#"{"name":"book"}"#, "null"),
+        NOTEBOOK_OPEN.replace(r#"{"name":"code"}"#, "[]"),
+        NOTEBOOK_OPEN.replace(r#""kind":1"#, r#""kind":3"#),
+        NOTEBOOK_OPEN.replace(r#""kind":1"#, r#""k\u0069nd":1,"kind":2"#),
+        NOTEBOOK_OPEN.replace(r#""document":"cell:code""#, r#""document":false"#),
+        NOTEBOOK_OPEN.replace(r#""document":"cell:code""#, r#""document":"untitled:title""#),
+        NOTEBOOK_OPEN.replace("cell:code", "file:///book"),
+        NOTEBOOK_OPEN.replace("cell:code", ""),
+        NOTEBOOK_OPEN.replace(r#""executionOrder":2"#, r#""executionOrder":2147483648"#),
+        NOTEBOOK_OPEN.replace(r#""executionOrder":2"#, r#""executionOrder":-1"#),
+        NOTEBOOK_OPEN.replace(r#""success":false"#, r#""success":null"#),
+        NOTEBOOK_OPEN.replace(r#""success":false"#, r#""success":false,"success":true"#),
+        NOTEBOOK_OPEN.replace("cellTextDocuments", "unknown"),
+        NOTEBOOK_OPEN.replace(r#""cellTextDocuments":"#, r#""cellTextDocuments":[],"cellTextDocuments":"#),
+        NOTEBOOK_OPEN.replace(r#""uri":"untitled:title""#, r#""uri":"cell:code""#),
+        NOTEBOOK_OPEN.replace(r#""uri":"untitled:title""#, r#""uri":"foreign""#),
+        NOTEBOOK_OPEN.replace(r#""languageId":"test""#, r#""languageId":"test","language\u0049d":"other""#),
+        NOTEBOOK_OPEN.replace(r#""text":"Title""#, r#""text":{}"#),
+        NOTEBOOK_OPEN.replace(r#""text":"Title""#, r#""te\u0078t":"Title","text":"other""#)
+    ] {
+        assert s.handle(bad)?.is_empty()
+        assert s.notebooks().len() == 0 && s.documents().len() == 0
+        assert s.notebooks().for_cell("cell:code").is_none() && s.service.calls.is_empty()
+    }
+    let escaped = NOTEBOOK_OPEN.replace("cellTextDocuments", r#"cellText\u0044ocuments"#)
+    assert s.handle(escaped)?.len() == 2
+    assert s.notebooks().uris().len() == 1 && s.notebooks().uris()[0] == "file:///book"
+    assert s.handle(NOTEBOOK_OPEN.replace("a🔬b", "overwritten"))?.is_empty()
+    assert s.documents().get("cell:code").get()?.text() == "a🔬b"
+}
+
+test "notebook close and save require unique targets and close cannot remove a foreign overlay" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let _ = s.handle(OPEN)?
+    s.service.calls.clear()
+    for bad in [
+        NOTEBOOK_SAVE.replace("file:///book", "file:///other"),
+        NOTEBOOK_SAVE.replace(r#""notebookDocument":"#, r#""notebookDocument":{},"notebookDocument":"#),
+        NOTEBOOK_SAVE.replace(r#""uri":"#, r#""uri":"other","uri":"#),
+        NOTEBOOK_SAVE.replace("didSave", "didSaveAs"),
+        NOTEBOOK_CLOSE.replace("notebookDocument/didClose", "notebookDocument/other"),
+        NOTEBOOK_CLOSE.replace(r#""uri":"file:///book""#, r#""uri":"file:///book","uri":"other""#),
+        NOTEBOOK_CLOSE.replace("cellTextDocuments", "omitted"),
+        NOTEBOOK_CLOSE.replace(r#""cellTextDocuments":"#, r#""cellTextDocuments":[],"cellTextDocuments":"#),
+        NOTEBOOK_CLOSE.replace("cell:code", "file:///a"),
+        NOTEBOOK_CLOSE.replace("cell:code", "untitled:title"),
+        NOTEBOOK_CLOSE.replace(r#"{"uri":"untitled:title"}"#, r#"{"uri":"untitled:title","uri":"file:///a"}"#),
+        NOTEBOOK_CLOSE.replace(r#",{"uri":"untitled:title"}"#, "")
+    ] {
+        assert s.handle(bad)?.is_empty() && s.service.calls.is_empty()
+        assert s.notebooks().len() == 1 && s.documents().len() == 3
+        assert s.documents().get("file:///a").get()?.text() == "hello"
+    }
+    let closed = s.handle(NOTEBOOK_CLOSE)?
+    assert closed.len() == 2 && s.documents().len() == 1
+    assert s.service.calls == ["removed untitled:title 1", "removed cell:code 1", "close 4 0 1"]
+    for note in [NOTEBOOK_CLOSE, NOTEBOOK_SAVE, notebook_edit(9, NOTEBOOK_MIXED)] {
+        assert s.handle(note)?.is_empty() && s.service.calls.len() == 3
+    }
+    assert s.handle(NOTEBOOK_OPEN.replace(r#""version":4"#, r#""version":-1"#))?.len() == 2
+    assert s.notebooks().get("file:///book").get()?.version() == -1
+}
+
+test "notebook ownership survives interleaved closes and conflicts with ordinary and invalid text" {
+    let s = notebook_server()?
+    let _ = s.handle(OPEN)?
+    let collision = NOTEBOOK_OPEN.replace("cell:code", "file:///a")
+    assert s.handle(collision)?.is_empty() && s.notebooks().len() == 0
+    assert s.documents().get("file:///a").get()?.text() == "hello"
+    let _ = s.handle(change(2, "[{}]"))?
+    assert s.handle(collision)?.is_empty() && s.documents().needs_refresh("file:///a")
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let other = NOTEBOOK_OPEN.replace("file:///book", "file:///other").replace("untitled:title", "untitled:other")
+    assert s.handle(other)?.is_empty() && s.notebooks().len() == 1
+    assert s.handle(other.replace("cell:code", "cell:other"))?.len() == 2
+    let third = other.replace("other", "third").replace("cell:code", "cell:third")
+    assert s.handle(third)?.len() == 2 && s.notebooks().len() == 3
+    for reserved in ["cell:other", "cell:third", "file:///other", "file:///a"] {
+        assert s.handle(notebook_edit(9, NOTEBOOK_MIXED.replace("cell:new", reserved)))?.is_empty()
+    }
+    assert s.handle(NOTEBOOK_CLOSE)?.len() == 2 && s.documents().len() == 4
+    assert s.notebooks().for_cell("cell:third").get()?.uri() == "file:///third"
+    assert s.notebooks().for_cell("untitled:third").get()?.uri() == "file:///third"
+    assert s.notebooks().for_cell("cell:other").get()?.uri() == "file:///other"
+    assert s.handle(NOTEBOOK_OPEN)?.len() == 2
+    assert s.notebooks().for_cell("cell:code").get()?.uri() == "file:///book"
+    assert s.notebooks().for_cell("cell:third").get()?.uri() == "file:///third"
+}
+
+test "notebook cell ownership blocks ordinary text notifications including malformed and skipped packets" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    s.service.calls.clear()
+    for body in [OPEN, change(22, r#"[{"text":"wrong"}]"#), change(23, "[{}]"), CLOSE] {
+        let wrong = body.replace("file:///a", "cell:code")
+        assert s.handle(wrong)?.is_empty()
+        assert s.handle(wrong.replace(r#""jsonrpc":"2.0","#, ""))?.is_empty()
+        assert skipped_message(mut s, summary_of(wrong))?.is_empty()
+        assert s.documents().get("cell:code").get()?.text() == "a🔬b"
+        assert s.documents().version("cell:code") == .Some(7) && s.service.calls.is_empty()
+    }
+    let _ = s.handle(OPEN)?
+    let ambiguous = change(20, "[{}]").replace(r#""uri":"#, r#""uri":"cell:code","uri":"#)
+    let _ = s.handle(ambiguous)?
+    assert s.documents().needs_refresh("file:///a") && s.documents().get("cell:code").get()?.text() == "a🔬b"
+    assert s.documents().version("untitled:title") == .Some(1)
+    let _ = s.handle(NOTEBOOK_CLOSE)?
+    let _ = s.handle(OPEN.replace("file:///a", "cell:code"))?
+    assert s.notebooks().for_cell("cell:code").is_none() && s.documents().get("cell:code").get()?.text() == "hello"
+}
+
+test "notebook language selection preserves structural positions even for cells without synchronized text" {
+    let hooks = NotebookHandlers<NotebookLog> { did_change: .Some(notebook_record) }
+    let s = Server.new(move NotebookLog {}, move Handlers<NotebookLog> {
+        notebooks: hooks, language_ids: ["test"], analyze: .Some(notebook_analyze), removed: .Some(notebook_removed)
+    })
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let omit_title = NOTEBOOK_OPEN.replace(r#",
+        {"uri":"untitled:title","version":1,"languageId":"markup","text":"Title"}"#, "")
+    assert s.handle(omit_title)?.len() == 1
+    assert s.workspace().notebooks().for_cell("untitled:title").get()?.index_of("cell:code") == .Some(1)
+    assert s.documents().version("untitled:title").is_none() && s.service.calls == ["analyze cell:code - a🔬b 1 4"]
+    let wrong = OPEN.replace("file:///a", "untitled:title")
+    assert s.handle(wrong)?.is_empty() && skipped_message(mut s, summary_of(wrong))?.is_empty()
+    assert s.documents().version("untitled:title").is_none()
+    let splice = r#"{"cells":{"structure":{"array":{"start":0,"deleteCount":1,
+        "cells":[{"document":"cell:foreign","kind":1}]},
+        "didOpen":[{"uri":"cell:foreign","version":2,"languageId":"Test","text":"excluded"}]},
+        "textContent":[{"document":{"uri":"cell:foreign","version":3},"changes":[{"text":"excluded again"}]},
+                       {"document":{"uri":"cell:code","version":8},"changes":[{"text":"kept"}]}]}}"#
+    assert s.handle(notebook_edit(6, splice))?.len() == 1 && s.documents().len() == 1
+    assert s.service.calls == ["analyze cell:code - a🔬b 1 4", "analyze cell:code a🔬b kept 1 6", "change 6 1"]
+    assert s.service.changes[0].text_content.len() == 1 && s.documents().version("cell:foreign").is_none()
+    assert s.notebooks().for_cell("cell:foreign").get()?.cells()[0].document == "cell:foreign"
+    assert s.handle(NOTEBOOK_CLOSE.replace(r#",{"uri":"untitled:title"}"#, ""))?.len() == 1
+    assert s.service.calls[3] == "removed cell:code 0" && s.service.calls.len() == 4
+    assert s.notebooks().for_cell("cell:foreign").is_none()
+}

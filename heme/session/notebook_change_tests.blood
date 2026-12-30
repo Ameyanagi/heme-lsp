@@ -1,0 +1,202 @@
+namespace heme
+
+test "notebook changes reject invalid structure and late invalid content without partial effects" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    s.service.calls.clear()
+    let edit = notebook_edit(8, NOTEBOOK_MIXED)
+    for bad in [
+        notebook_edit(4, NOTEBOOK_MIXED), notebook_edit(-1, NOTEBOOK_MIXED), notebook_edit(2147483648, NOTEBOOK_MIXED),
+        notebook_edit(8, "null"), notebook_edit(8, r#"{"cells":null}"#), notebook_edit(8, r#"{"metadata":false}"#),
+        edit.replace(r#""version":8"#, r#""version":8,"version":9"#),
+        edit.replace(r#""change":"#, r#""change":{},"chan\u0067e":"#),
+        edit.replace(r#""metadata":"#, r#""metadata":{},"metadata":"#),
+        edit.replace(r#""structure":"#, r#""structure":{},"structure":"#),
+        edit.replace(r#""array":"#, r#""array":null,"array":"#),
+        edit.replace(r#""start":0"#, r#""start":3"#),
+        edit.replace(r#""start":0"#, r#""start":-1"#),
+        edit.replace(r#""deleteCount":1"#, r#""deleteCount":3"#),
+        edit.replace(r#""deleteCount":1"#, r#""deleteCount":2147483648"#),
+        edit.replace(r#""deleteCount":1"#, r#""deleteCount":1,"deleteCount":1"#),
+        edit.replace("cell:new", "cell:code"),
+        edit.replace("didOpen", "omitted"), edit.replace("didClose", "omitted"),
+        edit.replace(r#""uri":"untitled:title""#, r#""uri":"cell:code""#),
+        edit.replace(r#""didOpen":"#, r#""didOpen":[],"didOpen":"#),
+        edit.replace(r#""uri":"cell:new""#, r#""uri":"cell:wrong""#),
+        edit.replace(r#""document":"cell:code""#, r#""document":"untitled:title""#),
+        edit.replace(r#""data":"#, r#""data":[],"d\u0061ta":"#),
+        edit.replace(r#""data":["#, r#""data":[{"kind":2,"document":"cell:code"},"#),
+        edit.replace(r#""textContent":"#, r#""textContent":[],"textContent":"#),
+        edit.replace(r#""uri":"cell:code""#, r#""uri":"untitled:title""#),
+        edit.replace(r#""version":11"#, r#""version":9"#),
+        edit.replace(r#""version":11"#, r#""version":10,"v\u0065rsion":11"#),
+        edit.replace(r#""version":9"#, r#""version":7"#),
+        edit.replace(r#""version":2"#, r#""version":1"#),
+        edit.replace(r#""changes":"#, r#""changes":[],"changes":"#),
+        edit.replace(r#""text":"猫""#, r#""text":"猫","te\u0078t":"x""#),
+        edit.replace(r#""text":"猫""#, r#""rangeLength":null,"text":"猫""#),
+        edit.replace(r#""text":"ready""#, r#""text":"ready","range":null"#),
+        edit.replace(r#""line":1,"character":0"#, r#""line":1,"character":1"#),
+        edit.replace(r#""line":1,"character":0"#, r#""line":4,"character":0"#)
+    ] {
+        assert s.handle(bad)?.is_empty()
+        assert s.service.calls.is_empty() && s.service.changes.is_empty()
+        let book = s.notebooks().get("file:///book").get()?
+        assert book.version() == 4 && book.metadata<NotebookMetadata>()?.get()?.name == "book"
+        assert book.cells()[0].document == "untitled:title" && book.cells()[1].kind == .Code
+        assert s.documents().get("cell:code").get()?.text() == "a🔬b" && s.documents().version("cell:code") == .Some(7)
+        assert s.documents().get("untitled:title").get()?.text() == "Title"
+        assert s.notebooks().for_cell("cell:new").is_none() && s.documents().version("cell:new").is_none()
+    }
+    assert s.handle(edit)?.len() == 3 && s.notebooks().get("file:///book").get()?.version() == 8
+    assert s.handle(edit)?.is_empty() && s.service.changes.len() == 1
+}
+
+test "notebook moves preserve text lifetimes and a fresh open invalidates prior workspace edits" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    s.service.calls.clear()
+    let code = s.documents().get("cell:code").get()?
+    let edit = code.edit(code.range(0, 1).get()?, "X")
+    let reorder = r#"{"cells":{"structure":{"array":{"start":0,"deleteCount":2,"cells":[
+        {"kind":2,"document":"cell:code"},{"kind":1,"document":"untitled:title"}]}}}}"#
+    assert s.handle(notebook_edit(5, reorder))?.is_empty()
+    assert s.service.calls == ["change 5 2"]
+    assert s.service.changes[0].opened.is_empty() && s.service.changes[0].closed.is_empty()
+    assert s.notebooks().for_cell("cell:code").get()?.index_of("cell:code") == .Some(0)
+    assert s.workspace().prepare_edit(move edit.clone())?.changes.len() == 1
+    let drop = r#"{"cells":{"structure":{"array":{"start":0,"deleteCount":1},"didClose":[{"uri":"cell:code"}]}}}"#
+    assert s.handle(notebook_edit(6, drop))?.len() == 1
+    assert s.documents().version("cell:code").is_none() && s.notebooks().for_cell("cell:code").is_none()
+    let add = r#"{"cells":{"structure":{"array":{"start":1,"deleteCount":0,
+        "cells":[{"kind":2,"document":"cell:code"}]},
+        "didOpen":[{"uri":"cell:code","languageId":"test","version":7,"text":"new"}]}}}"#
+    assert s.handle(notebook_edit(7, add))?.len() == 1
+    assert s.documents().get("cell:code").get()?.text() == "new"
+    assert (try s.workspace().prepare_edit(move edit)) is .Err(.Stale)
+    assert s.notebooks().for_cell("cell:code").get()?.index_of("cell:code") == .Some(1)
+    let doc = s.documents().get("cell:code").get()?
+    let saved = doc.edit(doc.range(0, 1).get()?, "y")
+    let _ = s.handle(NOTEBOOK_CLOSE)?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert (try s.workspace().prepare_edit(move saved)) is .Err(.Stale)
+}
+
+test "notebook metadata data and empty content batches advance independent versions without analysis" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    s.service.calls.clear()
+    let metadata = r#"{"metadata":{}}"#
+    assert s.handle(notebook_edit(5, metadata))?.is_empty()
+    let data = r#"{"cells":{"data":[{"kind":1,"document":"cell:code","metadata":{"name":"markdown"}}]}}"#
+    assert s.handle(notebook_edit(8, data))?.is_empty()
+    let book = s.notebooks().get("file:///book").get()?
+    assert book.metadata<EmptyParams>()?.is_some()
+    assert book.cells()[1].kind == .Markup && book.cells()[1].metadata<NotebookMetadata>()?.get()?.name == "markdown"
+    assert book.cells()[1].execution_summary.is_none() && book.cells()[0].document == "untitled:title"
+    let empty = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":13},"changes":[]}]}}"#
+    assert s.handle(notebook_edit(9, empty))?.is_empty()
+    assert s.documents().version("cell:code") == .Some(13) && s.documents().get("cell:code").get()?.text() == "a🔬b"
+    assert s.service.calls == ["change 5 2", "change 8 2", "change 9 2"]
+    assert s.service.changes[0].metadata_changed && s.service.changes[0].structure.is_none()
+    assert !s.service.changes[1].metadata_changed && s.service.changes[1].data == ["cell:code"]
+    assert s.service.changes[2].text_content[0].edits.is_empty()
+    let mixed = r#"{"cells":{"textContent":[
+        {"document":{"uri":"cell:code","version":14},"changes":[]},
+        {"document":{"uri":"cell:code","version":15},"changes":[{"text":"full"}]},
+        {"document":{"uri":"cell:code","version":16},"changes":[]}]}}"#
+    assert s.handle(notebook_edit(10, mixed.replace("15", "14")))?.is_empty()
+    assert s.documents().version("cell:code") == .Some(13)
+    assert s.handle(notebook_edit(10, mixed))?.len() == 1
+    assert s.documents().version("cell:code") == .Some(16) && s.service.calls[3] == "analyze cell:code a🔬b full 2 10"
+}
+
+test "notebook nested ranges use negotiated encodings and recover invalid text only from a newer full batch" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let hooks = NotebookHandlers<Echo> { notebook_types: ["*"] }
+        let s = Server.new(move Echo {}, move Handlers<Echo> { notebooks: hooks })
+        let offered: Vec<str> = [encoding.name()]
+        let _ = s.handle(negotiated(std.json.encode(offered)))?
+        let _ = s.handle(READY)?
+        assert s.handle(NOTEBOOK_OPEN)?.is_empty()
+        let end = encoding.units("a🔬")
+        let ranged = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":8},"changes":[
+            {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":N}},"text":"X"}]}]}}"#
+            .replace(":N", ":$end")
+        assert s.handle(notebook_edit(5, ranged))?.is_empty()
+        assert s.documents().get("cell:code").get()?.text() == "aXb"
+        assert error_code(s.handle("{")?)? == -32700 && s.documents().needs_refresh("cell:code")
+        assert s.handle(notebook_edit(6, ranged.replace(":8", ":9")))?.is_empty()
+        assert s.notebooks().get("file:///book").get()?.version() == 5 && s.documents().needs_refresh("cell:code")
+        let full = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":10},"changes":[
+            {"text":"reset"},{"range":{"start":{"line":0,"character":5},"end":{"line":0,"character":5}},"text":"!"}]}]}}"#
+        assert s.handle(notebook_edit(7, full))?.is_empty()
+        assert s.documents().get("cell:code").get()?.text() == "reset!" && s.documents().needs_refresh("untitled:title")
+        assert s.handle(NOTEBOOK_CLOSE)?.is_empty() && s.documents().version("untitled:title").is_none()
+    }
+}
+
+priv fn notebook_test_text(i: u64) -> TestOpenItem {
+    TestOpenItem { uri: "cell:$i", language_id: "test", version: 1, text: "text $i" }
+}
+
+// Build the expected sequence from integer positions, independently of
+// the two URI indexes. A splice can contain both moves and fresh cells.
+@tag("property")
+test "notebook splices preserve the order and ownership of every surviving cell" (seed: u64, mut t: std.Tape) {
+    let count = t.pick(25)
+    let start = t.pick(count + 1)
+    let deleted = t.pick(count - start + 1)
+    let kept = t.pick(deleted + 1)
+    let added = t.pick(6)
+    let original: Vec<NotebookTestCell> = []
+    let texts: Vec<TestOpenItem> = []
+    for i in 0..count {
+        original.push(NotebookTestCell { kind: 2, document: "cell:$i" })
+        texts.push(notebook_test_text(i))
+    }
+    let expected: Vec<u64> = []
+    let inserted: Vec<NotebookTestCell> = []
+    let opened: Vec<TestOpenItem> = []
+    let closed: Vec<TargetDocument> = []
+    for i in 0..start { expected.push(i) }
+    for i in count..(count + added) {
+        inserted.push(NotebookTestCell { kind: 2, document: "cell:$i" })
+        opened.push(notebook_test_text(i))
+        expected.push(i)
+    }
+    for n in 0..kept {
+        let i = start + kept - 1 - n
+        inserted.push(NotebookTestCell { kind: 2, document: "cell:$i" })
+        expected.push(i)
+    }
+    for i in (start + kept)..(start + deleted) { closed.push(TargetDocument { uri: "cell:$i" }) }
+    for i in (start + deleted)..count { expected.push(i) }
+    let book = NotebookTestItem { uri: "file:///book", name: "lab", version: 1, cells: move original }
+    let params = std.json.encode(NotebookTestOpen { book, documents: move texts })
+    let open = r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":OPEN}"#.replace("OPEN", params)
+    let patch = r#"{"cells":{"structure":{"array":{"start":START,"deleteCount":DELETE,"cells":CELLS},
+        "didOpen":OPEN,"didClose":CLOSE}}}"#
+        .replace("START", "$start").replace("DELETE", "$deleted").replace("CELLS", std.json.encode(inserted))
+        .replace("OPEN", std.json.encode(opened)).replace("CLOSE", std.json.encode(closed))
+    let s = Server.new(move Index {}, move Handlers<Index> {
+        notebooks: NotebookHandlers { notebook_types: ["lab"] }, removed: .Some(forget_index)
+    })
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    assert s.handle(open)?.is_empty() && s.handle(notebook_edit(2, patch))?.is_empty()
+    let current = s.notebooks().get("file:///book").get()?
+    assert current.version() == 2 && current.cells().len() == expected.len() && s.documents().len() == expected.len()
+    for i in 0..expected.len() {
+        let id = expected[i]
+        let uri = "cell:$id"
+        assert current.cells()[i].document == uri && current.index_of(uri) == .Some(i)
+        assert s.notebooks().for_cell(uri).get()?.uri() == "file:///book"
+        assert s.documents().get(uri).get()?.text() == "text $id"
+    }
+    assert s.service.closed.len() == closed.len()
+    for cell in closed {
+        assert s.service.closed.contains(cell.uri)
+        assert s.documents().version(cell.uri).is_none() && s.notebooks().for_cell(cell.uri).is_none()
+    }
+}
