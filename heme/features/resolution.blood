@@ -21,6 +21,7 @@ pub struct DeferredAction {
     pub title: str
     pub kind: str
     pub data_json: str
+    pub command: Option<Command> = .None
 }
 
 pub fn DeferredAction.data<T: std.Json>(action: DeferredAction) -> Option<T> fails { std.json.Bad } {
@@ -100,7 +101,7 @@ priv fn item_support(text: std.json.Cursor) -> ResolutionSupport fails { std.jso
 
 priv fn lazy_action_support(caps: std.json.Cursor, text: std.json.Cursor) -> bool fails { std.json.Bad } {
     let options = text.field("codeAction")?
-    if !supports_document_changes(caps)? || !action_support(options)?.enabled { return false }
+    if !supports_document_changes(caps)? || !(action_literal_support(options, true).mode is .Literals) { return false }
     let names = resolve_properties(options)? ?? []
     options.field("dataSupport")?.as_bool()? && names.contains("edit")
 }
@@ -192,10 +193,34 @@ priv fn item_check(doc: Document, item: CompletionItem, value: str) -> str from 
     finish_check(buffer)
 }
 
-priv fn action_check(doc: Document, title: str, kind: str, value: str) -> str from {} {
+priv fn seal_command(mut buffer: std.bytes.Bytes, command: Option<Command>) {
+    let .Some(cmd) = command else {
+        buffer.push_byte(0)
+        return
+    }
+    buffer.push_byte(1)
+    seal_text(mut buffer, cmd.title)
+    seal_text(mut buffer, cmd.command)
+    if cmd.tooltip is .Some(tip) {
+        buffer.push_byte(1)
+        seal_text(mut buffer, tip)
+    } else {
+        buffer.push_byte(0)
+    }
+    if cmd.arguments is .Some(args) {
+        buffer.push_byte(1)
+        buffer.push_u64_be(args.len())
+        for arg in args { seal_text(mut buffer, arg.raw) }
+    } else {
+        buffer.push_byte(0)
+    }
+}
+
+priv fn action_check(doc: Document, title: str, kind: str, command: Option<Command>, value: str) -> str from {} {
     let buffer = begin_check("action", doc, value)
     seal_text(mut buffer, title)
     seal_text(mut buffer, kind)
+    seal_command(mut buffer, command)
     finish_check(buffer)
 }
 
@@ -359,7 +384,15 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
 }
 
 @derive(std.Json)
-priv struct ActionPatch { edit: PreparedEdit }
+priv struct ActionPatch {
+    edit: PreparedEdit
+    @std.Json(omit_empty: true) command: Option<Command> = .None
+}
+
+priv fn optional_action_command(params: std.json.Cursor) -> Option<Command> fails { std.json.Bad } {
+    let .Some(value) = optional_member(params, "command")? else { return .None }
+    .Some(value.decode<Command>()?)
+}
 
 priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport,
     workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
@@ -370,6 +403,16 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     let title = required_member(params, "title")?.as_str()?
     let kind = optional_text(params, "kind")? ?? ""
     let disabled = optional_member(params, "disabled")?.is_some()
+    let command = optional_action_command(params)?
+    if command is .Some(cmd) && (try validate_action_command(cmd)).is_err() {
+        reject(req.id, INVALID_PARAMS, "Invalid action command", mut out)
+        return true
+    }
+    let preferred = if optional_member(params, "isPreferred")? is .Some(flag) { flag.as_bool()? } else { false }
+    if preferred && command.is_some() {
+        reject(req.id, INVALID_PARAMS, "A command action cannot be preferred", mut out)
+        return true
+    }
     let .Some(data) = optional_member(params, "data")? else {
         encode_resolved(req.id, raw, mut out)
         return true
@@ -380,12 +423,13 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
         return true
     }
     let .Some(doc) = sealed_document(workspace.documents, sealed, req.id, mut out) else { return true }
-    if sealed.check != action_check(doc, title, kind, sealed.value) {
+    if sealed.check != action_check(doc, title, kind, command, sealed.value) {
         reject(req.id, INVALID_PARAMS, "Action fields do not match the offered action", mut out)
         return true
     }
-    let action = DeferredAction { title, kind, data_json: move sealed.value }
-    let answer = run(mut service, Context { document: doc, workspace, resolution: support }, action)
+    let action = DeferredAction { title, kind, data_json: move sealed.value, command: command.clone() }
+    let ctx = Context { document: doc, workspace, resolution: support, action_literals: true, action_edits: true }
+    let answer = run(mut service, ctx, action)
     match std.mem.replace(mut answer, .Empty) {
         // An editor treats an action without an edit as a silent success.
         .Empty => reject(req.id, REQUEST_FAILED, "This action is no longer available", mut out),
@@ -395,7 +439,7 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
             match move result {
                 .Err(problem) => reject(req.id, problem.code, problem.message, mut out),
                 .Ok(prepared) => {
-                    let patch = std.json.encode(ActionPatch { edit: prepared })
+                    let patch = std.json.encode(ActionPatch { edit: prepared, command })
                     encode_resolved(req.id, merge_members(raw, patch)?, mut out)
                 },
             }
@@ -404,21 +448,16 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     true
 }
 
-// Decide what to do with provider data before validating an action. Return
-// false if the fallback resolver finds that the choice is not available.
+// Resolve a deferred action's edit immediately for an editor without lazy
+// resolution. Return false if the resolver finds the choice is unavailable.
 priv fn settle_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context,
-    request: CodeActionContext, mut action: CodeAction) -> bool fails { ActionFailure } {
-    if action.data_json.is_empty() { return true }
-    if action.disabled_reason.is_some() || !action.edit.steps.is_empty() {
-        action.data_json = ""
-        return true
-    }
-    if ctx.resolution.action_edit || !request.allows(action.kind) { return true }
+    mut action: CodeAction) -> bool fails { ActionFailure } {
     let .Some(run) = handlers.resolve_code_action else {
         fail ActionFailure { message: "Deferred edit has no resolver" }
     }
     let deferred = DeferredAction {
-        title: action.title.clone(), kind: action.kind.clone(), data_json: std.mem.take(mut action.data_json)
+        title: action.title.clone(), kind: action.kind.clone()
+        data_json: std.mem.take(mut action.data_json), command: action.command.clone()
     }
     let answer = run(mut service, ctx, deferred)
     match std.mem.replace(mut answer, .Empty) {

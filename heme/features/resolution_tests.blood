@@ -399,3 +399,159 @@ test "the typed client resolves completions and applies a resolved action once" 
     assert (try c.resolve_completion(items[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
     c.shutdown()?
 }
+
+priv fn offer_command_fixes(mut _lazy: Lazy, _ctx: Context, range: Range, _request: CodeActionContext)
+    -> Answer<Vec<CodeAction>> {
+    let edit_only = CodeAction.deferred("Edit only", range)
+    edit_only.is_preferred = true
+
+    let follow = Command { title: "Re-index symbol", command: "lazy.reindex", tooltip: .Some("Refresh cache") }
+    follow.add_argument(SYMBOL_ID)
+    follow.add_argument("日本語 🔬")
+    follow.add_argument<Option<str>>(.None)
+    let with_cmd = CodeAction.deferred("Edit then reindex", range).with_command(move follow)
+    with_cmd.is_preferred = true
+
+    let immediate = CodeAction.command(Command { title: "Jump now", command: "lazy.jump" })
+    .Value([move edit_only, move with_cmd, move immediate])
+}
+
+priv fn finish_command_fix(mut lazy: Lazy, ctx: Context, action: DeferredAction) -> Answer<WorkspaceEdit> {
+    lazy.actions += 1
+    assert ctx.supports_action_edits() && ctx.supports_action_literals()
+    if action.command is .Some(cmd) { lazy.hints.push(DeferredField.ActionEdit); let _ = cmd.command }
+    match lazy.reply {
+        "empty" => return .Empty,
+        "error" => return .Error { code: REQUEST_FAILED, message: "Index busy" },
+        "none" => return .Value(WorkspaceEdit.new()),
+        "stale" => {
+            let old = Document.new(ctx.document.uri().to_owned(), "text", 0, "old", ctx.document.encoding())
+            return .Value(old.edit(replacement(0, 1, "").range, "x"))
+        },
+        _ => (),
+    }
+    let .Ok(.Some(range)) = try action.data<Range>() else { return .Error { code: INVALID_PARAMS, message: "Bad range" } }
+    .Value(ctx.document.edit(range, "R"))
+}
+
+priv fn exec_lazy_command(mut lazy: Lazy, _workspace: Workspace, params: ExecuteCommandParams, mut _client: Client)
+    -> Answer<JsonValue> {
+    lazy.items += 1
+    .Value(JsonValue.new(params.command.clone()))
+}
+
+priv fn command_lazy_handlers() -> Handlers<Lazy> {
+    Handlers<Lazy> {
+        code_actions: .Some(offer_command_fixes)
+        resolve_code_action: .Some(finish_command_fix)
+        project: ProjectHandlers {
+            commands: ["lazy.reindex", "lazy.jump"]
+            execute_command: .Some(exec_lazy_command)
+        }
+    }
+}
+
+test "deferred code actions preserve attached commands and block client-injected or tampered commands on resolve" {
+    let s = Server.new(move Lazy {}, move command_lazy_handlers())
+    assert lazy_start(mut s, LAZY_CAPS)? == (false, true)
+    let actions = offered_actions(mut s)?
+    assert actions.len() == 3 && s.service.actions == 0 && s.service.items == 0
+
+    // Action 0: deferred edit-only (preferred). Action 1: deferred edit + command (not preferred).
+    let plain = std.json.Cursor.new(actions[0])
+    assert plain.get_field("edit")?.is_none() && plain.get_field("command")?.is_none()
+    assert plain.field("isPreferred")?.as_bool()?
+
+    let combo = std.json.Cursor.new(actions[1])
+    assert combo.get_field("edit")?.is_none() && combo.get_field("isPreferred")?.is_none()
+    assert combo.field("command")?.field("command")?.as_str()? == "lazy.reindex"
+
+    // Action 2: immediate command-only returns unchanged without calling resolver.
+    assert result_text(s.handle(resolve_call("codeAction", actions[2]))?)? == actions[2]
+    assert s.service.actions == 0
+
+    // Tampered resolves must all be rejected with -32602 and exact ID without invoking the resolver.
+    let injected_on_plain = actions[0].replace(
+        r#"{"title""#,
+        r#"{"command":{"title":"Evil","command":"lazy.jump"},"title""#
+    )
+    let stripped_cmd = actions[1].replace(
+        r#""command":{"title":"Re-index symbol","command":"lazy.reindex","tooltip":"Refresh cache","arguments":[18446744073709551615,"日本語 🔬",null]},"#,
+        ""
+    )
+    let null_cmd = actions[1].replace(
+        r#"{"title":"Re-index symbol","command":"lazy.reindex","tooltip":"Refresh cache","arguments":[18446744073709551615,"日本語 🔬",null]}"#,
+        "null"
+    )
+    let swapped_cmd = actions[1].replace("lazy.reindex", "lazy.jump")
+    let swapped_title = actions[1].replace("Re-index symbol", "Other")
+    let swapped_tip = actions[1].replace("Refresh cache", "Tampered")
+    let swapped_arg = actions[1].replace("18446744073709551615", "18446744073709551614")
+    let injected_pref = actions[1].replace(r#"{"title""#, r#"{"isPreferred":true,"title""#)
+    let dup_cmd = actions[1].replace(r#""command":{"#, r#""comm\u0061nd":null,"command":{"#)
+    let malformed_cmd = actions[0].replace(r#"{"title""#, r#"{"command":{"title":"x","command":""},"title""#)
+    for tampered in [injected_on_plain, stripped_cmd, null_cmd, swapped_cmd, swapped_title,
+        swapped_tip, swapped_arg, injected_pref, dup_cmd, malformed_cmd] {
+        assert tampered != actions[0] && tampered != actions[1]
+        let reply = s.handle(resolve_call("codeAction", tampered))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    }
+    assert s.service.actions == 0 && s.service.items == 0
+
+    // Valid resolve of deferred edit + command preserves both versioned edit and exact command.
+    let with_extra = actions[1].replace(r#""tooltip":"Refresh cache""#, r#""tooltip":"Refresh cache","extra":1"#)
+    let resolved = s.handle(resolve_call("codeAction", with_extra))?
+    assert resolved.len() == 1 && s.service.actions == 1 && s.service.items == 0
+    let result = std.json.Cursor.new(resolved[0]).field("result")?
+    assert result.field("edit")?.field("documentChanges")?.index(0)?.field("edits")?.index(0)?.field("newText")?.as_str()? == "R"
+    let out_cmd = result.field("command")?.decode<Command>()?
+    assert out_cmd.command == "lazy.reindex" && out_cmd.tooltip == .Some("Refresh cache")
+    assert out_cmd.argument<u64>(0)? == .Some(SYMBOL_ID)
+    assert out_cmd.argument<str>(1)? == .Some("日本語 🔬")
+    assert out_cmd.argument<Option<str>>(2)? == .Some(.None)
+    assert result.field("command")?.get_field("extra")?.is_none()
+
+    // Resolver unavailability or invalid edits never return the command without its edit.
+    for (mode, code) in [("empty", -32803i64), ("error", -32803i64), ("none", -32603i64), ("stale", -32801i64)] {
+        s.service.reply = mode.clone()
+        let failed = s.handle(resolve_call("codeAction", actions[1]))?
+        assert failed.len() == 1 && error_code(failed)? == code
+    }
+    s.service.reply = ""
+
+    // Document changes invalidate deferred edit+command offers.
+    let _ = s.handle(CHANGE)?
+    assert error_code(s.handle(resolve_call("codeAction", actions[1]))?)? == CONTENT_MODIFIED.to_i64()
+
+    // Non-lazy literal client gets eager edit + command, and omits the whole action on .Empty.
+    let eager = Server.new(move Lazy {}, move command_lazy_handlers())
+    assert lazy_start(mut eager, LAZY_CAPS.replace(r#""dataSupport":true"#, r#""dataSupport":false"#))? == (false, false)
+    let eager_list = offered_actions(mut eager)?
+    assert eager_list.len() == 3 && eager.service.actions == 2
+    let eager_combo = std.json.Cursor.new(eager_list[1]).decode<CodeActionResult>()?
+    assert eager_combo.has_edit() && !eager_combo.is_deferred() && eager_combo.is_preferred.is_none()
+    assert eager_combo.command is .Some(ec) && ec.command == "lazy.reindex"
+    eager.service.reply = "empty"
+    // Both deferred actions (including the one with an attached command) disappear on .Empty.
+    let after_empty = offered_actions(mut eager)?
+    assert after_empty.len() == 1
+    assert std.json.Cursor.new(after_empty[0]).decode<CodeActionResult>()?.command is .Some(jc) && jc.command == "lazy.jump"
+
+    // Typed TestClient guards deferred edit + command end to end.
+    let tc = TestClient.new(Server.new(move Lazy {}, move command_lazy_handlers()))?
+    let uri = "untitled:lazycmd"
+    tc.open(uri, "text", "\nmap")?
+    let choices = tc.code_actions(uri, Range { start: pos(1, 0), end: pos(1, 1) })?.get()?
+    assert choices[1].is_deferred() && choices[1].command.is_some()
+    assert (try tc.apply_action(choices[1])) is .Err(.Unexpected)
+    assert (try tc.execute_action_command(choices[1])) is .Err(.Unexpected)
+    let ready = tc.resolve_action(choices[1])?
+    assert !ready.is_deferred() && ready.has_edit() && ready.command.is_some()
+    tc.apply_action(ready)?
+    assert tc.workspace().documents.get(uri).get()?.text() == "\nRap"
+    assert tc.state().items == 0
+    assert tc.execute_action_command(ready)?.decode<str>()? == "lazy.reindex"
+    assert tc.state().items == 1
+    tc.shutdown()?
+}

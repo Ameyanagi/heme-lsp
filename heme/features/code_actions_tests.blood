@@ -368,3 +368,289 @@ test "linewise action selections may end immediately after the final line" {
         c.shutdown()?
     }
 }
+
+priv fn run_action_command(mut state: Index, _workspace: Workspace, params: ExecuteCommandParams, mut _client: Client)
+    -> Answer<JsonValue> {
+    state.visited.push("exec:${params.command}")
+    if (params.argument<str>(0) ?? .None) is .Some(uri) { state.visited.push("arg:$uri") }
+    .Value(JsonValue.new(params.argument_count()))
+}
+
+priv fn command_actions_provider(mut state: Index, ctx: Context, range: Range, request: CodeActionContext)
+    -> Answer<Vec<CodeAction>> {
+    state.visited.push("caps:${request.supports_literals_tag(ctx)}")
+    let show = Command { title: "Show references", command: "notes.show", tooltip: .Some("Inspect callers") }
+    show.add_argument(ctx.document.uri())
+    show.add_argument(18446744073709551615u64)
+    show.add_argument<Option<str>>(.None)
+    let only_cmd = CodeAction.command(move show)
+    only_cmd.is_preferred = true
+
+    let follow = Command { title: "Jump after edit", command: "notes.jump" }
+    follow.add_argument(ctx.document.uri())
+    let edit_and_cmd = CodeAction.quick_fix("Replace and jump", ctx.document.edit(range, "Y")).with_command(move follow)
+    edit_and_cmd.is_preferred = true
+
+    let edit_only = CodeAction.quick_fix("Replace only", ctx.document.edit(range, "Z"))
+    edit_only.is_preferred = true
+    let refactor_edit = CodeAction.edit_for("refactor.rewrite", "Rewrite only", ctx.document.edit(range, "W"))
+
+    let source_cmd = CodeAction.command_for("source.audit", Command { title: "Audit file", command: "notes.audit" })
+    let refactor_cmd = CodeAction.command_for("refactor.inspect", Command { title: "Inspect", command: "notes.inspect" })
+
+    let off = CodeAction.disabled("Blocked", "Read-only")
+    off.set_command(Command { title: "Should not ship", command: "notes.blocked" })
+
+    let deferred_cmd = CodeAction.deferred("Deferred with command", range)
+        .with_command(Command { title: "After deferred", command: "notes.after" })
+
+    .Value([move only_cmd, move edit_and_cmd, move edit_only, move refactor_edit,
+        move source_cmd, move refactor_cmd, move off, move deferred_cmd])
+}
+
+priv fn CodeActionContext.supports_literals_tag(_req: CodeActionContext, ctx: Context) -> str {
+    let l = if ctx.supports_action_literals() { "L" } else { "C" }
+    let e = if ctx.supports_action_edits() { "E" } else { "N" }
+    "$l$e"
+}
+
+priv fn command_deferred_resolver(mut state: Index, ctx: Context, action: DeferredAction) -> Answer<WorkspaceEdit> {
+    state.visited.push("resolved:${action.title}")
+    let .Ok(.Some(range)) = try action.data<Range>() else { return .Empty }
+    .Value(ctx.document.edit(range, "D"))
+}
+
+priv fn command_action_server(legacy: bool) -> Server<Index> {
+    Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some(command_actions_provider)
+        resolve_code_action: .Some(command_deferred_resolver)
+        code_action_kinds: ["quickfix", "refactor", "source.audit"]
+        legacy_code_actions: legacy
+        project: ProjectHandlers {
+            commands: ["notes.show", "notes.jump", "notes.audit", "notes.inspect", "notes.after"]
+            execute_command: .Some(run_action_command)
+        }
+    })
+}
+
+test "command-only and edit-plus-command code actions preserve typed arguments and never auto-execute" {
+    let c = TestClient.new(command_action_server(false))?
+    let uri = "untitled:cmd"
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    c.open(uri, "text", "abc")?
+    let actions = c.code_actions(uri, span)?.get()?
+    // source.audit is filtered out without explicit context.only.
+    assert actions.len() == 7
+    // Offering code actions never runs execute_command automatically.
+    assert c.state().visited == ["caps:LE"]
+
+    // 0: command-only quick fix (no edit, no isPreferred despite is_preferred=true).
+    assert !actions[0].has_edit() && !actions[0].is_deferred() && actions[0].is_preferred.is_none()
+    assert actions[0].command is .Some(cmd0) && cmd0.title == "Show references" &&
+        cmd0.command == "notes.show" && cmd0.tooltip == .Some("Inspect callers") &&
+        cmd0.argument<str>(0)? == .Some(uri.clone()) &&
+        cmd0.argument<u64>(1)? == .Some(18446744073709551615u64) &&
+        cmd0.argument<Option<str>>(2)? == .Some(.None)
+    assert (try c.apply_action(actions[0])) is .Err(.Unexpected)
+    assert c.state().visited == ["caps:LE"]
+    assert c.execute_action_command(actions[0])?.decode<u64>()? == 3
+    assert c.state().visited == ["caps:LE", "exec:notes.show", "arg:untitled:cmd"]
+
+    // 1: edit followed by command (has both, no isPreferred, apply_action never executes command).
+    assert actions[1].has_edit() && actions[1].command.is_some() && actions[1].is_preferred.is_none()
+    c.apply_action(actions[1])?
+    assert c.workspace().documents.get(uri).get()?.text() == "Ybc"
+    assert c.state().visited == ["caps:LE", "exec:notes.show", "arg:untitled:cmd"]
+    assert c.execute_action_command(actions[1])?.decode<u64>()? == 1
+    assert c.state().visited == ["caps:LE", "exec:notes.show", "arg:untitled:cmd", "exec:notes.jump", "arg:untitled:cmd"]
+
+    // 2: edit-only quick fix still preserves isPreferred and rejects execute_action_command.
+    assert actions[2].has_edit() && actions[2].command.is_none() && actions[2].is_preferred == .Some(true)
+    assert (try c.execute_action_command(actions[2])) is .Err(.Unexpected)
+
+    // 3: edit_for preserves its declared kind.
+    assert actions[3].kind == "refactor.rewrite" && actions[3].has_edit() && actions[3].command.is_none()
+
+    // 5: disabled action strips both edits and attached commands.
+    assert actions[5].disabled.is_some() && !actions[5].has_edit() && actions[5].command.is_none()
+    assert (try c.execute_action_command(actions[5])) is .Err(.Unexpected)
+
+    // Verify wire omission of "edit" on command-only actions and presence of both on edit+command.
+    let raw = std.json.encode(actions[0])
+    assert std.json.Cursor.new(raw).get_field("edit")?.is_none()
+    assert std.json.Cursor.new(raw).get_field("isPreferred")?.is_none()
+    assert std.json.Cursor.new(raw).field("command")?.field("command")?.as_str()? == "notes.show"
+    let both_raw = std.json.encode(actions[1])
+    assert std.json.Cursor.new(both_raw).get_field("edit")?.is_some()
+    assert std.json.Cursor.new(both_raw).get_field("command")?.is_some()
+    assert std.json.Cursor.new(both_raw).get_field("isPreferred")?.is_none()
+    c.shutdown()?
+}
+
+priv fn invalid_command_provider(mut _state: Index, ctx: Context, range: Range, _req: CodeActionContext)
+    -> Answer<Vec<CodeAction>> {
+    match ctx.document.text() {
+        "empty-id" => .Value([CodeAction.command(Command { title: "Run", command: "" })]),
+        "space-id" => .Value([CodeAction.command(Command { title: "Run", command: " notes.run" })]),
+        "newline-id" => .Value([CodeAction.command(Command { title: "Run", command: "notes\nrun" })]),
+        "bad-cmd-title" => .Value([CodeAction { title: "Outer", command: .Some(Command { title: "a\nb", command: "notes.run" }) }]),
+        "bad-tooltip" => .Value([CodeAction.command(Command { title: "Run", command: "notes.run", tooltip: .Some(" ") })]),
+        "edit-bad-cmd" => .Value([
+            CodeAction.quick_fix("Never drop command", ctx.document.edit(range, "X"))
+                .with_command(Command { title: "Run", command: "" })
+        ]),
+        "mixed-cmd" => {
+            let ok_edit = CodeAction.quick_fix("Safe edit", ctx.document.edit(range, "X"))
+            ok_edit.is_preferred = true
+            let ok_cmd = CodeAction.command(Command { title: "Safe command", command: "notes.ok" })
+            .Value([
+                CodeAction.quick_fix("Broken combo", ctx.document.edit(range, "Y"))
+                    .with_command(Command { title: "Run", command: " bad" }),
+                move ok_edit,
+                move ok_cmd,
+            ])
+        },
+        _ => .Value([]),
+    }
+}
+
+test "invalid action commands are rejected without dropping edits or commands" {
+    let server = Server.new(move Index {}, move Handlers<Index> { code_actions: .Some(invalid_command_provider) })
+    let c = TestClient.new(move server)?
+    let uri = "untitled:badcmd"
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    c.open(uri, "text", "empty-id")?
+    for mode in ["empty-id", "space-id", "newline-id", "bad-cmd-title", "bad-tooltip", "edit-bad-cmd"] {
+        c.replace(uri, mode)?
+        let out = try c.code_actions(uri, span)
+        assert out is .Err(.Rejected { code, message, .. }) && code == -32603 && !message.is_empty()
+    }
+    c.replace(uri, "mixed-cmd")?
+    let survivors = c.code_actions(uri, span)?.get()?
+    assert survivors.len() == 2
+    assert survivors[0].title == "Safe edit" && survivors[0].is_preferred.is_none()
+    assert survivors[1].title == "Safe command" && survivors[1].command is .Some(safe_cmd) && safe_cmd.command == "notes.ok"
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/logMessage"
+    let log = c.messages()[0].params<WindowMessage>()?
+    assert log.level is .Warning && log.message.contains("1") && log.message.contains("action 1")
+    assert !log.message.contains(uri) && !log.message.contains("Broken combo")
+    c.shutdown()?
+
+    // Exact numeric request ID on wire error.
+    let raw_server = Server.new(move Index {}, move Handlers<Index> { code_actions: .Some(invalid_command_provider) })
+    let _ = raw_server.handle(INIT.replace("{}", ACTION_CAPS))?
+    let _ = raw_server.handle(READY)?
+    let _ = raw_server.handle(OPEN.replace("hello", "edit-bad-cmd"))?
+    let reply = raw_server.handle(ACTION_REQUEST.replace(r#""act""#, "42"))?
+    assert error_code(reply)? == -32603
+    assert std.json.Cursor.new(reply[0]).field("id")?.as_i64()? == 42
+
+    // Legacy clients also catch malformed commands and keep surviving Command[] choices.
+    let legacy_bad = Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some(invalid_command_provider), legacy_code_actions: true
+    })
+    let _ = legacy_bad.handle(INIT)?
+    let _ = legacy_bad.handle(READY)?
+    let _ = legacy_bad.handle(OPEN.replace("hello", "edit-bad-cmd"))?
+    let legacy_err = legacy_bad.handle(ACTION_REQUEST.replace(r#""act""#, "77"))?
+    assert error_code(legacy_err)? == -32603
+    assert std.json.Cursor.new(legacy_err[0]).field("id")?.as_i64()? == 77
+    let _ = legacy_bad.handle(CLOSE)?
+    let _ = legacy_bad.handle(OPEN.replace("hello", "mixed-cmd"))?
+    let legacy_mix = legacy_bad.handle(ACTION_REQUEST)?
+    assert legacy_mix.len() == 2 && legacy_mix[0].to_str()?.contains("window/logMessage")
+    let legacy_survivors = std.json.Cursor.new(legacy_mix[1]).field("result")?.decode<Vec<Command>>()?
+    assert legacy_survivors.len() == 1 && legacy_survivors[0].command == "notes.ok"
+}
+
+test "legacy and minimal clients negotiate command actions safely without exposing unrelated providers" {
+    // 1. An unrelated provider (legacy_code_actions: false) stays disabled on legacy/minimal clients,
+    // even when workspace/executeCommand is registered.
+    for caps in ["{}", ACTION_CAPS.replace("true", "false"), ACTION_CAPS.replace("codeActionLiteralSupport", "old"),
+        r#"{"textDocument":{"codeAction":{}}}"#] {
+        let s = command_action_server(false)
+        let hello = s.handle(INIT.replace("{}", caps))?
+        let server_caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert server_caps.get_field("codeActionProvider")?.is_none()
+        let _ = s.handle(READY)?
+        assert error_code(s.handle(ACTION_REQUEST)?)? == -32601
+    }
+
+    // 2. Malformed codeAction capabilities stay disabled even with legacy_code_actions: true.
+    for bad_caps in [
+        ACTION_CAPS.replace(r#"["quickfix"]"#, r#"["quickfix",3]"#),
+        r#"{"textDocument":{"codeAction":{"codeActionLiteralSupport":false}}}"#,
+        r#"{"textDocument":{"codeAction":3}}"#,
+        r#"{"textDocument":3}"#
+    ] {
+        let s = command_action_server(true)
+        let hello = s.handle(INIT.replace("{}", bad_caps))?
+        let server_caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert server_caps.get_field("codeActionProvider")?.is_none()
+        let _ = s.handle(READY)?
+        assert error_code(s.handle(ACTION_REQUEST)?)? == -32601
+    }
+
+    // 3. Opt-in legacy client (no codeActionLiteralSupport) gets codeActionProvider: true and Command[].
+    for legacy_caps in ["{}", r#"{"textDocument":{"codeAction":{}}}"#,
+        r#"{"textDocument":{"codeAction":{"codeActionLiteralSupport":null}}}"#,
+        ACTION_CAPS.replace("codeActionLiteralSupport", "old")] {
+        let s = command_action_server(true)
+        let hello = s.handle(INIT.replace("{}", legacy_caps))?
+        let server_caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert server_caps.field("codeActionProvider")?.as_bool()?
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN)?
+        // Notification stays silent.
+        assert s.handle(ACTION_REQUEST.replace(r#""id":"act","#, ""))?.is_empty()
+        assert s.service.visited.is_empty()
+        // Request returns Command[] with ONLY pure command-only actions (no edits dropped, no resolver called).
+        let reply = s.handle(ACTION_REQUEST.replace(r#""act""#, "99"))?
+        assert reply.len() == 1 && s.service.visited == ["caps:CN"]
+        let packet = std.json.Cursor.new(reply[0])
+        assert packet.field("id")?.as_i64()? == 99
+        let list = packet.field("result")?
+        assert list.index(0)?.get_field("kind")?.is_none()
+        assert list.index(0)?.get_field("edit")?.is_none()
+        let cmds = list.decode<Vec<Command>>()?
+        assert cmds.len() == 2
+        assert cmds[0].command == "notes.show" && cmds[1].command == "notes.inspect"
+        assert cmds[0].argument<u64>(1)? == .Some(18446744073709551615u64)
+        // Explicit kind filter still works on legacy clients.
+        let audit_req = ACTION_REQUEST.replace(r#""diagnostics":[]"#, r#""diagnostics":[],"only":["source.audit"]"#)
+        let audit_cmds = std.json.Cursor.new(s.handle(audit_req)?[0]).field("result")?.decode<Vec<Command>>()?
+        assert audit_cmds.len() == 1 && audit_cmds[0].command == "notes.audit"
+        // codeAction/resolve is not advertised on legacy clients.
+        let resolve_req = r#"{"jsonrpc":"2.0","id":5,"method":"codeAction/resolve","params":{"title":"x"}}"#
+        assert error_code(s.handle(resolve_req)?)? == -32601
+    }
+
+    // 4. Literal client without documentChanges gets command-only and disabled literals, never drops edits.
+    let no_edits_caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":false}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor"]}},"disabledSupport":true,"isPreferredSupport":true}}}"#
+    let s = command_action_server(true)
+    let hello = s.handle(INIT.replace("{}", no_edits_caps))?
+    let cap = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.field("codeActionProvider")?
+    assert cap.field("codeActionKinds")?.decode<Vec<str>>()? == ["quickfix", "refactor", "source.audit"]
+    assert cap.get_field("resolveProvider")?.is_none()
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let reply = s.handle(ACTION_REQUEST)?
+    assert s.service.visited == ["caps:LN"]
+    let items = std.json.Cursor.new(reply[0]).field("result")?.decode<Vec<CodeActionResult>>()?
+    assert items.len() == 3
+    assert items[0].command is .Some(c0) && c0.command == "notes.show" && !items[0].has_edit() && items[0].is_preferred.is_none()
+    assert items[1].command is .Some(c1) && c1.command == "notes.inspect" && !items[1].has_edit()
+    assert items[2].disabled.is_some() && items[2].command.is_none()
+
+    // 5. Typed TestClient supports legacy Command[] negotiation cleanly.
+    let options = TestOptions { capabilities_json: .Some("{}") }
+    let tc = TestClient.with_options(command_action_server(true), move options)?
+    assert tc.capabilities().code_actions is .Some(cap_opt) && cap_opt.is_legacy()
+    let uri = "untitled:legacy"
+    tc.open(uri, "text", "hello")?
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    let cmds = tc.legacy_code_actions(uri, span)?.get()?
+    assert cmds.len() == 2 && cmds[0].command == "notes.show" && cmds[1].command == "notes.inspect"
+    assert tc.execute_command(ExecuteCommandParams.from_command(move cmds[0].clone()))?.decode<u64>()? == 3
+    tc.shutdown()?
+}
