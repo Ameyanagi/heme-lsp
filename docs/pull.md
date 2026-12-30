@@ -104,3 +104,9 @@ Providers return their entire typed result before Heme validates and queues
 the batches. The synchronous session flushes them in order. The optional
 work-done token is available in `params.request.work_done_token`. The
 batching option sends no work-done notifications.
+
+## Test an editor refresh
+
+The in-memory editor negotiates the provider identifier. Call `client.pull_diagnostics(uri)?` to read the primary report and any related documents. For a refresh, set `previous_result_id` to the prior report’s ID. An unchanged report has no items, while a full report may contain an empty list to clear earlier findings.
+
+Use `client.pull_workspace_diagnostics()?` to get the workspace result. Pass its `previous_result_ids()` back in the next request. The default editor supports related reports and rich diagnostics. A minimal editor can use `TestOptions.set_capabilities` to exercise the fallback behavior.

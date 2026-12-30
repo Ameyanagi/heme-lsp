@@ -1,0 +1,583 @@
+namespace heme
+
+@derive(Eq, Show, std.Json)
+priv struct PullTestMeta {
+    version: i32
+    tag: str
+}
+
+priv struct PullTestService {
+    doc_calls: u64 = 0
+    workspace_calls: u64 = 0
+    last_identifier: Option<str> = .None
+    last_support: DiagnosticSupport = DiagnosticSupport {}
+    last_related_support: bool = false
+    last_previous: Option<str> = .None
+    saved: Option<DocumentDiagnostics> = .None
+    mode: str = ""
+}
+
+priv fn rich_pull_diagnostic(doc: Document, tag: str) -> Diagnostic from {} {
+    let start = Position { line: 0, character: 0 }
+    let range = Range { start, end: start }
+    let item = Diagnostic {
+        range, message: doc.text().to_owned(), code: .Some("E01")
+        code_description: .Some(CodeDescription { href: "https://example.invalid/e01" })
+        related_information: [RelatedInformation { location: Location { uri: doc.uri().to_owned(), range }, message: "origin" }]
+        tags: [.Unnecessary, .Deprecated]
+    }
+    item.set_data(PullTestMeta { version: doc.version(), tag: tag.clone() })
+    item
+}
+
+priv fn test_pull_doc(mut s: PullTestService, ctx: Context, params: DocumentDiagnosticParams)
+    -> Answer<DocumentDiagnosticReport> {
+    s.doc_calls += 1
+    s.last_identifier = params.request.identifier.clone()
+    s.last_support = params.request.support
+    s.last_related_support = params.request.related_documents
+    s.last_previous = params.previous_result_id.clone()
+    let doc = ctx.document
+    match s.mode {
+        "empty" => return .Empty,
+        "cancelled" => return Answer.cancel_pull("Busy", retrigger_request: true),
+        "req_cancelled" => return .Error { code: REQUEST_CANCELLED, message: "Aborted" },
+        "req_failed" => return .Error { code: REQUEST_FAILED, message: "Index offline" },
+        "unearned" => return .Value(DocumentDiagnosticReport { report: .Unchanged("unearned") }),
+        "duplicate_related" => {
+            let key = "untitled:dup"
+            return .Value(DocumentDiagnosticReport {
+                report: .Full { items: [], result_id: .None }
+                related_documents: [
+                    DocumentDiagnostics.unversioned(key.clone(), move .Unchanged("r1")),
+                    DocumentDiagnostics.unversioned(move key, move .Unchanged("r2")),
+                ]
+            })
+        },
+        "empty_id" => {
+            let report: DiagnosticReport = if params.previous_result_id is .Some(prev) && prev.is_empty() {
+                .Unchanged("")
+            } else { .Full { items: [rich_pull_diagnostic(doc, "blank")], result_id: .Some("") } }
+            return .Value(DocumentDiagnosticReport { report })
+        },
+        _ => (),
+    }
+    let id = "v${doc.version()}"
+    let primary: DiagnosticReport = if params.previous_result_id is .Some(prev) && prev == id {
+        .Unchanged(id)
+    } else { .Full { items: [rich_pull_diagnostic(doc, "doc")], result_id: .Some(id) } }
+    let answer = DocumentDiagnosticReport { report: move primary }
+    if ctx.workspace.documents.get("file:///peer") is .Some(peer) && doc.uri() != "file:///peer" {
+        answer.related_documents.push(peer.diagnostics(move .Full {
+            items: [rich_pull_diagnostic(peer, "peer")], result_id: .Some("peer:v${peer.version()}")
+        }))
+        answer.related_documents.push(DocumentDiagnostics.unversioned("untitled:β\"\\🔬", move .Unchanged("ext")))
+    }
+    .Value(move answer)
+}
+
+priv fn test_pull_workspace(mut s: PullTestService, workspace: Workspace, params: WorkspaceDiagnosticParams)
+    -> Answer<WorkspaceDiagnosticReport> {
+    s.workspace_calls += 1
+    s.last_identifier = params.request.identifier.clone()
+    s.last_support = params.request.support
+    s.last_related_support = params.request.related_documents
+    match s.mode {
+        "empty" => return .Empty,
+        "cancelled" => return Answer.cancel_pull("Later", retrigger_request: false),
+        "req_failed" => return .Error { code: REQUEST_FAILED, message: "Workspace offline" },
+        "unearned" => {
+            return .Value(WorkspaceDiagnosticReport {
+                items: [DocumentDiagnostics.unversioned("file:///external", move .Unchanged("missing"))]
+            })
+        },
+        "duplicate_workspace" => {
+            return .Value(WorkspaceDiagnosticReport {
+                items: [
+                    DocumentDiagnostics.unversioned("file:///dup", move .Full { items: [], result_id: .Some("1") }),
+                    DocumentDiagnostics.unversioned("file:///dup", move .Full { items: [], result_id: .Some("2") }),
+                ]
+            })
+        },
+        "unversioned_a" => {
+            return .Value(WorkspaceDiagnosticReport {
+                items: [DocumentDiagnostics.unversioned("file:///a", move .Full { items: [], result_id: .Some("closed") })]
+            })
+        },
+        _ => (),
+    }
+    let answer = WorkspaceDiagnosticReport {}
+    for uri in workspace.documents.uris() {
+        let .Some(doc) = workspace.documents.get(uri) else { continue }
+        let id = "ws:${doc.version()}"
+        let report: DiagnosticReport = if params.previous_result_ids.get_view(uri) is .Some(prev) && prev == id {
+            .Unchanged(id)
+        } else { .Full { items: [rich_pull_diagnostic(doc, "ws")], result_id: .Some(id) } }
+        answer.items.push(doc.diagnostics(move report))
+    }
+    let generated_report: DiagnosticReport = if params.previous_result_ids.get_view("file:///generated") is .Some(prev) && prev == "gen:1" {
+        .Unchanged("gen:1")
+    } else { .Full { items: [], result_id: .Some("gen:1") } }
+    answer.items.push(DocumentDiagnostics.unversioned("file:///generated", move generated_report))
+    answer.items.push(DocumentDiagnostics.unversioned("file:///anonymous", move .Full { items: [], result_id: .None }))
+    .Value(move answer)
+}
+
+priv fn pull_test_handlers() -> Handlers<PullTestService> {
+    Handlers<PullTestService> {
+        pull: PullHandlers {
+            identifier: .Some("checker")
+            inter_file_dependencies: true
+            document: .Some(test_pull_doc)
+            workspace: .Some(test_pull_workspace)
+        }
+    }
+}
+
+priv fn push_stub(mut _s: PullTestService, ctx: Context, mut client: Client) {
+    client.publish_diagnostics(ctx.document, move [rich_pull_diagnostic(ctx.document, "push")])
+}
+
+test "pull diagnostics negotiate default capabilities, implicit identifier, full/unchanged and related reports" {
+    let handlers = pull_test_handlers()
+    handlers.analyze = .Some(push_stub)
+    let c = TestClient.new(Server.new(move PullTestService {}, move handlers))?
+    let .Some(advertised) = c.capabilities().pull else { assert false; return }
+    assert advertised.identifier == .Some("checker")
+    assert advertised.inter_file_dependencies && advertised.workspace_diagnostics
+
+    let a = "file:///a"
+    let peer = "file:///peer"
+    c.open(a, "test", "hello")?
+    assert c.diagnostics(a).is_some()
+    c.open(peer, "test", "other")?
+
+    let first = c.pull_diagnostics(a)?.get()?
+    assert c.messages().is_empty()
+    assert c.state().last_identifier == .Some("checker")
+    assert c.state().last_related_support
+    assert c.state().last_support == DiagnosticSupport {
+        related: true, links: true, unnecessary: true, deprecated: true, data: true
+    }
+    assert first.report.is_full() && !first.report.is_unchanged()
+    assert first.report.result_id().get()? == "v1"
+    let items = first.report.items().get()?
+    assert items.len() == 1 && items[0].message == "hello"
+    assert items[0].code_description.is_some() && items[0].related_information.len() == 1
+    assert items[0].tags == [DiagnosticTag.Unnecessary, DiagnosticTag.Deprecated]
+    assert items[0].data<PullTestMeta>()? == .Some(PullTestMeta { version: 1, tag: "doc" })
+
+    let peer_report = first.related(peer).get()?
+    assert peer_report.is_full() && peer_report.result_id().get()? == "peer:v1"
+    assert peer_report.items().get()?[0].message == "other"
+    let escaped = first.related("untitled:β\"\\🔬").get()?
+    assert escaped.is_unchanged() && escaped.result_id().get()? == "ext" && escaped.items().is_none()
+    assert first.related("file:///absent").is_none()
+
+    let unchanged = c.pull_diagnostics(a, previous_result_id: .Some(first.report.result_id().get()?.to_owned()))?.get()?
+    assert unchanged.report.is_unchanged() && !unchanged.report.is_full()
+    assert unchanged.report.result_id().get()? == "v1"
+    assert unchanged.report.items().is_none()
+    assert unchanged.related(peer).is_some()
+
+    c.replace(a, "updated")?
+    let refreshed = c.pull_diagnostics(a, previous_result_id: .Some("v1"))?.get()?
+    assert refreshed.report.is_full() && refreshed.report.result_id().get()? == "v2"
+    assert refreshed.report.items().get()?[0].message == "updated"
+    c.shutdown()?
+}
+
+test "pull diagnostics preserve empty string result IDs and empty reports" {
+    let handlers = pull_test_handlers()
+    let c = TestClient.new(Server.new(move PullTestService { mode: "empty_id" }, move handlers))?
+    let uri = "file:///a"
+    c.open(uri, "test", "hello")?
+
+    let first = c.pull_diagnostics(uri)?.get()?
+    assert first.report.is_full() && first.report.result_id().get()?.is_empty()
+    let second = c.pull_diagnostics(uri, previous_result_id: .Some(""))?.get()?
+    assert c.state().last_previous == .Some("")
+    assert second.report.is_unchanged() && second.report.result_id().get()?.is_empty()
+    c.shutdown()?
+
+    let empty_client = TestClient.new(Server.new(move PullTestService { mode: "empty" }, move pull_test_handlers()))?
+    empty_client.open(uri, "test", "hello")?
+    let cleared = empty_client.pull_diagnostics(uri)?.get()?
+    assert cleared.report.is_full() && cleared.report.result_id().is_none()
+    assert cleared.report.items().get()?.is_empty()
+    let empty_ws = empty_client.pull_workspace_diagnostics()?
+    assert empty_ws.items.is_empty()
+    empty_client.shutdown()?
+}
+
+test "pull workspace diagnostics preserve versions, unversioned entries, order and round-trip IDs" {
+    let c = TestClient.new(Server.new(move PullTestService {}, move pull_test_handlers()))?
+    let a = "file:///a"
+    let b = "file:///b"
+    c.open(a, "test", "alpha")?
+    c.open(b, "test", "beta")?
+    c.replace(b, "beta-2")?
+
+    let first = c.pull_workspace_diagnostics()?
+    assert c.state().last_identifier == .Some("checker")
+    assert first.items.len() == 4
+    assert first.items[0].uri == a && first.items[0].version == .Some(1)
+    assert first.items[1].uri == b && first.items[1].version == .Some(2)
+    assert first.items[2].uri == "file:///generated" && first.items[2].version.is_none()
+    assert first.items[3].uri == "file:///anonymous" && first.items[3].version.is_none()
+
+    let b_item = first.document(b).get()?
+    assert b_item.report.is_full() && b_item.report.result_id().get()? == "ws:2"
+    assert b_item.report.items().get()?[0].message == "beta-2"
+    assert first.document("file:///missing").is_none()
+
+    let ids = first.previous_result_ids()
+    assert ids == [
+        PreviousResultId { uri: a.clone(), value: "ws:1" },
+        PreviousResultId { uri: b.clone(), value: "ws:2" },
+        PreviousResultId { uri: "file:///generated", value: "gen:1" },
+    ]
+
+    let opts = PullWorkspaceOptions { previous_result_ids: ids }
+    let same = c.pull_workspace_diagnostics(opts)?
+    assert same.document(a).get()?.report.is_unchanged()
+    assert same.document(b).get()?.report.is_unchanged()
+    assert same.document("file:///generated").get()?.report.is_unchanged()
+    assert same.document("file:///anonymous").get()?.report.is_full()
+
+    c.replace(a, "alpha-2")?
+    let changed = c.pull_workspace_diagnostics(opts)?
+    let a_new = changed.document(a).get()?
+    assert a_new.version == .Some(2) && a_new.report.is_full()
+    assert a_new.report.result_id().get()? == "ws:2"
+    assert a_new.report.items().get()?[0].message == "alpha-2"
+    let b_same = changed.document(b).get()?
+    assert b_same.version == .Some(2) && b_same.report.is_unchanged()
+    c.shutdown()?
+}
+
+@derive(Copy, std.Json)
+priv struct PushOnlyTextCaps {
+    @std.Json(rename: "publishDiagnostics") publish: PushOnlyDiagCaps
+}
+
+@derive(Copy, std.Json)
+priv struct PushOnlyDiagCaps {
+    @std.Json(rename: "dataSupport") data: bool = true
+    @std.Json(rename: "relatedInformation") related: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct PushOnlyCaps {
+    @std.Json(rename: "textDocument") text_document: PushOnlyTextCaps
+}
+
+@derive(std.Json)
+priv struct PartialTagSet {
+    @std.Json(rename: "valueSet") value_set: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct PartialDiagCaps {
+    @std.Json(rename: "relatedDocumentSupport") related_documents: bool = false
+    @std.Json(rename: "dataSupport") data: bool = true
+    @std.Json(rename: "tagSupport") tags: PartialTagSet
+}
+
+@derive(std.Json)
+priv struct PartialTextCaps {
+    diagnostic: PartialDiagCaps
+}
+
+@derive(std.Json)
+priv struct PartialPullCaps {
+    @std.Json(rename: "textDocument") text_document: PartialTextCaps
+}
+
+test "minimal and partial capabilities strip unsupported pull fields independently of push" {
+    let minimal_opts = TestOptions {}
+    minimal_opts.set_capabilities(EmptyParams {})
+    let handlers = pull_test_handlers()
+    handlers.pull.identifier = .None
+    let c = TestClient.with_options(Server.new(move PullTestService {}, move handlers), move minimal_opts)?
+    c.open("file:///a", "test", "hello")?
+    c.open("file:///peer", "test", "peer")?
+
+    let pulled = c.pull_diagnostics("file:///a")?.get()?
+    assert c.state().last_identifier.is_none()
+    assert !c.state().last_related_support
+    assert c.state().last_support == DiagnosticSupport {}
+    assert pulled.related_documents.is_empty()
+    let item = pulled.report.items().get()?[0]
+    assert item.data<PullTestMeta>()?.is_none()
+    assert item.code_description.is_none() && item.related_information.is_empty() && item.tags.is_empty()
+
+    let ws = c.pull_workspace_diagnostics()?
+    let ws_item = ws.document("file:///a").get()?.report.items().get()?[0]
+    assert ws_item.data<PullTestMeta>()?.is_none() && ws_item.tags.is_empty()
+    c.shutdown()?
+
+    let push_only = TestOptions {}
+    push_only.set_capabilities(PushOnlyCaps { text_document: PushOnlyTextCaps { publish: PushOnlyDiagCaps {} } })
+    let p = TestClient.with_options(Server.new(move PullTestService {}, move pull_test_handlers()), move push_only)?
+    p.open("file:///a", "test", "hello")?
+    let stripped = p.pull_diagnostics("file:///a")?.get()?
+    assert stripped.report.items().get()?[0].data<PullTestMeta>()?.is_none()
+    assert stripped.report.items().get()?[0].related_information.is_empty()
+    p.shutdown()?
+
+    let partial = TestOptions {}
+    partial.set_capabilities(PartialPullCaps {
+        text_document: PartialTextCaps {
+            diagnostic: PartialDiagCaps { tags: PartialTagSet { value_set: [2] } }
+        }
+    })
+    let d = TestClient.with_options(Server.new(move PullTestService {}, move pull_test_handlers()), move partial)?
+    d.open("file:///a", "test", "hello")?
+    d.open("file:///peer", "test", "peer")?
+    let selective = d.pull_diagnostics("file:///a")?.get()?
+    assert selective.related_documents.is_empty()
+    let found = selective.report.items().get()?[0]
+    assert found.data<PullTestMeta>()? == .Some(PullTestMeta { version: 1, tag: "doc" })
+    assert found.tags == [DiagnosticTag.Deprecated]
+    assert found.code_description.is_none() && found.related_information.is_empty()
+    d.shutdown()?
+}
+
+test "pull diagnostics reject unregistered methods, absent documents, provider errors and protocol violations" {
+    let none = TestClient.new(echo_server())?
+    assert none.capabilities().pull.is_none()
+    assert (try none.pull_diagnostics("file:///a")) is .Err(.Rejected { code, .. }) && code == -32601
+    assert (try none.pull_workspace_diagnostics()) is .Err(.Rejected { code, .. }) && code == -32601
+    none.shutdown()?
+
+    let doc_only_handlers = pull_test_handlers()
+    doc_only_handlers.pull.workspace = .None
+    doc_only_handlers.pull.identifier = .None
+    doc_only_handlers.language_ids = ["test"]
+    let doc_only = TestClient.new(Server.new(move PullTestService {}, move doc_only_handlers))?
+    let .Some(caps) = doc_only.capabilities().pull else { assert false; return }
+    assert !caps.workspace_diagnostics && caps.identifier.is_none()
+    assert doc_only.pull_diagnostics("file:///unopened")?.is_none()
+    doc_only.open("file:///other", "plain", "ignored")?
+    assert doc_only.pull_diagnostics("file:///other")?.is_none()
+    assert doc_only.state().doc_calls == 0
+    doc_only.open("file:///a", "test", "ok")?
+    assert doc_only.pull_diagnostics("file:///a")?.is_some()
+    assert doc_only.state().last_identifier.is_none()
+    assert (try doc_only.pull_workspace_diagnostics()) is .Err(.Rejected { code, .. }) && code == -32601
+    doc_only.shutdown()?
+
+    let ws_only_handlers = pull_test_handlers()
+    ws_only_handlers.pull.document = .None
+    let ws_only = TestClient.new(Server.new(move PullTestService {}, move ws_only_handlers))?
+    assert ws_only.capabilities().pull.is_none()
+    assert (try ws_only.pull_diagnostics("file:///a")) is .Err(.Rejected { code, .. }) && code == -32601
+    assert (try ws_only.pull_workspace_diagnostics()) is .Err(.Rejected { code, .. }) && code == -32601
+    ws_only.shutdown()?
+
+    for case_mode in ["cancelled", "req_cancelled", "req_failed", "unearned", "duplicate_related"] {
+        let c = TestClient.new(Server.new(move PullTestService { mode: case_mode.clone() }, move pull_test_handlers()))?
+        c.open("file:///a", "test", "x")?
+        let expected_code: i32 = match case_mode {
+            "cancelled" => SERVER_CANCELLED,
+            "req_cancelled" => REQUEST_CANCELLED,
+            "req_failed" => REQUEST_FAILED,
+            _ => -32603,
+        }
+        assert (try c.pull_diagnostics("file:///a")) is .Err(.Rejected { code, .. }) && code == expected_code
+        c.shutdown()?
+    }
+
+    for case_mode in ["cancelled", "req_failed", "unearned", "duplicate_workspace"] {
+        let c = TestClient.new(Server.new(move PullTestService { mode: case_mode.clone() }, move pull_test_handlers()))?
+        let expected_code: i32 = match case_mode {
+            "cancelled" => SERVER_CANCELLED,
+            "req_failed" => REQUEST_FAILED,
+            _ => -32603,
+        }
+        assert (try c.pull_workspace_diagnostics()) is .Err(.Rejected { code, .. }) && code == expected_code
+        c.shutdown()?
+    }
+}
+
+test "pull helpers enforce bounded parameters and reject stale or post-shutdown state" {
+    let handlers = pull_test_handlers()
+    handlers.analyze = .Some(push_stub)
+    let c = TestClient.new(Server.new(move PullTestService {}, move handlers))?
+    let uri = "file:///a"
+    c.open(uri, "test", "hello")?
+    assert c.diagnostics(uri).is_some()
+
+    // Duplicate URIs in previous_result_ids are rejected before dispatch and clear stale messages.
+    assert (try c.pull_workspace_diagnostics(previous_result_ids: [
+        PreviousResultId { uri: uri.clone(), value: "v1" },
+        PreviousResultId { uri: uri.clone(), value: "v2" },
+    ])) is .Err(.Unexpected)
+    assert c.messages().is_empty() && c.state().workspace_calls == 0
+
+    // Invalid incremental edit invalidates the overlay until a full replace recovers it.
+    c.change(uri, move [TextEdit { range: Range { start: pos(5, 0), end: pos(5, 0) }, new_text: "!" }])?
+    assert (try c.pull_diagnostics(uri)) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    assert c.state().doc_calls == 0
+    c.replace(uri, "recovered")?
+    let recovered = c.pull_diagnostics(uri)?.get()?
+    assert recovered.report.items().get()?[0].message == "recovered"
+    assert c.state().doc_calls == 1
+
+    c.shutdown()?
+    assert (try c.pull_diagnostics(uri)) is .Err(.Unexpected)
+    assert (try c.pull_workspace_diagnostics()) is .Err(.Unexpected)
+}
+
+test "pull diagnostics reject stale snapshots across reopen and unversioned open documents" {
+    let uri = "file:///a"
+    let reopen_handlers = pull_test_handlers()
+    reopen_handlers.pull.document = .Some({ mut svc, ctx, _params =>
+        svc.saved = .Some(ctx.document.diagnostics(move .Full { items: [], result_id: .None }))
+        Answer.Empty
+    })
+    reopen_handlers.pull.workspace = .Some({ mut svc, _ws, _params =>
+        let saved = move svc.saved
+        svc.saved = .None
+        let .Some(item) = move saved else { return Answer.Empty }
+        Answer.Value(WorkspaceDiagnosticReport { items: [move item] })
+    })
+    let r = TestClient.new(Server.new(move PullTestService {}, move reopen_handlers))?
+    r.open(uri, "test", "v1")?
+    let _ = r.pull_diagnostics(uri)?
+    r.close(uri)?
+    r.open(uri, "test", "v1-reopened")?
+    // Even though the reopened document is at version 1 again, the saved snapshot belongs to the prior lifetime.
+    assert (try r.pull_workspace_diagnostics()) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    r.shutdown()?
+
+    let related_handlers = pull_test_handlers()
+    related_handlers.pull.document = .Some({ mut svc, ctx, _params =>
+        if ctx.document.uri() == "file:///peer" {
+            svc.saved = .Some(ctx.document.diagnostics(move .Full { items: [], result_id: .None }))
+            return Answer.Empty
+        }
+        let saved = move svc.saved
+        svc.saved = .None
+        let related: Vec<DocumentDiagnostics> = []
+        if move saved is .Some(item) { related.push(move item) }
+        Answer.Value(DocumentDiagnosticReport {
+            report: .Full { items: [], result_id: .None }
+            related_documents: move related
+        })
+    })
+    let rel = TestClient.new(Server.new(move PullTestService {}, move related_handlers))?
+    rel.open(uri, "test", "main")?
+    rel.open("file:///peer", "test", "v1")?
+    let _ = rel.pull_diagnostics("file:///peer")?
+    rel.replace("file:///peer", "v2")?
+    assert (try rel.pull_diagnostics(uri)) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    rel.shutdown()?
+
+    let u = TestClient.new(Server.new(move PullTestService { mode: "unversioned_a" }, move pull_test_handlers()))?
+    u.open(uri, "test", "open")?
+    assert (try u.pull_workspace_diagnostics()) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    u.close(uri)?
+    let closed = u.pull_workspace_diagnostics()?
+    let item = closed.document(uri).get()?
+    assert item.version.is_none() && item.report.result_id().get()? == "closed"
+    u.shutdown()?
+}
+
+@derive(std.Json)
+priv struct StreamWorkspaceParams {
+    @std.Json(rename: "previousResultIds") previous_result_ids: Vec<PreviousResultId> = []
+    @std.Json(rename: "partialResultToken") partial_token: i64
+}
+
+@derive(std.Json)
+priv struct StreamDocParams {
+    @std.Json(rename: "textDocument") doc: TargetDocument
+    @std.Json(rename: "previousResultId") previous_result_id: str
+    @std.Json(rename: "partialResultToken") partial_token: str
+}
+
+@derive(std.Json)
+priv struct WorkspaceProgressBatch {
+    token: i32
+    value: TestPullWorkspace
+}
+
+@derive(std.Json)
+priv struct DocProgressHead {
+    token: str
+    value: TestPullReport
+}
+
+@derive(std.Json)
+priv struct DocProgressRelatedValue {
+    @std.Json(rename: "relatedDocuments") related: Map<str, TestPullReport>
+}
+
+@derive(std.Json)
+priv struct DocProgressRelated {
+    token: str
+    value: DocProgressRelatedValue
+}
+
+test "partial pull progress works with typed TestClient.request and TestClient.messages" {
+    let handlers = pull_test_handlers()
+    handlers.pull.partial_batch_size = 2
+    let c = TestClient.new(Server.new(move PullTestService {}, move handlers))?
+    c.open("file:///a", "test", "alpha")?
+    c.open("file:///peer", "test", "beta")?
+
+    // Boundary signed 32-bit partialResultToken streams workspace batches and finishes with null.
+    let min_tok: i64 = -2147483648
+    let done = c.request("workspace/diagnostic", StreamWorkspaceParams { partial_token: min_tok })?
+    assert done.decode<Option<TestPullWorkspace>>()?.is_none()
+    assert c.messages().len() == 2
+    let batch0 = c.messages()[0].params<WorkspaceProgressBatch>()?
+    let batch1 = c.messages()[1].params<WorkspaceProgressBatch>()?
+    assert c.messages()[0].method == "$/progress" && batch0.token == -2147483648i32
+    assert batch0.value.items.len() == 2 && batch1.value.items.len() == 2
+
+    // Out-of-range integer partialResultToken is rejected with INVALID_PARAMS.
+    assert (try c.request("workspace/diagnostic", StreamWorkspaceParams { partial_token: 2147483648i64 }))
+        is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+
+    // String partialResultToken streams primary document report then related document batches.
+    let doc_done = c.request("textDocument/diagnostic", StreamDocParams {
+        doc: TargetDocument { uri: "file:///a" }
+        previous_result_id: "v1"
+        partial_token: "doc-stream"
+    })?
+    assert doc_done.decode<Option<TestPullDocument>>()?.is_none()
+    assert c.messages().len() == 2
+    let head = c.messages()[0].params<DocProgressHead>()?
+    assert head.token == "doc-stream" && head.value.kind == "unchanged"
+    let tail = c.messages()[1].params<DocProgressRelated>()?
+    assert tail.token == "doc-stream" && tail.value.related.len() == 2
+    c.shutdown()?
+}
+
+@tag("native")
+test "pull diagnostics reject oversized previousResultId before dispatch" {
+    let handlers = pull_test_handlers()
+    handlers.analyze = .Some(push_stub)
+    let c = TestClient.new(Server.new(move PullTestService {}, move handlers))?
+    let uri = "file:///a"
+    c.open(uri, "test", "ok")?
+    assert c.diagnostics(uri).is_some()
+    let huge = "x".repeat(MAX_MESSAGE_BYTES)
+    assert (try c.pull_diagnostics(uri, previous_result_id: .Some(move huge))) is .Err(.Unexpected)
+    assert c.messages().is_empty() && c.state().doc_calls == 0
+    c.shutdown()?
+}
+
+test "pull report decoder rejects malformed wire reports" {
+    assert (try decode_pull_report(move TestPullReport { kind: "full" })) is .Err(.Unexpected)
+    assert (try decode_pull_report(move TestPullReport { kind: "unchanged" })) is .Err(.Unexpected)
+    assert (try decode_pull_report(move TestPullReport {
+        kind: "unchanged", result_id: .Some("v1"), items: .Some([])
+    })) is .Err(.Unexpected)
+    assert (try decode_pull_report(move TestPullReport { kind: "delta" })) is .Err(.Unexpected)
+    let empty_ws = WorkspaceDiagnosticResult {}
+    assert empty_ws.previous_result_ids().is_empty()
+}

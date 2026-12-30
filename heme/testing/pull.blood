@@ -1,0 +1,206 @@
+namespace heme
+
+/// True when this report carries a complete list of diagnostics.
+pub fn DiagnosticReport.is_full(report: DiagnosticReport) -> bool {
+    report is .Full { .. }
+}
+
+/// True when this report confirms that a previously returned result ID is still current.
+pub fn DiagnosticReport.is_unchanged(report: DiagnosticReport) -> bool {
+    report is .Unchanged { .. }
+}
+
+/// Borrow the result ID attached to either a full or unchanged report.
+pub fn DiagnosticReport.result_id(report: DiagnosticReport) -> Option<view str> from { report } {
+    match report {
+        .Full { result_id, .. } => if result_id is .Some(id) { .Some(id) } else { .None },
+        .Unchanged { result_id } => .Some(result_id),
+    }
+}
+
+/// Borrow the diagnostics of a full report, or None for an unchanged report.
+pub fn DiagnosticReport.items(report: DiagnosticReport) -> Option<[Diagnostic]> from { report } {
+    match report {
+        .Full { items, .. } => .Some(items),
+        .Unchanged { .. } => .None,
+    }
+}
+
+/// A previously returned diagnostic result ID for one workspace document.
+@derive(Eq, Show, std.Json)
+pub struct PreviousResultId {
+    pub uri: str
+    pub value: str
+}
+
+/// Options for TestClient.pull_diagnostics. The request identifier comes from
+/// the server's negotiated diagnosticProvider capability.
+pub struct PullDiagnosticsOptions {
+    pub previous_result_id: Option<str> = .None
+}
+
+/// Options for TestClient.pull_workspace_diagnostics. The request identifier
+/// comes from the server's negotiated diagnosticProvider capability.
+pub struct PullWorkspaceOptions {
+    pub previous_result_ids: Vec<PreviousResultId> = []
+}
+
+/// The editor-facing result of a textDocument/diagnostic pull.
+pub struct DocumentDiagnosticResult {
+    pub report: DiagnosticReport
+    pub related_documents: Map<str, DiagnosticReport> = Map.new<str, DiagnosticReport>()
+}
+
+/// Borrow a related document's diagnostic report by URI.
+pub fn DocumentDiagnosticResult.related(result: DocumentDiagnosticResult, uri: str)
+    -> Option<view DiagnosticReport> from { result } {
+    result.related_documents.get_view(uri)
+}
+
+/// One entry in a workspace/diagnostic response. Open documents carry their
+/// editor version; unversioned application documents have version None.
+pub struct WorkspaceDiagnosticItem {
+    pub uri: str
+    pub version: Option<i32> = .None
+    pub report: DiagnosticReport
+}
+
+/// The editor-facing result of a workspace/diagnostic pull in emission order.
+pub struct WorkspaceDiagnosticResult {
+    pub items: Vec<WorkspaceDiagnosticItem> = []
+}
+
+/// Borrow the first workspace report matching this URI.
+pub fn WorkspaceDiagnosticResult.document(result: WorkspaceDiagnosticResult, uri: str)
+    -> Option<view WorkspaceDiagnosticItem> from { result } {
+    for i in 0..result.items.len() {
+        if result.items[i].uri == uri { return .Some(result.items[i]) }
+    }
+    .None
+}
+
+/// Collect result IDs from this workspace pull for a follow-up request.
+pub fn WorkspaceDiagnosticResult.previous_result_ids(result: WorkspaceDiagnosticResult)
+    -> Vec<PreviousResultId> from {} {
+    let ids: Vec<PreviousResultId> = []
+    for item in result.items {
+        if item.report.result_id() is .Some(id) {
+            ids.push(PreviousResultId { uri: item.uri.clone(), value: id.to_owned() })
+        }
+    }
+    ids
+}
+
+@derive(std.Json)
+priv struct TestDocumentDiagnosticParams {
+    @std.Json(rename: "textDocument") doc: TargetDocument
+    @std.Json(omit_empty: true) identifier: Option<str> = .None
+    @std.Json(rename: "previousResultId", omit_empty: true) previous_result_id: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct TestWorkspaceDiagnosticParams {
+    @std.Json(omit_empty: true) identifier: Option<str> = .None
+    @std.Json(rename: "previousResultIds") previous_result_ids: Vec<PreviousResultId>
+}
+
+@derive(std.Json)
+priv struct TestPullReport {
+    kind: str
+    @std.Json(rename: "resultId", omit_empty: true) result_id: Option<str> = .None
+    @std.Json(omit_empty: true) items: Option<Vec<Diagnostic>> = .None
+}
+
+@derive(std.Json)
+priv struct TestPullDocument {
+    @std.Json(flatten: true) report: TestPullReport
+    @std.Json(rename: "relatedDocuments", omit_empty: true) related: Map<str, TestPullReport> = Map.new<str, TestPullReport>()
+}
+
+@derive(std.Json)
+priv struct TestPullWorkspaceItem {
+    uri: str
+    version: Option<i32>
+    @std.Json(flatten: true) report: TestPullReport
+}
+
+@derive(std.Json)
+priv struct TestPullWorkspace {
+    items: Vec<TestPullWorkspaceItem>
+}
+
+priv fn negotiated_pull_identifier<S: std.Storable>(c: TestClient<S>) -> Option<str> {
+    if c.initial.capabilities.pull is .Some(options) { return options.identifier.clone() }
+    .None
+}
+
+priv fn decode_pull_report(move wire: TestPullReport) -> DiagnosticReport fails { TestError } {
+    match wire.kind {
+        "full" => {
+            let .Some(items) = move wire.items else {
+                fail TestError.Unexpected("Full diagnostic report is missing items")
+            }
+            .Full { items, result_id: move wire.result_id }
+        },
+        "unchanged" => {
+            if wire.items.is_some() {
+                fail TestError.Unexpected("Unchanged diagnostic report must not include items")
+            }
+            let .Some(result_id) = move wire.result_id else {
+                fail TestError.Unexpected("Unchanged diagnostic report is missing resultId")
+            }
+            .Unchanged { result_id }
+        },
+        _ => fail TestError.Unexpected("Unknown diagnostic report kind"),
+    }
+}
+
+/// Pull diagnostics for one open document using the negotiated diagnosticProvider
+/// identifier. Returns None when the server reports null (for example, an
+/// unopened or excluded document). To opt in to partialResultToken streaming,
+/// send a typed request with TestClient.request and inspect TestClient.messages().
+pub fn TestClient.pull_diagnostics<S: std.Storable>(mut c: TestClient<S>, uri: str,
+    options: PullDiagnosticsOptions = PullDiagnosticsOptions {}) -> Option<DocumentDiagnosticResult> from {} fails { TestError } {
+    let params = TestDocumentDiagnosticParams {
+        doc: TargetDocument { uri: uri.clone() }
+        identifier: negotiated_pull_identifier(c)
+        previous_result_id: options.previous_result_id.clone()
+    }
+    let decoded = c.request("textDocument/diagnostic", params)?.decode<Option<TestPullDocument>>()?
+    let .Some(wire) = move decoded else { return .None }
+    let report = decode_pull_report(move wire.report)?
+    let related_documents = Map.new<str, DiagnosticReport>()
+    for entry in move wire.related.into_entries() {
+        related_documents.insert(move entry.0, decode_pull_report(move entry.1)?)
+    }
+    .Some(DocumentDiagnosticResult { report, related_documents })
+}
+
+/// Pull diagnostics across the workspace using the negotiated diagnosticProvider
+/// identifier. Rejects duplicate previous result ID URIs before sending. To opt
+/// in to partialResultToken streaming, send a typed request with TestClient.request
+/// and inspect TestClient.messages().
+pub fn TestClient.pull_workspace_diagnostics<S: std.Storable>(mut c: TestClient<S>,
+    options: PullWorkspaceOptions = PullWorkspaceOptions {}) -> WorkspaceDiagnosticResult from {} fails { TestError } {
+    let seen = Set.new<str>()
+    for entry in options.previous_result_ids {
+        if !seen.insert(entry.uri.clone()) {
+            c.messages.clear()
+            fail TestError.Unexpected("Duplicate previous diagnostic result ID")
+        }
+    }
+    let params = TestWorkspaceDiagnosticParams {
+        identifier: negotiated_pull_identifier(c)
+        previous_result_ids: options.previous_result_ids.clone()
+    }
+    let wire = c.request("workspace/diagnostic", params)?.decode<TestPullWorkspace>()?
+    let items: Vec<WorkspaceDiagnosticItem> = []
+    for entry in move wire.items {
+        items.push(WorkspaceDiagnosticItem {
+            uri: move entry.uri
+            version: entry.version
+            report: decode_pull_report(move entry.report)?
+        })
+    }
+    WorkspaceDiagnosticResult { items }
+}
