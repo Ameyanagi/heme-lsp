@@ -2,6 +2,10 @@
 
 Register providers in `Handlers<S>.structure`. The callbacks see the connection's service state and negotiated document coordinates. A callback returns `Answer.Value`, `Answer.Empty` for a successful null, or `Answer.Error` with an application code and message. The ordinary [definition and references handlers](../heme/features/handlers.blood) remain available alongside this group.
 
+The top-level `definition` handler uses the same `Answer<GotoResult>` as declaration, type definition and implementation. The same function can be registered for all four. Use `.Location` for one location, `.Locations` for a list or `.Links` to distinguish a symbol's full range from its selection. Heme checks each target against available snapshots and converts links to selection locations for editors that lack link support for that method.
+
+`references` takes `ReferenceParams` after the document context. The `position` is resolved against the current document. `include_declaration` defaults to false in the test editor. A call such as `client.references(uri, position: point, include_declaration: true)?` requests both uses and declarations.
+
 ## Expand a selection
 
 This example offers the caret, then its line and then the document. The callback receives all requested positions in the original order, including duplicate carets. Heme resolves the positions before calling the service.
