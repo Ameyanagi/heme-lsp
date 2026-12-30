@@ -126,3 +126,89 @@ test "a downstream service can compute a command when the user selects an action
     assert client.execute_action_command(both)?.decode<str>()? == uri
     client.shutdown()?
 }
+
+@derive(std.Json)
+priv struct LinkTargetKey { uri: str, version: i32 }
+
+priv fn consumer_links(mut _service: Mirror, ctx: heme.Context, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentLink>> {
+    let .Some(range) = ctx.document.range(0, 2) else { return .Empty }
+    let link = heme.DocumentLink { range }
+    link.set_data(LinkTargetKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version() })
+    .Value([move link])
+}
+
+priv fn consumer_resolve_link(mut _service: Mirror, workspace: heme.Workspace, link: heme.DocumentLink,
+    mut _client: heme.Client) -> heme.Answer<heme.DocumentLinkResolution> {
+    let .Some(key) = link.data<LinkTargetKey>() ?? .None else {
+        return .Error { code: heme.INVALID_PARAMS, message: "Missing link key" }
+    }
+    if workspace.documents.version(key.uri) != .Some(key.version) {
+        return .Error { code: heme.CONTENT_MODIFIED, message: "Stale link" }
+    }
+    if workspace.settings.document_link_tooltip_support() {
+        .Value(heme.DocumentLinkResolution.with_tooltip("untitled:target", "Open target"))
+    } else {
+        .Value(heme.DocumentLinkResolution.target("untitled:target"))
+    }
+}
+
+priv fn consumer_prepare_rename(mut _service: Mirror, ctx: heme.Context, at: heme.Position,
+    mut _client: heme.Client) -> heme.Answer<heme.PrepareRename> {
+    let .Some(range) = ctx.document.range(0, 2) else { return .Empty }
+    if !range.touches(at) { return .Empty }
+    .Value(heme.PrepareRename.default_or(range))
+}
+
+priv fn consumer_rename(mut _service: Mirror, ctx: heme.Context, _at: heme.Position, name: str,
+    mut _client: heme.Client) -> heme.Answer<heme.WorkspaceEdit> {
+    let .Some(range) = ctx.document.range(0, 2) else { return .Empty }
+    .Value(ctx.document.edit(range, move name.clone()))
+}
+
+test "a downstream service can use prepareRename defaultBehavior with fallback and resolve link tooltips" {
+    let modern = heme.TestClient.with_options(
+        heme.Server.checked(move Mirror {},
+            prepare_rename: .Some(consumer_prepare_rename),
+            rename: .Some(consumer_rename),
+            assists: .{
+                document_links: .Some(consumer_links),
+                resolve_document_link: .Some(consumer_resolve_link),
+            },
+        )?,
+        move heme.TestOptions { profile: .Modern },
+    )?
+    let uri = "untitled:consumer"
+    modern.open(uri, "example", "ab")?
+    let caret = heme.Position { line: 0, character: 1 }
+    let prepared = modern.prepare_rename(uri, caret)?.get()?
+    assert prepared.is_default_behavior() && prepared.selection_range().is_none()
+    let links = modern.document_links(uri)?.get()?
+    let resolved = modern.resolve_document_link(links[0])?
+    assert resolved.target == .Some("untitled:target") && resolved.tooltip == .Some("Open target")
+    modern.shutdown()?
+
+    let prepare_only = heme.TestClient.with_options(
+        heme.Server.checked(move Mirror {},
+            prepare_rename: .Some(consumer_prepare_rename),
+            rename: .Some(consumer_rename),
+            assists: .{
+                document_links: .Some(consumer_links),
+                resolve_document_link: .Some(consumer_resolve_link),
+            },
+        )?,
+        move heme.TestOptions {
+            capabilities_json: .Some(r#"{"textDocument":{"rename":{"prepareSupport":true}}}"#),
+        },
+    )?
+    prepare_only.open(uri, "example", "ab")?
+    let fallback = prepare_only.prepare_rename(uri, caret)?.get()?
+    assert !fallback.is_default_behavior() && fallback.selection_range() == .Some(heme.Range {
+        start: heme.Position { line: 0, character: 0 },
+        end: heme.Position { line: 0, character: 2 },
+    })
+    let legacy_links = prepare_only.document_links(uri)?.get()?
+    let legacy_resolved = prepare_only.resolve_document_link(legacy_links[0])?
+    assert legacy_resolved.target == .Some("untitled:target") && legacy_resolved.tooltip.is_none()
+    prepare_only.shutdown()?
+}

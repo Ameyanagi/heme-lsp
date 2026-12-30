@@ -1,16 +1,188 @@
 namespace heme
 
-/// An exact, nonempty selection on the caret's line. An optional display
-/// name can differ from the source token, for example for a quoted name.
-@derive(std.Json)
+/// The client's advertised default selection rule for prepareRename
+/// (`textDocument.rename.prepareSupportDefaultBehavior`).
+@derive(Copy, Eq, Show)
+pub enum PrepareSupportDefaultBehavior {
+    /// Select the identifier according to the language's syntax rule (LSP 1).
+    Identifier
+}
+
+@derive(Copy, Eq, Show)
+priv struct RenameSupport {
+    prepare: bool = false
+    default_behavior: Option<PrepareSupportDefaultBehavior> = .None
+}
+
+priv fn rename_support(caps: std.json.Cursor) -> RenameSupport {
+    let .Ok(.Some(text)) = try optional_member(caps, "textDocument") else { return RenameSupport {} }
+    let .Ok(.Some(options)) = try optional_member(text, "rename") else { return RenameSupport {} }
+    let prepare = if (optional_member(options, "prepareSupport") ?? .None) is .Some(flag) {
+        flag.as_bool() ?? false
+    } else { false }
+    if !prepare { return RenameSupport {} }
+    let default_behavior: Option<PrepareSupportDefaultBehavior> =
+        if (optional_member(options, "prepareSupportDefaultBehavior") ?? .None) is .Some(mode) &&
+            (try mode.as_u64()) is .Ok(1) {
+            .Some(.Identifier)
+        } else { .None }
+    RenameSupport { prepare, default_behavior }
+}
+
+/// The client's advertised default behavior for prepareRename, when both
+/// `textDocument.rename.prepareSupport` and `prepareSupportDefaultBehavior`
+/// are valid and supported.
+pub fn Settings.prepare_rename_default_behavior(settings: Settings) -> Option<PrepareSupportDefaultBehavior> {
+    rename_support(std.json.Cursor.new(settings.capabilities)).default_behavior
+}
+
+/// Whether the editor accepts `{"defaultBehavior":true}` from `prepare_rename`,
+/// and which rule it uses.
+pub fn Context.prepare_rename_default_behavior(ctx: Context) -> Option<PrepareSupportDefaultBehavior> {
+    ctx.workspace.settings.prepare_rename_default_behavior()
+}
+
+priv const ZERO_RENAME_RANGE: Range = Range {
+    start: Position { line: 0, character: 0 }
+    end: Position { line: 0, character: 0 }
+}
+
+/// How `prepare_rename` handles `{"defaultBehavior":true}` on supporting editors.
+@derive(Copy, Eq, Show)
+pub enum PrepareRenameBehavior {
+    /// Always send the explicit `range` (and optional `placeholder`).
+    Explicit
+    /// Send `{"defaultBehavior":true}` when the editor advertises
+    /// `prepareSupportDefaultBehavior`, otherwise fall back to `range`
+    /// (and optional `placeholder`).
+    DefaultOrFallback
+    /// Send `{"defaultBehavior":true}` when the editor advertises
+    /// `prepareSupportDefaultBehavior`; reject with an internal error
+    /// otherwise because no fallback selection is supplied.
+    DefaultOnly
+}
+
+/// An exact, nonempty selection on the caret's line, or a request for the
+/// editor's default identifier behavior (`{"defaultBehavior":true}`).
+///
+/// Construct `PrepareRename { range }` or `PrepareRename { range, placeholder: .Some(name) }`
+/// for an explicit selection. Use `PrepareRename.default_or(range)` (or set
+/// `behavior: .DefaultOrFallback`) to send `{"defaultBehavior":true}` to editors
+/// advertising `prepareSupportDefaultBehavior` and fall back to `range` (and
+/// `placeholder`) on editors that only support `prepareSupport`. Use
+/// `PrepareRename.default_behavior()` when no fallback selection is supplied.
+@derive(Eq, Show)
 pub struct PrepareRename {
     pub range: Range
-    @std.Json(omit_empty: true) pub placeholder: Option<str> = .None
+    pub placeholder: Option<str> = .None
+    pub behavior: PrepareRenameBehavior = .Explicit
+}
+
+/// Ask an editor advertising `prepareSupportDefaultBehavior` to select the
+/// identifier using its default behavior. Editors without that capability
+/// receive an internal error because no fallback selection is present.
+pub fn PrepareRename.default_behavior() -> PrepareRename {
+    PrepareRename { range: ZERO_RENAME_RANGE, placeholder: .None, behavior: .DefaultOnly }
+}
+
+/// Ask an editor advertising `prepareSupportDefaultBehavior` to select the
+/// identifier itself, falling back to `range` on editors that only offer
+/// `prepareSupport`.
+pub fn PrepareRename.default_or(range: Range) -> PrepareRename {
+    PrepareRename { range, behavior: .DefaultOrFallback }
+}
+
+/// Ask an editor advertising `prepareSupportDefaultBehavior` to select the
+/// identifier itself, falling back to `range` and `placeholder` on editors
+/// that only offer `prepareSupport`.
+pub fn PrepareRename.default_or_placeholder(range: Range, move placeholder: str) -> PrepareRename {
+    PrepareRename { range, placeholder: .Some(placeholder), behavior: .DefaultOrFallback }
+}
+
+/// Whether this result requests or represents `{"defaultBehavior":true}`.
+pub fn PrepareRename.is_default_behavior(prepared: PrepareRename) -> bool {
+    !(prepared.behavior is .Explicit)
+}
+
+/// The explicit or fallback selection range, or `.None` for a pure
+/// default-behavior result decoded from `{"defaultBehavior":true}`.
+pub fn PrepareRename.selection_range(prepared: PrepareRename) -> Option<Range> {
+    if prepared.behavior is .DefaultOnly { .None } else { .Some(prepared.range) }
+}
+
+@derive(std.Json)
+priv struct PrepareRenamePlaceholderWire {
+    range: Range
+    placeholder: str
+}
+
+@derive(Copy, std.Json)
+priv struct PrepareRenameDefaultWire {
+    @std.Json(rename: "defaultBehavior") default_behavior: bool
+}
+
+impl std.Json for PrepareRename {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.behavior is .DefaultOnly {
+            std.Json.to_json(PrepareRenameDefaultWire { default_behavior: true }, mut out, mut at)
+        } else if x.placeholder is .Some(placeholder) {
+            std.Json.to_json(PrepareRenamePlaceholderWire {
+                range: x.range, placeholder: placeholder.clone()
+            }, mut out, mut at)
+        } else {
+            std.Json.to_json(x.range, mut out, mut at)
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let cursor = std.json.Cursor.new(bytes[start..])
+        let has_default = unique_member(cursor, "defaultBehavior")?.is_some()
+        let has_range = unique_member(cursor, "range")?.is_some()
+        let has_start = unique_member(cursor, "start")?.is_some()
+        let has_end = unique_member(cursor, "end")?.is_some()
+        let has_placeholder = unique_member(cursor, "placeholder")?.is_some()
+        if has_default {
+            if has_range || has_start || has_end || has_placeholder {
+                fail std.json.Bad { at: start, field: .None, expected: "PrepareRename", found: .Open }
+            }
+            let wire: PrepareRenameDefaultWire = std.Json.from_json_at(bytes, mut at, depth)?
+            if !wire.default_behavior {
+                fail std.json.Bad { at: start, field: .Some("defaultBehavior"), expected: "true", found: .False }
+            }
+            return PrepareRename.default_behavior()
+        }
+        if has_range {
+            if has_start || has_end {
+                fail std.json.Bad { at: start, field: .None, expected: "PrepareRename", found: .Open }
+            }
+            let wire: PrepareRenamePlaceholderWire = std.Json.from_json_at(bytes, mut at, depth)?
+            return PrepareRename { range: wire.range, placeholder: .Some(move wire.placeholder) }
+        }
+        if has_placeholder {
+            fail std.json.Bad { at: start, field: .None, expected: "PrepareRename", found: .Open }
+        }
+        let range: Range = std.Json.from_json_at(bytes, mut at, depth)?
+        PrepareRename { range }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "PrepareRename", found: .Missing }
+    }
 }
 
 // The request point is normalized by the dispatcher. Provider output
 // needs exact endpoints, with no clamping or splitting of encoded scalars.
 priv fn valid_rename_selection(doc: Document, point: Position, prepared: PrepareRename) -> bool {
+    if prepared.behavior is .DefaultOnly {
+        if prepared.placeholder.is_some() { return false }
+        let cursor = EditCursor {}
+        return advance_endpoint(mut cursor, doc, point).is_some()
+    }
     let span = prepared.range
     if !span.valid() || span.start == span.end || span.start.line != span.end.line || !span.touches(point) {
         return false
@@ -23,15 +195,22 @@ priv fn valid_rename_selection(doc: Document, point: Position, prepared: Prepare
 }
 
 priv fn encode_prepare_rename(id: jsonrpc.Id, answer: Answer<PrepareRename>, doc: Document, point: Position,
-    mut out: std.bytes.Bytes) {
+    default_support: Option<PrepareSupportDefaultBehavior>, mut out: std.bytes.Bytes) {
     match answer {
         .Empty => jsonrpc.encode_result_null_into(id, mut out),
         .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
         .Value(prepared) => {
             if !valid_rename_selection(doc, point, prepared) {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid rename selection", mut out)
-            } else if prepared.placeholder.is_some() {
-                jsonrpc.encode_result_into(id, prepared, mut out)
+            } else if !(prepared.behavior is .Explicit) && default_support is .Some(.Identifier) {
+                jsonrpc.encode_result_into(id, PrepareRenameDefaultWire { default_behavior: true }, mut out)
+            } else if prepared.behavior is .DefaultOnly {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR,
+                    "Default rename selection requires prepareSupportDefaultBehavior", mut out)
+            } else if prepared.placeholder is .Some(placeholder) {
+                jsonrpc.encode_result_into(id, PrepareRenamePlaceholderWire {
+                    range: prepared.range, placeholder: placeholder.clone()
+                }, mut out)
             } else {
                 jsonrpc.encode_result_into(id, prepared.range, mut out)
             }

@@ -5,18 +5,96 @@ test "prepare rename returns the exact range or a range with its placeholder" {
     let range = Range { start: pos(0, 1), end: pos(0, 3) }
     let plain: Answer<PrepareRename> = .Value(PrepareRename { range })
     let out = std.bytes.Bytes.new()
-    encode_prepare_rename(.Str("01"), plain, doc, range.end, mut out)
+    encode_prepare_rename(.Str("01"), plain, doc, range.end, .None, mut out)
     assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"id":"01"}"#
     let named: Answer<PrepareRename> = .Value(PrepareRename { range, placeholder: .Some("茶 \"a\"") })
     out.clear()
-    encode_prepare_rename(.Int(-1), named, doc, range.start, mut out)
+    encode_prepare_rename(.Int(-1), named, doc, range.start, .None, mut out)
     assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"placeholder":"茶 \"a\""},"id":-1}"#
     out.clear()
-    encode_prepare_rename(.Int(4), .Empty, doc, range.start, mut out)
+    encode_prepare_rename(.Int(4), .Empty, doc, range.start, .Some(.Identifier), mut out)
     assert out.to_str()? == r#"{"jsonrpc":"2.0","result":null,"id":4}"#
     out.clear()
-    encode_prepare_rename(.Int(5), .Error { code: REQUEST_FAILED, message: "Reserved" }, doc, range.start, mut out)
+    encode_prepare_rename(.Int(5), .Error { code: REQUEST_FAILED, message: "Reserved" }, doc, range.start, .Some(.Identifier), mut out)
     assert std.json.Cursor.new(out).field("error")?.field("message")?.as_str()? == "Reserved"
+}
+
+test "prepare rename encodes defaultBehavior when supported and falls back or refuses otherwise" {
+    let doc = fixture("a🍵b", .Utf16)
+    let range = Range { start: pos(0, 1), end: pos(0, 3) }
+    let out = std.bytes.Bytes.new()
+
+    // Pure default behavior succeeds only with PrepareSupportDefaultBehavior.Identifier.
+    encode_prepare_rename(.Str("def/🍵"), .Value(PrepareRename.default_behavior()), doc, range.start, .Some(.Identifier), mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"defaultBehavior":true},"id":"def/🍵"}"#
+    out.clear()
+    encode_prepare_rename(.Int(-2147483648), .Value(PrepareRename.default_behavior()), doc, range.start, .None, mut out)
+    let refused = std.json.Cursor.new(out)
+    assert refused.field("id")?.as_i64()? == -2147483648i64 && refused.get_field("result")?.is_none()
+    assert refused.field("error")?.field("code")?.as_i64()? == -32603
+
+    // Default behavior with range fallback sends defaultBehavior to supporting editors and range otherwise.
+    out.clear()
+    encode_prepare_rename(.Int(9), .Value(PrepareRename.default_or(range)), doc, range.end, .Some(.Identifier), mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"defaultBehavior":true},"id":9}"#
+    out.clear()
+    encode_prepare_rename(.Int(9), .Value(PrepareRename.default_or(range)), doc, range.end, .None, mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"id":9}"#
+
+    // Default behavior with placeholder fallback degrades to {range, placeholder}.
+    out.clear()
+    encode_prepare_rename(.Int(10), .Value(PrepareRename.default_or_placeholder(range, "茶")), doc, range.start, .Some(.Identifier), mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"defaultBehavior":true},"id":10}"#
+    out.clear()
+    encode_prepare_rename(.Int(10), .Value(PrepareRename.default_or_placeholder(range, "茶")), doc, range.start, .None, mut out)
+    assert out.to_str()? == r#"{"jsonrpc":"2.0","result":{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"placeholder":"茶"},"id":10}"#
+
+    // Invalid fallback range or placeholder is rejected even when defaultBehavior is supported.
+    let bad_range = PrepareRename.default_or(Range { start: range.start, end: range.start })
+    out.clear()
+    encode_prepare_rename(.Int(11), .Value(bad_range), doc, range.start, .Some(.Identifier), mut out)
+    assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32603
+    let bad_placeholder = PrepareRename.default_or_placeholder(range, "  ")
+    out.clear()
+    encode_prepare_rename(.Int(12), .Value(bad_placeholder), doc, range.start, .Some(.Identifier), mut out)
+    assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32603
+
+    // Mutated default-only value with a placeholder or cleared flag is rejected.
+    let mutated = PrepareRename.default_behavior()
+    mutated.placeholder = .Some("bad")
+    out.clear()
+    encode_prepare_rename(.Int(13), .Value(mutated), doc, range.start, .Some(.Identifier), mut out)
+    assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32603
+    let cleared = PrepareRename.default_behavior()
+    cleared.behavior = .Explicit
+    out.clear()
+    encode_prepare_rename(.Int(14), .Value(cleared), doc, range.start, .Some(.Identifier), mut out)
+    assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32603
+}
+
+test "PrepareRename JSON decodes all three LSP 3.18 forms and rejects invalid shapes" {
+    let range = Range { start: pos(0, 1), end: pos(0, 3) }
+    let def = std.json.decode<PrepareRename>(r#"{"defaultBehavior":true}"#)?
+    assert def == PrepareRename.default_behavior() && def.is_default_behavior() && def.selection_range().is_none()
+    assert std.json.encode(def) == r#"{"defaultBehavior":true}"#
+    let bare = std.json.decode<PrepareRename>(std.json.encode(range))?
+    assert bare == (PrepareRename { range }) && !bare.is_default_behavior() && bare.selection_range() == .Some(range)
+    let named = std.json.decode<PrepareRename>(r#"{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"placeholder":"tea"}"#)?
+    assert named == (PrepareRename { range, placeholder: .Some("tea") }) && named.selection_range() == .Some(range)
+    for invalid in [
+        r#"{"defaultBehavior":false}"#,
+        r#"{"defaultBehavior":null}"#,
+        r#"{"defaultBehavior":1}"#,
+        r#"{"defaultBehavior":true,"default\u0042ehavior":true}"#,
+        r#"{"defaultBehavior":true,"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}}}"#,
+        r#"{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}}}"#,
+        r#"{"start":{"line":0,"character":1},"end":{"line":0,"character":3},"placeholder":"tea"}"#,
+        "{}",
+        "[]",
+        "true"
+    ] {
+        assert (try std.json.decode<PrepareRename>(invalid)).is_err()
+    }
 }
 
 test "prepare rename rejects empty, detached, partial and noncanonical selections" {
@@ -32,7 +110,7 @@ test "prepare rename rejects empty, detached, partial and noncanonical selection
         Range { start: cursor, end: pos(3, 0) }
     ] {
         let out = std.bytes.Bytes.new()
-        encode_prepare_rename(.Int(7), .Value(PrepareRename { range }), doc, cursor, mut out)
+        encode_prepare_rename(.Int(7), .Value(PrepareRename { range }), doc, cursor, .None, mut out)
         let json = std.json.Cursor.new(out)
         assert json.field("error")?.field("code")?.as_i64()? == -32603
         assert json.get_field("result")?.is_none() && json.field("id")?.as_i64()? == 7
@@ -40,7 +118,7 @@ test "prepare rename rejects empty, detached, partial and noncanonical selection
     for name in ["", "   ", "a\nb", "a\rb", "a\u{2028}b"] {
         let out = std.bytes.Bytes.new()
         let prepared = PrepareRename { range: doc.range(1, 5).get()?, placeholder: .Some(name.clone()) }
-        encode_prepare_rename(.Int(8), .Value(prepared), doc, cursor, mut out)
+        encode_prepare_rename(.Int(8), .Value(prepared), doc, cursor, .None, mut out)
         assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32603
     }
 }

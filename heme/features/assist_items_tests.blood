@@ -12,11 +12,12 @@ priv fn assist_links(mut state: Index, ctx: Context, mut _client: Client) -> Ans
     .Value([move link, DocumentLink { range: first, target: .Some("file:///first") }])
 }
 
-priv fn assist_resolve_link(mut state: Index, workspace: Workspace, link: DocumentLink, mut _client: Client) -> Answer<str> {
+priv fn assist_resolve_link(mut state: Index, workspace: Workspace, link: DocumentLink, mut _client: Client)
+    -> Answer<DocumentLinkResolution> {
     state.visited.push("target")
     let .Some(key) = link.data<AssistKey>() ?? .None else { return .Error { code: INVALID_PARAMS, message: "Missing link key" } }
     if workspace.documents.version(key.uri) != .Some(key.version) { return .Error { code: CONTENT_MODIFIED, message: "Stale link" } }
-    .Value("untitled:water")
+    .Value(DocumentLinkResolution.target("untitled:water"))
 }
 
 priv fn assist_lenses(mut state: Index, ctx: Context, mut _client: Client) -> Answer<Vec<CodeLens>> {
@@ -164,7 +165,7 @@ test "assist null data means no attachment and still round trips" {
         document_links: .Some(assist_links), code_lenses: .Some(assist_lenses)
         resolve_document_link: .Some({ mut _s, _w, item, mut _client =>
             if (item.data<AssistKey>() ?? .Some(AssistKey { uri: "", version: 0 })).is_some() { return Answer.Empty }
-            Answer.Value("mem:none")
+            Answer.Value(DocumentLinkResolution.target("mem:none"))
         })
         resolve_code_lens: .Some({ mut _s, _w, item, mut _client =>
             if (item.data<AssistKey>() ?? .Some(AssistKey { uri: "", version: 0 })).is_some() { return Answer.Empty }
@@ -210,7 +211,11 @@ test "assist resolvers reject malformed ranges, commands and ambiguous data befo
             assert assist_error(mut s, method, params)? == -32602
         }
     }
-    for target in [r#""target":false"#, r#""target":"" "#, r#""tooltip":{}"#, r#""target":"a","target":"b""#] {
+    for target in [
+        r#""target":false"#, r#""target":"" "#, r#""tooltip":{}"#, r#""tooltip":"""#,
+        r#""tooltip":"   ""#, r#""tooltip":"a\nb""#, r#""target":"a","target":"b""#,
+        r#""tooltip":"a","tool\u0074ip":"b""#
+    ] {
         let params = ASSIST_ITEM.replace(r#""range":"#, "$target,\"range\":")
         assert assist_error(mut s, "documentLink/resolve", params)? == -32602
     }
@@ -276,4 +281,209 @@ test "resolved code lenses distinguish a label from a missing or malformed comma
     assert assist_error(mut server, "codeLens/resolve", invalid)? == -32602
     let empty = ASSIST_ITEM.replace(r#"{"range":"#, r#"{"command":{"title":" ","command":""},"range":"#)
     assert assist_error(mut server, "codeLens/resolve", empty)? == -32602
+}
+
+@derive(std.Json)
+priv struct TooltipResolveKey {
+    uri: str
+    version: i32
+    mode: str
+}
+
+priv fn tooltip_links(mut _state: Index, ctx: Context, mut _client: Client) -> Answer<Vec<DocumentLink>> {
+    let .Some(range) = ctx.document.range(5, 8) else { return .Empty }
+    let lazy = DocumentLink { range }
+    lazy.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "both" })
+    let replace_tip = DocumentLink { range, tooltip: .Some("Initial 水") }
+    replace_tip.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "replace" })
+    let tip_only = DocumentLink { range, target: .Some("file:///eager") }
+    tip_only.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "tooltip" })
+    let keep = DocumentLink { range, target: .Some("file:///kept"), tooltip: .Some("Keep 水") }
+    keep.set_data(TooltipResolveKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version(), mode: "noop" })
+    .Value([move lazy, move replace_tip, move tip_only, move keep])
+}
+
+priv fn tooltip_resolve_link(mut state: Index, workspace: Workspace, link: DocumentLink, mut _client: Client)
+    -> Answer<DocumentLinkResolution> {
+    let supported = workspace.settings.document_link_tooltip_support()
+    state.visited.push(if supported { "tip:on" } else { "tip:off" })
+    let .Some(key) = link.data<TooltipResolveKey>() ?? .None else {
+        return .Error { code: INVALID_PARAMS, message: "Missing resolve key" }
+    }
+    if workspace.documents.version(key.uri) != .Some(key.version) {
+        return .Error { code: CONTENT_MODIFIED, message: "Stale link" }
+    }
+    match key.mode {
+        "both" => .Value(DocumentLinkResolution.with_tooltip("untitled:water", "Open 水")),
+        "replace" => .Value(DocumentLinkResolution.with_tooltip("untitled:updated", "Updated 水")),
+        "tooltip" => .Value(DocumentLinkResolution.tooltip("Eager target tip")),
+        "noop" => .Value(DocumentLinkResolution {}),
+        "bad-target" => .Value(DocumentLinkResolution.with_tooltip("   ", "Open 水")),
+        "bad-tooltip" => .Value(DocumentLinkResolution.with_tooltip("untitled:water", " ")),
+        "multiline-tooltip" => .Value(DocumentLinkResolution.tooltip("a\nb")),
+        _ => .Empty,
+    }
+}
+
+priv fn tooltip_link_handlers() -> AssistHandlers<Index> {
+    AssistHandlers {
+        document_links: .Some(tooltip_links)
+        resolve_document_link: .Some(tooltip_resolve_link)
+    }
+}
+
+test "documentLink/resolve returns target and tooltip when supported and negotiates tooltips strictly" {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let caps = r#"{"general":{"positionEncodings":["ENC"]},"textDocument":{"documentLink":{"tooltipSupport":true}}}"#
+        let init = INIT.replace("{}", caps.replace("ENC", encoding.name()))
+        let s = assist_fixture(move tooltip_link_handlers(), init)?
+        let range = assist_span(encoding)
+        assert s.workspace().settings.document_link_tooltip_support()
+
+        let links = s.handle(assist_wire("textDocument/documentLink", ASSIST_DOC))?
+        let items = assist_reply(links)?.field("result")?
+
+        // 0: lazy link gets both target and tooltip.
+        let both_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(items.index(0)?.raw()?)?)
+        let both_wire = s.handle(both_req)?
+        let both = assist_reply(both_wire)?.field("result")?
+        assert both.field("range")?.decode<Range>()? == range
+        assert both.field("target")?.as_str()? == "untitled:water"
+        assert both.field("tooltip")?.as_str()? == "Open 水"
+        assert both.field("data")?.field("mode")?.as_str()? == "both"
+        if encoding is .Utf16 {
+            assert both_wire[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"target":"untitled:water","tooltip":"Open 水","data":{"uri":"file:///a","version":1,"mode":"both"}},"id":"assist/🔬"}"#
+        }
+
+        // 1: replaces an existing tooltip alongside the new target.
+        let rep_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(items.index(1)?.raw()?)?)
+        let rep = assist_reply(s.handle(rep_req)?)?.field("result")?
+        assert rep.field("target")?.as_str()? == "untitled:updated"
+        assert rep.field("tooltip")?.as_str()? == "Updated 水"
+
+        // 2: tooltip-only resolution keeps the existing target.
+        let tip_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(items.index(2)?.raw()?)?)
+        let tip = assist_reply(s.handle(tip_req)?)?.field("result")?
+        assert tip.field("target")?.as_str()? == "file:///eager"
+        assert tip.field("tooltip")?.as_str()? == "Eager target tip"
+
+        // 3: empty resolution keeps existing target and tooltip.
+        let keep_req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(items.index(3)?.raw()?)?)
+        let keep = assist_reply(s.handle(keep_req)?)?.field("result")?
+        assert keep.field("target")?.as_str()? == "file:///kept"
+        assert keep.field("tooltip")?.as_str()? == "Keep 水"
+
+        assert s.service.visited == ["tip:on", "tip:on", "tip:on", "tip:on"]
+    }
+
+    // Clients without valid, unambiguous tooltipSupport never receive tooltip on list or resolve.
+    let no_tooltip_caps = [
+        "{}",
+        r#"{"textDocument":{"documentLink":{}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":false}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":null}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":"true"}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":1}}}"#,
+        r#"{"textDocument":{"documentLink":true}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":true,"tooltip\u0053upport":true}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":true},"document\u004cink":{}}}"#,
+        r#"{"textDocument":{"documentLink":{"tooltipSupport":true}},"text\u0044ocument":{}}"#,
+    ]
+    for caps in no_tooltip_caps {
+        let s = assist_fixture(move tooltip_link_handlers(), INIT.replace("{}", caps))?
+        assert !s.workspace().settings.document_link_tooltip_support()
+        let links = s.handle(assist_wire("textDocument/documentLink", ASSIST_DOC))?
+        let listed = assist_reply(links)?.field("result")?
+        assert listed.index(1)?.get_field("tooltip")?.is_none()
+        let req = assist_wire("documentLink/resolve", std.text.from_utf8_slice(listed.index(0)?.raw()?)?)
+        let wire = s.handle(req)?
+        assert wire[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"target":"untitled:water","data":{"uri":"file:///a","version":1,"mode":"both"}},"id":"assist/🔬"}"#
+        let resolved = assist_reply(wire)?.field("result")?
+        assert resolved.field("target")?.as_str()? == "untitled:water"
+        assert resolved.get_field("tooltip")?.is_none()
+        assert s.service.visited == ["tip:off"]
+    }
+}
+
+priv struct LinkLifetimeState {
+    snapshots: Map<u64, SnapshotId> = Map.new()
+    next_id: u64 = 1
+}
+
+priv fn lifetime_links(mut state: LinkLifetimeState, ctx: Context, mut _client: Client) -> Answer<Vec<DocumentLink>> {
+    let .Some(range) = ctx.document.range(5, 8) else { return .Empty }
+    let token = state.next_id
+    state.next_id += 1
+    state.snapshots.insert(token, ctx.document.snapshot_id())
+    let link = DocumentLink { range }
+    link.set_data(token)
+    .Value([move link])
+}
+
+priv fn lifetime_resolve_link(mut state: LinkLifetimeState, workspace: Workspace, link: DocumentLink,
+    mut _client: Client) -> Answer<DocumentLinkResolution> {
+    let .Some(token) = link.data<u64>() ?? .None else {
+        return .Error { code: INVALID_PARAMS, message: "Missing link token" }
+    }
+    let .Some(snapshot) = state.snapshots.lookup(token) else {
+        return .Error { code: CONTENT_MODIFIED, message: "Unknown link snapshot" }
+    }
+    if workspace.documents.lookup(snapshot).is_none() {
+        return .Error { code: CONTENT_MODIFIED, message: "Document changed or reopened" }
+    }
+    .Value(DocumentLinkResolution.with_tooltip("untitled:live", "Open live link"))
+}
+
+test "documentLink/resolve rejects closed and reopened snapshots even at the same version" {
+    let handlers = Handlers<LinkLifetimeState> {
+        assists: AssistHandlers {
+            document_links: .Some(lifetime_links)
+            resolve_document_link: .Some(lifetime_resolve_link)
+        }
+    }
+    let c = TestClient.with_options(
+        Server.checked(move LinkLifetimeState {}, move handlers)?,
+        move TestOptions { profile: .Modern }
+    )?
+    let uri = "file:///reopen"
+    c.open(uri, "test", "a🔬水x\r\nb")?
+    let links = c.document_links(uri)?.get()?
+    let live = c.resolve_document_link(links[0])?
+    assert live.target == .Some("untitled:live") && live.tooltip == .Some("Open live link")
+    // Closing makes the resolve stale.
+    c.close(uri)?
+    assert (try c.resolve_document_link(links[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    // Reopening the same URI at the same version 1 and identical text is still stale.
+    c.open(uri, "test", "a🔬水x\r\nb")?
+    assert c.workspace().documents.version(uri) == .Some(1)
+    assert (try c.resolve_document_link(links[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    c.shutdown()?
+}
+
+test "documentLink rejects malformed tooltips and targets even when editor lacks tooltipSupport" {
+    for caps in ["{}", r#"{"textDocument":{"documentLink":{"tooltipSupport":true}}}"#] {
+        let s = assist_fixture(move tooltip_link_handlers(), INIT.replace("{}", caps))?
+        for bad_mode in ["bad-target", "bad-tooltip", "multiline-tooltip"] {
+            let params = ASSIST_ITEM.replace(r#""range":"#,
+                r#""data":{"uri":"file:///a","version":1,"mode":"MODE"},"range":"#.replace("MODE", bad_mode))
+            let reply = s.handle(assist_wire("documentLink/resolve", params))?
+            let response = assist_reply(reply)?
+            assert response.get_field("result")?.is_none()
+            assert response.field("error")?.field("code")?.as_i64()? == -32603
+        }
+        // Stale document version returns CONTENT_MODIFIED.
+        let stale = ASSIST_ITEM.replace(r#""range":"#,
+            r#""data":{"uri":"file:///a","version":2,"mode":"both"},"range":"#)
+        assert assist_error(mut s, "documentLink/resolve", stale)? == CONTENT_MODIFIED.to_i64()
+
+        // Invalid tooltip on textDocument/documentLink is also rejected regardless of tooltipSupport.
+        let bad_list = AssistHandlers<Index> {
+            document_links: .Some({ mut _s, ctx, mut _client =>
+                let range = assist_span(ctx.workspace.encoding)
+                Answer.Value([DocumentLink { range, target: .Some("file:///a"), tooltip: .Some("  ") }])
+            })
+        }
+        let s2 = assist_fixture(move bad_list, INIT.replace("{}", caps))?
+        assert assist_error(mut s2, "textDocument/documentLink", ASSIST_DOC)? == -32603
+    }
 }

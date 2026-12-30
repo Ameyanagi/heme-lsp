@@ -27,6 +27,29 @@ the input box, add `placeholder: .Some(name)`. Use a visible, single-line
 label without control characters. A quoted source token might display its
 unquoted name.
 
+To let editors that advertise `textDocument.rename.prepareSupportDefaultBehavior`
+(`1`, `PrepareSupportDefaultBehavior.Identifier`) select the identifier using
+their own syntax rule, return `heme.PrepareRename.default_or(range)` or
+`heme.PrepareRename.default_or_placeholder(range, name)` (or set
+`behavior: .DefaultOrFallback` on `PrepareRename`). Supporting editors receive
+`{"defaultBehavior":true}`; editors that only offer `prepareSupport` receive
+the fallback range (and placeholder if set). If no fallback range is available,
+check `ctx.prepare_rename_default_behavior()` (or
+`workspace.settings.prepare_rename_default_behavior()`) and return
+`heme.PrepareRename.default_behavior()` only when it is `.Some(.Identifier)`.
+Returning `PrepareRename.default_behavior()` to an editor without
+`prepareSupportDefaultBehavior` yields `-32603` instead of an unsupported wire
+payload. Fallback ranges and placeholders are always validated even when
+`{"defaultBehavior":true}` is sent.
+
+```blood
+priv fn prepare(mut _state: Service, ctx: heme.Context, at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.PrepareRename> {
+    let .Some(range) = identifier_at(ctx.document, at) else { return .Empty }
+    .Value(heme.PrepareRename.default_or(range))
+}
+```
+
 An editor can send [rename](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_rename)
 directly. Resolve the symbol again on the current snapshot. Heme passes the
 new name unchanged. Check your language's naming and collision rules and
@@ -108,7 +131,9 @@ version creates a new identity, even when the text is identical.
 `TestClient` exposes `prepare_rename`, `rename`, `formatting`,
 `range_formatting`, `ranges_formatting` and `on_type_formatting`. The default
 test editor supports prepare-rename, versioned edits and multi-range
-formatting. For an older client, pass `TestOptions` with `profile: .Minimal`
+formatting. It advertises `prepareSupportDefaultBehavior: 1`. Inspect
+`is_default_behavior()` and `selection_range()` on a `PrepareRename` answer
+to tell whether the editor should choose the range. For an older client, pass `TestOptions` with `profile: .Minimal`
 or `capabilities_json: .Some("{}")`. Pass standard or customized
 `FormattingOptions` directly to emit editor-specific options cleanly on the
 wire. Both variants return an optional `PreparedEdit` from `rename`. Inspect

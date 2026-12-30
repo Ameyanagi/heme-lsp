@@ -46,6 +46,31 @@ pub struct DocumentLink {
     @std.Json(rename: "data", raw: true, omit_empty: true) pub data_json: str = ""
 }
 
+/// Lazy properties supplied by `assists.resolve_document_link`. Omitted fields
+/// keep what the editor sent. Range and opaque data cannot change during
+/// resolution. Tooltips travel only to editors offering
+/// `textDocument.documentLink.tooltipSupport`.
+@derive(Eq, Show)
+pub struct DocumentLinkResolution {
+    pub target: Option<str> = .None
+    pub tooltip: Option<str> = .None
+}
+
+/// Resolve only the target URI, keeping any existing tooltip.
+pub fn DocumentLinkResolution.target(move uri: str) -> DocumentLinkResolution {
+    DocumentLinkResolution { target: .Some(uri) }
+}
+
+/// Resolve both the target URI and tooltip text.
+pub fn DocumentLinkResolution.with_tooltip(move uri: str, move tooltip: str) -> DocumentLinkResolution {
+    DocumentLinkResolution { target: .Some(uri), tooltip: .Some(tooltip) }
+}
+
+/// Resolve only the tooltip text, keeping any existing target URI.
+pub fn DocumentLinkResolution.tooltip(move tooltip: str) -> DocumentLinkResolution {
+    DocumentLinkResolution { tooltip: .Some(tooltip) }
+}
+
 @derive(std.Json)
 pub struct CodeLens {
     pub range: Range
@@ -77,9 +102,16 @@ pub fn CodeLens.data<T: std.Json>(lens: CodeLens) -> Option<T> fails { std.json.
     decode_data<T>(lens.data_json)?
 }
 
-priv fn link_tooltips(settings: Settings) -> bool fails { std.json.Bad } {
-    let text = std.json.Cursor.new(settings.capabilities).field("textDocument")?
-    text.field("documentLink")?.field("tooltipSupport")?.as_bool()?
+priv fn link_tooltips(settings: Settings) -> bool {
+    let caps = std.json.Cursor.new(settings.capabilities)
+    let .Ok(.Some(text)) = try optional_member(caps, "textDocument") else { return false }
+    feature_flag(text, "documentLink", "tooltipSupport")
+}
+
+/// Whether the editor supports the `tooltip` property on document links
+/// (`textDocument.documentLink.tooltipSupport`).
+pub fn Settings.document_link_tooltip_support(settings: Settings) -> bool {
+    link_tooltips(settings)
 }
 
 // Keep data_json compatible with Diagnostic. Reject a malformed raw value
@@ -90,7 +122,12 @@ priv fn valid_assist_data(raw: str) -> bool {
     (try reader.skip_value()).is_ok() && reader.at_end()
 }
 
+priv fn valid_link_tooltip(tooltip: Option<str>) -> bool {
+    if tooltip is .Some(text) { action_label(text) } else { true }
+}
+
 priv fn valid_link(link: DocumentLink, lazy: bool) -> bool {
+    if !valid_link_tooltip(link.tooltip) { return false }
     let .Some(target) = link.target else { return lazy }
     !target.trim().is_empty()
 }
@@ -107,7 +144,7 @@ priv fn encode_links(id: jsonrpc.Id, mut answer: Answer<Vec<DocumentLink>>, doc:
     answer = .Empty
     match move result {
         .Value(links) => {
-            let tooltips = link_tooltips(settings) ?? false
+            let tooltips = link_tooltips(settings)
             let cursor = EditCursor {}
             for i in 0..links.len() {
                 if !assist_range(mut cursor, doc, links[i].range) || !valid_link(links[i], lazy) ||
@@ -138,20 +175,29 @@ priv fn encode_lenses(id: jsonrpc.Id, answer: Answer<Vec<CodeLens>>, doc: Docume
     encode_answer(id, answer, mut out)
 }
 
-priv fn resolve_link(id: jsonrpc.Id, move link: DocumentLink, move answer: Answer<str>,
+priv fn resolve_link(id: jsonrpc.Id, move link: DocumentLink, move answer: Answer<DocumentLinkResolution>,
     settings: Settings, mut out: std.bytes.Bytes) {
     match move answer {
-        .Value(target) => {
-            link.target = .Some(move target)
-            if !valid_link(link, false) {
-                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid link target", mut out)
-                return
+        .Value(resolved) => {
+            if resolved.target is .Some(target) {
+                if target.trim().is_empty() {
+                    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid link target", mut out)
+                    return
+                }
+                link.target = .Some(move target)
+            }
+            if resolved.tooltip is .Some(tooltip) {
+                if !action_label(tooltip) {
+                    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid link tooltip", mut out)
+                    return
+                }
+                link.tooltip = .Some(move tooltip)
             }
         },
         .Empty => (),
         .Error { code, message, data } => { reject_answer(id, code, message, data, mut out); return },
     }
-    if !(link_tooltips(settings) ?? false) { link.tooltip = .None }
+    if !link_tooltips(settings) { link.tooltip = .None }
     jsonrpc.encode_result_into(id, link, mut out)
 }
 

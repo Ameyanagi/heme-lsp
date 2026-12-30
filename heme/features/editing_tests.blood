@@ -307,3 +307,165 @@ test "custom formatting options flow losslessly through document, range and on-t
     }
     assert s.service.calls == 0
 }
+
+@derive(Copy, Eq, Show)
+priv enum PrepareMode { DefaultOnly, DefaultOrRange, DefaultOrPlaceholder }
+
+@derive(Copy)
+priv struct DefaultPrepareFixture {
+    mode: PrepareMode = .DefaultOrRange
+    calls: u64 = 0
+    seen_default: Option<PrepareSupportDefaultBehavior> = .None
+}
+
+priv fn default_prepare_handler(mut s: DefaultPrepareFixture, ctx: Context, point: Position, mut _client: Client)
+    -> Answer<PrepareRename> {
+    s.calls += 1
+    s.seen_default = ctx.prepare_rename_default_behavior()
+    let range = edit_first(ctx.document)
+    if !range.touches(point) { return .Empty }
+    match s.mode {
+        .DefaultOnly => .Value(PrepareRename.default_behavior()),
+        .DefaultOrRange => .Value(PrepareRename.default_or(range)),
+        .DefaultOrPlaceholder => .Value(PrepareRename.default_or_placeholder(range, "old")),
+    }
+}
+
+priv fn default_rename_handler(mut _s: DefaultPrepareFixture, ctx: Context, _at: Position, name: str,
+    mut _client: Client) -> Answer<WorkspaceEdit> {
+    .Value(ctx.document.edit(edit_first(ctx.document), move name.clone()))
+}
+
+priv fn default_prepare_server(mode: PrepareMode, caps: str) -> Server<DefaultPrepareFixture> fails { ProtocolError } {
+    let handlers = Handlers<DefaultPrepareFixture> {
+        prepare_rename: .Some(default_prepare_handler)
+        rename: .Some(default_rename_handler)
+    }
+    let s = Server.new(move DefaultPrepareFixture { mode }, move handlers)
+    let _ = s.handle(INIT.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "h🍵o"))?
+    s
+}
+
+test "prepare rename negotiates prepareSupportDefaultBehavior across valid, missing, malformed and duplicate capabilities" {
+    let full = r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":1}}}"#
+    for mode in [PrepareMode.DefaultOnly, .DefaultOrRange, .DefaultOrPlaceholder] {
+        let s = default_prepare_server(mode, full)?
+        let reply = s.handle(edit_request("prepareRename", EDIT_POINT))?
+        assert reply.len() == 1
+        assert reply[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"defaultBehavior":true},"id":"a/b"}"#
+        assert s.service.seen_default == .Some(.Identifier) && s.service.calls == 1
+        // Notification stays silent and does not invoke the provider.
+        assert s.handle(edit_request("prepareRename", EDIT_POINT).replace(r#""id":"a/b","#, ""))?.is_empty()
+        assert s.service.calls == 1
+        // Unopened document returns null without invoking the provider.
+        let closed = s.handle(edit_request("prepareRename", EDIT_POINT).replace("file:///a", "file:///missing"))?
+        assert closed[0].to_str()? == r#"{"jsonrpc":"2.0","result":null,"id":"a/b"}"#
+        assert s.service.calls == 1
+        // Invalidated document returns CONTENT_MODIFIED without invoking the provider.
+        let lost = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":false}}"#
+        let _ = s.handle(lost)?
+        assert error_code(s.handle(edit_request("prepareRename", EDIT_POINT))?)? == CONTENT_MODIFIED.to_i64()
+        assert s.service.calls == 1
+    }
+
+    // Editors with prepareSupport:true but without valid prepareSupportDefaultBehavior=1
+    // fall back to range / placeholder and refuse default-only responses.
+    let prepare_only_caps = [
+        r#"{"textDocument":{"rename":{"prepareSupport":true}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":null}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":0}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":2}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":-1}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":1.5}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":1.0}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":"1"}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":true}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":{}}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":1,"prepareSupportDefault\u0042ehavior":1}}}"#,
+    ]
+    for caps in prepare_only_caps {
+        let r = default_prepare_server(.DefaultOrRange, caps)?
+        let r_reply = r.handle(edit_request("prepareRename", EDIT_POINT))?
+        assert r_reply[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"id":"a/b"}"#
+        assert r.service.seen_default.is_none()
+
+        let p = default_prepare_server(.DefaultOrPlaceholder, caps)?
+        let p_reply = p.handle(edit_request("prepareRename", EDIT_POINT))?
+        assert p_reply[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"placeholder":"old"},"id":"a/b"}"#
+        assert p.service.seen_default.is_none()
+
+        let d = default_prepare_server(.DefaultOnly, caps)?
+        let d_reply = d.handle(edit_request("prepareRename", EDIT_POINT))?
+        assert error_code(d_reply)? == -32603
+        assert std.json.Cursor.new(d_reply[0]).get_field("result")?.is_none()
+        assert std.json.Cursor.new(d_reply[0]).field("id")?.as_str()? == "a/b"
+    }
+
+    // prepareSupportDefaultBehavior=1 alone without prepareSupport:true never enables prepareRename.
+    let disabled_caps = [
+        r#"{"textDocument":{"rename":{"prepareSupportDefaultBehavior":1}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":false,"prepareSupportDefaultBehavior":1}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":"true","prepareSupportDefaultBehavior":1}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepare\u0053upport":true,"prepareSupportDefaultBehavior":1}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":1},"ren\u0061me":{}}}"#,
+        r#"{"textDocument":{"rename":{"prepareSupport":true,"prepareSupportDefaultBehavior":1}},"text\u0044ocument":{}}"#,
+    ]
+    for caps in disabled_caps {
+        let handlers = Handlers<DefaultPrepareFixture> {
+            prepare_rename: .Some(default_prepare_handler)
+            rename: .Some(default_rename_handler)
+            work_done_progress: [.Rename]
+        }
+        let s = Server.new(move DefaultPrepareFixture { mode: .DefaultOnly }, move handlers)
+        let init = s.handle(INIT.replace("{}", caps))?
+        let advertised = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?.field("renameProvider")?
+        assert advertised.as_bool()?
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN)?
+        assert error_code(s.handle(edit_request("prepareRename", EDIT_POINT))?)? == -32601
+        assert s.service.calls == 0
+        assert s.workspace().settings.prepare_rename_default_behavior().is_none()
+    }
+}
+
+test "typed test client round-trips prepareRename defaultBehavior and fallback across encodings" {
+    let uri = "untitled:def-rename"
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let handlers = Handlers<DefaultPrepareFixture> {
+            prepare_rename: .Some(default_prepare_handler)
+            rename: .Some(default_rename_handler)
+        }
+        let modern = TestClient.with_options(
+            Server.checked(move DefaultPrepareFixture { mode: .DefaultOrRange }, move handlers)?,
+            move TestOptions { encoding }
+        )?
+        assert modern.workspace().settings.prepare_rename_default_behavior() == .Some(.Identifier)
+        modern.open(uri, "test", "h🍵o")?
+        let caret = Position { line: 0, character: 1 }
+        let prepared = modern.prepare_rename(uri, caret)?.get()?
+        assert prepared.is_default_behavior() && prepared.selection_range().is_none() && prepared.placeholder.is_none()
+        // Outside range returns null.
+        assert modern.prepare_rename(uri, Position { line: 0, character: encoding.units("h🍵o") })?.is_none()
+        modern.shutdown()?
+
+        // Same server with a prepare-only client (no prepareSupportDefaultBehavior) falls back to range.
+        let legacy_caps = r#"{"general":{"positionEncodings":["ENC"]},"textDocument":{"rename":{"prepareSupport":true}}}"#
+            .replace("ENC", encoding.name())
+        let fallback_handlers = Handlers<DefaultPrepareFixture> {
+            prepare_rename: .Some(default_prepare_handler)
+            rename: .Some(default_rename_handler)
+        }
+        let legacy = TestClient.with_options(
+            Server.checked(move DefaultPrepareFixture { mode: .DefaultOrPlaceholder }, move fallback_handlers)?,
+            move TestOptions { encoding, capabilities_json: .Some(move legacy_caps) }
+        )?
+        assert legacy.workspace().settings.prepare_rename_default_behavior().is_none()
+        legacy.open(uri, "test", "h🍵o")?
+        let degraded = legacy.prepare_rename(uri, caret)?.get()?
+        assert !degraded.is_default_behavior() && degraded.selection_range() == .Some(Range { start: pos(0, 0), end: caret })
+        assert degraded.placeholder == .Some("old")
+        legacy.shutdown()?
+    }
+}

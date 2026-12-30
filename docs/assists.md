@@ -5,7 +5,7 @@ Set `assists` on [`heme.Handlers<S>`](../heme/features/handlers.blood) to a [`he
 | Handler | Arguments between them | Value of `T` |
 | --- | --- | --- |
 | [`document_links`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_documentLink) | `Context` | `Vec<DocumentLink>` |
-| [`resolve_document_link`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#documentLink_resolve) | `Workspace, DocumentLink` | `str` containing the target URI |
+| [`resolve_document_link`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#documentLink_resolve) | `Workspace, DocumentLink` | `DocumentLinkResolution` (`target` and/or `tooltip`) |
 | [`code_lenses`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeLens) | `Context` | `Vec<CodeLens>` |
 | [`resolve_code_lens`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#codeLens_resolve) | `Workspace, CodeLens` | `Command` |
 | [`signature_help`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_signatureHelp) | `Context, Position, SignatureHelpContext` | `SignatureHelp` |
@@ -79,7 +79,26 @@ test "the editor can resolve a lens after an emoji" {
 }
 ```
 
-For an eager lens, set `command: .Some(command)` when constructing the item. An eager link uses `heme.DocumentLink { range, target: .Some(uri) }`. Omit the target or command only if its resolver is registered. Heme advertises `resolveProvider` separately for links and lenses. A resolver alone leaves the feature disabled. Link tooltips travel only to editors offering `textDocument.documentLink.tooltipSupport`.
+For an eager lens, set `command: .Some(command)` when constructing the item. An eager link uses `heme.DocumentLink { range, target: .Some(uri) }`. Omit the target or command only if its resolver is registered. Heme advertises `resolveProvider` separately for links and lenses. A resolver alone leaves the feature disabled.
+
+`resolve_document_link` returns `heme.DocumentLinkResolution`, where omitted fields keep what the editor sent. Use `heme.DocumentLinkResolution.target(uri)` for only a target URI, `heme.DocumentLinkResolution.with_tooltip(uri, tooltip)` for both, or `heme.DocumentLinkResolution.tooltip(tooltip)` to supply or update only the tooltip on an existing link. Check `workspace.settings.document_link_tooltip_support()` if computing a tooltip is expensive. Link tooltips are always validated as non-blank single-line strings without control characters and travel only to editors offering `textDocument.documentLink.tooltipSupport`.
+
+```blood
+priv fn resolve_link(mut _state: Lookup, workspace: heme.Workspace, link: heme.DocumentLink,
+    mut _client: heme.Client) -> heme.Answer<heme.DocumentLinkResolution> {
+    let .Some(key) = link.data<LensKey>() ?? .None else {
+        return .Error { code: heme.INVALID_PARAMS, message: "Missing link key" }
+    }
+    if workspace.documents.version(key.uri) != .Some(key.version) {
+        return .Error { code: heme.CONTENT_MODIFIED, message: "The link target changed" }
+    }
+    if workspace.settings.document_link_tooltip_support() {
+        .Value(heme.DocumentLinkResolution.with_tooltip("untitled:water", "Open water"))
+    } else {
+        .Value(heme.DocumentLinkResolution.target("untitled:water"))
+    }
+}
+```
 
 Resolve requests carry the item without a document identifier. Use `set_data(value)` and `data<T>()` on either item for typed state. A missing attachment and an explicit null both yield `.None`, and Heme sends either one back as it came. Any other value must decode as `T`. The editor can alter the item, so check identity, version and any relevant text again. If an operation depends on one specific document lifetime, track a generation in your service as versions can repeat after reopening. Heme keeps the range and data when filling in a target or command. It cannot verify scalar boundaries without a source document.
 
