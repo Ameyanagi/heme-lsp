@@ -69,9 +69,10 @@ empty full report for each workspace URI whose old findings should clear.
 
 ## Scope and errors
 
-- The document callback receives a current open snapshot. As with other
-  Heme queries, unknown targets yield `null`, and a lost edit yields
-  `CONTENT_MODIFIED` until a full update arrives.
+- The document callback receives a current open snapshot. Unopened, closed,
+  or language-filtered targets yield a non-null empty full report
+  (`{"kind":"full","items":[]}`), a lost edit yields `CONTENT_MODIFIED` until
+  a full update arrives, and malformed parameters fail before lookup.
 - Use `doc.diagnostics(move report)` for each workspace or related entry.
   Heme checks the snapshot again before sending any reports. For a
   document your service manages outside the overlay, use
@@ -84,7 +85,17 @@ empty full report for each workspace URI whose old findings should clear.
   document request includes a previous ID only for its primary URI.
 - `params.request.identifier` is the optional identifier sent by the
   client. Use `params.request.support` to avoid building optional fields
-  the client cannot display. Push and pull support are negotiated separately.
+  the client cannot display. Pull diagnostic support is negotiated once at
+  `initialize`: each item flag (`relatedInformation`, `tagSupport`,
+  `codeDescriptionSupport`, `dataSupport`) inherits field-by-field from
+  `textDocument.publishDiagnostics` when omitted in `textDocument.diagnostic`
+  (covering LSP 3.17 editors), while explicit values in
+  `textDocument.diagnostic` (including LSP 3.18 opt-outs such as `false` or an
+  empty `tagSupport.valueSet`) override the inherited flag.
+  `params.request.related_documents` comes only from
+  `textDocument.diagnostic.relatedDocumentSupport`. Push diagnostics
+  (`Client.diagnostic_support`) continue to read only
+  `textDocument.publishDiagnostics`.
 - `.Error { code, message }` preserves the provider's error. Use
   `heme.Answer.cancel_pull(move message, retrigger_request: false)` to return
   `SERVER_CANCELLED` without requesting a retry. Set the flag to true to
@@ -97,8 +108,12 @@ when the client sends a partial result token. The default is zero. Heme
 batches workspace entries in provider order. For a document with supported
 related entries it sends the primary report first and then groups of peers.
 Each progress notification echoes the original string or integer token.
-The final response carries the request ID and `null`. Repeated workspace
-URIs are accepted only in a stream, with the last entry taking precedence.
+For `workspace/diagnostic`, every chunk is emitted via `$/progress` and the
+final response carries the request ID and an empty non-null `{"items":[]}`
+report. For `textDocument/diagnostic` with related batches, the primary report
+and related batches are emitted via `$/progress` and the final response carries
+the request ID and `null`. Repeated workspace URIs are accepted only in a
+stream, with the last entry taking precedence.
 
 Providers return their entire typed result before Heme validates and queues
 the batches. The synchronous session flushes them in order. The optional
@@ -107,6 +122,6 @@ batching option sends no work-done notifications.
 
 ## Test an editor refresh
 
-The in-memory editor negotiates the provider identifier. Call `client.pull_diagnostics(uri)?` to read the primary report and any related documents. For a refresh, set `previous_result_id` to the prior report’s ID. An unchanged report has no items, while a full report may contain an empty list to clear earlier findings.
+The in-memory editor negotiates the provider identifier. Call `client.pull_diagnostics(uri)?` to read the non-null primary report and any related documents (unopened or language-filtered URIs decode as an empty full report). For a refresh, set `previous_result_id` to the prior report’s ID. An unchanged report has no items, while a full report may contain an empty list to clear earlier findings.
 
 Use `client.pull_workspace_diagnostics()?` to get the workspace result. Pass its `previous_result_ids()` back in the next request. The default editor supports related reports and rich diagnostics. A minimal editor can use `TestOptions.set_capabilities` to exercise the fallback behavior.
