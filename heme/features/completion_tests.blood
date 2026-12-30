@@ -1,0 +1,283 @@
+namespace heme
+
+// The document is "\nma🔬p x" and the caret follows "ma".
+priv const MENU_TEXT: str = "\nma🔬p x"
+priv const FULL_ITEM: str = r#"{"snippetSupport":true,"insertReplaceSupport":true,"labelDetailsSupport":true,"commitCharactersSupport":true,"preselectSupport":true,"deprecatedSupport":true,"tagSupport":{"valueSet":[1]},"documentationFormat":["markdown","plaintext"],"resolveSupport":{"properties":["detail","documentation","additionalTextEdits","command"]}}"#
+priv const MINIMAL: str = "{}"
+
+priv struct Menu {
+    mode: str = ""
+    seen: Option<CompletionItem> = .None
+}
+
+priv fn word(end: u64) -> Range { Range { start: pos(1, 0), end: pos(1, end) } }
+
+priv fn rich_item() -> CompletionItem {
+    let item = CompletionItem {
+        label: "map", kind: .Function, text_edit: .Some(TextEdit { range: word(2), new_text: "" })
+        replace_range: .Some(word(5)), documentation: .Some("Plain"), markdown: .Some("**Rich**")
+        label_details: .Some(CompletionLabelDetails { detail: .Some("(f)"), description: .Some("std.iter") })
+        deprecated: true, preselect: true, commit_characters: ["(", "", "ab", "第"]
+        additional_edits: [replacement(0, 0, "import map\n")]
+    }
+    let call = Snippet.new()
+    call.text("map(")
+    call.placeholder(1, "f")
+    call.text(") $$x")
+    item.set_snippet(call)
+    let next = Command { title: "", command: "editor.action.triggerParameterHints" }
+    next.add_argument(9007199254740993u64)
+    item.command = .Some(move next)
+    item.set_data(7u64)
+    item
+}
+
+priv fn open_menu(mut menu: Menu, _ctx: Context, _point: Position, _why: CompletionTrigger) -> Answer<CompletionList> {
+    let item = rich_item()
+    match menu.mode {
+        "label" => { item = CompletionItem { label: "for", snippet: .Some(r#"for ${1:x}"#) } },
+        "insert" => { item = CompletionItem { label: "for", insert_text: .Some("for x"), snippet: .Some(r#"for ${1:x}"#) } },
+        "markdown" => { item = CompletionItem { label: "a", markdown: .Some("`a`") } },
+        "same" => { item.replace_range = .Some(word(2)) },
+        "outside line" => { item.text_edit = .Some(TextEdit { range: Range { start: pos(0, 0), end: pos(0, 0) }, new_text: "" }) },
+        "past end" => { item.text_edit = .Some(TextEdit { range: word(50), new_text: "" }); item.replace_range = .None },
+        "split" => { item.text_edit = .Some(TextEdit { range: word(3), new_text: "" }); item.replace_range = .None },
+        "split wide" => { item.replace_range = .Some(word(3)) },
+        "short wide" => { item.replace_range = .Some(word(1)) },
+        "shifted wide" => { item.replace_range = .Some(Range { start: pos(1, 1), end: pos(1, 5) }) },
+        "wide alone" => { item.text_edit = .None },
+        "command" => { item.command = .Some(Command { title: "Run", command: " " }) },
+        "inside wide" => { item.additional_edits = [TextEdit { range: Range { start: pos(1, 4), end: pos(1, 5) }, new_text: "" }] },
+        _ => (),
+    }
+    // The first entry is valid, so a cached range must not hide a bad one.
+    .Value(CompletionList { items: [rich_item(), move item] })
+}
+
+priv fn pick(mut menu: Menu, _ctx: Context, item: CompletionItem) -> Answer<CompletionResolution> {
+    menu.seen = .Some(item.clone())
+    let command = Command { title: "Next", command: if menu.mode == "bad" { "" } else { "menu.next" } }
+    command.add_argument("x")
+    let more = if menu.mode == "overlap" {
+        TextEdit { range: Range { start: pos(1, 4), end: pos(1, 5) }, new_text: "" }
+    } else { replacement(0, 0, "use map\n") }
+    .Value(CompletionResolution {
+        documentation: if menu.mode == "source" { .None } else { .Some("Plain later") }
+        markdown: if menu.mode == "plain" { .None } else { .Some("_Later_") }
+        command: .Some(move command), additional_edits: [move more]
+    })
+}
+
+priv fn menu_server(item_caps: str, mode: str) -> Server<Menu> fails { ProtocolError } {
+    let server = Server.new(move Menu { mode: mode.clone() }, move Handlers<Menu> {
+        completion: .Some(open_menu), resolve_completion: .Some(pick)
+    })
+    let caps = r#"{"textDocument":{"completion":{"completionItem":ITEM}}}"#
+    let _ = server.handle(INIT.replace("{}", caps.replace("ITEM", item_caps)))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+    server
+}
+
+priv const MENU: str = r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a"},"position":{"line":1,"character":2}}}"#
+
+// The last entry is the one that depends on the mode.
+priv fn menu_item(mut server: Server<Menu>) -> str fails { ProtocolError, std.json.Bad } {
+    let reply = server.handle(MENU)?
+    let raw = std.json.Cursor.new(reply[0]).field("result")?.field("items")?.index(1)?.raw()?
+    raw.to_str() ?? ""
+}
+
+test "a full client receives every rich property in its LSP shape" {
+    let s = menu_server(FULL_ITEM, "")?
+    let raw = menu_item(mut s)?
+    let item = std.json.Cursor.new(raw)
+    let edit = item.field("textEdit")?
+    assert edit.get_field("range")?.is_none()
+    assert edit.field("insert")?.decode<Range>()? == word(2) && edit.field("replace")?.decode<Range>()? == word(5)
+    assert edit.field("newText")?.as_str()? == r#"map(${1:f}) \$x"#
+    assert item.field("insertTextFormat")?.as_u64()? == 2 && item.get_field("insertText")?.is_none()
+    assert item.field("documentation")?.raw()?.to_str()? == r#"{"kind":"markdown","value":"**Rich**"}"#
+    assert item.field("labelDetails")?.raw()?.to_str()? == r#"{"detail":"(f)","description":"std.iter"}"#
+    assert item.field("tags")?.decode<Vec<u64>>()? == [1u64] && item.get_field("deprecated")?.is_none()
+    assert item.field("preselect")?.as_bool()?
+    assert item.field("commitCharacters")?.decode<Vec<str>>()? == ["(", "第"]
+    assert item.field("command")?.raw()?.to_str()?.contains(r#""arguments":[9007199254740993]"#)
+    assert item.get_field("detail")?.is_none()
+    // Encoding and decoding agree, which the in-memory client relies on.
+    assert std.json.encode(item.decode<CompletionItem>()?) == raw
+}
+
+test "a minimal client receives plain forms and nothing it did not offer" {
+    let s = menu_server(MINIMAL, "")?
+    let raw = menu_item(mut s)?
+    let item = std.json.Cursor.new(raw)
+    assert item.field("textEdit")?.raw()?.to_str()? ==
+        r#"{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}},"newText":"map(f) $x"}"#
+    assert item.field("documentation")?.as_str()? == "Plain"
+    assert item.field("detail")?.as_str()? == "(f) std.iter"
+    for name in ["insertTextFormat", "labelDetails", "tags", "deprecated", "preselect", "commitCharacters"] {
+        assert item.get_field(name)?.is_none()
+    }
+    assert item.get_field("command")?.is_some()
+}
+
+test "snippet syntax never reaches a client without snippet support" {
+    for (mode, wanted) in [("label", ""), ("insert", "for x")] {
+        for caps in [MINIMAL, r#"{"snippetSupport":false}"#, r#"{"snippetSupport":"true"}"#, r#"{"snippetSupport":null}"#, "[]", "true"] {
+            let s = menu_server(caps, mode)?
+            let raw = menu_item(mut s)?
+            assert !raw.contains("$") && !raw.contains("insertTextFormat")
+            assert std.json.Cursor.new(raw).str_or("insertText", "")? == wanted
+        }
+        let full = menu_server(FULL_ITEM, mode)?
+        let item = std.json.Cursor.new(menu_item(mut full)?)
+        assert item.field("insertText")?.as_str()? == r#"for ${1:x}"#
+        assert item.field("insertTextFormat")?.as_u64()? == 2
+    }
+}
+
+test "each presentation property negotiates by itself" {
+    let old = menu_server(r#"{"deprecatedSupport":true,"tagSupport":{"valueSet":[2]},"preselectSupport":1}"#, "")?
+    let item = std.json.Cursor.new(menu_item(mut old)?)
+    assert item.field("deprecated")?.as_bool()? && item.get_field("tags")?.is_none() && item.get_field("preselect")?.is_none()
+    assert item.decode<CompletionItem>()?.deprecated
+    let tagged = CompletionItem { label: "a", tags: [.Deprecated] }
+    adapt_item(mut tagged, CompletionSupport { deprecated_flag: true })
+    assert std.json.encode(tagged) == r#"{"label":"a","kind":1,"deprecated":true}"#
+    adapt_item(mut tagged, CompletionSupport {})
+    assert std.json.encode(tagged) == r#"{"label":"a","kind":1}"#
+    // The first known format wins.
+    for (formats, rich) in [(r#"["plaintext","markdown"]"#, false), (r#"["x","markdown"]"#, true), ("[]", false), ("[1]", false)] {
+        let s = menu_server(r#"{"snippetSupport":true,"documentationFormat":KINDS}"#.replace("KINDS", formats), "")?
+        let raw = menu_item(mut s)?
+        assert raw.contains("**Rich**") == rich && raw.contains("Plain") != rich
+        assert raw.contains("insertTextFormat")
+    }
+    // Markdown source is better than no documentation at all.
+    let plain = menu_server(MINIMAL, "markdown")?
+    assert std.json.Cursor.new(menu_item(mut plain)?).field("documentation")?.as_str()? == "`a`"
+    // Equal spans offer no choice, so the simpler shape is enough.
+    let same = menu_server(FULL_ITEM, "same")?
+    assert std.json.Cursor.new(menu_item(mut same)?).field("textEdit")?.field("range")?.decode<Range>()? == word(2)
+}
+
+test "invalid items fail for every client, even if it would not see the mistake" {
+    for mode in ["outside line", "past end", "split", "split wide", "short wide", "shifted wide", "wide alone", "command", "inside wide"] {
+        for caps in [FULL_ITEM, MINIMAL] {
+            let s = menu_server(caps, mode)?
+            let reply = s.handle(MENU)?
+            assert reply.len() == 1 && error_code(reply)? == -32603
+        }
+    }
+}
+
+test "a rich item resolves after an editor rebuilds its presentation" {
+    let s = menu_server(FULL_ITEM, "")?
+    let raw = menu_item(mut s)?
+    let sent = raw.replace(r#""preselect":true"#, r#""preselect":"?","insertText":null"#)
+        .replace(r#"{"kind":"markdown","value":"**Rich**"}"#, "[1]").replace(r#","tags":[1]"#, r#","deprecated":true"#)
+        .replace(r#""labelDetails":{"#, r#""labelDetails":{"detail":3,"was":{"#).replace(r#""std.iter"}"#, r#""std.iter"}}"#)
+    assert sent != raw
+    let reply = s.handle(resolve_call("completionItem", sent))?
+    let result = std.json.Cursor.new(reply[0]).field("result")?
+    let before = std.json.Cursor.new(sent)
+    for name in ["label", "textEdit", "insertTextFormat", "data", "labelDetails", "commitCharacters", "preselect"] {
+        assert result.field(name)?.raw()? == before.field(name)?.raw()?
+    }
+    assert result.field("documentation")?.raw()?.to_str()? == r#"{"kind":"markdown","value":"_Later_"}"#
+    assert result.field("command")?.decode<Command>()?.argument<str>(0)? == .Some("x")
+    assert result.field("additionalTextEdits")?.decode<Vec<TextEdit>>()?[0].new_text == "use map\n"
+    // The resolver sees the item that the editor holds.
+    let seen = s.service.seen.clone().get()?
+    assert seen.snippet == .Some(r#"map(${1:f}) \$x"#) && seen.replace_range == .Some(word(5))
+    assert seen.additional_edits[0].new_text == "import map\n" && seen.command.is_some()
+    assert seen.data<u64>()? == .Some(7)
+}
+
+test "changing the snippet format, text or either span breaks an item's identity" {
+    let s = menu_server(FULL_ITEM, "")?
+    let raw = menu_item(mut s)?
+    let edit = std.json.Cursor.new(raw).field("textEdit")?.raw()?.to_str()?
+    for (old, new) in [
+        (r#""insertTextFormat":2"#, r#""insertTextFormat":1"#), (r#","insertTextFormat":2"#, ""),
+        (r#""insertTextFormat":2"#, r#""insertTextFormat":3"#), (r#""insertTextFormat":2"#, r#""insertTextFormat":"2""#),
+        (":f}", ":g}"), (r#""character":5"#, r#""character":2"#), (r#""character":2"#, r#""character":0"#),
+        (r#""insert":"#, r#""range":"#), (r#""insert":"#, r#""other":"#), (r#""replace":"#, r#""other":"#),
+        (edit.clone(), "7"), (edit.clone(), "{}")
+    ] {
+        let bad = raw.replace(old, new)
+        assert bad != raw
+        let reply = s.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+    }
+    assert s.service.seen.is_none()
+    // Plain is the default, so an editor may state it.
+    let plain = menu_server(r#"{"resolveSupport":{"properties":["documentation"]}}"#, "insert")?
+    let item = plain.handle(MENU)?
+    let first = std.json.Cursor.new(item[0]).field("result")?.field("items")?.index(0)?.raw()?.to_str()?
+    let stated = first.replace(r#"{"label""#, r#"{"insertTextFormat":1,"label""#)
+    assert plain.handle(resolve_call("completionItem", stated))?.len() == 3
+    assert plain.service.seen.is_some()
+}
+
+test "a stale rich item never reaches the resolver" {
+    let s = menu_server(FULL_ITEM, "")?
+    let call = resolve_call("completionItem", menu_item(mut s)?)
+    let _ = s.handle(CHANGE)?
+    assert error_code(s.handle(call)?)? == CONTENT_MODIFIED.to_i64()
+    assert s.service.seen.is_none()
+}
+
+test "lazy documentation and commands follow the same negotiation" {
+    let caps = r#"{"resolveSupport":{"properties":["documentation"]},"documentationFormat":["plaintext"]}"#
+    for (mode, wanted) in [("", "Plain later"), ("source", "_Later_"), ("plain", "Plain later")] {
+        let s = menu_server(caps, mode)?
+        let reply = s.handle(resolve_call("completionItem", menu_item(mut s)?))?
+        // Two warnings precede the response. An unsupported side effect is not silent.
+        assert reply.len() == 3 && reply[0].to_str()?.contains("command") && reply[1].to_str()?.contains("edits")
+        let result = std.json.Cursor.new(reply[2]).field("result")?
+        assert result.field("documentation")?.as_str()? == wanted
+        // The command from the first answer stays.
+        assert result.field("command")?.field("command")?.as_str()? == "editor.action.triggerParameterHints"
+    }
+    for mode in ["bad", "overlap"] {
+        let s = menu_server(FULL_ITEM, mode)?
+        let reply = s.handle(resolve_call("completionItem", menu_item(mut s)?))?
+        assert reply.len() == 1 && error_code(reply)? == -32603
+    }
+}
+
+test "the snippet builder escapes text and derives the plain form" {
+    let s = Snippet.new()
+    s.stop(1)
+    s.text(r#"5 {$a\b} "#)
+    s.placeholder(1, r#"x}$\"#)
+    s.choice(2, ["a,b", "c|d", r#"e\"#])
+    let none: Vec<str> = []
+    s.choice(3, none)
+    s.text("項🔬")
+    s.stop(0)
+    assert s.source() == r#"${1}5 {\$a\\b\} ${1:x\}\$\\}${2|a\,b,c\|d,e\\|}${3}項🔬${0}"#
+    assert s.plain() == r#"x}$\5 {$a\b} x}$\a,b項🔬"#
+    let item = CompletionItem { label: "x" }
+    item.set_snippet(s)
+    assert item.insert_text == .Some(s.plain()) && item.snippet == .Some(s.source())
+}
+
+test "the typed client exchanges rich items and an ordinary label alone" {
+    assert std.json.encode(CompletionItem { label: "a" }) == r#"{"label":"a","kind":1}"#
+    let c = TestClient.with_options(Server.new(move Menu {}, move Handlers<Menu> {
+        completion: .Some(open_menu), resolve_completion: .Some(pick)
+    }), move TestOptions { prefer_markdown: true })?
+    c.open("file:///a", "text", MENU_TEXT)?
+    let item = c.completion("file:///a", pos(1, 2))?.get()?.items[1].clone()
+    assert item.snippet.is_some() && item.markdown == .Some("**Rich**") && item.replace_range == .Some(word(5))
+    assert item.deprecated && item.preselect && item.label_details.clone().get()?.description == .Some("std.iter")
+    let ready = c.resolve_completion(item)?
+    assert ready.markdown == .Some("_Later_") && ready.documentation.is_none()
+    assert ready.command.clone().get()?.command == "menu.next"
+    // Resolving a resolved item is safe.
+    assert c.resolve_completion(ready)?.snippet == item.snippet
+    c.shutdown()?
+}

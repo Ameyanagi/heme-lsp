@@ -28,7 +28,7 @@ priv fn describe(mut _state: Index, _ctx: heme.Context, item: heme.CompletionIte
 }
 ```
 
-Set `completion: .Some(complete)` and `resolve_completion: .Some(describe)` in `Handlers<Index>`. A resolver can return `detail`, `documentation` and `additional_edits`. Its return type has no label, filter, order or primary edit because the protocol forbids changing them. An omitted property keeps its current value. `.Empty` returns the whole item unchanged.
+Set `completion: .Some(complete)` and `resolve_completion: .Some(describe)` in `Handlers<Index>`. A resolver can return `detail`, `documentation`, `markdown`, `additional_edits` and `command`. See [rich completion items](completion.md) for their fallbacks. Its return type has no label, filter, order or primary edit because the protocol forbids changing them. An omitted property keeps its current value. `.Empty` returns the whole item unchanged.
 
 Additional edits change other parts of the same document, for example to add an import. They must use exact positions, and must not overlap or share a start with each other or with `text_edit`. Without a `text_edit`, only the editor knows the primary range, so Heme checks just the additional edits. These rules also apply to `additional_edits` in an immediate item.
 
@@ -44,10 +44,10 @@ Disabled actions and actions that already contain an edit never carry data or re
 
 | Property | Requirements |
 | --- | --- |
-| `detail`, `documentation`, `additionalTextEdits` | Both completion handlers, and the property in `completionItem.resolveSupport.properties` |
+| `detail`, `documentation`, `additionalTextEdits`, `command` | Both completion handlers, and the property in `completionItem.resolveSupport.properties` |
 | `edit` | Both action handlers, literal support, versioned `documentChanges`, `codeAction.dataSupport`, and `edit` in `codeAction.resolveSupport.properties` |
 
-An editor that sends `completionItem` without `resolveSupport` predates LSP 3.16 and can resolve only `detail` and `documentation`. A malformed declaration turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property the editor did not list, Heme omits it. It logs a warning for skipped edits.
+An editor that sends `completionItem` without `resolveSupport` predates LSP 3.16 and can resolve only `detail` and `documentation`. A malformed declaration turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property the editor did not list, Heme omits it. It logs a warning for skipped edits and commands.
 
 ## Identity checks
 
