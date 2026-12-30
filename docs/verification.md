@@ -84,6 +84,8 @@ The [document opening model](../verification/open_fields_tests.blood) explores 7
 jq '.matrices[] | select(.name == "Completion promises") | .goals[] | select(.each)' dist/capability-coverage.json
 ```
 
+The [pending change model](../heme/execution/pending_change_model_tests.blood) covers 227 states and 605 transitions. It checks newer, stale and empty edits around a hover, including cancellation that removes the hover from the queue. Looking past a live hover gives a three-step counterexample.
+
 The [checked reads matrix](../verification/checked_reads_tests.blood) tries 256
 ways to register hover and document symbols across `Handlers` and `Reads`,
 including missing providers, duplicate registrations, labels, batching and
@@ -280,6 +282,8 @@ Both editors also accept an entry from the [completion fixture](../tests/complet
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
 ## Benchmarks
+
+The [Notes typing burst](../example/burst_tests.blood) queues 20 single-character insertions in a document with 4,096 lines of review text. `bench_snapshot_burst_every` scans after every edit. `bench_snapshot_burst_latest` consults `ctx.has_pending_change()` before scanning. Both include a copy of the starting server, queue admission, dispatch, editing and encoding diagnostics. Input is prebuilt and there is no pipe I/O. A separate test compares the final notifications byte for byte and checks the version and marker range.
 
 The `bench_snapshot_count_` cases measure the rule in the [incremental provider](provider-design.md) on a 1 MiB mixed-script document. Compare a fresh count, a comparison of both snapshots and the supplied editor range. Each sample starts with the snapshots already built. Timing excludes dispatch, editing and map updates. The [byte change tests](../heme/text/byte_change_tests.blood) separately enforce a zero-allocation budget for borrowing changed text.
 

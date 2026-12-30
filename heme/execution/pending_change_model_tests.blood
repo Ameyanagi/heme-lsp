@@ -1,0 +1,179 @@
+namespace heme
+
+// Two versions of one document and an empty change compete with a hover.
+// A cancelled hover leaves the queue immediately. A live one must see all
+// preceding edits before a provider may defer work to a later version.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum HintJob { Open, Two, Three, Empty, Hover }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum HintObservation { Quiet, Analyze(bool), Read, Cancelled, Broken }
+
+@derive(Eq, std.Hash, Show)
+priv struct HintState {
+    jobs: Vec<HintJob> = []
+    version: i32 = 0
+    last: HintObservation = .Quiet
+}
+
+@derive(Copy, Eq, Show)
+priv enum HintStep { Queue(HintJob), Serve, Cancel }
+
+@derive(Copy)
+priv struct HintModel {}
+
+impl verify.Named<HintStep> for HintModel {
+    fn action_name(_m: Self, action: HintStep) -> str { "$action" }
+}
+
+priv fn hint_version(job: HintJob) -> i32 {
+    match job { .Open => 1, .Two | .Empty => 2, .Three => 3, .Hover => 0 }
+}
+
+impl verify.Model<HintState, HintStep> for HintModel {
+    fn init(_m: Self, mut out: Vec<HintState>) { out.push(HintState { jobs: [.Open] }) }
+
+    fn actions(_m: Self, s: HintState, mut out: Vec<HintStep>) {
+        if !s.jobs.is_empty() { out.push(.Serve) }
+        let asked = s.jobs.contains(.Hover)
+        if asked { out.push(.Cancel) }
+        if s.jobs.len() < 2 || (s.jobs.len() == 2 && asked) {
+            for job in [HintJob.Two, .Three, .Empty] { out.push(.Queue(job)) }
+            if !asked { out.push(.Queue(.Hover)) }
+        }
+    }
+
+    fn step(_m: Self, s: HintState, action: HintStep) -> Option<HintState> {
+        let next = s.clone()
+        next.last = .Quiet
+        match action {
+            .Queue(job) => next.jobs.push(job),
+            .Cancel => {
+                next.jobs = [job for job in s.jobs if !(job is .Hover)]
+                next.last = .Cancelled
+            },
+            .Serve => {
+                let .Some(job) = next.jobs.try_remove(0) else { return .None }
+                if job is .Hover {
+                    next.last = .Read
+                } else if hint_version(job) > s.version {
+                    next.version = hint_version(job)
+                    if !(job is .Empty) {
+                        let newer = !next.jobs.is_empty() && next.jobs[0] is .Two | .Three &&
+                            hint_version(next.jobs[0]) > next.version
+                        next.last = .Analyze(newer)
+                    }
+                }
+            },
+        }
+        .Some(move next)
+    }
+}
+
+priv fn hint_body(job: HintJob) -> str {
+    match job {
+        .Open => QUEUED_OPEN,
+        .Two => change_body(2, "two"),
+        .Three => change_body(3, "three"),
+        .Empty => change_body(2, "").replace(r#"{"text":""}"#, ""),
+        .Hover => hover_body("7"),
+    }
+}
+
+priv struct HintTrace {
+    base: Server<HintObservation>
+    actions: Vec<HintStep> = []
+    ignore_hover: bool = false
+}
+
+priv fn hint_observe(trace: HintTrace) -> HintState fails { ProtocolError, std.json.Bad } {
+    let x = Execution.new(ExecutionLimits { messages: 3 })
+    defer Execution.close(move x)
+    let server = trace.base.clone()
+    let broken = HintState { last: .Broken }
+    if !accepted(x, QUEUED_OPEN) { return broken }
+    for op in trace.actions {
+        server.service = .Quiet
+        match op {
+            .Queue(job) => if !accepted(x, hint_body(job)) { return broken },
+            .Serve => {
+                let .Run(job) = next_job(x) else { return broken }
+                if !perform_job(x, mut server, move job)? { return broken }
+            },
+            .Cancel => {
+                if !accepted(x, cancel_body("7")) { return broken }
+                server.service = .Cancelled
+            },
+        }
+        let replies = sent(x)?
+        match server.service {
+            .Read => if replies != ["7 ok"] { return broken },
+            .Cancelled => if replies != ["7 -32800"] { return broken },
+            _ => if !replies.is_empty() { return broken },
+        }
+    }
+    // Identify the original wire fixtures without calling the hint decoder.
+    let jobs = x.traffic.with { mut t => {
+        let items: Vec<HintJob> = []
+        for job in t.queue {
+            if job.work is .Message(.Notification(note)) {
+                let raw: view str = raw_params(note.params)
+                if note.method == "textDocument/didOpen" { items.push(.Open) }
+                else if raw.contains("[]") { items.push(.Empty) }
+                else if raw.contains("three") { items.push(.Three) }
+                else { items.push(.Two) }
+            } else { items.push(.Hover) }
+        }
+        items
+    } }
+    let version = server.documents.version("untitled:a") ?? 0
+    let last = server.service
+    if trace.ignore_hover && last == .Analyze(false) && jobs.len() == 2 && jobs[0] is .Hover &&
+        jobs[1] is .Two | .Three && hint_version(jobs[1]) > version { last = .Analyze(true) }
+    HintState { jobs: move jobs, version, last }
+}
+
+impl verify.Sut<HintState, HintStep> for HintTrace {
+    fn reset(mut trace: Self) { trace.actions.clear() }
+    fn apply(mut trace: Self, op: HintStep) fails { verify.Refused } { trace.actions.push(op) }
+    fn observe(trace: Self) -> HintState {
+        let seen: Option<HintState> = try hint_observe(trace)
+        seen ?? HintState { last: .Broken }
+    }
+}
+
+pub fn pending_change_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { ProtocolError } {
+    let base = Server.new(move HintObservation.Quiet,
+        analyze: .Some({ mut seen, ctx, mut _client => seen = .Analyze(ctx.has_pending_change()) }),
+        hover: .Some({ mut seen, ctx, _pos, mut _client => {
+            seen = if ctx.has_pending_change() { HintObservation.Broken } else { HintObservation.Read }
+            Answer.Value(Hover { text: "ready" })
+        } }))
+    let _ = base.handle(START)?
+    let _ = base.handle(READY)?
+    let spec = verify.spec<HintModel, HintState, HintStep>(HintModel {})
+    let space = spec.explore(.{ name: "pending change", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 227 && space.generated_edges() == 605
+    let sut = HintTrace { base: move base }
+    let report = heme_verify.replay_graph("pending change", spec, space, mut sut, [
+        ("edit follows open", { s, _a, t => s.version == 0 && t.last == .Analyze(true) }),
+        ("newer edit follows edit", { s, _a, t => s.version == 1 && t.last == .Analyze(true) }),
+        ("empty change advances only the version", { s, _a, t => s.version < t.version && t.last is .Quiet }),
+        ("a stale edit cannot defer analysis", { _s, _a, t => t.last == .Analyze(false) &&
+            !t.jobs.is_empty() && t.jobs[0] is .Two && t.version == 3 }),
+        ("a hover between edits needs the current version", { _s, _a, t => t.last == .Analyze(false) &&
+            t.jobs == [HintJob.Hover, .Three] && t.version == 2 }),
+        ("cancellation exposes the next edit", { s, a, t => a is .Serve && s.last is .Cancelled && t.last == .Analyze(true) }),
+    ])
+    sut.ignore_hover = true
+    let fault = spec.try_conform(space, mut sut, .{ name: "look past a hover" })
+    assert fault is .Violated { witness: .Edge { steps, .. }, .. } &&
+        steps == [HintStep.Queue(.Hover), .Queue(.Two), .Serve]
+    verify.breaks("look past a hover", fault, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model", "native")
+test "pending change hints agree with the queue after every edit, request and cancellation" {
+    let _ = pending_change_coverage()?
+}

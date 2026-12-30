@@ -20,6 +20,36 @@ invalidation and close. A stale version, duplicate open or rejected batch
 never calls `did_open` or `did_change`. [Notebook](notebooks.md) changes
 have their own hooks and share the `analyze` and `removed` callbacks.
 
+## Skip a disposable scan during a burst
+
+An expensive diagnostic pass that always starts from the current document
+can wait for the next edit. The [Notes benchmark](../example/burst_tests.blood)
+uses this wrapper around its complete scan.
+
+```blood
+priv fn analyze_latest(mut notes: Notes, ctx: heme.Context, mut client: heme.Client) {
+    if ctx.has_pending_change() { return }
+    analyze(mut notes, ctx, mut client)
+}
+```
+
+During a text open or change, `ctx.has_pending_change()` checks the next
+message in the concurrent execution queue. It returns true for a newer
+`didChange` on this URI with a nonempty, well-shaped edit list. A request
+or any other intervening message stops the check. A cancelled request
+already removed from the queue no longer stands in the way.
+
+Treat this as a hint. It checks at most 8 KiB of parameters and does
+not apply the ranges or predict future arrivals. An invalid range may
+still invalidate the document. A timeout can run before the next message.
+The synchronous server, `TestClient`, notebook changes and request handlers
+always return false. Poll once before an expensive scan.
+
+**Keep incremental state current on every edit.** Heme still runs each
+callback in order. The next `ctx.previous` refers to the last applied
+snapshot, even if you skipped its diagnostics. When correctness depends
+on every analysis, keep doing the work.
+
 ## Compare two snapshots
 
 Use `ctx.document.byte_change_since(old)` when the final text matters more than the intermediate steps. For a readable `old` snapshot it returns `None` only when the bytes are identical. Otherwise `ByteChange` describes one replacement, including the gaps between disjoint edits.

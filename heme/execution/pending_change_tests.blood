@@ -1,0 +1,103 @@
+namespace heme
+
+priv const QUEUED_OPEN: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"a"}}}"#
+
+priv struct ChangeProbe { events: Vec<str> = [], published: Vec<str> = [] }
+
+priv fn note_change(mut s: ChangeProbe, ctx: Context, phase: str) {
+    let text: view str = ctx.document.text()
+    let more = ctx.has_pending_change()
+    s.events.push("$phase $text $more")
+    if phase == "analyze" && !more { s.published.push(text.to_owned()) }
+}
+
+priv fn change_probe() -> Server<ChangeProbe> fails { ProtocolError } {
+    let server = Server.new(move ChangeProbe {},
+        did_open: .Some({ mut s, ctx, mut _client => note_change(mut s, ctx, "open") }),
+        did_change: .Some({ mut s, ctx, change, mut _client =>
+            note_change(mut s, ctx, "change ${change.previous_version}")
+        }),
+        analyze: .Some({ mut s, ctx, mut _client => note_change(mut s, ctx, "analyze") }),
+        hover: .Some({ mut s, ctx, _at, mut _client => {
+            note_change(mut s, ctx, "hover")
+            Answer.Value(Hover { text: ctx.document.text().to_owned() })
+        } }))
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    server
+}
+
+priv fn take_change(x: Execution, mut s: Server<ChangeProbe>) -> bool fails { ProtocolError } {
+    let .Run(job) = next_job(x) else { return false }
+    perform_job(x, mut s, move job)?
+}
+
+@tag("native")
+test "a pending change can save analysis without skipping any edit or callback" {
+    let s = change_probe()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let append = r#""range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"text":"b""#
+    assert accepted(x, QUEUED_OPEN)
+    assert accepted(x, change_body(2, "b").replace(r#""text":"b""#, append))
+    assert accepted(x, change_body(5, "c"))
+    assert accepted(x, hover_body("42"))
+    assert accepted(x, change_body(7, "d"))
+    for _ in 0..5 { assert take_change(x, mut s)? }
+    assert sent(x)? == ["42 ok"]
+    assert s.service.events == [
+        "open a true", "analyze a true", "change 1 ab true", "analyze ab true",
+        "change 2 c false", "analyze c false", "hover c false", "change 5 d false", "analyze d false"
+    ]
+    assert s.service.published == ["c", "d"]
+}
+
+@tag("native")
+test "the pending change hint stops at the first queued message" {
+    let update = change_body(2, "b")
+    for barrier in [
+        change_body(0, "x"), change_body(1, "x"), update.replace("untitled:a", "untitled:b"),
+        update.replace(r#"{"text":"b"}"#, ""), update.replace(r#""text":"b""#, r#""text":null"#),
+        update.replace(r#""text":"b""#, r#""range":null,"text":"b""#),
+        update.replace(r#""version":2"#, r#""version":2,"vers\u0069on":3"#),
+        update.replace(r#""contentChanges":"#, r#""contentChanges":[],"contentChanges":"#),
+        update.replace(r#""version":2"#, r#""version":2147483648"#),
+        update.replace(r#""method":"#, r#""id":3,"method":"#),
+        update.replace("didChange", "didSave"), update.replace("didChange", "didClose"), hover_body("3")
+    ] {
+        let s = change_probe()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        assert accepted(x, QUEUED_OPEN) && accepted(x, barrier) && accepted(x, change_body(3, "c"))
+        assert take_change(x, mut s)?
+        assert s.service.events == ["open a false", "analyze a false"]
+        assert x.load().queued == 2 && sent(x)?.is_empty()
+    }
+}
+
+test "a synchronous editor has no pending change" {
+    let s = change_probe()?
+    assert s.handle(QUEUED_OPEN)?.is_empty() && s.handle(change_body(2, "b"))?.is_empty()
+    assert s.service.events == ["open a false", "analyze a false", "change 1 b false", "analyze b false"]
+    assert s.service.published == ["a", "b"]
+}
+
+@tag("native")
+test "pending change checks decoded fields and bounds the work of a poll" {
+    let body = change_body(2, "").replace("version", "ver\\u0073ion").replace("untitled:a", "untitled:\\u0061")
+    let .Message(.Notification(note)) = incoming(body).work else { assert false; return }
+    let size = raw_params(note.params).len()
+    for count in [MAX_CHANGE_HINT_BYTES, MAX_CHANGE_HINT_BYTES + 1] {
+        let s = change_probe()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        let data = "x".repeat(count - size)
+        let edit = body.replace(r#""text":"""#, r#""text":"PAD""#).replace("PAD", data)
+        assert accepted(x, QUEUED_OPEN) && accepted(x, edit)
+        assert take_change(x, mut s)?
+        assert s.service.published.is_empty() == (count == MAX_CHANGE_HINT_BYTES)
+        assert take_change(x, mut s)?
+        let docs = s.service.published
+        assert !docs.is_empty() && docs[docs.len() - 1] == data && sent(x)?.is_empty()
+    }
+}

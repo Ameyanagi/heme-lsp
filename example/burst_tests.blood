@@ -1,0 +1,72 @@
+namespace example
+
+// Use the Notes provider unchanged after the optional queue check. All
+// versions still reach the callback and all 20 insertions must take effect.
+priv fn analyze_latest(mut notes: Notes, ctx: heme.Context, mut client: heme.Client) {
+    if ctx.has_pending_change() { return }
+    analyze(mut notes, ctx, mut client)
+}
+
+priv fn burst_server(latest: bool) -> heme.Server<Notes> fails { heme.ProtocolError } {
+    let callback: fn(mut Notes, heme.Context, mut heme.Client) -> () = if latest { analyze_latest } else { analyze }
+    let server = heme.Server.new(move Notes {}, analyze: .Some(callback))
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"capabilities":{}}}"#)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)?
+    let uri = "untitled:burst"
+    let text = "Read the initial report and agree on a date for the review.\\n".repeat(4096)
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"URI","languageId":"notes","version":1,"text":"TODO evaluate\nTEXT"}}}"#
+    let _ = server.handle(open.replace("URI", uri).replace("TEXT", text))?
+    server
+}
+
+priv fn queued_insertions() -> Vec<str> {
+    let edit = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:burst","version":N},"contentChanges":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"x"}]}}"#
+    [edit.replace("N", "$v") for v in 2..22u64]
+}
+
+priv fn process_burst(base: heme.Server<Notes>, input: Vec<str>) -> Vec<std.bytes.Bytes> from {}
+    fails { heme.ProtocolError } {
+    let server = base.clone()
+    let x = heme.Execution.new(heme.ExecutionLimits {})
+    defer heme.Execution.close(move x)
+    for wire in input {
+        let message = heme.Incoming.new(std.bytes.Bytes.from_vec(std.bytes.of_str(wire)))
+        if x.offer(move message).is_some() { return [] }
+    }
+    x.end_input()
+    let _ = x.run(mut server)?
+    x.next_output() ?? []
+}
+
+@tag("native")
+test "deferring disposable scans through a typing burst publishes the same final Notes diagnostic" {
+    let input = queued_insertions()
+    let every = process_burst(burst_server(false)?, input)?
+    let latest = process_burst(burst_server(true)?, input)?
+    assert every.len() == 20 && latest.len() == 1
+    assert every[19].to_str()? == latest[0].to_str()?
+    let output = std.json.Cursor.new(latest[0])
+    assert output.field("method")?.as_str()? == "textDocument/publishDiagnostics"
+    let params = output.field("params")?
+    assert params.field("version")?.as_i64()? == 21
+    let diagnostics = params.field("diagnostics")?
+    let .Some(marker) = diagnostics.next_elem()? else { assert false; return }
+    assert diagnostics.next_elem()?.is_none()
+    let range = marker.field("range")?
+    assert range.field("start")?.field("character")?.as_u64()? == 20
+    assert range.field("end")?.field("character")?.as_u64()? == 24
+}
+
+priv fn time_burst(mut b: std.perf.Bencher, latest: bool) -> u64 {
+    let .Ok(server) = try burst_server(latest) else { return 0 }
+    let input = queued_insertions()
+    let replies = 0u64
+    while b.step() {
+        let .Ok(output) = try process_burst(server, input) else { return 0 }
+        replies += output.len()
+    }
+    replies
+}
+
+pub fn bench_snapshot_burst_every(mut b: std.perf.Bencher) -> u64 { time_burst(mut b, false) }
+pub fn bench_snapshot_burst_latest(mut b: std.perf.Bencher) -> u64 { time_burst(mut b, true) }
