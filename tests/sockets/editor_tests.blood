@@ -1,0 +1,145 @@
+namespace sockets
+
+// The editor's side of the entry point in docs/transports.md. The consumer
+// script builds that server as ./server. Its hover echoes the document.
+priv const SECOND: u64 = 1000000000
+
+// VS Code listens on a path or a port. A server can also inherit a socket as
+// its standard I/O. Bash can open one before it becomes the server.
+@derive(Copy, Eq, Show)
+priv enum Launch { Path, Port, Inherited }
+
+priv fn listen(launch: Launch, path: str) -> std.os.Fd from {}
+    needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    if launch is .Path { return std.sys.Unix.listen(path, 1)? }
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+}
+
+priv fn command(launch: Launch, path: str, port: u16) -> std.sys.Command {
+    let cmd = std.sys.command("./server")
+    match launch {
+        .Path => cmd.args = ["--pipe=$path"],
+        .Port => cmd.args = ["--socket=$port"],
+        .Inherited => {
+            cmd = std.sys.command("bash")
+            cmd.args = ["-c", "exec ./server <>/dev/tcp/127.0.0.1/$port >&0"]
+        },
+    }
+    cmd.timeout_ns = 20 * SECOND
+    cmd
+}
+
+// Keep the pathname passed to bind short even when the test runner has a
+// deeply nested TMPDIR. The installed consumer runs in its own writable cwd.
+priv fn socket_directory() -> std.test.TempDir needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.test.TempDir.new_in(std.sys.Fs.resolve(".")?, "sock")?
+}
+
+// Run the editor against a new server, close its end of the connection and
+// return how the server exited.
+priv fn launch_server(launch: Launch, dir: str, editor: |std.os.Fd| -> Result<(), std.sys.IoError>)
+    -> std.sys.Output needs { std.sys.Net, std.sys.Unix, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$launch.sock"
+    let listener = listen(launch, path)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = if launch is .Path { 0 } else { std.sys.Net.local_port(listener)? }
+    let child = std.sys.spawn_io(command(launch, path, port), std.sys.SpawnOptions.piped())?
+    try {
+        {
+            let stream = if launch is .Path { std.sys.Unix.accept(listener)? } else { std.sys.Net.accept(listener)? }
+            defer std.sys.Net.close_quiet(move stream)
+            editor(stream)?
+        }
+        if child.wait_within(5 * SECOND)?.is_none() { fail std.sys.io(.TimedOut, "./server") }
+    } catch {
+        err => {
+            child.abort()
+            fail err
+        },
+    }
+    child.close()?
+}
+
+priv const INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#
+priv const INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+priv const HOVER: str = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#
+priv const SHUTDOWN: str = r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#
+priv const EXIT: str = r#"{"jsonrpc":"2.0","method":"exit"}"#
+
+priv fn open(text: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"notes","version":1,"text":TEXT}}}"#
+        .replace("TEXT", std.json.encode(text))
+}
+
+priv fn send(stream: std.os.Fd, messages: Vec<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    for message in messages { heme.frame_into(message, mut wire) }
+    std.sys.Net.send(stream, wire)?
+}
+
+priv fn receive(stream: std.os.Fd, mut decoder: heme.Decoder) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let .Ok(next) = try decoder.next() else { fail std.sys.io(.Invalid, "server") }
+        if move next is .Some(body) { return body.to_str() ?? "" }
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Net.recv(stream, mut chunk)? == 0 { fail std.sys.io(.UnexpectedEof, "server") }
+        decoder.push(chunk)
+    }
+}
+
+// More than a megabyte in which every line differs.
+priv fn large_text() -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..90000 {
+        out.push_u64(i)
+        out.push_str(" 水\t\"\n")
+    }
+    out.into_str() ?? ""
+}
+
+@tag("native")
+@timeout(ms: 60000)
+test "an editor gets a large reply however it connected the server" {
+    provide { std.sys.Host } {
+        let dir = socket_directory()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let leaf = std.path.file_name(dir.path())?
+        let text = large_text()
+        for launch in [Launch.Path, .Port, .Inherited] {
+            let replies: Vec<str> = []
+            let hung_up = false
+            let result = launch_server(launch, leaf) { stream => try {
+                send(stream, [INITIALIZE, INITIALIZED, open(text), HOVER, SHUTDOWN, EXIT])?
+                let decoder = heme.Decoder.new()
+                for _ in 0..3 { replies.push(receive(stream, mut decoder)?) }
+                hung_up = std.sys.Net.recv(stream, mut std.bytes.Bytes.new())? == 0
+            } }?
+            assert hung_up && result.status == .Code(0)
+            assert result.stdout.is_empty() && result.stderr.is_empty()
+            let hover = std.json.Cursor.new(replies[1]).field("result")?.field("contents")?.field("value")?.as_str()?
+            // Do not print a megabyte if they differ.
+            let same = hover == text
+            assert same
+        }
+    }
+}
+
+// The server must notice the loss itself. SIGPIPE would end it with a signal.
+@tag("native")
+@timeout(ms: 60000)
+test "a server exits by itself when its editor disappears in the middle of a reply" {
+    provide { std.sys.Host } {
+        let dir = socket_directory()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let leaf = std.path.file_name(dir.path())?
+        let text = large_text()
+        for launch in [Launch.Path, .Port, .Inherited] {
+            let result = launch_server(launch, leaf) { stream => try {
+                send(stream, [INITIALIZE, INITIALIZED, open(text), HOVER, HOVER, HOVER])?
+                let first = std.bytes.Bytes.new()
+                let _ = std.sys.Net.recv(stream, mut first)?
+            } }?
+            assert result.status == .Code(1) && !result.timed_out
+        }
+    }
+}

@@ -14,7 +14,7 @@ extract_example() {
 }
 
 readme="$PWD/README.md"
-mkdir "$work/repo" "$work/app"
+mkdir "$work/repo" "$work/app" "$work/sockets"
 blood build --release --frozen checks.main -o "$work/checks"
 if [[ $# -eq 1 ]]; then
   tar -xzf "$1" --strip-components=1 -C "$work/repo"
@@ -24,12 +24,13 @@ else
 fi
 version=$(awk -F '"' '/toolchain:/ {print $2}' workspace.blood)
 # The runner finds Heme through the workspace at the fetched repository root.
-printf 'Workspace { toolchain: "%s", members: ["heme", "heme_verify", "runner"] }\n' "$version" >"$work/repo/workspace.blood"
+printf 'Workspace { toolchain: "%s", members: ["heme", "heme_verify", "runner", "runner/net"] }\n' "$version" >"$work/repo/workspace.blood"
 git -C "$work/repo" init --quiet --initial-branch=main
 git -C "$work/repo" add heme heme_verify runner workspace.blood
 git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m "Packaged Heme"
 revision=$(git -C "$work/repo" rev-parse HEAD)
 cp tests/consumer/*.blood "$work/app/"
+cp tests/sockets/*.blood "$work/sockets/"
 cd "$work/app"
 cat >package.blood <<BLOOD
 Package {
@@ -57,8 +58,8 @@ blood build --release --frozen downstream.main -o mirror
 "$work/checks" mirror ./mirror
 
 # The threaded runner is a second dependency with its own capabilities. The
-# application above never granted them. Local URLs need an explicit opt-in
-# because the runner depends on Heme in turn.
+# application above never granted them. This one does not grant .Net. Local
+# URLs need an explicit opt-in because the runner depends on Heme in turn.
 mkdir "$work/threaded"
 cd "$work/threaded"
 sed -e 's/namespace downstream/namespace threaded/' -e 's/ needs { std.sys.Stdio } {$/ {/' \
@@ -70,7 +71,6 @@ Package {
     toolchain: "$version"
     entry: "threaded.main"
     caps: [.Stdio, .Scheduler, .Tty]
-    test_caps: [.Net]
     deps: [
         Dep {
             name: "heme"
@@ -88,7 +88,6 @@ BLOOD
 export BLOOD_PKG_ALLOW_LOCAL=1
 transport="$(dirname "$readme")/docs/transports.md"
 extract_example "$transport" 1 transport_tests.blood
-extract_example "$transport" 2 socket_tests.blood
 blood pkg lock
 blood pkg fetch --frozen
 blood check --frozen
@@ -121,6 +120,21 @@ blood pkg fetch --frozen
 blood test --frozen
 blood test --frozen --engine vm
 blood build --release --frozen catalog.main -o catalog-lsp
+
+# The socket transports are a third dependency. Build the entry point from the
+# guide and connect to it like an editor, over sockets and over pipes.
+cd "$work/sockets"
+echo 'Package { name: "sockets", entry: "sockets.main" }' >package.blood
+blood pkg add "file://$work/repo" --name heme --branch main --path heme --caps Stdio
+blood pkg add "file://$work/repo" --name heme_concurrent --branch main --path runner --caps Stdio,Scheduler,Tty
+blood pkg add "file://$work/repo" --name heme_concurrent.net --branch main --path runner/net --caps Stdio,Scheduler,Tty,Net
+extract_example "$transport" 2 "$work/entry"
+{ echo 'namespace sockets'; cat "$work/entry"; } >main.blood
+blood check --frozen
+blood lint --frozen
+blood build --release --frozen sockets.main -o server
+blood test --frozen
+"$work/checks" mirror ./server
 unset BLOOD_PKG_ALLOW_LOCAL
 
 # Keep the first-server walkthrough executable even before this revision has

@@ -122,6 +122,8 @@ The [input stall model](input-stall-verification.md) checks a full input queue w
 
 The [duplex stream model](../verification/duplex_tests.blood) replays both directions of an in-process [transport](transports.md) with a two-byte limit. Its 38 states and 228 transitions cover partial writes, backpressure, closure, draining and reverse traffic. The negative control discards an unread byte on writer close. Blood finds the two-event witness `WriteOne` then `CloseWriter`. Separate threaded tests exercise blocked waiters, socket readiness and cancellation.
 
+The [socket model](../runner/net/model_tests.blood) runs every trace on a new Unix-domain connection and compares what the runner and the editor see. The kernel's buffer is the output queue. Its 52 states and 292 transitions cover full and drained sockets, input, half-closes and departures in every order. One negative control counts a partial write as complete and fails after a single `Fill`. The other takes a hangup for the end of input and loses the text sent before `EndInput`. The [session tests](../runner/net/session_tests.blood) run whole servers over TCP and Unix-domain sockets while the editor stalls, disappears, sends single bytes or damages a frame.
+
 The [timer and progress model](timer-reuse-verification.md) checks what the service does when a full pool holds a read and a progress token is reused. Its negative controls reproduce a missed wake and the stale cancellation that blocked a second timeout.
 
 The [direct round-trip model](../heme/features/roundtrip_model_tests.blood) checks reused numeric and string IDs, cancellation, late responses, shutdown and exit. The [concurrent model](../heme/execution/roundtrip_model_tests.blood) checks 178 states and 684 transitions with a controlled clock. It compares wire replies with provider cleanup and the observer's final outcome. The reader can cancel a command before the service reports it. With a deadline and weak fairness of the clock and service, the command eventually settles, its observer runs and its continuation resumes unless the session ends. The negative controls drop a pending command or an observation and replay counterexamples without each fairness assumption and without the deadline.
@@ -287,6 +289,8 @@ Both editors also accept an entry from the [completion fixture](../tests/complet
 
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
+The consumer script also builds the [socket entry point](transports.md#serve-a-socket) from the guide as an application of its own. The [editor in its tests](../tests/sockets/editor_tests.blood) connects by path, by port and through an inherited socket, reads a reply of more than 1 MiB and disappears in the middle of another.
+
 ## Benchmarks
 
 The [index benchmarks](../heme/execution/snapshot_execution_tests.blood) run a cross-file hover on an unchanged index with 1,024 definitions. `bench_snapshot_index_rebuild` allows one oversized read at a time and discards its index on return. `bench_snapshot_index_cached` retains the index. Both step the input, service, worker and output queues in sequence to measure allocation and encoding costs without transport I/O or thread scheduling. A separate [threaded test](../runner/snapshot_reads_tests.blood) races edits, reads and cancellation on two connections.
@@ -317,6 +321,8 @@ The [completion benchmarks](../heme/features/completion_performance_tests.blood)
 
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
+The [transport latency test](../runner/net/performance_tests.blood) times a 1 MiB hover on socketpairs, a Unix-domain socket and TCP loopback. It is a test because `blood bench` does not time functions that need host services.
+
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
@@ -325,6 +331,7 @@ blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-
 blood bench --frozen --json -k bench_completion_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_reply_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
+blood test --frozen --release --show-output -k 'latency of a megabyte reply'
 blood test --release --seeds 16384 -k 'ordered inserts'
 blood test --release --seeds 65536 -k 'mixed edits'
 blood test --release --seeds 16384 -k 'staging valid'

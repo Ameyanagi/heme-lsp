@@ -1,0 +1,257 @@
+namespace heme_concurrent.net
+
+// A connected Unix-domain socket between the runner's transport and an editor.
+// The kernel's buffer is the output queue. It is full once the socket refuses
+// even a single byte.
+@derive(Copy, Eq, std.Hash)
+priv enum Backlog { Empty, Some, Full }
+
+@derive(Copy, Eq, std.Hash)
+priv enum EditorEnd { Connected, DoneWriting, Gone }
+
+@derive(Copy, Eq, std.Hash)
+priv enum SocketResult { Start, Accepted, Filled, Refused, Broken, Input, NoInput, Ended, Took(Backlog), Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct SocketView {
+    input: bool = false
+    output: Backlog = .Empty
+    editor: EditorEnd = .Connected
+    last: SocketResult = .Start
+}
+
+// The runner replies, fills the socket and reads. The editor does the rest.
+@derive(Copy, Eq, Show, std.Hash)
+priv enum SocketOp { Reply, Fill, Read, Type, Drain, EndInput, Leave }
+
+@derive(Copy)
+priv struct SocketModel {}
+
+impl verify.Named<SocketOp> for SocketModel {
+    fn action_name(_m: Self, action: SocketOp) -> str { "$action" }
+}
+
+impl verify.Model<SocketView, SocketOp> for SocketModel {
+    fn init(_m: Self, mut out: Vec<SocketView>) { out.push(SocketView {}) }
+
+    fn actions(_m: Self, s: SocketView, mut out: Vec<SocketOp>) {
+        for op in [SocketOp.Reply, .Fill, .Read] { out.push(op) }
+        if s.editor is .Connected { for op in [SocketOp.Type, .EndInput] { out.push(op) } }
+        if !(s.editor is .Gone) { for op in [SocketOp.Drain, .Leave] { out.push(op) } }
+    }
+
+    fn step(_m: Self, state: SocketView, op: SocketOp) -> Option<SocketView> {
+        let next = SocketView { last: .Start, ..state }
+        match op {
+            .Reply | .Fill => {
+                if state.editor is .Gone { next.last = .Broken }
+                else if state.output is .Full { next.last = .Refused }
+                else if op is .Reply { next.output = .Some; next.last = .Accepted }
+                else { next.output = .Full; next.last = .Filled }
+            },
+            .Read => {
+                next.input = false
+                next.last = if state.input { SocketResult.Input }
+                    else if state.editor is .Connected { SocketResult.NoInput } else { SocketResult.Ended }
+            },
+            .Type => next.input = true,
+            .Drain => { next.output = .Empty; next.last = .Took(state.output) },
+            .EndInput => next.editor = .DoneWriting,
+            // Nobody can read the replies any more. Earlier input is still there.
+            .Leave => { next.editor = .Gone; next.output = .Empty },
+        }
+        .Some(next)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SocketFault { None, CountsWholeMessage, StopsAtHangup }
+
+// A Sut cannot use a socket because it has no capabilities. Run each trace on
+// a fresh connection beforehand and let the replay look up what happened.
+priv struct SocketTrace {
+    // All output is one long text whose neighboring bytes differ.
+    text: std.bytes.Bytes
+    fault: SocketFault = .None
+    observed: std.Map<Vec<SocketOp>, SocketView> = std.Map.new()
+    actions: Vec<SocketOp> = []
+}
+
+priv struct EditorSocket {
+    editor: Option<std.os.Fd>
+    sent: u64 = 0
+    seen: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn close_editor(move editor: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move editor {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => (),
+    }
+}
+
+priv fn offer(s: SocketTrace, mut c: EditorSocket, most: u64) -> SocketResult
+    needs { heme_concurrent.Transport } {
+    let end = std.num.min(c.sent + most, s.text.len())
+    match try heme_concurrent.Transport.write(s.text.view_range(c.sent, end)) {
+        .Ok(count) if count > 0 && count <= end - c.sent => {
+            c.sent = if s.fault is .CountsWholeMessage { end } else { c.sent + count }
+            .Accepted
+        },
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Refused,
+        .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => .Broken,
+        _ => .Unexpected,
+    }
+}
+
+// Offer everything and then single bytes until neither fits.
+priv fn fill(s: SocketTrace, mut c: EditorSocket) -> SocketResult needs { heme_concurrent.Transport } {
+    let last = SocketResult.Refused
+    let accepted = false
+    for most in [s.text.len(), 1u64] {
+        loop {
+            last = offer(s, mut c, most)
+            if !(last is .Accepted) { break }
+            accepted = true
+        }
+    }
+    if accepted && last is .Refused { .Filled } else { last }
+}
+
+priv fn read_input(s: SocketTrace) -> SocketResult needs { heme_concurrent.Transport } {
+    if s.fault is .StopsAtHangup && (heme_concurrent.Transport.wait_read(.Some(0)) ?? .Timeout) is .Hangup { return .Ended }
+    let into = std.bytes.Bytes.new()
+    match try heme_concurrent.Transport.read(mut into) {
+        .Ok(0) => .Ended,
+        .Ok(count) if count == into.len() && into.view_of().starts_with(b"typed") => .Input,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .NoInput,
+        // Linux first reports that the editor threw replies away.
+        .Err(std.sys.IoError { kind: .Other { code }, .. }) if code == std.os.ECONNRESET => .Ended,
+        _ => .Unexpected,
+    }
+}
+
+priv fn drain_output(mut c: EditorSocket) -> SocketResult
+    needs { heme_concurrent.Transport, std.sys.Net } fails { std.sys.IoError } {
+    let full = !heme_concurrent.Transport.wait_write(0)?
+    let before = c.seen.len()
+    if c.editor is .Some(fd) {
+        while std.sys.Net.readable(fd)? > 0 { let _ = std.sys.Net.recv(fd, mut c.seen)? }
+    }
+    .Took(if c.seen.len() == before { Backlog.Empty } else if full { Backlog.Full } else { Backlog.Some })
+}
+
+priv fn perform(s: SocketTrace, mut c: EditorSocket, op: SocketOp) -> SocketResult
+    needs { heme_concurrent.Transport, std.sys.Net } fails { std.sys.IoError } {
+    match op {
+        .Reply => return offer(s, mut c, 5),
+        .Fill => return fill(s, mut c),
+        .Read => return read_input(s),
+        .Drain => return drain_output(mut c)?,
+        .Type => if c.editor is .Some(fd) { std.sys.Net.send(fd, b"typed")? },
+        .EndInput => if c.editor is .Some(fd) { std.sys.Net.shutdown_write(fd)? },
+        .Leave => close_editor(std.mem.replace(mut c.editor, .None)),
+    }
+    .Start
+}
+
+priv fn look(s: SocketTrace, mut c: EditorSocket, last: SocketResult) -> SocketView
+    needs { heme_concurrent.Transport, std.sys.Net } fails { std.sys.IoError } {
+    let ready = heme_concurrent.Transport.wait_read(.Some(0))?
+    let input = read_input(s) is .Input
+    let .Took(output) = drain_output(mut c)? else { return SocketView { last: .Unexpected } }
+    // The editor saw exactly the accepted bytes, unless it left some behind.
+    let gone = c.editor.is_none()
+    let intact = c.seen.view_of() == s.text.view_range(0, c.seen.len()) && (gone || c.seen.len() == c.sent)
+    let editor = if !(ready is .Hangup) { EditorEnd.Connected }
+        else if offer(s, mut c, 1) is .Broken { EditorEnd.Gone } else { EditorEnd.DoneWriting }
+    if !intact || gone != (editor is .Gone) || (editor is .Connected && (ready is .Ready) != input) {
+        return SocketView { last: .Unexpected }
+    }
+    SocketView { input, output, editor, last }
+}
+
+priv fn run_trace(s: SocketTrace, trace: Vec<SocketOp>) -> SocketView
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    let (stream, editor) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move stream)
+    let c = EditorSocket { editor: .Some(move editor) }
+    let view = try {
+        provide { Socket(stream) } {
+            let last = SocketResult.Start
+            for op in trace { last = perform(s, mut c, op)? }
+            look(s, mut c, last)?
+        }
+    }
+    let EditorSocket { editor: left, .. } = move c
+    close_editor(move left)
+    view?
+}
+
+// Reach every state on a shortest path and take every action from there, as
+// the replay does. A trace missing here is Unexpected in the replay.
+priv fn run_traces(mut s: SocketTrace)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    s.observed = std.Map.new()
+    let start = SocketView {}
+    let reached: Vec<(SocketView, Vec<SocketOp>)> = [(start, [])]
+    let known: std.Set<SocketView> = std.Set.new()
+    known.insert(start)
+    s.observed.insert([], run_trace(s, [])?)
+    let at: u64 = 0
+    while at < reached.len() {
+        let (state, path) = reached[at].clone()
+        at += 1
+        let actions: Vec<SocketOp> = []
+        verify.Model.actions(SocketModel {}, state, mut actions)
+        for action in actions {
+            let trace = path.clone()
+            trace.push(action)
+            s.observed.insert(trace.clone(), run_trace(s, trace)?)
+            let .Some(next) = verify.Model.step(SocketModel {}, state, action) else { continue }
+            if known.insert(next) { reached.push((next, move trace)) }
+        }
+    }
+}
+
+impl verify.Sut<SocketView, SocketOp> for SocketTrace {
+    fn reset(mut s: Self) { s.actions.clear() }
+    fn apply(mut s: Self, op: SocketOp) fails { verify.Refused } { s.actions.push(op) }
+    fn observe(s: Self) -> SocketView { s.observed.get_cloned(s.actions) ?? SocketView { last: .Unexpected } }
+}
+
+/// Test-only. Replays every reachable step of the model on a real socket.
+pub fn socket_coverage() -> heme_verify.ReplayCoverage
+    needs { std.test.Asserts, std.sys.Net, std.sys.Unix, std.sys.Poll } fails { std.sys.IoError } {
+    let spec = verify.spec<SocketModel, SocketView, SocketOp>(SocketModel {})
+    let space = spec.explore(.{ name: "socket transport", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 52 && space.generated_edges() == 292
+    let sut = SocketTrace { text: pattern(4 * 1024 * 1024) }
+    run_traces(mut sut)?
+    let report = heme_verify.replay_graph("socket transport", spec, space, mut sut, [
+        ("a full socket refuses more", { s, a, t => s.output is .Full && a is .Reply && t.last is .Refused }),
+        ("draining makes room again", { s, a, t => s.last == .Took(.Full) && a is .Fill && t.last is .Filled }),
+        ("input outlives a half-close", { s, a, t => s.editor is .DoneWriting && a is .Read && t.last is .Input }),
+        ("a half-closed editor still gets replies", { s, a, t => s.editor is .DoneWriting && a is .Reply && t.last is .Accepted }),
+        ("the stream ends after the last input", { s, a, t => s.last is .Input && a is .Read && t.last is .Ended }),
+        ("input outlives the editor", { s, a, t => s.editor is .Gone && a is .Read && t.last is .Input }),
+        ("a reply to nobody breaks the pipe", { s, a, t => s.editor is .Gone && a is .Reply && t.last is .Broken }),
+    ])
+    sut.fault = .CountsWholeMessage
+    run_traces(mut sut)?
+    let skipped = spec.try_conform(space, mut sut, .{ name: "a prefix counted as the whole message" })
+    assert skipped is .Violated { witness: .Edge { steps, .. }, .. } && steps == [SocketOp.Fill]
+    verify.breaks("a prefix counted as the whole message", skipped, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    sut.fault = .StopsAtHangup
+    run_traces(mut sut)?
+    let deaf = spec.try_conform(space, mut sut, .{ name: "a hangup taken for the end of input" })
+    assert deaf is .Violated { witness: .Edge { steps, .. }, .. } && steps == [SocketOp.Type, .EndInput]
+    verify.breaks("a hangup taken for the end of input", deaf, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "a socket transport agrees with the model for every order of replies, input and closing" {
+    provide { std.sys.Host } { let _ = socket_coverage()? }
+}

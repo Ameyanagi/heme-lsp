@@ -13,6 +13,7 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
 | `heme/testing/` | A typed in-process editor with its own versions and last-action notifications | Exchanges real protocol messages. The independent native peer stays in `checks/`. |
 | `runner/` | `heme_concurrent` runs one reader, one writer and the service thread over [stdio or a supplied stream](transports.md) | A separate package, because it needs `.Scheduler` and `.Tty`. |
+| `runner/net/` | `heme_concurrent.net` serves [connected sockets](transports.md#serve-a-socket) through the same runner | A separate package, because it needs `.Net`. |
 | `heme/lib.blood` | Public protocol error | Hosts can handle encoding failures without importing the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
@@ -133,7 +134,7 @@ stdin → reader task: frame, parse → offer ─┬─ queue → run: Server, c
   - Work that completes restarts the clock. A callback for an editor timeout does not while a read is parked, and neither do flushed messages. Time while the output queue is full is left out, because then the client is slow and `stall_ms` applies. After a shutdown, exit or disconnect only `grace_ms` applies.
   - Heme cannot tell a stuck callback from a slow one. A callback that runs longer than the limit while input is blocked is given up even if it would have finished. Set `input_stall_ms` above your longest callback. `.None` turns it off and accepts that a silent client can then wait forever.
   - `is_progress_cancelled` does not report a stall, since the editor did not cancel. A long callback should poll `is_cancelled` as well.
-- **Slow clients.** The writer waits until the stream is writable and then writes at most what a writable pipe is guaranteed to accept. If the client accepts nothing for `stall_ms`, the connection fails with `TimedOut`. A slow client that keeps reading is never cut off.
+- **Slow clients.** The writer waits until the stream is writable. On standard I/O it then writes at most what a writable pipe is guaranteed to accept. The [socket transports](transports.md#serve-a-socket) offer everything and take what fits. If the client accepts nothing for `stall_ms`, the connection fails with `TimedOut`. A slow client that keeps reading is never cut off.
 
 Cancellation is cooperative. Blood cannot stop a running thread, so a callback has to poll `ctx.is_cancelled()` or `workspace.is_cancelled()`. One that does not still gets its client an immediate `-32800`, but later messages, `shutdown` and the process exit wait until it returns. `shutdown` and `removed` callbacks see the host stop flag, including when a malformed or oversized message forces a removal. Shutdown still receives its normal response.
 

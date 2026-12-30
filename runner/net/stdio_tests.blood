@@ -1,0 +1,121 @@
+namespace heme_concurrent.net
+
+// Put one end of a socketpair on a standard descriptor and return the other,
+// as libuv does for the servers that Node and Neovim start. The server's end
+// blocks there too. This is safe in a native test because each one runs in its
+// own process.
+priv fn attach_socket(number: i32) -> std.os.Fd from {}
+    needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    std.sys.Net.close(std.os.from_raw(number))?
+    let (inner, editor) = std.sys.Unix.pair()?
+    let blocking = try std.sys.Net.set_nonblocking(inner, false)
+    // The system hands out the lowest free number.
+    let taken = inner.borrow().raw_fd()
+    release(move inner)
+    if blocking.is_err() || taken != number {
+        std.sys.Net.close_quiet(move editor)
+        fail std.sys.io(.Invalid, "descriptor $number")
+    }
+    move editor
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "socketpairs on standard input and output carry a large reply whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let input = attach_socket(0)?
+        defer std.sys.Net.close_quiet(move input)
+        let output = attach_socket(1)?
+        defer std.sys.Net.close_quiet(move output)
+        let text = large_text()
+        let (ended, replies) = scope {
+            let peer = fork { try converse(input, output, text) }
+            let ended = try { provide { Stdio } { serve(.{}) } }
+            (ended, peer.join_ok())
+        }
+        assert ended is .Ok(.Exit(0))
+        check_conversation(replies?, text)?
+        // The program can go on using its standard output.
+        std.sys.Stdio.write_out("still open")?
+        let after = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(output, mut after)? == 10 && after.to_str()? == "still open"
+    }
+}
+
+// One send of a whole reply could block for as long as the editor likes.
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "a blocking standard output keeps the write budget and cancellation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = large_text()
+        for cancel in [false, true] {
+            let input = attach_socket(0)?
+            defer std.sys.Net.close_quiet(move input)
+            let output = attach_socket(1)?
+            defer std.sys.Net.close_quiet(move output)
+            let options = heme_concurrent.Options { grace_ms: 50, stall_ms: if cancel { 30000 } else { 200 } }
+            let (stuck, ended) = scope {
+                let session = fork { try { provide { Stdio } { serve(options) } } }
+                let stuck = try {
+                    request_flood(input, text)?
+                    let server_end = std.os.from_raw(1)
+                    defer release(move server_end)
+                    wait_full(server_end)?
+                }
+                if cancel { std.tasks.scope_token().cancel() }
+                (stuck, session.join_ok())
+            }
+            assert stuck is .Ok(())
+            if cancel {
+                assert ended is .Ok(.Io(.Other { code })) && code == std.os.ECANCELED
+            } else {
+                assert ended is .Ok(.Io(.TimedOut))
+            }
+        }
+    }
+}
+
+@tag("native")
+@timeout(ms: 15000)
+test "standard output takes large writes on a socket and ends with a broken pipe" {
+    provide { std.sys.Host } {
+        let message = pattern(65536)
+        let output = attach_socket(1)?
+        let written = try {
+            provide { Stdio } {
+                assert heme_concurrent.Transport.wait_write(SECOND)?
+                heme_concurrent.Transport.write(message)?
+            }
+        }
+        let seen = std.bytes.Bytes.new()
+        let got = try std.sys.Net.recv_upto(output, mut seen, message.len())
+        std.sys.Net.close(move output)?
+        let took = written?
+        // Elsewhere one send cannot suppress SIGPIPE, so the small writes stay.
+        assert (took > 4096) == (std.os.target() is .Linux)
+        assert got? == took && seen.view_of() == message.view_range(0, took)
+        provide { Stdio } {
+            assert (try heme_concurrent.Transport.write(message)) is .Err(std.sys.IoError { kind: .BrokenPipe, .. })
+        }
+    }
+}
+
+@tag("native")
+@timeout(ms: 15000)
+test "standard output that is not a socket is left to the standard transport" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = dir.join("output")?
+        std.sys.Fs.close(std.os.from_raw(1))?
+        let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert file.borrow().raw_fd() == 1
+        let message = pattern(65536)
+        provide { Stdio } {
+            assert heme_concurrent.Transport.wait_write(0)?
+            assert heme_concurrent.Transport.write(message)? == message.len()
+        }
+        assert std.sys.Fs.read(path)? == message.view_of()
+    }
+}

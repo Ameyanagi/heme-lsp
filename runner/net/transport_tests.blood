@@ -1,0 +1,151 @@
+namespace heme_concurrent.net
+
+priv const MS: u64 = 1000000
+priv const SECOND: u64 = 1000 * MS
+
+@derive(Copy)
+priv enum Family { Unix, Tcp }
+
+// Both ends of one connection, still in the blocking mode std gives them.
+priv fn connection(family: Family) -> (std.os.Fd, std.os.Fd) from {}
+    needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    if family is .Unix { return std.sys.Unix.pair()? }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let editor = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move editor)
+    let stream = std.sys.Net.accept(listener)?
+    (move stream, move editor)
+}
+
+// Neighboring bytes differ, so a lost, repeated or moved byte changes the text.
+priv fn pattern(size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size { out.push_byte(((i * 31 + i / 251) % 256).to_u8()) }
+    out
+}
+
+// Take whatever has reached a nonblocking end.
+priv fn drain(editor: std.os.Fd, mut into: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let got = try { std.sys.Net.recv(editor, mut into)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return,
+            _ => ?,
+        }
+        if got == 0 { return }
+    }
+}
+
+@tag("native")
+@timeout(ms: 15000)
+test "a full socket takes a prefix at a time and keeps every byte in order" {
+    provide { std.sys.Host } {
+        let message = pattern(16 * 1024 * 1024)
+        for family in [Family.Unix, .Tcp] {
+            let (stream, editor) = connection(family)?
+            defer std.sys.Net.close_quiet(move stream)
+            defer std.sys.Net.close_quiet(move editor)
+            std.sys.Net.set_nonblocking(editor, true)?
+            let seen = std.bytes.Bytes.new()
+            let sent: u64 = 0
+            let prefixes: u64 = 0
+            let refusals: u64 = 0
+            provide { Socket(stream) } {
+                while seen.len() < message.len() {
+                    let full = sent == message.len()
+                    while !full {
+                        let rest = message.view_range(sent, message.len())
+                        match try heme_concurrent.Transport.write(rest) {
+                            .Ok(took) => {
+                                assert took > 0 && took <= rest.len()
+                                if took < rest.len() { prefixes += 1 }
+                                sent += took
+                                full = sent == message.len()
+                            },
+                            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => { refusals += 1; full = true },
+                            .Err(error) => fail error,
+                        }
+                    }
+                    // The editor only reads once the socket refuses more.
+                    drain(editor, mut seen)?
+                }
+            }
+            assert seen.view_of() == message.view_of()
+            assert prefixes > 0 && refusals > 0
+        }
+    }
+}
+
+@tag("native")
+@timeout(ms: 15000)
+test "a half-close leaves input to read and still lets replies through" {
+    provide { std.sys.Host } {
+        for family in [Family.Unix, .Tcp] {
+            let (stream, editor) = connection(family)?
+            defer std.sys.Net.close_quiet(move stream)
+            defer std.sys.Net.close_quiet(move editor)
+            provide { Socket(stream) } {
+                let input = std.bytes.Bytes.new()
+                assert heme_concurrent.Transport.wait_read(.Some(0))? is .Timeout
+                // The descriptor was blocking when the transport took it.
+                assert (try heme_concurrent.Transport.read(mut input)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+                std.sys.Net.send(editor, b"last words")?
+                std.sys.Net.shutdown_write(editor)?
+                // TCP may deliver the end of the stream just after the bytes.
+                while heme_concurrent.Transport.wait_read(.Some(SECOND))? is .Ready { }
+                assert heme_concurrent.Transport.wait_read(.Some(SECOND))? is .Hangup
+                assert heme_concurrent.Transport.read(mut input)? == 10 && input.to_str()? == "last words"
+                assert heme_concurrent.Transport.read(mut input)? == 0
+                assert heme_concurrent.Transport.wait_write(SECOND)?
+                assert heme_concurrent.Transport.write(b"reply")? == 5
+            }
+            let reply = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(editor, mut reply)? == 5 && reply.to_str()? == "reply"
+        }
+    }
+}
+
+// The kernel reports a reset if the editor left bytes unread. The runner only
+// has to know that nobody will read the rest.
+@tag("native")
+@timeout(ms: 15000)
+test "every write to a departed editor ends with a broken pipe" {
+    provide { std.sys.Host } {
+        for family in [Family.Unix, .Tcp] {
+            for unread in [false, true] {
+                let (stream, editor) = connection(family)?
+                defer std.sys.Net.close_quiet(move stream)
+                let sent = try { if unread { std.sys.Net.send(stream, b"reply")? } }
+                std.sys.Net.close(move editor)?
+                sent?
+                provide { Socket(stream) } {
+                    assert heme_concurrent.Transport.wait_read(.Some(SECOND))? is .Hangup
+                    // TCP accepts bytes until the refusal comes back.
+                    let failure: Option<std.sys.IoKind> = .None
+                    while failure.is_none() {
+                        assert heme_concurrent.Transport.wait_write(SECOND)?
+                        if (try heme_concurrent.Transport.write(b"more")) is .Err(error) { failure = .Some(error.kind) }
+                    }
+                    assert failure is .Some(.BrokenPipe)
+                }
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a file is refused before any of it is read" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = std.sys.Fs.open(dir.join("input")?, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.write_at(file, 0, b"unread")?
+        let opened = try { provide { Socket(file) } { true } }
+        assert opened is .Err(std.sys.IoError { kind: .Other { code }, .. }) && code == std.os.ENOTSOCK
+        assert !sends_directly(file)
+        let rest = std.bytes.Bytes.new()
+        assert std.sys.Fs.read_some(file, mut rest)? == 6 && rest.to_str()? == "unread"
+    }
+}

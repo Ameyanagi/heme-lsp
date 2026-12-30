@@ -1,0 +1,76 @@
+namespace heme_concurrent.net
+
+// Time hovers from the request to the last byte of a reply just over a
+// megabyte. The editor only counts bytes, so nearly all the work is the server's.
+priv fn time_replies(input: std.os.Fd, output: std.os.Fd, mut samples: Vec<u64>)
+    needs { heme_concurrent.Transport, std.sys.Net, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let measured = scope {
+        let session = fork { serve(.{}) }
+        let measured = try {
+            send(input, [INITIALIZE, INITIALIZED, open("sample", "x".repeat(1048576))])?
+            let decoder = heme.Decoder.new()
+            let _ = receive(output, mut decoder)?
+            let request = heme.frame(hover_request(2, "sample"))
+            std.sys.Net.send(input, request)?
+            let size = heme.frame(receive(output, mut decoder)?).len()
+            let scratch = std.bytes.Bytes.new()
+            for _ in 0..10 {
+                let start = std.perf.now_ns()
+                std.sys.Net.send(input, request)?
+                let got: u64 = 0
+                while got < size {
+                    scratch.clear()
+                    let count = std.sys.Net.recv_upto(output, mut scratch, 1048576)?
+                    if count == 0 { fail std.sys.io(.UnexpectedEof, "editor") }
+                    got += count
+                }
+                samples.push(std.perf.now_ns() - start)
+            }
+            send(input, [EXIT])?
+        }
+        // The descriptors stay open for the next round.
+        assert session.join_ok() is .Exit(1)
+        measured
+    }
+    measured?
+}
+
+priv fn report(name: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
+    samples.sort()
+    let times: Vec<u64> = [samples[(samples.len() - 1) * percent / 100] / 1000 for percent in [10u64, 50, 90]]
+    std.sys.Stdio.eprintln("$name: p10 ${times[0]} us, p50 ${times[1]} us, p90 ${times[2]} us")
+}
+
+// Compare the transports with real sockets, which blood bench cannot provide.
+// Every round visits all of them, so a slow moment on the host affects each.
+//   blood test --frozen --release --show-output -k 'latency of a megabyte reply'
+@tag("native")
+@timeout(ms: 60000)
+test "report the latency of a megabyte reply on each transport" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let input = attach_socket(0)?
+        defer std.sys.Net.close_quiet(move input)
+        let output = attach_socket(1)?
+        defer std.sys.Net.close_quiet(move output)
+        let (unix, unix_editor) = connection(.Unix)?
+        defer std.sys.Net.close_quiet(move unix)
+        defer std.sys.Net.close_quiet(move unix_editor)
+        let (tcp, tcp_editor) = connection(.Tcp)?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move tcp_editor)
+        let plain: Vec<u64> = []
+        let direct: Vec<u64> = []
+        let over_unix: Vec<u64> = []
+        let over_tcp: Vec<u64> = []
+        for _ in 0..5 {
+            provide { heme_concurrent.Transport.Stdio } { time_replies(input, output, mut plain)? }
+            provide { Stdio } { time_replies(input, output, mut direct)? }
+            provide { Socket(unix) } { time_replies(unix_editor, unix_editor, mut over_unix)? }
+            provide { Socket(tcp) } { time_replies(tcp_editor, tcp_editor, mut over_tcp)? }
+        }
+        report("heme_concurrent stdio on socketpairs", mut plain)
+        report("heme_concurrent.net stdio on socketpairs", mut direct)
+        report("Unix socket", mut over_unix)
+        report("TCP loopback", mut over_tcp)
+    }
+}

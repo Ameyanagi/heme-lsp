@@ -197,7 +197,7 @@ After a cancellation the editor gets its error at once and Heme discards whateve
 
 **Both `serve_stdio` entry points run one service callback at a time.** If a slow hover or outline would hold up typing, use [parallel reads](docs/parallel.md). Build one server with `Server.checked_with_reads` for both `TestClient` and `heme_concurrent.serve_registered`. Workers read immutable snapshots while the service thread applies edits in order.
 
-To embed a server in another process or use a connected socket, [supply a byte stream](docs/transports.md) to `heme_concurrent.serve_transport`. The same queue limits, cancellation and shutdown rules apply.
+To embed a server in another process, [supply a byte stream](docs/transports.md) to `heme_concurrent.serve_transport`. The optional `heme_concurrent.net` package [serves TCP and Unix-domain sockets](docs/transports.md#serve-a-socket) the same way. The same queue limits, cancellation and shutdown rules apply.
 
 Long callbacks should check `ctx.is_cancelled()` or `workspace.is_cancelled()` regularly. A callback that ignores its flag can still delay shutdown. If a full input queue makes no progress for 30 seconds, the concurrent runner signals one blocking callback to stop. Tune `input_stall_ms` for slower workloads. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
 

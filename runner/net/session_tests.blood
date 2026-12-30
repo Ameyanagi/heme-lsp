@@ -1,0 +1,392 @@
+namespace heme_concurrent.net
+
+priv const INITIALIZE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#
+priv const INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+priv const SHUTDOWN: str = r#"{"jsonrpc":"2.0","id":9,"method":"shutdown"}"#
+priv const EXIT: str = r#"{"jsonrpc":"2.0","method":"exit"}"#
+priv const PADDING: str = r#"{"jsonrpc":"2.0","method":"x/pad","params":["p"]}"#
+
+priv fn open(name: str, text: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:NAME","languageId":"x","version":1,"text":TEXT}}}"#
+        .replace("NAME", name).replace("TEXT", std.json.encode(text))
+}
+
+priv fn hover_request(id: u64, name: str) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:NAME"},"position":{"line":0,"character":0}}}"#
+        .replace("ID", "$id").replace("NAME", name)
+}
+
+priv fn hover_text(reply: str) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(reply).field("result")?.field("contents")?.field("value")?.as_str()?
+}
+
+priv fn reply_id(reply: str) -> u64 fails { std.json.Bad } { std.json.Cursor.new(reply).field("id")?.as_u64()? }
+
+// More than a megabyte in which every line differs.
+priv fn large_text() -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..90000 {
+        out.push_u64(i)
+        out.push_str(" 水\t\"\n")
+    }
+    out.into_str() ?? ""
+}
+
+priv fn send(editor: std.os.Fd, messages: Vec<str>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    for message in messages { heme.frame_into(message, mut wire) }
+    std.sys.Net.send(editor, wire)?
+}
+
+// The next complete message. The editor's end blocks, so a missing reply runs
+// into the time limit of the test.
+priv fn receive(editor: std.os.Fd, mut decoder: heme.Decoder) -> str
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let .Ok(next) = try decoder.next() else { fail std.sys.io(.Invalid, "editor") }
+        if move next is .Some(body) { return body.to_str() ?? "" }
+        let chunk = std.bytes.Bytes.new()
+        if std.sys.Net.recv(editor, mut chunk)? == 0 { fail std.sys.io(.UnexpectedEof, "editor") }
+        decoder.push(chunk)
+    }
+}
+
+@derive(Copy)
+priv struct Session {}
+
+// Echo the document. The text "wait" reports that the callback runs and then
+// keeps it running until it is cancelled.
+priv fn echo(mut _state: Session, ctx: heme.Context, _at: heme.Position, mut client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    if ctx.document.text() == "wait" {
+        client.log_message(.Info, "running")
+        ctx.flush(mut client)
+        let pause = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move pause)
+        while !ctx.is_cancelled() { let _ = pause.wait_timeout(MS) }
+    }
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+@derive(Copy)
+priv enum Ended { Exit(u8), Io(std.sys.IoKind), Frame(heme.FrameError), Protocol }
+
+priv fn serve(options: heme_concurrent.Options) -> Ended
+    needs { heme_concurrent.Transport, std.tasks.Tasks } {
+    let server = heme.Server.new(move Session {}, hover: .Some(echo))
+    try {
+        .Exit(heme_concurrent.serve_transport(mut server, options)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Io(kind),
+        heme.ProtocolError.InvalidOutput => .Protocol,
+        error => .Frame(error),
+    }
+}
+
+priv fn serve_socket(stream: std.os.Fd, options: heme_concurrent.Options) -> Ended
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    try {
+        provide { Socket(stream) } { serve(options) }
+    } catch {
+        std.sys.IoError { kind, .. } => .Io(kind),
+    }
+}
+
+// Ask for a large hover and a small one, then leave the connection open.
+priv fn converse(input: std.os.Fd, output: std.os.Fd, text: str) -> Vec<str>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    send(input, [INITIALIZE, INITIALIZED, open("large", text), open("small", "ø")])?
+    send(input, [hover_request(2, "large"), hover_request(3, "small"), SHUTDOWN, EXIT])?
+    let decoder = heme.Decoder.new()
+    let replies: Vec<str> = []
+    for _ in 0..4 { replies.push(receive(output, mut decoder)?) }
+    if (try decoder.finish()).is_err() { fail std.sys.io(.Invalid, "editor") }
+    replies
+}
+
+priv fn check_conversation(replies: Vec<str>, text: str) needs { std.test.Asserts } fails { std.json.Bad } {
+    assert replies.len() == 4
+    let ids: Vec<u64> = [reply_id(reply)? for reply in replies]
+    assert ids == [1u64, 2, 3, 9]
+    // Do not print a megabyte if they differ.
+    let same = hover_text(replies[1])? == text
+    assert same
+    assert hover_text(replies[2])? == "ø"
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "a connected editor gets a large reply whole and can stay after exit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = large_text()
+        for family in [Family.Unix, .Tcp] {
+            let (stream, editor) = connection(family)?
+            defer std.sys.Net.close_quiet(move stream)
+            defer std.sys.Net.close_quiet(move editor)
+            let (ended, replies) = scope {
+                let peer = fork { try converse(editor, editor, text) }
+                (serve_socket(stream, .{}), peer.join_ok())
+            }
+            assert ended is .Exit(0)
+            check_conversation(replies?, text)?
+            // Closing the connection is up to the host.
+            std.sys.Net.send(stream, b"still open")?
+            let after = std.bytes.Bytes.new()
+            assert std.sys.Net.recv(editor, mut after)? == 10 && after.to_str()? == "still open"
+        }
+    }
+}
+
+// Two queued messages fill the input. The reader then cannot see the end of
+// the stream and has to notice the hangup behind them.
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "a half-close behind a full queue cancels the running request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for family in [Family.Unix, .Tcp] {
+            let (stream, editor) = connection(family)?
+            defer std.sys.Net.close_quiet(move stream)
+            defer std.sys.Net.close_quiet(move editor)
+            let options = heme_concurrent.Options {
+                limits: heme.ExecutionLimits { messages: 2 }
+                grace_ms: 50
+                input_stall_ms: .None
+            }
+            let (ended, reply) = scope {
+                let peer = fork { try leave_while_waiting(editor) }
+                (serve_socket(stream, options), peer.join_ok())
+            }
+            assert ended is .Exit(1)
+            assert std.json.Cursor.new(reply?).field("error")?.field("code")?.as_i64()? == -32800
+        }
+    }
+}
+
+priv fn start_waiting(editor: std.os.Fd, mut decoder: heme.Decoder)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    send(editor, [INITIALIZE, INITIALIZED, open("wait", "wait"), hover_request(2, "wait")])?
+    // The reply to initialize and then the callback's own message.
+    for _ in 0..2 { let _ = receive(editor, mut decoder)? }
+}
+
+priv fn leave_while_waiting(editor: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let decoder = heme.Decoder.new()
+    start_waiting(editor, mut decoder)?
+    send(editor, [PADDING, PADDING, PADDING, PADDING])?
+    std.sys.Net.shutdown_write(editor)?
+    receive(editor, mut decoder)?
+}
+
+// Far more than both kernels hold for a reader that stopped.
+priv fn request_flood(editor: std.os.Fd, text: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let messages: Vec<str> = [INITIALIZE, INITIALIZED, open("large", text)]
+    for id in 2..34 { messages.push(hover_request(id, "large")) }
+    send(editor, messages)?
+}
+
+// Wait until the socket has had no room for 40 ms. The writer is then stuck.
+priv fn wait_full(stream: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let watch = heme_concurrent.FdWatch.open_duplex(stream)?
+    defer heme_concurrent.FdWatch.close_quiet(move watch)
+    let full: u64 = 0
+    while full < 20 { full = if watch.wait_write(2 * MS)? { 0 } else { full + 1 } }
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "an editor that stops reading is given up after the write budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = large_text()
+        for family in [Family.Unix, .Tcp] {
+            let (stream, editor) = connection(family)?
+            defer std.sys.Net.close_quiet(move stream)
+            defer std.sys.Net.close_quiet(move editor)
+            let start = std.perf.now_ns()
+            let (ended, asked) = scope {
+                let peer = fork { try request_flood(editor, text) }
+                (serve_socket(stream, heme_concurrent.Options { grace_ms: 50, stall_ms: 200 }), peer.join_ok())
+            }
+            assert asked is .Ok(())
+            assert ended is .Io(.TimedOut)
+            assert std.perf.now_ns() - start >= 200 * MS
+        }
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "an editor that disappears in the middle of a reply ends the session with a broken pipe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = large_text()
+        for family in [Family.Unix, .Tcp] {
+            let (stream, editor) = connection(family)?
+            defer std.sys.Net.close_quiet(move stream)
+            let (first, ended) = scope {
+                let session = fork { serve_socket(stream, heme_concurrent.Options { grace_ms: 50 }) }
+                let decoder = heme.Decoder.new()
+                let first = try {
+                    request_flood(editor, text)?
+                    let reply = receive(editor, mut decoder)?
+                    wait_full(stream)?
+                    reply
+                }
+                std.sys.Net.close_quiet(move editor)
+                (first, session.join_ok())
+            }
+            assert first is .Ok(_)
+            assert ended is .Io(.BrokenPipe)
+        }
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "a cancelled host stops both an idle session and an unread reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let text = large_text()
+        for family in [Family.Unix, .Tcp] {
+            for flood in [false, true] {
+                let (stream, editor) = connection(family)?
+                defer std.sys.Net.close_quiet(move stream)
+                defer std.sys.Net.close_quiet(move editor)
+                let (first, ended) = scope {
+                    let session = fork { serve_socket(stream, .{}) }
+                    let decoder = heme.Decoder.new()
+                    let first = try {
+                        if flood { request_flood(editor, text)? } else { send(editor, [INITIALIZE])? }
+                        let reply = receive(editor, mut decoder)?
+                        if flood { wait_full(stream)? }
+                        reply
+                    }
+                    std.tasks.scope_token().cancel()
+                    (first, session.join_ok())
+                }
+                assert first is .Ok(_)
+                if flood {
+                    assert ended is .Io(.Other { code }) && code == std.os.ECANCELED
+                } else {
+                    assert ended is .Exit(1)
+                }
+            }
+        }
+    }
+}
+
+// Send INITIALIZE byte by byte, then bytes that end the session.
+priv fn send_damaged(editor: std.os.Fd, ending: [u8]) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = heme.frame(INITIALIZE)
+    for i in 0..wire.len() { std.sys.Net.send(editor, wire.view_range(i, i + 1))? }
+    let decoder = heme.Decoder.new()
+    let reply = receive(editor, mut decoder)?
+    std.sys.Net.send(editor, ending)?
+    std.sys.Net.shutdown_write(editor)?
+    reply
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "input may arrive in single bytes and a damaged frame ends the session" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for family in [Family.Unix, .Tcp] {
+            for (ending, error) in [("Content-Length: x\r\n\r\n", heme.FrameError.BadHeader), ("Content-Length: 9\r\n\r\n{", .Truncated)] {
+                let (stream, editor) = connection(family)?
+                defer std.sys.Net.close_quiet(move stream)
+                defer std.sys.Net.close_quiet(move editor)
+                let (ended, reply) = scope {
+                    let peer = fork { try send_damaged(editor, ending) }
+                    (serve_socket(stream, heme_concurrent.Options { grace_ms: 50 }), peer.join_ok())
+                }
+                assert reply_id(reply?)? == 1
+                let .Frame(found) = ended else { std.test.fail_msg("expected a frame error"); return }
+                assert "$found" == "$error"
+            }
+        }
+    }
+}
+
+priv fn read_echo(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn reads() -> heme.Reads { heme.Reads { hover: .Some(read_echo) } }
+
+priv fn serve_reads(stream: std.os.Fd) -> Ended needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let server = heme.Server.new(move Session {}, move heme.Handlers<Session> {})
+    try {
+        .Exit(provide { Socket(stream) } { heme_concurrent.serve_transport_parallel(mut server, reads, .{})? })
+    } catch {
+        std.sys.IoError { kind, .. } => .Io(kind),
+        heme.ProtocolError.InvalidOutput | heme.ReadsError.Empty | heme.ReadsError.AlreadyRegistered |
+            heme.ReadsError.Started | heme.ReadsError.Duplicate { .. } => .Protocol,
+        error => .Frame(error),
+    }
+}
+
+priv fn ask(editor: std.os.Fd, mut decoder: heme.Decoder, message: str) -> str
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    send(editor, [message.clone()])?
+    receive(editor, mut decoder)?
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "one process serves a TCP and a Unix editor side by side with parallel reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (tcp, tcp_editor) = connection(.Tcp)?
+        defer std.sys.Net.close_quiet(move tcp)
+        defer std.sys.Net.close_quiet(move tcp_editor)
+        let (unix, unix_editor) = connection(.Unix)?
+        defer std.sys.Net.close_quiet(move unix)
+        defer std.sys.Net.close_quiet(move unix_editor)
+        let (tcp_ended, unix_ended, answers) = scope {
+            let first = fork { serve_reads(tcp) }
+            let second = fork { serve_reads(unix) }
+            let answers = try {
+                let (a, b) = (heme.Decoder.new(), heme.Decoder.new())
+                let seen: Vec<str> = []
+                let _ = ask(tcp_editor, mut a, INITIALIZE)?
+                let _ = ask(unix_editor, mut b, INITIALIZE)?
+                send(tcp_editor, [INITIALIZED, open("same", "over TCP")])?
+                send(unix_editor, [INITIALIZED, open("same", "over Unix")])?
+                seen.push(ask(tcp_editor, mut a, hover_request(2, "same"))?)
+                seen.push(ask(unix_editor, mut b, hover_request(2, "same"))?)
+                // The other session goes on after this one has ended.
+                let _ = ask(unix_editor, mut b, SHUTDOWN)?
+                send(unix_editor, [EXIT])?
+                seen.push(ask(tcp_editor, mut a, hover_request(3, "same"))?)
+                let _ = ask(tcp_editor, mut a, SHUTDOWN)?
+                send(tcp_editor, [EXIT])?
+                seen
+            }
+            (first.join_ok(), second.join_ok(), answers)
+        }
+        assert tcp_ended is .Exit(0) && unix_ended is .Exit(0)
+        let texts: Vec<str> = [hover_text(answer)? for answer in answers?]
+        assert texts == ["over TCP", "over Unix", "over TCP"]
+    }
+}
+
+priv fn open_descriptors() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list("/proc/self/fd")?.len()
+}
+
+@tag("native", "threads")
+@target(os: "linux")
+@timeout(ms: 20000)
+test "serving leaves no descriptor behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let counts: Vec<u64> = []
+        for _ in 0..4 {
+            for family in [Family.Unix, .Tcp] {
+                let (stream, editor) = connection(family)?
+                defer std.sys.Net.close_quiet(move stream)
+                defer std.sys.Net.close_quiet(move editor)
+                send(editor, [INITIALIZE, SHUTDOWN, EXIT])?
+                assert serve_socket(stream, .{}) is .Exit(0)
+            }
+            // The task pool may open its own descriptors in the first round.
+            counts.push(open_descriptors()?)
+        }
+        assert counts[1] == counts[3]
+    }
+}

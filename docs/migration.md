@@ -133,6 +133,7 @@ Providers can keep returning full items. Heme now [shares repeated item fields](
 - [`Server.checked`](registration.md) reports incomplete registrations that `Server.new` turns off.
 - `Server.serve_stdio` behaves as before. The separate `heme_concurrent` package adds [live progress and cancellation](../README.md#report-progress-and-stop-early) and [optional parallel reads](parallel.md).
 - If you use `register_reads` or `serve_parallel`, both still work. To share validation between tests and the parallel runner, pass the same named `reads` function to `Server.checked_with_reads` and `heme_concurrent.serve_registered`. See [one server for both hosts](parallel.md#write-a-read-provider).
+- A host with its own socket `Transport` can use `heme_concurrent.net.Socket` instead. The package also sends large replies faster when an editor connects standard I/O through sockets. See [serving a socket](transports.md#serve-a-socket).
 - Tests keep working with the default editor. Select a [test profile](test-profiles.md) to try a smaller or larger set of capabilities.
 
 ## Older revisions

@@ -68,49 +68,64 @@ test "a session sends both replies before EOF" {
 
 `Duplex.pair(capacity)` reserves a limit of at least one byte **per direction**. If a conversation may exceed the limit, run the editor concurrently as well. `write` accepts a prefix and `write_all` waits for space. Use `close_write` to send EOF after the peer drains pending bytes. Use `close_read` to discard pending input and make the peer's next write fail with `BrokenPipe`. Either close wakes local and remote waiters for that direction. The opposite direction stays usable. Release both endpoints with `Duplex.close`.
 
-## Adapt a connected socket
+## Serve a socket
 
-Grant `.Net` to the package that owns the sockets. The runner still needs just `.Stdio`, `.Scheduler` and `.Tty`. For example, provide this layer around `serve_transport` for a nonblocking TCP or Unix-domain stream socket.
+The optional `heme_concurrent.net` package serves TCP and Unix-domain connections. Blood checks every function of a dependency against the capabilities granted to it, so sockets have a package of their own. An application that stays with `heme_concurrent.serve_stdio` never has to grant `.Net`. Use the same revision for all three packages.
+
+```sh
+blood pkg add https://github.com/Ameyanagi/heme-lsp.git \
+  --name heme_concurrent.net --branch main --path runner/net --caps Stdio,Scheduler,Tty,Net
+```
+
+| Provide | To serve |
+| --- | --- |
+| `heme_concurrent.net.Socket(stream)` | One connected TCP or Unix-domain stream socket |
+| `heme_concurrent.net.Stdio` | Standard I/O, with faster large replies if the editor connected it through sockets |
+
+Both work with every `serve_transport` function above. VS Code's language client can listen on a socket path or a local port and pass it to the server as `--pipe=PATH` or `--socket=PORT`. This entry point connects to either and otherwise serves standard I/O. A package that lists its own `caps` needs `.Net` there, and `.Env` to read the arguments.
+
+For a local VS Code extension, try `TransportKind.pipe` first. In one Linux test with the VS Code JSON-RPC client, a request over TCP loopback took about 41 ms when the client sent the frame header and body separately. The Unix socket path avoided that delay. Check your client and platform before choosing a transport.
 
 ```blood
-namespace threaded
-
-priv layer SocketTransport(fd: std.os.Fd): heme_concurrent.Transport
-    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let watch: heme_concurrent.FdWatch = heme_concurrent.FdWatch.open_duplex(fd)?
-    defer heme_concurrent.FdWatch.close_quiet(move watch)
-    fn wait_read(timeout_ns: Option<u64>) -> heme_concurrent.ReadReady fails { std.sys.IoError } {
-        watch.wait_read(timeout_ns)?
+// Connect to the editor if it is listening for this server.
+priv fn dial(args: Vec<str>) -> Option<std.os.Fd> from {}
+    needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    for arg in args {
+        if (try std.text.strip_prefix(arg, "--pipe=")) is .Ok(path) { return .Some(std.sys.Unix.connect(path)?) }
+        if (try std.text.strip_prefix(arg, "--socket=")) is .Ok(digits) {
+            let port: Option<u16> = try std.num.parse_u16(digits)
+            let .Some(port) = port else { fail std.sys.io(.Invalid, arg) }
+            return .Some(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+        }
     }
-    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-        std.sys.Net.recv_upto(fd, mut into, 65536)?
-    }
-    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
-        watch.wait_write(timeout_ns)?
-    }
-    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        std.sys.Net.send_vectored2(fd, bytes, b"")?
-    }
+    .None
 }
 
-@tag("native")
-test "the adapter borrows a connected socket" {
-    provide { std.sys.Host } {
-        let (stream, peer) = std.sys.Unix.pair_nonblocking()?
-        defer std.sys.Net.close_quiet(move stream)
-        defer std.sys.Net.close_quiet(move peer)
-        provide { SocketTransport(stream) } {
-            assert heme_concurrent.Transport.wait_write(1000000000)?
-            assert heme_concurrent.Transport.write(b"hi")? == 2
-        }
-        let buf = std.bytes.Bytes.new()
-        assert std.sys.Net.recv(peer, mut buf)? == 2
-        assert buf.to_str()? == "hi"
+priv fn serve<S: std.Storable>(mut server: heme.Server<S>, args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    let .Some(stream) = dial(args)? else {
+        return provide { heme_concurrent.net.Stdio } { heme_concurrent.serve_transport(mut server, .{})? }
     }
+    defer std.sys.Net.close_quiet(move stream)
+    provide { heme_concurrent.net.Socket(stream) } { heme_concurrent.serve_transport(mut server, .{})? }
+}
+
+pub fn main() -> u8 {
+    let .Ok(server) = try greeting_server() else { return 2 }
+    provide { std.sys.Host, std.tasks.PoolTasks } { serve(mut server, std.os.args()) ?? 1u8 }
 }
 ```
 
-`FdWatch.open_duplex(fd)` watches both directions independently. Use `FdWatch.open(input, output)` for separate descriptors. Closing a watch releases the two pollers. The host owns the descriptors and handles accepting connections, setting nonblocking mode, authentication and closing sockets.
+`Socket` borrows the descriptor and switches it to nonblocking mode. Your host opens or accepts the connection, checks who is on the other end and closes the descriptor afterwards. If you listen for editors yourself, give each accepted connection its own server. An editor that still sends when a TCP connection closes can miss the last reply. In that case call `std.sys.Net.shutdown_write(stream)` and wait for its EOF before closing.
+
+Editors such as Neovim and Node-based clients can connect a server's standard I/O through socketpairs. `heme_concurrent.serve_stdio` writes up to 4 KiB at a time. On Linux the optional `Stdio` layer offers a socket the whole remaining buffer. Pipes, files and other systems keep the smaller writes. Both socket layers suppress `SIGPIPE` on Linux. On macOS use a `Socket` descriptor opened by `std.sys.Net` or `std.sys.Unix`, which set the socket's signal policy on creation.
+
+In a checkout of this repository, compare the transports on your machine with this command.
+
+```sh
+blood test --frozen --release --show-output -k 'latency of a megabyte reply'
+```
 
 ## Implement a transport
 
@@ -122,5 +137,7 @@ The reader and writer run on separate tasks. A blocked reader must leave the wri
 | `read(mut into)` | Append to the existing buffer and report the exact byte count. Zero signals EOF. Return `WouldBlock` if no bytes are ready. Leave the buffer untouched on failure. |
 | `wait_write(timeout_ns)` | Return true if a write can make progress or report a broken pipe. Return false on timeout or interruption. |
 | `write(bytes)` | Accept a nonempty prefix and return its length. Report `WouldBlock` only when no bytes were accepted. Report `BrokenPipe` on a closed peer and suppress `SIGPIPE`. |
+
+`FdWatch.open_duplex(fd)` provides both waits for one descriptor and `FdWatch.open(input, output)` for two. Closing a watch releases its two pollers and leaves the descriptors to the host. The [socket layers](../runner/net/transport.blood) are a complete example.
 
 The runner rejects inconsistent counts with `Invalid` and a zero-byte write with `BrokenPipe`. Partial writes reset the `stall_ms` timer. A slow peer that accepts no bytes within that budget causes `TimedOut`. A host cancelling its scope signals callbacks even during the disconnect grace period. Providers must [check for cancellation](architecture.md#scheduling-boundary) for the session to finish promptly.
