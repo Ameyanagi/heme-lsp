@@ -1,0 +1,127 @@
+namespace downstream
+
+// Outline and navigation for a plain list of names, one on each line. Every
+// provider returns what it has not sent yet, for all kinds of editors.
+@derive(Copy)
+priv struct Names {}
+
+priv const NAMES: str = "name\nother\nname\nname"
+priv const NAMES_URI: str = "untitled:names"
+
+priv fn declared(doc: heme.Document, n: u64) -> Option<heme.LocationLink> {
+    let .Some(text) = doc.line(n) else { return .None }
+    let .Some(range) = doc.line_range(n, 0, text.len()) else { return .None }
+    .Some(doc.location_link(range, range))
+}
+
+priv fn find_definitions(mut _state: Names, ctx: heme.Context, at: heme.Position, mut client: heme.Client)
+    -> heme.Answer<heme.GotoResult> {
+    let name = ctx.document.line(at.line)
+    let found: Vec<heme.LocationLink> = []
+    for n in 0..ctx.document.line_count() {
+        if ctx.is_cancelled() { return .Empty }
+        if ctx.document.line(n) == name && declared(ctx.document, n) is .Some(link) { found.push(move link) }
+        client.stream(ctx, mut found)
+    }
+    .Value(.Links(move found))
+}
+
+priv fn fold_lines(mut _state: Names, ctx: heme.Context, _support: heme.FoldingSupport, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.FoldingRange>> {
+    let folds: Vec<heme.FoldingRange> = []
+    for n in 1..ctx.document.line_count() { folds.push(heme.FoldingRange.lines(n - 1, n)) }
+    .Value(move folds)
+}
+
+// The last lens is past the end of the document.
+priv fn count_lenses(mut _state: Names, ctx: heme.Context, mut client: heme.Client)
+    -> heme.Answer<Vec<heme.CodeLens>> {
+    let found: Vec<heme.CodeLens> = []
+    for line in [0u64, 99] {
+        let at = heme.Position { line, character: 0 }
+        found.push(heme.CodeLens.label(heme.Range { start: at, end: at }, "3 uses"))
+        client.stream(ctx, mut found)
+    }
+    .Value(move found)
+}
+
+priv fn names_server() -> heme.Server<Names> fails { heme.RegistrationError } {
+    heme.Server.checked(move Names {}, definition: .Some(find_definitions), partial_batch_size: 2,
+        structure: heme.StructureHandlers<Names> { folding_range: .Some(fold_lines) },
+        assists: heme.AssistHandlers<Names> { code_lenses: .Some(count_lenses) },
+    )?
+}
+
+priv fn paged() -> heme.TestRequestOptions {
+    heme.TestRequestOptions { partial_result_token: .Some(.Integer(7)) }
+}
+
+test "a definition search shows each name early, as links or as locations" {
+    let start = heme.Position { line: 0, character: 0 }
+    let modern = heme.TestClient.with_options(names_server()?, move heme.TestOptions { profile: .Modern })?
+    modern.open(NAMES_URI, "names", NAMES)?
+    modern.next_request(paged())?
+    let .Some(.Locations(rest)) = modern.definition(NAMES_URI, start)? else { assert false; return }
+    let links: Vec<Vec<heme.LocationLink>> = modern.partial_results(.Integer(7))?
+    assert rest.is_empty() && links.len() == 3
+    assert links[2].len() == 1 && links[2][0].target_selection_range.start.line == 3
+    modern.shutdown()?
+
+    // This editor has no link support. The provider does not have to know.
+    let minimal = heme.TestClient.with_options(names_server()?, move heme.TestOptions { profile: .Minimal })?
+    minimal.open(NAMES_URI, "names", NAMES)?
+    minimal.next_request(paged())?
+    let _ = minimal.definition(NAMES_URI, start)?
+    let places: Vec<Vec<heme.Location>> = minimal.partial_results(.Integer(7))?
+    assert places.len() == 3 && places[2][0].range.start.line == 3
+    // Without a token, the same search answers once.
+    let .Some(.Locations(all)) = minimal.definition(NAMES_URI, start)? else { assert false; return }
+    assert all.len() == 3 && minimal.messages().is_empty()
+    minimal.shutdown()?
+}
+
+@derive(Copy, std.Json)
+priv struct FoldLimit { @std.Json(rename: "rangeLimit") limit: u64 }
+
+@derive(Copy, std.Json)
+priv struct FoldPatch { @std.Json(rename: "foldingRange") folding_range: FoldLimit }
+
+test "a batch size splits a returned list without a change to its provider" {
+    let editor = heme.TestClient.new(names_server()?)?
+    editor.open(NAMES_URI, "names", NAMES)?
+    editor.next_request(paged())?
+    assert editor.folding_range(NAMES_URI)?.get()?.is_empty()
+    let pages: Vec<Vec<heme.FoldingRange>> = editor.partial_results(.Integer(7))?
+    assert pages.len() == 2 && pages[0].len() == 2 && pages[1].len() == 1
+    editor.shutdown()?
+
+    // The limit of an editor covers the whole document, not one part.
+    let options = heme.TestOptions {}
+    options.patch_capability_group(.TextDocument, FoldPatch { folding_range: FoldLimit { limit: 2 } })?
+    let limited = heme.TestClient.with_options(names_server()?, move options)?
+    limited.open(NAMES_URI, "names", NAMES)?
+    limited.next_request(paged())?
+    assert limited.folding_range(NAMES_URI)?.get()?.is_empty()
+    let kept: Vec<Vec<heme.FoldingRange>> = limited.partial_results(.Integer(7))?
+    assert kept.len() == 1 && kept[0].len() == 2
+    limited.shutdown()?
+}
+
+test "an invalid item fails the request even after valid parts" {
+    let editor = heme.TestClient.new(names_server()?)?
+    editor.open(NAMES_URI, "names", NAMES)?
+    editor.next_request(paged())?
+    let answer = try editor.code_lenses(NAMES_URI)
+    assert answer is .Err(.Rejected { code, .. }) && code == -32603
+    let pages: Vec<Vec<heme.CodeLens>> = editor.partial_results(.Integer(7))?
+    assert pages.len() == 1 && pages[0][0].range.start.line == 0
+    // The next request starts afresh.
+    assert editor.folding_range(NAMES_URI)?.get()?.len() == 3
+    editor.shutdown()?
+}
+
+test "a checked server refuses a batch size that no provider can use" {
+    let idle = try heme.Server.checked(move Names {}, partial_batch_size: 2)
+    let .Err(error) = move idle else { assert false; return }
+    assert error.field == "partial_batch_size"
+}

@@ -136,6 +136,8 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `type_definition` | `textDocument/typeDefinition` | `Position` | `Answer<GotoResult>` |
 | `implementation` | `textDocument/implementation` | `Position` | `Answer<GotoResult>` |
 
+A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
+
 For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics, edits and handlers that change service state stay on the service thread.
 
 `ctx.support` holds the same `heme.ReadSupport` as `client.support().reads` in ordinary callbacks. Use `ctx.support.hover_markdown` to skip expensive Markdown formatting or `ctx.support.definition_links` to decide whether to compute an origin range. Heme still adapts the result if you always supply both forms. The worker gets these choices with its snapshot, without parsing capability JSON.

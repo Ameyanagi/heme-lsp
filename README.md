@@ -175,7 +175,7 @@ priv fn symbols(mut _state: Greeting, ctx: heme.Context, mut client: heme.Client
 }
 ```
 
-`ctx.flush` sends queued progress and messages while the callback keeps running. Heme ends the progress before the response. See [progress and partial results](docs/client.md#work-done-progress) for percentages and work that outlives a request.
+`ctx.flush` sends queued progress and messages while the callback keeps running. Heme ends the progress before the response. See [work-done progress](docs/client.md#work-done-progress) for percentages and work that outlives a request, and [partial results](docs/partial-results.md) to show matches during a search.
 
 Flushing and cancellation take effect under the optional `heme_concurrent` runner. `Server.serve_stdio` reads the next message only after a callback returns, so messages wait for the return and a cancellation arrives too late. Add the runner next to `heme`, using the same revision for both.
 
@@ -225,6 +225,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Describe changes or ask before applying them | `ChangeAnnotation` | [Change annotations](docs/change-annotations.md) |
 | Insert interactive snippets or inspect workspace edit support | `SnippetTextEdit`, `Workspace.workspace_edit_support` | [Snippet text edits](docs/snippet-edits.md) |
 | Navigate, outline and fold | `definition`, `references`, `document_symbols`, `structure` | [Navigation and structure](docs/structure.md) |
+| Show the first matches of a slow search early | `Client.stream`, `partial_batch_size` | [Partial results](docs/partial-results.md) |
 | Color tokens and show inlay hints or debugger values | `semantic` | [Semantic features](docs/semantic.md) |
 | Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |
 | Let a command wait for a prompt or edit acknowledgement | `project.execute_command_roundtrip` | [Editor round trips](docs/roundtrips.md) |

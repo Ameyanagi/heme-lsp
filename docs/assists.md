@@ -79,6 +79,8 @@ test "the editor can resolve a lens after an emoji" {
 }
 ```
 
+To show links or lenses while a slow provider is still running, [send them in parts](partial-results.md).
+
 For an eager lens, set `command: .Some(command)` when constructing the item. An eager link uses `heme.DocumentLink { range, target: .Some(uri) }`. Omit the target or command only if its resolver is registered. Heme advertises `resolveProvider` separately for links and lenses. A resolver alone leaves the feature disabled.
 
 `resolve_document_link` returns `heme.DocumentLinkResolution`, where omitted fields keep what the editor sent. Use `heme.DocumentLinkResolution.target(uri)` for only a target URI, `heme.DocumentLinkResolution.with_tooltip(uri, tooltip)` for both, or `heme.DocumentLinkResolution.tooltip(tooltip)` to supply or update only the tooltip on an existing link. Check `workspace.settings.document_link_tooltip_support()` if computing a tooltip is expensive. Link tooltips may span multiple lines (including `\n`, `\r`, and `\t`) and contain Unicode; Heme rejects blank/whitespace-only tooltips, non-formatting control characters (`0x00`–`0x1F` other than `\t`/`\n`/`\r`, `0x7F`, and `0x80`–`0x9F`), and non-string/structured JSON values on both provider output and inbound `documentLink/resolve`. Valid tooltips travel only to editors offering `textDocument.documentLink.tooltipSupport` and are omitted on downlevel while preserving the links.

@@ -1,0 +1,546 @@
+namespace conformance
+
+// Every list that a provider can send in parts. The expected JSON and the
+// expected parts below come from the LSP 3.18 text and never read Heme's rules.
+@derive(Copy, Eq, Show)
+priv enum ShelfKind { References, Locations, Links, Marks, Folds, DocumentLinks, Lenses }
+
+// The search finds item n on line n % 5. It streams pages of these sizes and
+// returns the rest. A misplaced item is on a line that does not exist.
+@derive(Eq, Show, std.Json)
+priv struct ShelfScript {
+    sizes: Vec<u64> = []
+    rest: u64 = 0
+    bad: Option<u64> = .None
+}
+
+priv struct Shelf { script: ShelfScript = ShelfScript {}, lazy: bool = false }
+
+priv const SHELF_URI: str = "file:///p.txt"
+
+priv fn shelf_span(n: u64) -> heme.Range {
+    heme.Range { start: .{ line: n, character: 0 }, end: .{ line: n, character: 1 } }
+}
+
+priv fn shelf_uri(n: u64) -> str { if n % 2 == 0 || n > 4 { SHELF_URI.clone() } else { "lib:$n" } }
+
+priv fn shelf_place(n: u64, _lazy: bool) -> heme.Location { heme.Location { uri: shelf_uri(n), range: shelf_span(n) } }
+
+priv fn shelf_target(n: u64, _lazy: bool) -> heme.LocationLink {
+    heme.LocationLink {
+        origin_selection_range: if n % 2 == 0 { .Some(shelf_span(0)) } else { .None }, target_uri: shelf_uri(n)
+        target_range: .{ start: .{ line: n, character: 0 }, end: .{ line: n + 1, character: 0 } }
+        target_selection_range: shelf_span(n)
+    }
+}
+
+priv fn shelf_mark(n: u64, _lazy: bool) -> heme.DocumentHighlight {
+    let kind: Option<heme.DocumentHighlightKind> = match n {
+        0 => .Some(.Text), 1 => .Some(.Read), 2 => .Some(.Write), _ => .None
+    }
+    heme.DocumentHighlight { range: shelf_span(n), kind }
+}
+
+priv fn shelf_fold(n: u64, _lazy: bool) -> heme.FoldingRange {
+    let fold = match n {
+        1 => heme.FoldingRange.from_range(shelf_span(1)),
+        4 => heme.FoldingRange.from_range(.{ start: .{ line: 4, character: 0 }, end: .{ line: 5, character: 1 } }),
+        _ => heme.FoldingRange.lines(n, n + 1),
+    }
+    if n == 0 { fold.kind = .Some(.Region); fold.collapsed_text = .Some("A") }
+    if n == 2 { fold.kind = .Some(.Comment) }
+    if n == 3 { fold.kind = .Some(.Other("custom")) }
+    fold
+}
+
+priv fn shelf_link(n: u64, lazy: bool) -> heme.DocumentLink {
+    let link = heme.DocumentLink { range: shelf_span(n) }
+    if n % 2 == 0 { link.tooltip = .Some("T$n") }
+    if lazy && n == 3 { link.set_data(n) } else { link.target = .Some("lib:$n") }
+    link
+}
+
+priv fn shelf_lens(n: u64, lazy: bool) -> heme.CodeLens {
+    if !lazy || n != 3 { return heme.CodeLens.label(shelf_span(n), "$n uses") }
+    let lens = heme.CodeLens { range: shelf_span(n) }
+    lens.set_data(n)
+    lens
+}
+
+priv fn shelf_search<T: std.Storable>(shelf: Shelf, item: fn(u64, bool) -> T, send: |mut Vec<T>|) -> heme.Answer<Vec<T>> {
+    let found: Vec<T> = []
+    let n: u64 = 0
+    let pages = shelf.script.sizes.clone()
+    pages.push(shelf.script.rest)
+    for i in 0..pages.len() {
+        for _ in 0..pages[i] {
+            found.push(item(if shelf.script.bad == .Some(n) { 90 } else { n % 5 }, shelf.lazy))
+            n += 1
+        }
+        if i + 1 < pages.len() { send(mut found) }
+    }
+    if found.is_empty() { .Empty } else { .Value(move found) }
+}
+
+priv fn shelf_references(mut s: Shelf, ctx: heme.Context, _p: heme.ReferenceParams, mut c: heme.Client)
+    -> heme.Answer<Vec<heme.Location>> {
+    shelf_search(s, shelf_place) { mut found => c.stream(ctx, mut found) }
+}
+
+priv fn shelf_locations(mut s: Shelf, ctx: heme.Context, _at: heme.Position, mut c: heme.Client)
+    -> heme.Answer<heme.GotoResult> {
+    match shelf_search(s, shelf_place, { mut found => c.stream(ctx, mut found) }) {
+        .Value(items) => .Value(.Locations(move items)), _ => .Empty
+    }
+}
+
+priv fn shelf_links(mut s: Shelf, ctx: heme.Context, _at: heme.Position, mut c: heme.Client)
+    -> heme.Answer<heme.GotoResult> {
+    match shelf_search(s, shelf_target, { mut found => c.stream(ctx, mut found) }) {
+        .Value(items) => .Value(.Links(move items)), _ => .Empty
+    }
+}
+
+priv fn shelf_marks(mut s: Shelf, ctx: heme.Context, _at: heme.Position, mut c: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    shelf_search(s, shelf_mark) { mut found => c.stream(ctx, mut found) }
+}
+
+priv fn shelf_folds(mut s: Shelf, ctx: heme.Context, _support: heme.FoldingSupport, mut c: heme.Client)
+    -> heme.Answer<Vec<heme.FoldingRange>> {
+    shelf_search(s, shelf_fold) { mut found => c.stream(ctx, mut found) }
+}
+
+priv fn shelf_document_links(mut s: Shelf, ctx: heme.Context, mut c: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentLink>> {
+    shelf_search(s, shelf_link) { mut found => c.stream(ctx, mut found) }
+}
+
+priv fn shelf_lenses(mut s: Shelf, ctx: heme.Context, mut c: heme.Client) -> heme.Answer<Vec<heme.CodeLens>> {
+    shelf_search(s, shelf_lens) { mut found => c.stream(ctx, mut found) }
+}
+
+// What an editor declares. Lazy items need a resolver on the server's side.
+@derive(Copy, Eq, Show)
+priv struct ShelfEditor {
+    links: bool = false
+    lines: bool = false
+    limit: Option<u64> = .None
+    texts: bool = false
+    kinds: bool = false
+    tooltips: bool = false
+    lazy: bool = false
+}
+
+priv fn shelf_server(method: str, kind: ShelfKind, caps: str, lazy: bool, batch: u64) -> heme.Server<Shelf>
+    fails { heme.ProtocolError, heme.CustomRouteError } {
+    let handlers = heme.Handlers<Shelf> { partial_batch_size: batch }
+    let goto: fn(mut Shelf, heme.Context, heme.Position, mut heme.Client) -> heme.Answer<heme.GotoResult> =
+        if kind is .Links { shelf_links } else { shelf_locations }
+    match method {
+        "references" => { handlers.references = .Some(shelf_references) },
+        "definition" => { handlers.definition = .Some(goto) },
+        "declaration" => { handlers.structure.declaration = .Some(goto) },
+        "typeDefinition" => { handlers.structure.type_definition = .Some(goto) },
+        "implementation" => { handlers.structure.implementation = .Some(goto) },
+        "documentHighlight" => { handlers.structure.document_highlight = .Some(shelf_marks) },
+        "foldingRange" => { handlers.structure.folding_range = .Some(shelf_folds) },
+        "documentLink" => { handlers.assists.document_links = .Some(shelf_document_links) },
+        _ => { handlers.assists.code_lenses = .Some(shelf_lenses) },
+    }
+    if lazy {
+        handlers.assists.resolve_document_link = .Some({ mut _s, _w, _link, mut _c => .Empty })
+        handlers.assists.resolve_code_lens = .Some({ mut _s, _w, _lens, mut _c => .Empty })
+    }
+    handlers.custom_notification("test/shelf", { mut s, _w, params, mut _c =>
+        if (try params.decode<ShelfScript>()) is .Ok(next) { s.script = next.clone() }
+    })?
+    let server = heme.Server.new(move Shelf { lazy }, move handlers)
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"textDocument":{EDITOR}}}}"#
+        .replace("EDITOR", caps))?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///p.txt","languageId":"t","version":1,"text":"a\nb\nc\nd\ne\nf"}}}"#)?
+    server
+}
+
+// The value of each partial result, then the result or the error of the reply.
+@derive(Eq, Show)
+priv struct ShelfReply { parts: Vec<str> = [], result: str = "" }
+
+priv fn shelf_ask(mut server: heme.Server<Shelf>, method: str, script: ShelfScript, token: bool) -> ShelfReply
+    from {} fails { heme.ProtocolError, std.json.Bad } {
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"test/shelf","params":SCRIPT}"#
+        .replace("SCRIPT", std.json.encode(script)))?
+    let params = r#"{"textDocument":{"uri":"file:///p.txt"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}TOKEN}"#
+        .replace("TOKEN", if token { r#","partialResultToken":"part""# } else { "" })
+    let reply = ShelfReply {}
+    for bytes in server.handle(symbol_call("textDocument/$method", params))? {
+        let message = std.json.Value.parse_bytes(bytes)?
+        if tower_at(message, "id") is .Some(id) {
+            // A second reply, or a part after the reply, cannot match any expectation.
+            let outcome = if tower_at(message, "error.code") is .Some(code) { "error ${code.encode()}" }
+                else { symbol_sorted(tower_at(message, "result") ?? .Null) }
+            reply.result = if id.encode() == "9" && reply.result.is_empty() { outcome } else { "unexpected reply" }
+        } else if !reply.result.is_empty() || (tower_at(message, "params.token") ?? .Null).encode() != "\"part\"" {
+            reply.result = "unexpected message"
+        } else { reply.parts.push(symbol_sorted(tower_at(message, "params.value") ?? .Null)) }
+    }
+    reply
+}
+
+priv fn shelf_span_json(n: u64) -> str {
+    r#"{"start":{"line":N,"character":0},"end":{"line":N,"character":1}}"#.replace("N", "$n")
+}
+
+// None is a fold this editor cannot show.
+priv fn shelf_json(kind: ShelfKind, n: u64, e: ShelfEditor) -> Option<str> from {} {
+    let span = shelf_span_json(n)
+    let uri = shelf_uri(n)
+    let last = n + 1
+    .Some(match kind {
+        .References | .Locations => "{\"uri\":\"$uri\",\"range\":$span}",
+        .Links => if e.links {
+            let origin = if n % 2 == 0 { "\"originSelectionRange\":${shelf_span_json(0)}," } else { "" }
+            let full = "{\"start\":{\"line\":$n,\"character\":0},\"end\":{\"line\":$last,\"character\":0}}"
+            "{$origin\"targetUri\":\"$uri\",\"targetRange\":$full,\"targetSelectionRange\":$span}"
+        } else { "{\"uri\":\"$uri\",\"range\":$span}" },
+        .Marks => if n < 3 { "{\"range\":$span,\"kind\":$last}" } else { "{\"range\":$span}" },
+        .Folds => {
+            if n == 1 && e.lines { return .None }
+            let end = if n == 1 { 1 } else { last }
+            let columns = if (n == 1 || n == 4) && !e.lines { "\"startCharacter\":0,\"endCharacter\":1," } else { "" }
+            let name = if n == 0 { "region" } else { "comment" }
+            // This editor lists regions only. One without a list knows just the
+            // predefined kinds and makes no promise about any other.
+            let shown = if n == 0 || (n == 2 && !e.kinds) { "\"kind\":\"$name\"," } else { "" }
+            let text = if n == 0 && e.texts { "\"collapsedText\":\"A\"," } else { "" }
+            "{$columns$shown$text\"startLine\":$n,\"endLine\":$end}"
+        },
+        .DocumentLinks => {
+            let tip = if n % 2 == 0 && e.tooltips { "\"tooltip\":\"T$n\"," } else { "" }
+            if e.lazy && n == 3 { "{$tip\"range\":$span,\"data\":3}" } else { "{$tip\"range\":$span,\"target\":\"lib:$n\"}" }
+        },
+        .Lenses => if e.lazy && n == 3 { "{\"range\":$span,\"data\":3}" }
+            else { "{\"range\":$span,\"command\":{\"title\":\"$n uses\",\"command\":\"\"}}" },
+    })
+}
+
+priv const SHELF_INVALID: str = "error -32603"
+
+// Items a..b of the search as this editor should see them. seen counts the
+// items it already has, because a folding limit applies to the whole document.
+priv fn shelf_shown(kind: ShelfKind, e: ShelfEditor, a: u64, b: u64, seen: u64) -> Vec<str> from {} fails { std.json.Bad } {
+    let shown: Vec<str> = []
+    for n in a..b {
+        if e.limit is .Some(limit) && seen + shown.len() >= limit { break }
+        if shelf_json(kind, n % 5, e) is .Some(text) { shown.push(symbol_sorted(std.json.Value.parse(text)?)) }
+    }
+    shown
+}
+
+priv fn shelf_split(items: Vec<str>, batch: u64, mut parts: Vec<str>) {
+    let size = if batch == 0 { items.len() } else { batch }
+    let at: u64 = 0
+    while at < items.len() {
+        let end = std.num.min(at + size, items.len())
+        parts.push("[${std.text.join(items[at..end].to_vec(), ",")}]")
+        at = end
+    }
+}
+
+// The rules of the protocol. Parts append to one list. Once there is any part,
+// the reply holds no items. A mistake anywhere fails the request.
+priv fn shelf_expected(kind: ShelfKind, e: ShelfEditor, batch: u64, script: ShelfScript, token: bool) -> ShelfReply
+    from {} fails { std.json.Bad } {
+    let expected = ShelfReply {}
+    let at: u64 = 0
+    let seen: u64 = 0
+    let started = false
+    if token {
+        for size in script.sizes {
+            if size == 0 { continue }
+            started = true
+            if script.bad is .Some(n) && n >= at && n < at + size { return ShelfReply { parts: expected.parts, result: SHELF_INVALID } }
+            let shown = shelf_shown(kind, e, at, at + size, seen)?
+            seen += shown.len()
+            shelf_split(shown, batch, mut expected.parts)
+            at += size
+        }
+    }
+    let total = script.rest
+    for size in script.sizes { total += size }
+    let left = total - at
+    let shown = shelf_shown(kind, e, at, total, seen)?
+    if script.bad is .Some(n) && n >= at && n < total { expected.result = SHELF_INVALID; return expected }
+    if started || (token && batch > 0 && left > batch) {
+        shelf_split(shown, batch, mut expected.parts)
+        expected.result = "[]"
+    } else { expected.result = if left == 0 { "null" } else { "[${std.text.join(shown, ",")}]" } }
+    expected
+}
+
+priv fn shelf_scripts() -> Vec<ShelfScript> {
+    [
+        ShelfScript { rest: 5 }, ShelfScript { rest: 2 }, ShelfScript { sizes: [2], rest: 3 }, ShelfScript { sizes: [5] },
+        ShelfScript { sizes: [1, 3], rest: 1 }, ShelfScript { sizes: [0] }, ShelfScript { sizes: [2], rest: 3, bad: .Some(4) },
+    ]
+}
+
+priv fn shelf_matrix() -> heme_verify.Matrix {
+    let matrix = heme_verify.Matrix.new()
+    matrix.expect_each("the parts and the reply match the specification")
+    for site in ["one reply without a token", "an empty array ends a stream", "a part is never empty"] {
+        matrix.expect(.Always, site)
+    }
+    for site in ["a list that fits in one batch", "parts from the search", "a returned list in batches",
+        "a mistake after valid parts", "no result"] { matrix.expect(.Reachable, site) }
+    matrix
+}
+
+// Ask one server for every script, with and without a token. The marks name
+// what this editor and this server contribute to the matrix.
+priv fn shelf_cases(mut matrix: heme_verify.Matrix, method: str, kind: ShelfKind, caps: str, e: ShelfEditor, marks: Vec<str>)
+    needs { std.test.Asserts } fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    for batch in [0u64, 2] {
+        let server = shelf_server(method, kind, caps, e.lazy, batch)?
+        for script in shelf_scripts() { for token in [false, true] {
+            let reply = shelf_ask(mut server, method, script, token)?
+            let expected = shelf_expected(kind, e, batch, script, token)?
+            std.test.assert_eq("$method {$caps} batch $batch token $token script ${std.json.encode(script)}", reply, expected)
+            let _ = matrix.always("the parts and the reply match the specification", reply == expected)
+            for part in reply.parts { let _ = matrix.always("a part is never empty", part.len() > 2) }
+            let failed = reply.result.starts_with("error")
+            if !token { let _ = matrix.always("one reply without a token", reply.parts.is_empty()) }
+            else if reply.parts.is_empty() {
+                if reply.result.starts_with("[{") { matrix.reachable("a list that fits in one batch") }
+            } else if !failed {
+                let _ = matrix.always("an empty array ends a stream", reply.result == "[]")
+                matrix.reachable(if script.sizes.is_empty() { "a returned list in batches" } else { "parts from the search" })
+            } else { matrix.reachable("a mistake after valid parts") }
+            if reply.result == "null" { matrix.reachable("no result") }
+            for mark in marks { matrix.reachable(mark) }
+            matrix.case_checked()
+        } }
+    }
+}
+
+priv const SHELF_GOTO: [str; 4] = ["definition", "declaration", "typeDefinition", "implementation"]
+
+// Each location method reads its own flag. The other three declare the opposite.
+priv fn shelf_link_caps(method: str, offer: str) -> str {
+    let others = if offer.contains("true") { r#"{"linkSupport":false}"# } else { r#"{"linkSupport":true}"# }
+    let members = ["\"$name\":${if name == method { offer } else { others }}" for name in SHELF_GOTO]
+    std.text.join(members, ",")
+}
+
+priv fn shelf_targets_matrix(methods: Vec<str>, name: str) -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let matrix = shelf_matrix()
+    matrix.expect(.Reachable, "links")
+    matrix.expect(.Reachable, "links sent as locations")
+    let cases: u64 = 0
+    for method in methods {
+        for offer in [r#"{"linkSupport":true}"#, "{}", r#"{"linkSupport":false}"#, r#"{"linkSupport":"yes"}"#] {
+            let e = ShelfEditor { links: offer.contains("true") }
+            for kind in [ShelfKind.Locations, .Links] {
+                let marks: Vec<str> = if kind is .Locations { [] } else if e.links { ["links"] } else { ["links sent as locations"] }
+                shelf_cases(mut matrix, method, kind, shelf_link_caps(method, offer), e, marks)?
+                cases += 28
+            }
+        }
+    }
+    matrix.finish(name, cases)
+}
+
+priv fn shelf_jumps_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    shelf_targets_matrix(["definition", "declaration"], "Definitions and declarations in parts")?
+}
+
+priv fn shelf_types_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    shelf_targets_matrix(["typeDefinition", "implementation"], "Types and implementations in parts")?
+}
+
+priv fn shelf_items_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let matrix = shelf_matrix()
+    for site in ["tooltips", "no tooltips", "lazy items"] { matrix.expect(.Reachable, site) }
+    shelf_cases(mut matrix, "references", .References, "", ShelfEditor {}, [])?
+    shelf_cases(mut matrix, "documentHighlight", .Marks, "", ShelfEditor {}, [])?
+    for lazy in [false, true] {
+        let marks: Vec<str> = if lazy { ["lazy items"] } else { [] }
+        shelf_cases(mut matrix, "codeLens", .Lenses, "", ShelfEditor { lazy }, marks)?
+        for offer in ["true", "false", "1", ""] {
+            let caps = if offer.is_empty() { "" } else { "\"documentLink\":{\"tooltipSupport\":$offer}" }
+            let offered = marks.clone()
+            offered.push(if offer == "true" { "tooltips" } else { "no tooltips" })
+            shelf_cases(mut matrix, "documentLink", .DocumentLinks, caps, ShelfEditor { lazy, tooltips: offer == "true" }, offered)?
+        }
+    }
+    matrix.finish("References, highlights, links and lenses in parts", 336)
+}
+
+priv fn shelf_fold_caps(e: ShelfEditor) -> str {
+    let caps = "\"lineFoldingOnly\":${e.lines}"
+    if e.limit is .Some(n) { caps.push(",\"rangeLimit\":$n") }
+    if e.texts { caps.push(r#","foldingRange":{"collapsedText":true}"#) }
+    if e.kinds { caps.push(r#","foldingRangeKind":{"valueSet":["region"]}"#) }
+    "\"foldingRange\":{$caps}"
+}
+
+priv fn shelf_folds_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let matrix = shelf_matrix()
+    for site in ["a limit across parts", "whole lines", "labels", "listed kinds"] { matrix.expect(.Reachable, site) }
+    for lines in [false, true] { for limit in [Option<u64>.None, .Some(3), .Some(1)] {
+        for texts in [false, true] { for kinds in [false, true] {
+            let marks: Vec<str> = if lines { ["whole lines"] } else { [] }
+            if limit.is_some() { marks.push("a limit across parts") }
+            if texts { marks.push("labels") }
+            if kinds { marks.push("listed kinds") }
+            let e = ShelfEditor { lines, limit, texts, kinds }
+            shelf_cases(mut matrix, "foldingRange", .Folds, shelf_fold_caps(e), e, marks)?
+        } }
+    } }
+    matrix.finish("Folds in parts", 672)
+}
+
+priv fn partial_list_matrices() -> Vec<heme_verify.MatrixCoverage> needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    [shelf_jumps_matrix()?, shelf_types_matrix()?, shelf_items_matrix()?, shelf_folds_matrix()?]
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "definitions and declarations in parts match every link preference" {
+    let _ = shelf_jumps_matrix()?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "types and implementations in parts match every link preference" {
+    let _ = shelf_types_matrix()?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "references, highlights, links and lenses in parts match every capability" {
+    let _ = shelf_items_matrix()?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "folds in parts match every preference of the editor" {
+    let _ = shelf_folds_matrix()?
+}
+
+// Random pages, batches and mistakes for every method and editor.
+@derive(Show)
+priv struct ShelfTrial { route: u64, editor: ShelfEditor, batch: u64, script: ShelfScript }
+
+@derive(Copy, Eq, Show)
+priv enum ShelfFault { None, KeepsLastPart, LimitsEachPart, KeepsLinks, ForgivesLaterParts }
+
+priv fn shelf_route(i: u64) -> (str, ShelfKind) {
+    match i {
+        0 => ("references", .References), 1 => ("documentHighlight", .Marks), 2 | 3 => ("foldingRange", .Folds),
+        4 => ("documentLink", .DocumentLinks), 5 => ("codeLens", .Lenses),
+        _ => (SHELF_GOTO[i % 4].clone(), if i < 10 { .Locations } else { .Links }),
+    }
+}
+
+priv fn draw_shelf(mut t: std.Tape) -> ShelfTrial from {} {
+    let bits = t.pick(64)
+    let script = ShelfScript { sizes: [t.pick(4) for _ in 0..t.pick(5)], rest: t.pick(5) }
+    let total = script.rest
+    for size in script.sizes { total += size }
+    if total > 0 && t.pick(4) == 0 { script.bad = .Some(t.pick(total)) }
+    ShelfTrial {
+        route: t.pick(14), batch: t.pick(4), script
+        editor: ShelfEditor {
+            links: bits & 1 != 0, lines: bits & 2 != 0, texts: bits & 4 != 0, kinds: bits & 8 != 0
+            tooltips: bits & 16 != 0, lazy: bits & 32 != 0
+            limit: if t.pick(2) == 0 { .None } else { .Some(t.pick(7)) }
+        }
+    }
+}
+
+priv fn shelf_editor(kind: ShelfKind, e: ShelfEditor) -> ShelfEditor {
+    ShelfEditor { limit: if kind is .Folds { e.limit } else { .None }, ..e }
+}
+
+// Append the parts the way an editor does. The reply that ends them adds nothing.
+priv fn shelf_appended(reply: ShelfReply) -> str {
+    if reply.parts.is_empty() || reply.result.starts_with("error") { return reply.result.clone() }
+    if reply.result != "[]" { return "items after the last part" }
+    let items = [part[1..part.len() - 1].clone() for part in reply.parts]
+    "[${std.text.join(items, ",")}]"
+}
+
+@derive(Eq, Show)
+priv struct ShelfOutcome { appended: str = "", whole: str = "" }
+
+priv fn shelf_trial(x: ShelfTrial) -> ShelfOutcome from {} {
+    let (method, kind) = shelf_route(x.route)
+    let e = shelf_editor(kind, x.editor)
+    let caps = match kind {
+        .Folds => shelf_fold_caps(e), .DocumentLinks => "\"documentLink\":{\"tooltipSupport\":${e.tooltips}}",
+        .Links => shelf_link_caps(method, "{\"linkSupport\":${e.links}}"), _ => "",
+    }
+    let ready: Option<heme.Server<Shelf>> = try shelf_server(method, kind, caps, e.lazy, x.batch)
+    let .Some(server) = move ready else { return ShelfOutcome { whole: "no reply" } }
+    let streamed: Option<ShelfReply> = try shelf_ask(mut server, method, x.script, true)
+    let complete: Option<ShelfReply> = try shelf_ask(mut server, method, x.script, false)
+    let (.Some(parts), .Some(whole)) = (move streamed, move complete) else { return ShelfOutcome { whole: "no reply" } }
+    ShelfOutcome { appended: shelf_appended(parts), whole: if whole.parts.is_empty() { whole.result } else { "" } }
+}
+
+priv fn shelf_reference(x: ShelfTrial, fault: ShelfFault) -> ShelfOutcome from {} {
+    let (_, kind) = shelf_route(x.route)
+    let e = shelf_editor(kind, x.editor)
+    let .Ok(whole) = try shelf_expected(kind, e, 0, x.script, false) else { return ShelfOutcome {} }
+    let outcome = ShelfOutcome { appended: whole.result.clone(), whole: whole.result }
+    if fault is .None { return outcome }
+    // Rebuild the streamed list with one rule broken.
+    let items: Vec<str> = []
+    let at: u64 = 0
+    let last: Vec<str> = []
+    let pages = x.script.sizes.clone()
+    pages.push(x.script.rest)
+    for size in pages {
+        let seen = if fault is .LimitsEachPart { 0 } else { items.len() }
+        let shape = ShelfEditor { links: e.links || (fault is .KeepsLinks && at > 0), ..e }
+        let .Ok(shown) = try shelf_shown(kind, shape, at, at + size, seen) else { return ShelfOutcome {} }
+        let forgiven = fault is .ForgivesLaterParts && at > 0
+        if x.script.bad is .Some(n) && n >= at && n < at + size && !forgiven { return outcome }
+        at += size
+        if !shown.is_empty() { last = shown.clone() }
+        for text in shown { items.push(text.clone()) }
+    }
+    if at > 0 { outcome.appended = "[${std.text.join(if fault is .KeepsLastPart { last } else { items }, ",")}]" }
+    outcome
+}
+
+@tag("property")
+test "random parts of every list append to its complete reply" (seed: u64, mut t: std.Tape) {
+    let x = draw_shelf(mut t)
+    std.test.assert_eq("$x", shelf_trial(x), shelf_reference(x, .None))
+}
+
+@tag("model", "native")
+test "the comparison of random parts notices each broken rule" {
+    let options = verify.TrialOptions { name: "partial-lists", seed: 318, trials: 512 }
+    let checked = verify.check_compare<ShelfTrial, ShelfOutcome>(options, draw_shelf, shelf_trial,
+        { x: ShelfTrial => shelf_reference(x, .None) })
+    checked.assert_ok()
+    assert checked is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [ShelfFault.KeepsLastPart, .LimitsEachPart, .KeepsLinks, .ForgivesLaterParts] {
+        let wrong = verify.check_compare<ShelfTrial, ShelfOutcome>(options, draw_shelf, shelf_trial,
+            { x: ShelfTrial => shelf_reference(x, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}

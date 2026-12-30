@@ -1,0 +1,562 @@
+namespace heme
+
+// One search finds item n on line n of a document with one letter per line.
+// It streams pages of these sizes and returns the rest as its answer.
+priv struct Pages {
+    sizes: Vec<u64> = []
+    rest: u64 = 0
+    // This item covers a line outside the document.
+    bad: Option<u64> = .None
+    failure: Option<str> = .None
+    // Log messages queued before the search starts.
+    chatter: u64 = 0
+    kept: Vec<u64> = []
+    calls: u64 = 0
+}
+
+priv const PAGE_LINES: str = r#"a\nb\nc\nd\ne\nf\ng\nh\ni\nj"#
+priv const PAGE_METHODS: [str; 9] = [
+    "textDocument/references", "textDocument/definition", "textDocument/declaration",
+    "textDocument/typeDefinition", "textDocument/implementation", "textDocument/documentHighlight",
+    "textDocument/foldingRange", "textDocument/documentLink", "textDocument/codeLens",
+]
+
+priv fn page_line(state: Pages, n: u64) -> u64 { if state.bad == .Some(n) { 99 } else { n } }
+
+priv fn page_span(line: u64) -> Range { Range { start: pos(line, 0), end: pos(line, 1) } }
+
+priv fn search_pages<T: PartialItem + std.Json + std.Storable>(mut state: Pages, ctx: Context, mut client: Client,
+    item: fn(Document, u64) -> T) -> Answer<Vec<T>> {
+    state.calls += 1
+    for _ in 0..state.chatter { client.log_message(.Info, "Reading") }
+    let found: Vec<T> = []
+    let n: u64 = 0
+    for size in state.sizes.clone() {
+        for _ in 0..size { found.push(item(ctx.document, page_line(state, n))); n += 1 }
+        client.stream(ctx, mut found)
+        state.kept.push(found.len())
+    }
+    for _ in 0..state.rest { found.push(item(ctx.document, page_line(state, n))); n += 1 }
+    if state.failure is .Some(message) { return Answer.error_with_data(REQUEST_FAILED, message.clone(), n) }
+    if found.is_empty() { .Empty } else { .Value(move found) }
+}
+
+priv fn page_location(doc: Document, line: u64) -> Location { doc.location(page_span(line)) }
+
+priv fn page_target(doc: Document, line: u64) -> LocationLink {
+    let link = doc.location_link(Range { start: pos(line, 0), end: pos(line + 1, 0) }, page_span(line))
+    link.origin_selection_range = .Some(page_span(0))
+    link
+}
+
+priv fn page_goto<T: std.Storable>(move answer: Answer<Vec<T>>, wrap: fn(move Vec<T>) -> GotoResult) -> Answer<GotoResult> {
+    match move answer {
+        .Value(items) => .Value(wrap(move items)),
+        .Empty => .Empty,
+        .Error { code, message, data } => .Error { code, message, data },
+    }
+}
+
+priv fn page_locations(mut state: Pages, ctx: Context, _at: Position, mut client: Client) -> Answer<GotoResult> {
+    page_goto(search_pages(mut state, ctx, mut client, page_location), { move items => GotoResult.Locations(move items) })
+}
+
+priv fn page_links(mut state: Pages, ctx: Context, _at: Position, mut client: Client) -> Answer<GotoResult> {
+    page_goto(search_pages(mut state, ctx, mut client, page_target), { move items => GotoResult.Links(move items) })
+}
+
+priv fn page_references(mut state: Pages, ctx: Context, _query: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> { search_pages(mut state, ctx, mut client, page_location) }
+
+priv fn page_marks(mut state: Pages, ctx: Context, _at: Position, mut client: Client) -> Answer<Vec<DocumentHighlight>> {
+    search_pages(mut state, ctx, mut client, { _doc, line => DocumentHighlight { range: page_span(line), kind: .Some(.Read) } })
+}
+
+priv fn page_folds(mut state: Pages, ctx: Context, _support: FoldingSupport, mut client: Client)
+    -> Answer<Vec<FoldingRange>> {
+    search_pages(mut state, ctx, mut client, { _doc, line =>
+        let fold = FoldingRange.lines(line, line + 1)
+        fold.kind = .Some(.Region)
+        fold.collapsed_text = .Some("水…")
+        fold
+    })
+}
+
+priv fn page_document_links(mut state: Pages, ctx: Context, mut client: Client) -> Answer<Vec<DocumentLink>> {
+    search_pages(mut state, ctx, mut client, { _doc, line =>
+        DocumentLink { range: page_span(line), target: .Some("https://example.com/$line"), tooltip: .Some("水") }
+    })
+}
+
+priv fn page_lenses(mut state: Pages, ctx: Context, mut client: Client) -> Answer<Vec<CodeLens>> {
+    search_pages(mut state, ctx, mut client, { _doc, line => CodeLens.label(page_span(line), "$line uses") })
+}
+
+priv fn page_handlers(batch: u64) -> Handlers<Pages> {
+    let handlers = Handlers<Pages> {
+        definition: .Some(page_locations), references: .Some(page_references), partial_batch_size: batch
+    }
+    handlers.structure = StructureHandlers<Pages> {
+        declaration: .Some(page_links), type_definition: .Some(page_links), implementation: .Some(page_locations)
+        document_highlight: .Some(page_marks), folding_range: .Some(page_folds)
+    }
+    handlers.assists = AssistHandlers<Pages> {
+        document_links: .Some(page_document_links), code_lenses: .Some(page_lenses)
+    }
+    handlers
+}
+
+priv fn page_server(move handlers: Handlers<Pages>, caps: str = "{}") -> Server<Pages> fails { ProtocolError } {
+    let server = Server.new(move Pages {}, move handlers)
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", PAGE_LINES))?
+    server
+}
+
+// Every list method accepts these members and skips those it does not define.
+priv fn page_request(method: str, token: str) -> str {
+    let extra = if token.is_empty() { "" } else { ",\"partialResultToken\":$token" }
+    structure_wire(method, r#"{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}EXTRA}"#
+        .replace("EXTRA", extra))
+}
+
+priv fn page_text(value: std.json.Cursor) -> str from {} fails { std.json.Bad, std.Malformed } {
+    std.text.from_utf8_slice(value.raw()?)?
+}
+
+// The values an editor would append, followed by the result of the reply.
+priv fn page_values(out: Vec<std.bytes.Bytes>, token: str = "7") -> Vec<str> needs { std.r#test.Asserts }
+    fails { std.json.Bad, std.Malformed } {
+    let values: Vec<str> = []
+    for i in 0..out.len() {
+        let message = std.json.Cursor.new(out[i])
+        if i == out.len() - 1 {
+            assert message.field("id")?.as_str()? == "03/水"
+            values.push(page_text(message.field("result")?)?)
+            break
+        }
+        assert message.field("method")?.as_str()? == "$$/progress" && message.get_field("id")?.is_none()
+        assert page_text(message.field("params")?.field("token")?)? == token
+        values.push(page_text(message.field("params")?.field("value")?)?)
+    }
+    values
+}
+
+priv fn page_counts(values: Vec<str>) -> Vec<u64> fails { std.json.Bad } {
+    let counts: Vec<u64> = []
+    for text in values {
+        let items = std.json.Cursor.new(text)
+        let count: u64 = 0
+        while items.next_elem()?.is_some() { count += 1 }
+        counts.push(count)
+    }
+    counts
+}
+
+// Append the arrays the way an editor does.
+priv fn page_joined(values: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for text in values { if text != "[]" { parts.push(text[1..text.len() - 1].clone()) } }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn page_search(mut server: Server<Pages>, move sizes: Vec<u64>, rest: u64) {
+    server.service = Pages { sizes, rest }
+}
+
+test "references stream while the search runs and the reply that ends them is empty" {
+    let server = page_server(page_handlers(0))?
+    page_search(mut server, [1, 2], 1)
+    let item = r#"{"uri":"file:///a","range":{"start":{"line":N,"character":0},"end":{"line":N,"character":1}}}"#
+    let found = [item.replace("N", "$n") for n in 0..4]
+    let out = server.handle(page_request("textDocument/references", "\"水/7\""))?
+    assert out.len() == 4 && server.service.kept == [0u64, 0]
+    assert out[0].to_str()? ==
+        "{\"jsonrpc\":\"2.0\",\"method\":\"$$/progress\",\"params\":{\"token\":\"水/7\",\"value\":[${found[0]}]}}"
+    assert page_values(out, "\"水/7\"")? == ["[${found[0]}]", "[${found[1]},${found[2]}]", "[${found[3]}]", "[]"]
+    // The same provider returns everything at once to an editor without a token.
+    page_search(mut server, [1, 2], 1)
+    let whole = server.handle(page_request("textDocument/references", ""))?
+    assert whole.len() == 1 && server.service.kept == [1u64, 3]
+    assert page_values(whole)? == [page_joined(found.map(|text| { "[$text]" }))]
+    server.service = Pages { sizes: [0, 0] }
+    assert page_values(server.handle(page_request("textDocument/references", "7"))?)? == ["null"]
+}
+
+test "every list method streams the items of its complete reply, with and without a batch size" {
+    for batch in [0u64, 1, 2, 9] {
+        let server = page_server(page_handlers(batch))?
+        for method in PAGE_METHODS {
+            page_search(mut server, [], 6)
+            let whole = page_values(server.handle(page_request(method, ""))?)?
+            assert page_counts(whole)? == [6u64]
+            for sizes in [[2u64, 1], [0, 4], [6, 0], [3, 3]] {
+                let sent: u64 = sizes[0] + sizes[1]
+                page_search(mut server, [sizes[0], sizes[1]], 6 - sent)
+                let parts = page_values(server.handle(page_request(method, "7"))?)?
+                assert server.service.kept == [0u64, 0] && parts[parts.len() - 1] == "[]"
+                assert page_joined(parts) == whole[0]
+                for count in page_counts(parts)? { assert batch == 0 || count <= batch }
+            }
+        }
+    }
+}
+
+test "a batch size splits only a list that exceeds it, for an editor that offers a token" {
+    let server = page_server(page_handlers(3))?
+    for method in PAGE_METHODS {
+        let cases: Vec<(u64, Vec<u64>)> = [(1, [1]), (3, [3]), (4, [3, 1, 0]), (7, [3, 3, 1, 0])]
+        for (count, expected) in cases {
+            page_search(mut server, [], count)
+            assert page_counts(page_values(server.handle(page_request(method, "7"))?)?)? == expected
+            page_search(mut server, [], count)
+            assert page_counts(page_values(server.handle(page_request(method, ""))?)?)? == [count]
+        }
+        // An absent result stays null.
+        page_search(mut server, [], 0)
+        assert page_values(server.handle(page_request(method, "7"))?)? == ["null"]
+    }
+    // One target needs no stream, and neither does an explicit empty list.
+    let one = Handlers<Pages> { partial_batch_size: 1 }
+    one.definition = .Some({ mut state, ctx, _at, mut _client =>
+        if state.rest == 0 { .Value(.Locations([])) } else { .Value(.Location(page_location(ctx.document, 2))) }
+    })
+    let single = page_server(move one)?
+    assert page_values(single.handle(page_request("textDocument/definition", "7"))?)? == ["[]"]
+    single.service.rest = 1
+    let target = page_values(single.handle(page_request("textDocument/definition", "7"))?)?
+    assert target.len() == 1 && std.json.decode<Location>(target[0])?.range == page_span(2)
+}
+
+test "every part of a stream uses the link shape that its own method negotiated" {
+    let caps = r#"{"textDocument":{"declaration":{"linkSupport":true},"typeDefinition":{"linkSupport":false}}}"#
+    let server = page_server(page_handlers(2), caps)?
+    for (method, links) in [("textDocument/declaration", true), ("textDocument/typeDefinition", false)] {
+        page_search(mut server, [1, 3], 1)
+        let values = page_values(server.handle(page_request(method, "7"))?)?
+        assert page_counts(values)? == [1u64, 2, 1, 1, 0]
+        let line: u64 = 0
+        for text in values {
+            let items = std.json.Cursor.new(text)
+            while items.next_elem()? is .Some(item) {
+                if links {
+                    let link = item.decode<LocationLink>()?
+                    assert link.target_uri == "file:///a" && link.target_selection_range == page_span(line)
+                    assert link.target_range.end == pos(line + 1, 0) && link.origin_selection_range == .Some(page_span(0))
+                } else {
+                    assert page_text(item)? == std.json.encode(Location { uri: "file:///a", range: page_span(line) })
+                }
+                line += 1
+            }
+        }
+        assert line == 5
+    }
+}
+
+priv fn page_mixture(mut state: Pages, ctx: Context, _at: Position, mut client: Client) -> Answer<GotoResult> {
+    let places: Vec<Location> = [page_location(ctx.document, 0)]
+    let links: Vec<LocationLink> = [page_target(ctx.document, 1)]
+    if state.rest == 0 { client.stream(ctx, mut places) } else { client.stream(ctx, mut links) }
+    state.kept.push(places.len() + links.len())
+    if state.rest == 2 { return .Value(.Locations([])) }
+    if state.rest == 0 { .Value(.Links(move links)) } else { .Value(.Locations(move places)) }
+}
+
+test "one stream never mixes locations with links, whatever the editor supports" {
+    for support in ["true", "false"] {
+        let caps = r#"{"textDocument":{"definition":{"linkSupport":SUPPORT}}}"#.replace("SUPPORT", support)
+        let server = page_server(move Handlers<Pages> { definition: .Some(page_mixture) }, caps)?
+        for first in [0u64, 1] {
+            server.service = Pages { rest: first }
+            let out = server.handle(page_request("textDocument/definition", "7"))?
+            assert out.len() == 2 && server.service.kept == [1u64]
+            assert std.json.Cursor.new(out[1]).field("error")?.field("code")?.as_i64()? == -32603
+        }
+        // An empty list has no shape to conflict with.
+        server.service = Pages { rest: 2 }
+        assert page_counts(page_values(server.handle(page_request("textDocument/definition", "7"))?)?)? == [1u64, 0]
+    }
+}
+
+test "a folding limit counts every part, and each part follows the editor's preferences" {
+    let caps = r#"{"textDocument":{"foldingRange":{"rangeLimit":4,"lineFoldingOnly":true,"foldingRangeKind":{"valueSet":["comment"]}}}}"#
+    let server = page_server(page_handlers(0), caps)?
+    let cases: Vec<(Vec<u64>, u64, Vec<u64>)> = [
+        ([1, 2], 3, [1, 2, 1, 0]), ([4, 1], 1, [4, 0]), ([5, 1], 0, [4, 0]), ([], 6, [4])
+    ]
+    for (sizes, rest, expected) in cases {
+        page_search(mut server, sizes.clone(), rest)
+        let values = page_values(server.handle(page_request("textDocument/foldingRange", "7"))?)?
+        assert page_counts(values)? == expected
+        for text in values { assert !text.contains("kind") && !text.contains("collapsedText") }
+    }
+    // A fold past the limit is still checked.
+    server.service = Pages { sizes: [4], rest: 1, bad: .Some(4) }
+    let out = server.handle(page_request("textDocument/foldingRange", "7"))?
+    assert out.len() == 2
+    assert std.json.Cursor.new(out[1]).field("error")?.field("code")?.as_i64()? == -32603
+    // Folds that all disappear still leave an empty reply and not null.
+    let inline = Handlers<Pages> {}
+    inline.structure.folding_range = .Some({ mut _state, ctx, _support, mut client =>
+        let folds: Vec<FoldingRange> = [FoldingRange.from_range(page_span(0))]
+        client.stream(ctx, mut folds)
+        if folds.is_empty() { .Empty } else { .Value(move folds) }
+    })
+    let hidden = page_server(move inline, caps)?
+    assert page_values(hidden.handle(page_request("textDocument/foldingRange", "7"))?)? == ["[]"]
+}
+
+priv fn page_failure(out: Vec<std.bytes.Bytes>) -> (i64, str) from {} needs { std.r#test.Asserts } fails { std.json.Bad } {
+    let last = std.json.Cursor.new(out[out.len() - 1])
+    assert last.field("id")?.as_str()? == "03/水" && last.get_field("result")?.is_none()
+    for i in 0..out.len() - 1 { assert std.json.Cursor.new(out[i]).field("method")?.as_str()? == "$$/progress" }
+    let error = last.field("error")?
+    (error.field("code")?.as_i64()?, error.field("message")?.as_str()?)
+}
+
+test "an invalid item stops its stream and fails the request like a complete reply" {
+    for batch in [0u64, 1] {
+        let server = page_server(page_handlers(batch))?
+        for method in PAGE_METHODS {
+            server.service = Pages { rest: 6, bad: .Some(5) }
+            let plain = page_failure(server.handle(page_request(method, ""))?)?
+            assert plain.0 == -32603
+            // The number of valid items that left before the bad one was found.
+            for (bad, sent) in [(0u64, 0u64), (1, 0), (2, 2), (3, 2), (4, 4), (5, 4)] {
+                server.service = Pages { sizes: [2, 2], rest: 2, bad: .Some(bad) }
+                let out = server.handle(page_request(method, "7"))?
+                assert page_failure(out)? == plain && server.service.kept == [0u64, 0]
+                assert out.len() - 1 == if batch == 0 { sent / 2 } else { sent }
+            }
+            // No part of a returned list leaves before all of it is checked.
+            server.service = Pages { rest: 6, bad: .Some(5) }
+            let whole = server.handle(page_request(method, "7"))?
+            assert whole.len() == 1 && page_failure(whole)? == plain
+        }
+    }
+}
+
+test "a provider error after partial results keeps its code, message and data" {
+    let server = page_server(page_handlers(2))?
+    for method in PAGE_METHODS {
+        let scripts: Vec<Vec<u64>> = [[], [3]]
+        for sizes in scripts {
+            server.service = Pages { sizes: sizes.clone(), rest: 1, failure: .Some("水 is unavailable") }
+            let out = server.handle(page_request(method, "7"))?
+            assert out.len() == if sizes.is_empty() { 1 } else { 3 }
+            let failure = page_failure(out)?
+            assert failure.0 == -32803 && failure.1 == "水 is unavailable"
+            let data = std.json.Cursor.new(out[out.len() - 1]).field("error")?.field("data")?.as_u64()?
+            assert data == if sizes.is_empty() { 1 } else { 4 }
+        }
+    }
+}
+
+test "lazy links and lenses need their resolver in every part, and tooltips need support" {
+    let assists = AssistHandlers<Pages> {}
+    assists.document_links = .Some({ mut _state, ctx, mut client =>
+        let links: Vec<DocumentLink> = [DocumentLink { range: page_span(0), target: .Some("lib:a"), tooltip: .Some("A") }]
+        client.stream(ctx, mut links)
+        links.push(DocumentLink { range: page_span(1), tooltip: .Some("B") })
+        .Value(move links)
+    })
+    assists.code_lenses = .Some({ mut _state, ctx, mut client =>
+        let lenses: Vec<CodeLens> = [CodeLens.label(page_span(0), "ready")]
+        client.stream(ctx, mut lenses)
+        lenses.push(CodeLens { range: page_span(1) })
+        .Value(move lenses)
+    })
+    let plain = page_server(move Handlers<Pages> { assists: assists.clone() })?
+    let links = page_failure(plain.handle(page_request("textDocument/documentLink", "7"))?)?
+    assert links.0 == -32603 && links.1 == "Invalid document link"
+    let lenses = page_failure(plain.handle(page_request("textDocument/codeLens", "7"))?)?
+    assert lenses.0 == -32603 && lenses.1 == "Invalid code lens"
+    assists.resolve_document_link = .Some({ mut _state, _workspace, _link, mut _client => .Empty })
+    assists.resolve_code_lens = .Some({ mut _state, _workspace, _lens, mut _client => .Empty })
+    for tooltips in ["true", "false"] {
+        let caps = r#"{"textDocument":{"documentLink":{"tooltipSupport":SUPPORT}}}"#.replace("SUPPORT", tooltips)
+        let server = page_server(move Handlers<Pages> { assists: assists.clone() }, caps)?
+        let values = page_values(server.handle(page_request("textDocument/documentLink", "7"))?)?
+        assert page_counts(values)? == [1u64, 1, 0]
+        assert values[0].contains("tooltip") == (tooltips == "true") && values[1].contains("tooltip") == (tooltips == "true")
+        assert page_counts(page_values(server.handle(page_request("textDocument/codeLens", "7"))?)?)? == [1u64, 1, 0]
+    }
+}
+
+test "a cancelled provider keeps its items and sends none of them" {
+    let server = page_server(page_handlers(1))?
+    server.service = Pages { sizes: [2, 1], rest: 1 }
+    let out = handle_cancelled(mut server, page_request("textDocument/references", "7"))?
+    assert out.len() == 1 && error_code(out)? == -32800
+    assert server.service.kept == [2u64, 3]
+}
+
+test "a full queue leaves the items for the reply, and scarce slots combine batches" {
+    let cases: Vec<(u64, Vec<u64>, Vec<u64>)> = [
+        (MAX_CLIENT_MESSAGES - 3, [0, 0], [1, 1, 3, 0]), (MAX_CLIENT_MESSAGES - 1, [0, 3], [2, 3, 0])
+        (MAX_CLIENT_MESSAGES, [2, 5], [5])
+    ]
+    for (chatter, kept, expected) in cases {
+        let server = page_server(page_handlers(1))?
+        server.service = Pages { sizes: [2, 3], chatter }
+        let out = server.handle(page_request("textDocument/references", "7"))?
+        assert server.service.kept == kept
+        let tail: Vec<std.bytes.Bytes> = []
+        for i in chatter..out.len() { tail.push(out[i].clone()) }
+        assert page_counts(page_values(tail)?)? == expected
+    }
+    // Bytes run out before messages do.
+    let server = page_server(page_handlers(0))?
+    server.service = Pages { sizes: [1], rest: 1 }
+    let req = jsonrpc.Request { id: .Int(1), method: "textDocument/references", params: .Some("{\"partialResultToken\":7}") }
+    let client = take_client(mut server)
+    request_progress(req, mut client)?
+    client.partial_items = partial_items(server.handlers, client.support.reads, req.method)
+    let ctx = server.workspace().context("file:///a").get()?
+    let items: Vec<Location> = [page_location(ctx.document, 0)]
+    client.queued_bytes = MAX_MESSAGE_BYTES
+    client.stream(ctx, mut items)
+    assert items.len() == 1 && client.messages.is_empty()
+    client.queued_bytes = MAX_MESSAGE_BYTES - 1
+    client.stream(ctx, mut items)
+    assert items.is_empty() && client.messages.len() == 1 && client.request_progress == [0u64]
+}
+
+test "a stream belongs to its own request" {
+    let server = page_server(page_handlers(0))?
+    page_search(mut server, [2], 1)
+    assert server.handle(page_request("textDocument/references", "7"))?.len() == 3
+    for method in PAGE_METHODS {
+        // Neither the stream nor a failure in it changes the next request.
+        page_search(mut server, [], 2)
+        assert page_counts(page_values(server.handle(page_request(method, "7"))?)?)? == [2u64]
+        server.service = Pages { sizes: [2], bad: .Some(0) }
+        assert page_failure(server.handle(page_request(method, "7"))?)?.0 == -32603
+        page_search(mut server, [1], 2)
+        assert page_counts(page_values(server.handle(page_request(method, ""))?)?)? == [3u64]
+    }
+}
+
+test "streaming does nothing for another method or another kind of item" {
+    let handlers = Handlers<Pages> { partial_batch_size: 1 }
+    handlers.references = .Some({ mut state, ctx, _query, mut client =>
+        // This helper belongs to a different provider.
+        let links: Vec<DocumentLink> = [DocumentLink { range: page_span(0), target: .Some("lib:a") }]
+        client.stream(ctx, mut links)
+        let targets: Vec<LocationLink> = [page_target(ctx.document, 0)]
+        client.stream(ctx, mut targets)
+        state.kept = [links.len(), targets.len()]
+        .Value([page_location(ctx.document, 0)])
+    })
+    handlers.hover = .Some({ mut state, ctx, _at, mut client =>
+        let places: Vec<Location> = [page_location(ctx.document, 0)]
+        client.stream(ctx, mut places)
+        state.kept = [places.len()]
+        .Empty
+    })
+    handlers.structure.moniker = .Some({ mut state, ctx, _at, mut client =>
+        let marks: Vec<DocumentHighlight> = [DocumentHighlight { range: page_span(0) }]
+        client.stream(ctx, mut marks)
+        state.kept = [marks.len()]
+        .Empty
+    })
+    let server = page_server(move handlers)?
+    let out = server.handle(page_request("textDocument/references", "7"))?
+    assert page_counts(page_values(out)?)? == [1u64] && server.service.kept == [1u64, 1]
+    for method in ["textDocument/hover", "textDocument/moniker"] {
+        server.service.kept = []
+        assert page_values(server.handle(page_request(method, "7"))?)? == ["null"] && server.service.kept == [1u64]
+    }
+}
+
+test "list streams follow the request rules for tokens, identifiers and unregistered methods" {
+    let server = page_server(page_handlers(1))?
+    let off = page_server(move Handlers<Pages> { hover: .Some({ mut _s, _ctx, _at, mut _client => .Empty }) })?
+    for method in PAGE_METHODS {
+        page_search(mut server, [1], 1)
+        for bad in ["null", "true", "1.5", "2147483648", r#"1,"partialResultToken":1"#] {
+            assert error_code(server.handle(page_request(method, bad))?)? == -32602
+        }
+        // The work token owns a value that both members use.
+        let shared = server.handle(page_request(method, r#"7,"workDoneToken":7"#))?
+        assert page_counts(page_values(shared)?)? == [2u64]
+        assert server.service.calls == 1
+        assert error_code(off.handle(page_request(method, "7"))?)? == -32601
+        // A notification has no reply, so it runs no provider.
+        let note = page_request(method, "7").replace(r#""id":"03/水","#, "")
+        assert server.handle(note)?.is_empty() && server.service.calls == 1
+    }
+}
+
+test "a batch size changes neither the capabilities nor a parallel read" {
+    let plain = Server.new(move Pages {}, page_handlers(0))
+    let split = Server.new(move Pages {}, page_handlers(1))
+    assert plain.handle(INIT)?[0].to_str()? == split.handle(INIT)?[0].to_str()?
+    let handlers = Handlers<Pages> { definition: .Some(page_locations), partial_batch_size: 1 }
+    let server = Server.checked_with_reads(move Pages {}, { => Reads { references: .Some({ ctx, _query =>
+        .Value([page_location(ctx.document, 0), page_location(ctx.document, 1)])
+    }) } }, move handlers)?
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", PAGE_LINES))?
+    assert page_counts(page_values(server.handle(page_request("textDocument/references", "7"))?)?)? == [2u64]
+    server.service.rest = 2
+    assert page_counts(page_values(server.handle(page_request("textDocument/definition", "7"))?)?)? == [1u64, 1, 0]
+}
+
+test "raw partial results pass through beside checked ones" {
+    let server = page_server(move Handlers<Pages> { references: .Some({ mut _state, ctx, _query, mut client =>
+        // The raw call neither checks nor adapts its value.
+        let raw: Vec<Location> = [page_location(ctx.document, 99)]
+        if (try client.send_partial_result(move raw)).is_err() { return .Empty }
+        .Value([])
+    }) })?
+    let values = page_values(server.handle(page_request("textDocument/references", "7"))?)?
+    assert page_counts(values)? == [1u64, 0] && values[0].contains("\"line\":99")
+}
+
+priv fn page_alone(method: str) -> Handlers<Pages> {
+    let all = page_handlers(1)
+    let one = Handlers<Pages> { partial_batch_size: 1 }
+    match method {
+        "textDocument/references" => { one.references = all.references },
+        "textDocument/definition" => { one.definition = all.definition },
+        "textDocument/declaration" => { one.structure.declaration = all.structure.declaration },
+        "textDocument/typeDefinition" => { one.structure.type_definition = all.structure.type_definition },
+        "textDocument/implementation" => { one.structure.implementation = all.structure.implementation },
+        "textDocument/documentHighlight" => { one.structure.document_highlight = all.structure.document_highlight },
+        "textDocument/foldingRange" => { one.structure.folding_range = all.structure.folding_range },
+        "textDocument/documentLink" => { one.assists.document_links = all.assists.document_links },
+        "textDocument/codeLens" => { one.assists.code_lenses = all.assists.code_lenses },
+        _ => (),
+    }
+    one
+}
+
+test "preflight validation accepts a batch size beside any one provider that can use it" {
+    for method in PAGE_METHODS {
+        let server = Server.checked(move Pages { rest: 2 }, page_alone(method))?
+        let _ = server.handle(INIT)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(OPEN.replace("hello", PAGE_LINES))?
+        assert page_counts(page_values(server.handle(page_request(method, "7"))?)?)? == [1u64, 1, 0]
+        for other in PAGE_METHODS {
+            if other != method { assert error_code(server.handle(page_request(other, "7"))?)? == -32601 }
+        }
+    }
+    // Symbols, semantic tokens and pulled diagnostics have sizes of their own.
+    let unused = page_alone("textDocument/hover")
+    unused.hover = .Some({ mut _state, _ctx, _at, mut _client => .Empty })
+    unused.document_symbols = .Some({ mut _state, _ctx, mut _client => .Empty })
+    let reads: fn() -> Reads = { => Reads { references: .Some({ _ctx, _query => .Empty }) } }
+    for size in [1u64, 2, 500] {
+        unused.partial_batch_size = size
+        assert (try unused.validate()) is .Err(e) && e.field == "partial_batch_size" && e.message.contains("references")
+        // A read never receives a client.
+        assert (try unused.validate_with_reads(reads())) is .Err(e) && e.message.contains("Providers in reads")
+    }
+    unused.partial_batch_size = 0
+    unused.validate()?
+    page_alone("textDocument/definition").validate_with_reads(reads())?
+}

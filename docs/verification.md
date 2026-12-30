@@ -144,6 +144,8 @@ The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks th
 
 The [progress matrix](../verification/work_done_tests.blood) requires all 30 eligible providers to be advertised when requested, verifies both ways of attaching options and checks that editors restricted to a boolean keep their boolean. These 33 obligations and the diagnostic format matrix run with the model suite but remain separate from the graph totals.
 
+Four matrices and a transition model check [lists that arrive in parts](progress-verification.md#lists-in-parts). They compare 1,904 requests with JSON written from the specification and replay consecutive searches on one connection. The appended parts must equal the ordinary reply.
+
 The [read preferences matrix](../verification/read_support_tests.blood) crosses all 16 combinations of location link support with four hover, outline and completion profiles. It compares the initialization callback with a read provider and the actual encoded hover, including escaped duplicate keys and malformed options.
 
 The [stale request matrix](../verification/general_support_tests.blood) checks 80 combinations of the cancellation flag and retry list. It compares the cached and uncached answers for two standard methods and an extension, then checks the actual hover and outline replies. [Worker tests](../heme/execution/stale_request_tests.blood) keep an older snapshot live through an edit, cancel a later request and exercise a cached project index.
@@ -335,6 +337,8 @@ The [dispatch benchmarks](../verification/dispatch_performance_tests.blood) meas
 
 The [semantic token benchmarks](../heme/features/semantic_performance_tests.blood) separate range conversion, validation, filtering, delta replay and reply encoding. The `full_request` cases exercise an initialized server, including the provider's copy of its results. The `send_partial` case sends 10,000 tokens in 20 batches. Check allocated bytes alongside the elapsed times. The [reference tests](../heme/features/semantic_tokens_tests.blood) compare absolute positions and relative data across all three encodings, including overlapping tokens and CRLF boundaries.
 
+The [list benchmarks](../heme/features/partial_items_performance_tests.blood) send 10,000 references as one reply, in batches and as [pages of a running search](partial-results.md). Each case includes the provider's copy of the list. A native test limits the bytes allocated for the parts to little more than their size on the wire. A portable budget keeps the check that an ordinary reply makes free of allocations and independent of the length of its list.
+
 The [completion benchmarks](../heme/features/completion_performance_tests.blood) measure lists of five and 1,000 items, including the cost of copying cached items. A separate allocation test checks that items with deferred details share scratch space and that eager items need none for sealing. The [hover benchmarks](../heme/features/reply_performance_tests.blood) include small text, a 64 KiB reply and frequent JSON escapes. Tests compare the complete replies with the standard JSON-RPC encoder, including underestimated sizes and escaped request IDs.
 
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
@@ -346,6 +350,7 @@ blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-m
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_dispatch_open --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_completion_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_diagnostic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_reply_ --samples 7 --warmup-ms 50 --min-ms 50

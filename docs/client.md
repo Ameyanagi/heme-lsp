@@ -178,13 +178,13 @@ A flush cannot run another handler. Return before waiting for an editor response
 
 ## Partial results and incoming progress
 
-Use `client.partial_result_token()` in a provider. If it returns `.None`, return the whole result in one reply. If the editor offers a token, you may send batches with `client.send_partial_result(move items)?`. Each batch must match the method's partial result type. Send every item in a batch and finish with an empty result of the correct type. The token expires with the request, independently of the work-done token. A collision with an active stream disables partial output. A cancelled request drops its unsent progress.
+For references, definitions and the other flat lists, use [`client.stream` or a batch size](partial-results.md). Heme then checks and adapts each part and writes the final reply. For [symbols](symbols.md#partial-results), [pull diagnostics](pull.md) and [semantic tokens](semantic.md), set the batch size of that feature to let Heme split an ordinary answer. Automatic batching combines small batches when necessary to stay within the available message slots.
 
-For [pull diagnostics](pull.md) and [semantic tokens](semantic.md), use `partial_batch_size` to let Heme split an ordinary answer. Automatic batching combines small batches when necessary to stay within the available message slots. Choose either automatic or provider-managed batching for a given result.
+For any other method, use `client.partial_result_token()` in a provider. If it returns `.None`, return the whole result in one reply. If the editor offers a token, you may send batches with `client.send_partial_result(move items)?`. Each batch must match the method's partial result type. Send every item in a batch and finish with an empty result of the correct type. The token expires with the request, independently of the work-done token. A collision with an active stream disables partial output. A cancelled request drops its unsent progress. Do not combine this with automatic batching of the same result.
 
 To receive editor progress, register `Handlers.progress`. Its arguments are the service, workspace, `ProgressParams<JsonValue>` and client. Match `event.token` and decode `event.value.decode<T>()` for the expected payload. The token is unrelated to any request ID. Missing or duplicate fields have no effect.
 
-Use `editor.send_progress(.String("scan"), move value)?` in a test. Decode outbound batches with `editor.messages()[i].params<heme.ProgressParams<Vec<Row>>>()?`. The [consumer test](../tests/consumer/progress_tests.blood) exercises both directions.
+Use `editor.send_progress(.String("scan"), move value)?` in a test. Decode outbound batches with `editor.partial_results(token)?`, which returns one value per message. The [consumer test](../tests/consumer/progress_tests.blood) exercises both directions.
 
 ## Bounds and verification
 

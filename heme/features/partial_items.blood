@@ -1,0 +1,278 @@
+namespace heme
+
+// The methods whose list can arrive in parts, and what each needs to know to
+// check and adapt an item. None covers every other method, including reads,
+// and a request without a partialResultToken.
+@derive(Copy)
+priv enum PartialRule {
+    None
+    References
+    Goto { links: bool }
+    Highlights
+    Folds
+    DocumentLinks { lazy: bool }
+    CodeLenses { lazy: bool }
+}
+
+// A complete result holds locations or links, never a mixture.
+@derive(Copy, Eq)
+priv enum TargetShape { Open, Locations, Links }
+
+// The partial results of one request. Dispatch chooses the rule before the
+// provider runs, and finish_request_progress resets the record.
+@derive(Copy)
+priv struct PartialItems {
+    rule: PartialRule = .None
+    batch: u64 = 0
+    // The provider handed over items, even if none were left for the editor.
+    begun: bool = false
+    invalid: bool = false
+    shape: TargetShape = .Open
+    folds: u64 = 0
+}
+
+priv fn partial_items<S>(handlers: Handlers<S>, reads: ReadSupport, method: str) -> PartialItems {
+    let rule: PartialRule = match method {
+        "textDocument/references" => .References,
+        "textDocument/definition" => .Goto(reads.definition_links),
+        "textDocument/declaration" => .Goto(reads.declaration_links),
+        "textDocument/typeDefinition" => .Goto(reads.type_definition_links),
+        "textDocument/implementation" => .Goto(reads.implementation_links),
+        "textDocument/documentHighlight" => .Highlights,
+        "textDocument/foldingRange" => .Folds,
+        "textDocument/documentLink" => .DocumentLinks(handlers.assists.resolve_document_link.is_some()),
+        "textDocument/codeLens" => .CodeLenses(handlers.assists.resolve_code_lens.is_some()),
+        _ => return PartialItems {},
+    }
+    PartialItems { rule, batch: handlers.partial_batch_size }
+}
+
+// The items of a list that can arrive in parts. The trait is private, so
+// passing any other type to Client.stream fails to compile.
+priv trait PartialItem {
+    fn belongs(rule: PartialRule) -> bool
+    /// Check every item, then adapt the list to the editor. This must agree
+    /// with the complete reply of the same method.
+    fn fit(mut items: Vec<Self>, ctx: Context, mut state: PartialItems) -> bool
+    fn put(item: Self, rule: PartialRule, mut out: [u8], mut at: u64)
+}
+
+priv fn keeps_shape(mut state: PartialItems, shape: TargetShape) -> bool {
+    if state.shape == .Open { state.shape = shape }
+    state.shape == shape
+}
+
+impl PartialItem for Location {
+    fn belongs(rule: PartialRule) -> bool { rule is .References | .Goto(_) }
+
+    fn fit(mut items: Vec<Location>, ctx: Context, mut state: PartialItems) -> bool {
+        keeps_shape(mut state, .Locations) && valid_locations_in(.Workspace(ctx.workspace.documents), items)
+    }
+
+    fn put(item: Location, _rule: PartialRule, mut out: [u8], mut at: u64) {
+        std.Json.to_json(item, mut out, mut at)
+    }
+}
+
+impl PartialItem for LocationLink {
+    fn belongs(rule: PartialRule) -> bool { rule is .Goto(_) }
+
+    fn fit(mut items: Vec<LocationLink>, ctx: Context, mut state: PartialItems) -> bool {
+        keeps_shape(mut state, .Links) && valid_links_in(ctx.document, .Workspace(ctx.workspace.documents), items)
+    }
+
+    // Write the downgraded location in place, without taking the link apart.
+    fn put(link: LocationLink, rule: PartialRule, mut out: [u8], mut at: u64) {
+        if rule is .Goto(true) {
+            std.Json.to_json(link, mut out, mut at)
+            return
+        }
+        std.json.put(mut out, mut at, "{\"uri\":")
+        std.json.put_str(mut out, mut at, link.target_uri)
+        std.json.put(mut out, mut at, ",\"range\":")
+        std.Json.to_json(link.target_selection_range, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+}
+
+impl PartialItem for DocumentHighlight {
+    fn belongs(rule: PartialRule) -> bool { rule is .Highlights }
+
+    fn fit(mut items: Vec<DocumentHighlight>, ctx: Context, mut _state: PartialItems) -> bool {
+        structure_highlights(ctx.document, items)
+    }
+
+    fn put(item: DocumentHighlight, _rule: PartialRule, mut out: [u8], mut at: u64) {
+        std.Json.to_json(item, mut out, mut at)
+    }
+}
+
+impl PartialItem for FoldingRange {
+    fn belongs(rule: PartialRule) -> bool { rule is .Folds }
+
+    // rangeLimit counts the folds of a document, not those of one message.
+    fn fit(mut items: Vec<FoldingRange>, ctx: Context, mut state: PartialItems) -> bool {
+        if !fit_folds(mut items, ctx.document, folding_support(ctx.workspace.settings), state.folds) { return false }
+        state.folds += items.len()
+        true
+    }
+
+    fn put(item: FoldingRange, _rule: PartialRule, mut out: [u8], mut at: u64) {
+        std.Json.to_json(item, mut out, mut at)
+    }
+}
+
+impl PartialItem for DocumentLink {
+    fn belongs(rule: PartialRule) -> bool { rule is .DocumentLinks(_) }
+
+    fn fit(mut items: Vec<DocumentLink>, ctx: Context, mut state: PartialItems) -> bool {
+        fit_links(mut items, ctx.document, ctx.workspace.settings, state.rule is .DocumentLinks(true))
+    }
+
+    fn put(item: DocumentLink, _rule: PartialRule, mut out: [u8], mut at: u64) {
+        std.Json.to_json(item, mut out, mut at)
+    }
+}
+
+impl PartialItem for CodeLens {
+    fn belongs(rule: PartialRule) -> bool { rule is .CodeLenses(_) }
+
+    fn fit(mut items: Vec<CodeLens>, ctx: Context, mut state: PartialItems) -> bool {
+        valid_lenses(items, ctx.document, state.rule is .CodeLenses(true))
+    }
+
+    fn put(item: CodeLens, _rule: PartialRule, mut out: [u8], mut at: u64) {
+        std.Json.to_json(item, mut out, mut at)
+    }
+}
+
+priv fn put_items<T: PartialItem + std.Json + std.Storable>(items: [T], rule: PartialRule, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "[")
+    for i in 0..items.len() {
+        if i > 0 { std.json.put(mut out, mut at, ",") }
+        PartialItem.put<T>(items[i], rule, mut out, mut at)
+    }
+    std.json.put(mut out, mut at, "]")
+}
+
+// JSON writers count the bytes that do not fit. Measure the message first, so
+// that it needs one allocation of the right size.
+priv fn emit_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, token: ProgressToken,
+    rule: PartialRule, items: [T]) {
+    let nowhere: [u8; 1] = [0u8]
+    let size: u64 = 0
+    put_items(items, rule, mut nowhere, mut size)
+    emit_partial_with(mut client, token, size) { mut dst =>
+        let start = dst.len()
+        dst.resize(start + size, 0u8)
+        let body = dst.slice_mut(start, start + size)
+        let at: u64 = 0
+        put_items(items, rule, mut body, mut at)
+    }
+}
+
+// The items streamed by a provider and the rest of its answer both come
+// through here. Nothing is queued unless the whole list is valid.
+priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>) {
+    let state = client.partial_items
+    if state.invalid || items.is_empty() { return }
+    state.begun = true
+    state.invalid = !PartialItem.fit<T>(mut items, ctx, mut state)
+    client.partial_items = state
+    if state.invalid { return }
+    let .Some(token) = client.partial_result_token() else { return }
+    // Without a preferred size or a free slot, one message takes them all.
+    let limit = partial_limit(client, state.batch, items.len())
+    if limit == 0 { limit = items.len() }
+    let at: u64 = 0
+    while at < items.len() {
+        let end = at + std.num.min(limit, items.len() - at)
+        emit_items(mut client, token, state.rule, items[at..end])
+        at = end
+    }
+}
+
+/// Send the items a provider has found so far, while it goes on searching.
+/// Works in definition, references, the location, highlight and folding
+/// providers of structure, and document_links and code_lenses of assists.
+///
+/// If the editor accepts partial results, this empties items, and a concurrent
+/// connection delivers them at once. Otherwise items stays as it is. Return
+/// whatever is left in items as the answer, so one provider serves both
+/// editors. Heme checks and adapts each item as in a complete reply. An
+/// invalid one makes the whole request fail.
+pub fn Client.stream<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>) {
+    if items.is_empty() || !PartialItem.belongs<T>(client.partial_items.rule) || ctx.is_cancelled() { return }
+    // The answer can still carry what the queue has no room for.
+    if client.messages.len() >= MAX_CLIENT_MESSAGES || client.queued_bytes >= MAX_MESSAGE_BYTES { return }
+    queue_items(mut client, ctx, mut items)
+    items.clear()
+    ctx.flush(mut client)
+}
+
+// A list that fits in one batch needs no partial results, unless the provider
+// has already sent some.
+priv fn answers_in_parts(client: Client, count: u64) -> bool {
+    let state = client.partial_items
+    state.begun || (count > state.batch && partial_limit(client, state.batch, count) > 0)
+}
+
+// LSP requires an empty final reply. An array is the neutral element when an
+// editor appends it, while null would say that there was no result.
+priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client) {
+    let state = client.partial_items
+    if state.invalid {
+        let problem = match state.rule {
+            .DocumentLinks(_) => "Invalid document link",
+            .CodeLenses(_) => "Invalid code lens",
+            _ => "Invalid structure provider result",
+        }
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, problem, mut out)
+        return
+    }
+    let none: Vec<Location> = []
+    jsonrpc.encode_result_into(id, none, mut out)
+}
+
+// Returns false, with the answer untouched, if one complete reply is due.
+priv fn finish_items<T: PartialItem + std.Json + std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<T>>, ctx: Context,
+    mut out: std.bytes.Bytes, mut client: Client) -> bool {
+    let count = if answer is .Value(items) { items.len() } else { 0u64 }
+    if !answers_in_parts(client, count) { return false }
+    match std.mem.replace(mut answer, .Empty) {
+        .Value(items) => queue_items(mut client, ctx, mut items),
+        .Empty => (),
+        .Error { code, message, data } => { reject_answer(id, code, message, data, mut out); return true },
+    }
+    close_items(id, mut out, client)
+    true
+}
+
+priv fn finish_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context, mut out: std.bytes.Bytes,
+    mut client: Client) -> bool {
+    let count = if answer is .Value(found) {
+        match found { .Location(_) => 1u64, .Locations(items) => items.len(), .Links(items) => items.len() }
+    } else { 0u64 }
+    if !answers_in_parts(client, count) { return false }
+    match std.mem.replace(mut answer, .Empty) {
+        .Value(found) => match move found {
+            .Location(loc) => {
+                let items: Vec<Location> = [move loc]
+                queue_items(mut client, ctx, mut items)
+            },
+            .Locations(items) => queue_items(mut client, ctx, mut items),
+            .Links(items) => queue_items(mut client, ctx, mut items),
+        },
+        .Empty => (),
+        .Error { code, message, data } => { reject_answer(id, code, message, data, mut out); return true },
+    }
+    close_items(id, mut out, client)
+    true
+}
+
+// Shared by the four location methods.
+priv fn answer_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context, links: bool,
+    mut out: std.bytes.Bytes, mut client: Client) {
+    if finish_goto(id, mut answer, ctx, mut out, mut client) { return }
+    encode_goto(id, mut answer, ctx.document, .Workspace(ctx.workspace.documents), links, mut out)
+}

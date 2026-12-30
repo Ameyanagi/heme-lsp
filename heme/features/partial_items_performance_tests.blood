@@ -1,0 +1,106 @@
+namespace heme
+
+priv fn many_places(count: u64, path: u64) -> Vec<Location> {
+    let root = "a".repeat(path)
+    [Location { uri: "file:///$root/$i.x", range: page_span(i % 9) } for i in 0..count]
+}
+
+priv struct PlaceIndex { places: Vec<Location>, page: u64 = 0 }
+
+priv fn indexed_references(mut index: PlaceIndex, ctx: Context, _query: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> {
+    if index.page == 0 { return .Value(index.places.clone()) }
+    let found: Vec<Location> = []
+    for place in index.places {
+        found.push(place.clone())
+        if found.len() == index.page { client.stream(ctx, mut found) }
+    }
+    .Value(move found)
+}
+
+priv fn place_server(count: u64, batch: u64, page: u64) -> Server<PlaceIndex> fails { ProtocolError } {
+    let handlers = Handlers<PlaceIndex> { references: .Some(indexed_references), partial_batch_size: batch }
+    let server = Server.new(move PlaceIndex { places: many_places(count, 32), page }, move handlers)
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server
+}
+
+// Includes the provider's own copy of its results, which every case makes.
+priv fn list_cost(mut b: std.perf.Bencher, count: u64, batch: u64, page: u64, token: str) -> u64 {
+    let .Ok(server) = try place_server(count, batch, page) else { return 0 }
+    let request = page_request("textDocument/references", token)
+    let total = 0u64
+    while b.step() {
+        let .Ok(out) = try server.handle(request) else { return 0 }
+        for message in out { total += message.len() }
+    }
+    total
+}
+
+pub fn bench_list_reply_one(mut b: std.perf.Bencher) -> u64 { list_cost(mut b, 1, 0, 0, "") }
+pub fn bench_list_reply_10k(mut b: std.perf.Bencher) -> u64 { list_cost(mut b, 10_000, 0, 0, "") }
+pub fn bench_list_token_unused_10k(mut b: std.perf.Bencher) -> u64 { list_cost(mut b, 10_000, 0, 0, "7") }
+pub fn bench_list_batches_10k(mut b: std.perf.Bencher) -> u64 { list_cost(mut b, 10_000, 500, 0, "7") }
+pub fn bench_list_stream_10k(mut b: std.perf.Bencher) -> u64 { list_cost(mut b, 10_000, 0, 500, "7") }
+
+// The work must not grow with the answer when no part of it can be sent early.
+@budget(max_steps: 500, max_heap_allocs: 0)
+priv fn answers_at_once(mut answer: Answer<Vec<Location>>, ctx: Context, mut out: std.bytes.Bytes, mut client: Client) -> bool {
+    !finish_items(.Int(1), mut answer, ctx, mut out, mut client) && answer is .Value(_)
+}
+
+test "streaming support costs an ordinary list reply no allocation and no visit to its items" {
+    let server = place_server(1, 0, 0)?
+    let ctx = server.workspace().context("file:///a").get()?
+    let answer = Answer.Value(many_places(4096, 8))
+    let out = std.bytes.Bytes.new()
+    let client = Client {}
+    assert answers_at_once(mut answer, ctx, mut out, mut client)
+    // A token alone changes nothing unless the server asked for batches.
+    client.partial_token = .Some(.Integer(7))
+    client.partial_items = PartialItems { rule: .References }
+    assert answers_at_once(mut answer, ctx, mut out, mut client)
+    client.partial_items.batch = 4096
+    assert answers_at_once(mut answer, ctx, mut out, mut client)
+    assert out.is_empty() && client.messages.is_empty()
+}
+
+@tag("native")
+test "partial lists allocate their wire bytes once and never copy an item" {
+    let server = place_server(1, 0, 0)?
+    let ctx = server.workspace().context("file:///a").get()?
+    for links in [false, true] {
+        for batch in [100u64, 500] {
+            let places = many_places(1000, 4096)
+            let client = Client { partial_token: .Some(.String("p")) }
+            let out = std.bytes.Bytes.new()
+            let bytes = 0u64
+            let count = 0u64
+            if links {
+                // Both targets are written from the link itself.
+                let targets = [ctx.document.location_link(page_span(0), page_span(0)) for _ in places]
+                for i in 0..targets.len() { targets[i].target_uri = places[i].uri.clone() }
+                client.partial_items = PartialItems { rule: .Goto(false), batch }
+                let answer = Answer.Value(GotoResult.Links(move targets))
+                bytes = std.perf.heap_bytes()
+                count = std.perf.heap_allocs()
+                answer_goto(.Int(1), mut answer, ctx, false, mut out, mut client)
+            } else {
+                client.partial_items = PartialItems { rule: .References, batch }
+                let answer = Answer.Value(move places)
+                bytes = std.perf.heap_bytes()
+                count = std.perf.heap_allocs()
+                assert finish_items(.Int(1), mut answer, ctx, mut out, mut client)
+            }
+            let used = std.perf.heap_bytes() - bytes
+            let calls = std.perf.heap_allocs() - count
+            let messages = 1000 / batch
+            assert client.messages.len() == messages && client.queued_bytes > 4_000_000
+            assert used < client.queued_bytes + 16 * 1024
+            // One buffer and one token per message, and slack for growing lists.
+            assert calls <= 3 * messages + 12
+        }
+    }
+}

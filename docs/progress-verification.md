@@ -54,3 +54,52 @@ This model stops at pending creations. The work-done model above covers acknowle
 ```sh
 blood test --frozen verification/request_tokens_tests.blood
 ```
+
+## Lists in parts
+
+Three independent checks cover [lists that arrive in parts](partial-results.md). The expected JSON comes from the LSP text and never consults Heme's rules.
+
+```sh
+blood test --frozen -k 'in parts match every' -k 'random parts'
+blood test --frozen verification/partial_stream_tests.blood
+```
+
+### Every method and editor
+
+The [matrices](../verification/partial_lists_tests.blood) compare every message of 1,904 requests with the exact JSON that the editor should get. Each row crosses its editors with seven searches, two batch sizes and a request with and without a token. The searches include an empty page, a page that is the whole list and an item on a line that does not exist.
+
+| Matrix | Requests | Editors and servers |
+| --- | ---: | --- |
+| Definitions and declarations | 448 | Four forms of `linkSupport` for providers of locations and of links. The other three methods declare the opposite |
+| Types and implementations | 448 | The same |
+| References, highlights, links and lenses | 336 | Four forms of `tooltipSupport`, with and without a resolver |
+| Folds | 672 | Whole lines, `rangeLimit`, labels and listed kinds |
+
+### Random searches
+
+A seeded property draws pages, batch sizes, editors and mistakes for all nine methods. The parts, appended in order, must equal the reply without a token. Blood's `verify.check_compare` then repeats this with 512 fixed draws and with four broken references. It must find a difference for each one.
+
+| Broken rule | What the reference expects |
+| --- | --- |
+| `KeepsLastPart` | The last part replaces the earlier ones |
+| `LimitsEachPart` | `rangeLimit` starts again for every part |
+| `KeepsLinks` | Only the first part converts links to locations |
+| `ForgivesLaterParts` | An invalid item after the first part goes unnoticed |
+
+### Requests that follow each other
+
+The [stream model](../verification/partial_stream_tests.blood) runs searches one after another on one connection. A provider finds or misplaces an item, streams, fills the message queue, finishes, gives up or fails, in any order. Each request must start clean, however the last one ended.
+
+| Search | States | Transitions | Required goals |
+| --- | ---: | ---: | ---: |
+| Folds, in batches of two with a limit of three | 156 | 757 | 17 |
+| References without a batch size | 180 | 839 | 14 |
+
+To see the state in the middle of a search, the adapter repeats the search on a copy of the server and asks the provider what it still holds. Four faults on the wire must each produce a counterexample. The reply is null after a part, repeats the last part or hides a mistake, or the last part is lost.
+
+### Outside these checks
+
+- A search in the model finds at most four items in one open document.
+- The model and the 512 fixed draws run natively. They exceed the step budget of the VM, where the matrices and the property still run.
+- Cancellation and delivery during a search depend on the concurrent runner. The [execution tests](../heme/execution/list_stream_tests.blood) cancel before every step of a search, and a threaded test waits for the first page while the search runs.
+- [Fixed examples](../heme/features/partial_items_tests.blood) cover full queues, mixed locations and links, repeated and malformed tokens, notifications and unregistered methods.

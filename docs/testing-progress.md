@@ -78,6 +78,8 @@ Call `next_request` before any method that sends a request, such as `hover`, `sy
 
 A cancelled request goes through the same cleanup as `Server.handle_cancellable`. Its work-done progress and partial results are dropped. Log messages, diagnostics, editor requests and progress on other tokens stay in `messages()`, in order.
 
+After a request with a `partial_result_token`, `partial_results(token)` returns the parts that the server sent for it, as in `let pages: Vec<Vec<heme.Location>> = c.partial_results(.Integer(7))?`. It fails with `TestError.Unexpected` if a part has another type. See [a list sent in parts](partial-results.md).
+
 Use a different token for each option. A server ignores a partial result token that equals the work-done token, and any token of a stream that is still open.
 
 Each token on a standard provider request must be a string or a signed 32-bit integer. Omit a token to opt out. A declared token set to `null`, repeated in the object or outside the integer range produces `InvalidParams` before the provider runs. The integer `7` and string `"7"` can identify different streams. Tokens are checked even if the provider never sends progress.

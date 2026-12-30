@@ -1,0 +1,361 @@
+namespace conformance
+
+// A search that an editor repeats on one connection. Between two requests the
+// editor has a complete list, no result or an error. During one it has the
+// parts sent so far. A request must start clean, however the last one ended.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum SearchEvent { Ask { token: bool }, Find, Misplace, Send, Crowd, Finish, Abandon, Fail }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum SearchEnd { None, Null, Whole, Closed, Invalid, Refused, Unexpected }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct SearchView {
+    running: bool = false
+    token: bool = false
+    // Items of this search, those the provider still holds and a mistake in them.
+    found: u64 = 0
+    held: u64 = 0
+    misplaced: bool = false
+    // What the editor has. Once begun, the reply may not hold another item.
+    received: u64 = 0
+    parts: u64 = 0
+    begun: bool = false
+    broken: bool = false
+    crowded: bool = false
+    last: SearchEnd = .None
+}
+
+// The limit is an editor's preference for the whole document.
+@derive(Copy)
+priv struct SearchRules { batch: u64, limit: u64, most: u64 }
+
+// Every held item leaves the provider. After a mistake none reaches the editor.
+priv fn search_hand_over(rules: SearchRules, mut s: SearchView) {
+    if s.held > 0 { s.begun = true }
+    if s.misplaced { s.broken = true }
+    if !s.broken {
+        let shown = std.num.min(s.held, rules.limit - s.received)
+        let size = if s.crowded || rules.batch == 0 { rules.most } else { rules.batch }
+        s.received += shown
+        s.parts += (shown + size - 1) / size
+    }
+    s.held = 0
+    s.misplaced = false
+}
+
+impl verify.Named<SearchEvent> for SearchRules {
+    fn action_name(_rules: Self, event: SearchEvent) -> str { "$event" }
+}
+
+impl verify.Model<SearchView, SearchEvent> for SearchRules {
+    fn init(_rules: Self, mut out: Vec<SearchView>) { out.push(SearchView {}) }
+
+    fn actions(rules: Self, s: SearchView, mut out: Vec<SearchEvent>) {
+        if !s.running {
+            out.push(.Ask(false))
+            out.push(.Ask(true))
+            return
+        }
+        if s.found < rules.most {
+            out.push(.Find)
+            if !s.misplaced && !s.broken { out.push(.Misplace) }
+        }
+        if !s.crowded { out.push(.Crowd) }
+        for event in [SearchEvent.Send, .Finish, .Abandon, .Fail] { out.push(event) }
+    }
+
+    fn step(rules: Self, before: SearchView, event: SearchEvent) -> Option<SearchView> {
+        let s = before
+        match event {
+            .Ask(token) => return .Some(SearchView { running: true, token }),
+            .Find | .Misplace => {
+                s.found += 1
+                s.held += 1
+                if event is .Misplace { s.misplaced = true }
+                return .Some(s)
+            },
+            .Crowd => { s.crowded = true; return .Some(s) },
+            .Send => {
+                // Without a token, or with a full queue, all of it waits for the reply.
+                if s.token && !s.crowded { search_hand_over(rules, mut s) }
+                return .Some(s)
+            },
+            .Fail => return .Some(SearchView { received: s.received, parts: s.parts, last: .Refused }),
+            .Abandon => { s.held = 0; s.misplaced = false },
+            .Finish => (),
+        }
+        let batches = s.token && !s.crowded && rules.batch > 0 && s.held > rules.batch
+        if s.begun || batches {
+            search_hand_over(rules, mut s)
+            s.last = if s.broken { .Invalid } else { .Closed }
+        } else if s.misplaced { s.last = .Invalid }
+        else if s.held == 0 { s.last = .Null }
+        else { s.last = .Whole; s.received = std.num.min(s.held, rules.limit) }
+        .Some(SearchView { received: s.received, parts: s.parts, last: s.last })
+    }
+}
+
+// The provider follows a script. Look ends it early to report what it holds.
+@derive(Copy, Eq, std.Json)
+priv enum SearchStep { Find, Misplace, Send, Crowd, Finish, Abandon, Fail, Look }
+
+@derive(std.Json)
+priv struct Search { steps: Vec<SearchStep> = [] }
+
+@derive(Copy, std.Json)
+priv struct SearchReport { found: u64, held: u64, misplaced: bool }
+
+priv const SEARCH_QUEUE: u64 = 256
+priv const SEARCH_LINES: u64 = 9
+priv const SEARCH_NOWHERE: u64 = 90
+
+priv fn search_run<T: std.Storable>(search: Search, mut client: heme.Client, item: fn(u64) -> T, line: fn(T) -> u64,
+    send: |mut heme.Client, mut Vec<T>|) -> heme.Answer<Vec<T>> {
+    let held: Vec<T> = []
+    let found: u64 = 0
+    for step in search.steps {
+        match step {
+            .Find => { held.push(item(found)); found += 1 },
+            .Misplace => { held.push(item(SEARCH_NOWHERE)); found += 1 },
+            .Send => send(mut client, mut held),
+            .Crowd => { for _ in 0..SEARCH_QUEUE { client.log_message(.Info, "Reading") } },
+            .Finish => return if held.is_empty() { .Empty } else { .Value(move held) },
+            .Fail => return .Error { code: heme.REQUEST_FAILED, message: "The index is not ready" },
+            .Abandon => return .Empty,
+            .Look => {
+                let misplaced = held.any(|value| { line(value) == SEARCH_NOWHERE })
+                client.log_message(.Log, std.json.encode(SearchReport { found, held: held.len(), misplaced }))
+                return .Empty
+            },
+        }
+    }
+    .Empty
+}
+
+priv fn search_folds(mut s: Search, ctx: heme.Context, _support: heme.FoldingSupport, mut c: heme.Client)
+    -> heme.Answer<Vec<heme.FoldingRange>> {
+    search_run(s, mut c, { n => heme.FoldingRange.lines(n, n + 1) }, { fold => fold.start_line },
+        { mut client, mut held => client.stream(ctx, mut held) })
+}
+
+priv fn search_references(mut s: Search, ctx: heme.Context, _p: heme.ReferenceParams, mut c: heme.Client)
+    -> heme.Answer<Vec<heme.Location>> {
+    search_run(s, mut c, { n => heme.Location { uri: SHELF_URI.clone(), range: shelf_span(n) } },
+        { place => place.range.start.line }, { mut client, mut held => client.stream(ctx, mut held) })
+}
+
+// Messages for the editor, before a fault can change them on the way.
+priv struct SearchWire {
+    parts: Vec<str> = []
+    report: Option<SearchReport> = .None
+    busy: u64 = 0
+    result: str = ""
+    code: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum SearchFault { None, EndsWithNull, RepeatsLastPart, LosesLastPart, HidesMistake }
+
+priv fn search_tamper(mut wire: SearchWire, fault: SearchFault) {
+    if wire.parts.is_empty() { return }
+    match fault {
+        .None => (),
+        .EndsWithNull => { if wire.code == 0 { wire.result = "null" } },
+        .RepeatsLastPart => { if wire.code == 0 { wire.result = wire.parts[wire.parts.len() - 1].clone() } },
+        .LosesLastPart => { let _ = try wire.parts.pop() },
+        .HidesMistake => { if wire.code == -32603 { wire.code = 0; wire.result = "[]" } },
+    }
+}
+
+priv struct SearchSession {
+    server: heme.Server<Search>
+    fresh: heme.Server<Search>
+    method: str
+    member: str
+    fault: SearchFault = .None
+    token: bool = false
+    running: bool = false
+    steps: Vec<SearchStep> = []
+    last: SearchView = SearchView {}
+}
+
+priv fn search_session(rules: SearchRules, folds: bool) -> SearchSession
+    fails { heme.ProtocolError, heme.CustomRouteError } {
+    let handlers = heme.Handlers<Search> { partial_batch_size: rules.batch }
+    if folds { handlers.structure.folding_range = .Some(search_folds) } else { handlers.references = .Some(search_references) }
+    handlers.custom_notification("test/search", { mut s, _w, params, mut _c =>
+        if (try params.decode<Search>()) is .Ok(next) { s.steps = next.steps.clone() }
+    })?
+    let server = heme.Server.new(move Search {}, move handlers)
+    let caps = "{\"textDocument\":{\"foldingRange\":{\"rangeLimit\":${rules.limit}}}}"
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":CAPS}}"#.replace("CAPS", caps))?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///p.txt","languageId":"t","version":1,"text":"TEXT"}}}"#
+        .replace("TEXT", r#"a\n"#.repeat(SEARCH_LINES)))?
+    let (method, member) = if folds { ("foldingRange", "startLine") } else { ("references", "range.start.line") }
+    SearchSession { fresh: server.clone(), server, method, member }
+}
+
+priv fn search_exchange(c: SearchSession, mut server: heme.Server<Search>, steps: Vec<SearchStep>) -> SearchWire
+    from {} fails { heme.ProtocolError, std.json.Bad } {
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"test/search","params":PLAN}"#
+        .replace("PLAN", std.json.encode(Search { steps: steps.clone() })))?
+    let params = r#"{"textDocument":{"uri":"file:///p.txt"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}TOKEN}"#
+        .replace("TOKEN", if c.token { r#","partialResultToken":-3"# } else { "" })
+    let wire = SearchWire {}
+    for bytes in server.handle(symbol_call("textDocument/${c.method}", params))? {
+        let message = std.json.Value.parse_bytes(bytes)?
+        // Nothing may follow the reply.
+        if !wire.result.is_empty() { wire.result = "late" ; break }
+        match (tower_at(message, "method") ?? .Null).encode() {
+            "\"$$/progress\"" => {
+                let known = (tower_at(message, "params.token") ?? .Null).encode() == "-3"
+                wire.parts.push(if known { (tower_at(message, "params.value") ?? .Null).encode() } else { "unknown" })
+            },
+            "\"window/logMessage\"" => {
+                let .Some(text) = (tower_at(message, "params.message") ?? .Null).as_str() else { continue }
+                if text == "Reading" { wire.busy += 1 } else { wire.report = .Some(std.json.decode<SearchReport>(text)?) }
+            },
+            _ => {
+                if tower_at(message, "error.code") is .Some(code) { wire.code = std.json.decode<i64>(code.encode())? }
+                wire.result = (tower_at(message, "result") ?? .Null).encode()
+            },
+        }
+    }
+    search_tamper(mut wire, c.fault)
+    wire
+}
+
+// Items arrive in the order the search found them, each exactly once.
+priv fn search_receive(c: SearchSession, text: str, mut view: SearchView) -> bool from {} fails { std.json.Bad } {
+    let list = std.json.Value.parse(text)?
+    if !list.is_array() || list.len() == 0 { return false }
+    for i in 0..list.len() {
+        if (tower_at(list, "$i.${c.member}") ?? .Null).encode() != "${view.received}" { return false }
+        view.received += 1
+    }
+    true
+}
+
+priv fn search_view(c: SearchSession, wire: SearchWire) -> SearchView from {} fails { std.json.Bad } {
+    let view = SearchView {}
+    for part in wire.parts {
+        if !search_receive(c, part, mut view)? { return SearchView { last: .Unexpected } }
+        view.parts += 1
+    }
+    view.last = match wire.code {
+        -32603 => .Invalid, -32803 => .Refused,
+        0 => match wire.result {
+            "null" => .Null, "[]" => .Closed,
+            _ => if view.parts == 0 && search_receive(c, wire.result, mut view)? { .Whole } else { .Unexpected },
+        },
+        _ => .Unexpected,
+    }
+    if !c.running { return view }
+    // A provider that stops to look returns nothing. The reply still tells
+    // whether the request has streamed and whether it found a mistake.
+    let .Some(report) = wire.report else { return SearchView { last: .Unexpected } }
+    let known = view.last is .Null | .Closed | .Invalid
+    SearchView {
+        running: true, token: c.token, found: report.found, held: report.held, misplaced: report.misplaced
+        received: view.received, parts: view.parts, begun: !(view.last is .Null), broken: view.last is .Invalid
+        crowded: wire.busy == SEARCH_QUEUE, last: if known { .None } else { .Unexpected }
+    }
+}
+
+impl verify.Sut<SearchView, SearchEvent> for SearchSession {
+    fn reset(mut c: Self) {
+        c.server = c.fresh.clone()
+        c.running = false
+        c.last = SearchView {}
+    }
+
+    fn apply(mut c: Self, event: SearchEvent) fails { verify.Refused } {
+        let step: SearchStep = match event {
+            .Ask(token) => { c.token = token; c.running = true; c.steps.clear(); return },
+            .Find => .Find, .Misplace => .Misplace, .Send => .Send, .Crowd => .Crowd,
+            .Finish => .Finish, .Abandon => .Abandon, .Fail => .Fail,
+        }
+        c.steps.push(step)
+        if !(step is .Finish | .Abandon | .Fail) { return }
+        c.running = false
+        let server = c.server.clone()
+        let wire: Option<SearchWire> = try search_exchange(c, mut server, c.steps)
+        let .Some(seen) = move wire else { fail verify.Refused {} }
+        c.server = move server
+        let view: Option<SearchView> = try search_view(c, seen)
+        c.last = view ?? SearchView { last: .Unexpected }
+    }
+
+    fn observe(c: Self) -> SearchView {
+        if !c.running { return c.last }
+        let steps = c.steps.clone()
+        steps.push(.Look)
+        let server = c.server.clone()
+        let wire: Option<SearchWire> = try search_exchange(c, mut server, steps)
+        let .Some(seen) = move wire else { return SearchView { last: .Unexpected } }
+        let view: Option<SearchView> = try search_view(c, seen)
+        view ?? SearchView { last: .Unexpected }
+    }
+}
+
+priv fn search_goals(folds: bool) -> Vec<(str, fn(SearchView, SearchEvent, SearchView) -> bool)> {
+    let goals: Vec<(str, fn(SearchView, SearchEvent, SearchView) -> bool)> = [
+        ("a first part leaves while the search runs", { s, _a, t => t.running && s.parts == 0 && t.parts > 0 }),
+        ("a later part continues the list", { s, _a, t => t.running && s.received > 0 && t.received > s.received }),
+        ("the reply after a part holds no items", { s, a, t => s.received > 0 && s.held == 0 && a is .Finish && t.last is .Closed }),
+        ("the rest of a stream leaves as a part", { s, a, t => s.received > 0 && a is .Finish && t.received > s.received && t.last is .Closed }),
+        ("an abandoned stream still ends with a list", { s, a, t => s.begun && a is .Abandon && t.last is .Closed }),
+        ("an abandoned search has no result", { s, a, t => !s.begun && s.held > 0 && a is .Abandon && t.last is .Null }),
+        ("an editor without a token gets one list", { s, a, t => !s.token && s.held > 2 && a is .Finish && t.last is .Whole }),
+        ("a full queue leaves items to the reply", { s, a, t => s.token && s.crowded && s.held > 0 && a is .Send && s == t }),
+        ("a full queue still completes a stream", { s, a, t => s.crowded && s.parts > 0 && a is .Finish && t.parts == s.parts + 1 }),
+        ("a mistake after valid parts fails the request", { s, a, t => s.parts > 0 && s.misplaced && a is .Finish && t.last is .Invalid }),
+        ("nothing follows a mistake", { s, a, t => s.broken && s.held > 0 && a is .Send && t.parts == s.parts && t.held == 0 }),
+        ("an error may follow valid parts", { s, a, t => s.parts > 0 && a is .Fail && t.last is .Refused }),
+        ("a failed stream leaves the next request clean", { s, a, t => s.last is .Invalid && s.parts > 0 && a == .Ask(true) && !t.begun }),
+    ]
+    if folds {
+        goals.push(("a returned list leaves in batches", { s, a, t => !s.begun && a is .Finish && t.last is .Closed && t.parts == 2 }))
+        goals.push(("a short list needs no stream", { s, a, t => s.token && s.held == 2 && !s.crowded && a is .Finish && t.last is .Whole }))
+        goals.push(("the limit counts earlier parts", { s, _a, t => s.received == 2 && s.held > 1 && t.received == 3 }))
+        goals.push(("a part past the limit is not sent", { s, a, t => s.received == 3 && s.held > 0 && a is .Send && t.held == 0 && t.parts == s.parts }))
+    } else {
+        goals.push(("a returned list stays whole", { s, a, t => s.token && !s.begun && s.held == 4 && !s.crowded && a is .Finish && t.last is .Whole }))
+    }
+    goals
+}
+
+priv fn search_coverage(folds: bool) -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError } {
+    let rules = if folds { SearchRules { batch: 2, limit: 3, most: 4 } } else { SearchRules { batch: 0, limit: 8, most: 4 } }
+    let name = if folds { "folds in parts" } else { "references in parts" }
+    let session = search_session(rules, folds)?
+    let spec = verify.spec<SearchRules, SearchView, SearchEvent>(rules)
+    let graph = spec.explore(.{ name: name.clone(), deadlock: true })
+    assert graph.is_exhausted()
+    assert graph.states_len() == if folds { 156 } else { 180 }
+    assert graph.generated_edges() == if folds { 757 } else { 839 }
+    let report = heme_verify.replay_graph(name, spec, graph, mut session, search_goals(folds))
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [SearchFault.EndsWithNull, .RepeatsLastPart, .LosesLastPart, .HidesMistake] {
+        session.fault = fault
+        let proof = spec.try_conform(graph, mut session, .{ name: "$fault" })
+        caught.push(verify.breaks("$fault", proof, .{ kind: .Some(.ConformDrift) }))
+    }
+    verify.assert_all_break(caught)
+    report
+}
+
+@tag("model", "native")
+@timeout(ms: 120000)
+test "folds stream in batches under one limit, and each request starts clean" {
+    let _ = search_coverage(true)?
+}
+
+@tag("model", "native")
+@timeout(ms: 120000)
+test "references stream while a search runs, and each request starts clean" {
+    let _ = search_coverage(false)?
+}

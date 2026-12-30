@@ -95,6 +95,8 @@ Attach a typed lookup key with `item.set_data(key)`. A follow-up can recover it 
 
 Document requests use the open overlay. Unopened and excluded targets return null. Hierarchy follow-ups may name external items, so the callback receives the workspace and no file is implicitly opened. A target awaiting a full update yields `CONTENT_MODIFIED`. Numeric bounds and range ordering apply everywhere. Heme also checks actual encoded boundaries when the document is open.
 
-Malformed parameters yield `INVALID_PARAMS`. Invalid provider output yields an internal error before any result is sent. Disabled requests yield `MethodNotFound` before parameter decoding. Notifications for these request methods are ignored. Providers return complete synchronous results even when the client supplies progress tokens.
+Malformed parameters yield `INVALID_PARAMS`. Invalid provider output yields an internal error before any result is sent. Disabled requests yield `MethodNotFound` before parameter decoding. Notifications for these request methods are ignored.
+
+A provider returns its complete result unless you opt in. Definition, declaration, type definition, implementation, references, highlights and folds can also [arrive in parts](partial-results.md), either while a search runs or split by a batch size.
 
 This group covers the corresponding [Tower LSP Server 0.23.0 methods](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html) using the [LSP language features](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#languageFeatures).

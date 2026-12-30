@@ -1,0 +1,127 @@
+# Send a long list in parts
+
+A search through many files takes time. An editor that offers a `partialResultToken` with its request can show the first matches while the server looks for the rest. Heme supports this in two independent ways. Both are off until you use them.
+
+| To do this | Use |
+| --- | --- |
+| Show matches before the search ends | `client.stream(ctx, mut found)` in the provider |
+| Split a long list that is already complete | `Handlers.partial_batch_size` |
+
+They cover the [nine list methods](#lists-that-can-arrive-in-parts) below. Provider signatures stay the same, and an editor without a token gets one ordinary reply.
+
+## Show matches while the search runs
+
+Collect matches in a vector and pass it to `client.stream` after each step of the search. At the end return the same vector.
+
+Save this example as `pages_tests.blood` in the [greeting package](../README.md#build-your-first-server) and run `blood test --frozen -k 'one search serves'`.
+
+```blood
+namespace greeting
+
+@derive(Copy)
+priv struct Notes {}
+
+// Find the lines with the same text in every open document.
+priv fn find_uses(mut _state: Notes, ctx: heme.Context, query: heme.ReferenceParams, mut client: heme.Client)
+    -> heme.Answer<Vec<heme.Location>> {
+    let .Some(name) = ctx.document.line(query.position.line) else { return .Empty }
+    let documents = ctx.workspace.documents
+    let found: Vec<heme.Location> = []
+    for uri in documents.uris() {
+        if ctx.is_cancelled() { return .Empty }
+        let .Some(doc) = documents.get(uri) else { continue }
+        for n in 0..doc.line_count() {
+            if doc.line(n) != .Some(name) { continue }
+            let .Some(range) = doc.line_range(n, 0, name.len()) else { continue }
+            found.push(doc.location(range))
+        }
+        client.stream(ctx, mut found)
+    }
+    .Value(move found)
+}
+
+test "one search serves editors with and without partial results" {
+    let server = heme.Server.checked(move Notes {}, references: .Some(find_uses))?
+    let editor = heme.TestClient.new(move server)?
+    editor.open("untitled:a", "notes", "water\nfire\nwater")?
+    editor.open("untitled:b", "notes", "water")?
+    let start = heme.Position { line: 0, character: 0 }
+
+    assert editor.references("untitled:a", position: start)?.get()?.len() == 3
+    assert editor.messages().is_empty()
+
+    editor.next_request(move heme.TestRequestOptions { partial_result_token: .Some(.String("uses")) })?
+    let rest = editor.references("untitled:a", position: start)?.get()?
+    let pages: Vec<Vec<heme.Location>> = editor.partial_results(.String("uses"))?
+    assert rest.is_empty() && pages.len() == 2
+    assert pages[0].len() == 2 && pages[1][0].uri == "untitled:b"
+    editor.shutdown()?
+}
+```
+
+If the editor accepts partial results, `stream` sends the matches and empties `found`. Otherwise `found` keeps them. Whatever is left is the answer, so the provider needs no branch for either editor.
+
+In the test the editor receives these messages, shown without their ranges.
+
+```text
+{"method":"$/progress","params":{"token":"uses","value":[{"uri":"untitled:a",…},{"uri":"untitled:a",…}]}}
+{"method":"$/progress","params":{"token":"uses","value":[{"uri":"untitled:b",…}]}}
+{"id":2,"result":[]}
+```
+
+- Pass the `ctx` that the provider received.
+- `found` holds only what has not been sent. To skip duplicates across files, keep the keys you have seen in a separate set.
+- Send after a useful amount of work, such as a file, and not after every match. Each part is a message of its own.
+- A search that several providers share can take the send as a closure, `{ mut found => client.stream(ctx, mut found) }`.
+- The [concurrent runner](../README.md#report-progress-and-stop-early) delivers each part while the search goes on, and `stream` can wait there for a slow editor. `Server.serve_stdio` and `TestClient` deliver everything when the provider returns.
+
+## Split a finished list
+
+Set a batch size if a provider builds its whole list anyway and an editor should not have to decode it in one piece.
+
+```blood
+let handlers = heme.Handlers<Notes> {
+    references: .Some(find_uses)
+    partial_batch_size: 500
+}
+```
+
+Heme checks the complete list before it sends the first batch. A list of up to 500 items stays an ordinary reply. Batches do not make the first match appear before the provider returns.
+
+One size applies to all nine methods. It also splits a longer list passed to `stream`. Zero, the default, turns it off. `Server.checked` rejects a batch size if no registered handler can use it.
+
+## Lists that can arrive in parts
+
+| Provider | Items | What Heme adapts in every part |
+| --- | --- | --- |
+| `references` | `Location` | Nothing |
+| `definition`, `structure.declaration`, `structure.type_definition`, `structure.implementation` | `Location` or `LocationLink` | Links become locations if the editor lacks `linkSupport` for this method |
+| `structure.document_highlight` | `DocumentHighlight` | Nothing |
+| `structure.folding_range` | `FoldingRange` | Columns, kinds and labels follow the editor. `rangeLimit` counts the folds of all parts together |
+| `assists.document_links` | `DocumentLink` | Tooltips need `tooltipSupport` |
+| `assists.code_lenses` | `CodeLens` | Nothing |
+
+Anywhere else, and for items of another method, `stream` leaves the vector alone. A type outside this table does not compile.
+
+These lists have a batch size of their own: [symbols](symbols.md#partial-results), [workspace diagnostics](pull.md#partial-results) and [semantic tokens](semantic.md). For any other method, `client.send_partial_result` sends a value unchanged. Its shape is then up to you. [Parallel](parallel.md) and [indexed reads](indexed-reads.md) send one answer, so register a provider that streams in `Handlers`.
+
+## What the editor can rely on
+
+- **Same items.** The parts, appended in order, equal the list that an editor without a token would get.
+- **An empty end.** After the first part the reply is `[]`, even if the provider returns `.Empty`. LSP requires an empty result, and null would mean that nothing was found.
+- **One shape.** A request sends locations or links and never both. A provider that mixes them fails the request.
+- **Checked items.** Every part passes the checks of a complete reply. After an invalid item Heme sends no further parts and answers with `-32603`. The provider can go on, but nothing it finds is used.
+- **Errors.** `.Error` after some parts keeps its code, message and data. [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#partialResults) tells the editor to discard the parts of a failed request. After a cancellation it may show them as incomplete.
+- **Cancellation.** `stream` sends nothing once the request is cancelled. Parts that are still queued are dropped.
+
+At most 256 messages and 16 MiB can wait for delivery. If there is no room, `stream` keeps the matches in `found` and they arrive with the answer. Small batches are combined to fit. Heme counts items and not bytes, so choose a smaller size for large items.
+
+## What it costs
+
+A request without a token takes the same path as before. A [test](../heme/features/partial_items_performance_tests.blood) holds the extra check to zero allocations, however long the list. A part is written from your vector into one buffer of the exact size, without a copy of any item.
+
+```sh
+blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50
+```
+
+The cases send 10,000 references as one reply, in batches of 500 and as streamed pages of 500. [Progress models](progress-verification.md#lists-in-parts) describes how the rules above are checked.

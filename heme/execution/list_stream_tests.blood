@@ -1,0 +1,98 @@
+namespace heme
+
+// One search finds an item in each of three steps. The editor acts at explicit
+// points between them, so every order of a page and a cancellation is covered.
+priv struct ListSearch {
+    // The editor cancels before this step. Step 3 follows the last page.
+    cancel: Option<u64> = .None
+    writes: bool = false
+    kept: Vec<u64> = []
+    seen: Vec<str> = []
+}
+
+priv fn list_search(mut state: ListSearch, ctx: Context, _query: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> {
+    let .Some(host) = ctx.workspace.runtime else { return .Empty }
+    let .Some(x) = host.execution else { return .Empty }
+    let found: Vec<Location> = []
+    for i in 0..4u64 {
+        if state.cancel == .Some(i) { let _ = accepted(x, cancel_body("1")) }
+        if state.writes { for name in sent(x) ?? [] { state.seen.push(name.clone()) } }
+        if i == 3 { break }
+        found.push(ctx.document.location(Range { start: pos(0, i), end: pos(0, i + 1) }))
+        client.stream(ctx, mut found)
+        state.kept.push(found.len())
+    }
+    .Value(move found)
+}
+
+priv const LIST_REQUEST: str = r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true},"partialResultToken":"p"}}"#
+
+priv fn list_server(move state: ListSearch, search: fn(mut ListSearch, Context, ReferenceParams, mut Client) -> Answer<Vec<Location>>)
+    -> Server<ListSearch> fails { ProtocolError } {
+    let server = Server.new(move state, move Handlers<ListSearch> { references: .Some(search) })
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server
+}
+
+@tag("native")
+test "a cancellation keeps the pages already sent, drops the rest and answers once" {
+    let choices: Vec<Option<u64>> = [.None, .Some(0), .Some(1), .Some(2), .Some(3)]
+    for cancel in choices {
+        for writes in [false, true] {
+            let server = list_server(move ListSearch { cancel, writes }, list_search)?
+            let x = Execution.new(ExecutionLimits {})
+            defer Execution.close(move x)
+            assert accepted(x, LIST_REQUEST)
+            let .Run(job) = next_job(x) else { assert false; return }
+            assert perform_job(x, mut server, move job)?
+            let names = server.service.seen.clone()
+            for name in sent(x)? { names.push(name.clone()) }
+            let pages = cancel ?? 3
+            let expected: Vec<str> = []
+            for _ in 0..pages { expected.push("$$/progress") }
+            expected.push(if cancel.is_some() { "1 -32800" } else { "1 ok" })
+            assert names == expected
+            // Every step after the cancellation keeps what it found.
+            for i in 0..3u64 { assert server.service.kept[i] == if i < pages { 0 } else { i + 1 - pages } }
+            assert server.client.messages.is_empty() && server.client.partial_token.is_none()
+        }
+    }
+}
+
+priv fn slow_search(mut state: ListSearch, ctx: Context, _query: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> {
+    let found: Vec<Location> = [ctx.document.location(Range { start: pos(0, 0), end: pos(0, 1) })]
+    client.stream(ctx, mut found)
+    state.kept.push(found.len())
+    // The editor cancels only after it has seen the first page. The limit turns
+    // a page that never arrives into an ordinary failure.
+    let started = std.perf.now_ns()
+    while !ctx.is_cancelled() && std.perf.now_ns() - started < 2000000000 {}
+    found.push(ctx.document.location(Range { start: pos(0, 1), end: pos(0, 2) }))
+    client.stream(ctx, mut found)
+    state.kept.push(found.len())
+    .Value(move found)
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "an editor receives the first page while the search is still running and can stop it" {
+    provide { std.tasks.PoolTasks } {
+        let server = list_server(move ListSearch {}, slow_search)?
+        let x = Execution.new(ExecutionLimits { output_messages: 2 })
+        defer Execution.close(move x)
+        assert accepted(x, LIST_REQUEST)
+        let frames = scope {
+            let peer = fork { observe_live(x) }
+            let _ = x.run(mut server) ?? 9u8
+            peer.join_ok()
+        }
+        assert server.service.kept == [0u64, 1] && frames.len() == 2
+        let page = std.json.Cursor.new(frames[0]).field("params")?.decode<ProgressParams<Vec<Location>>>()?
+        assert page.token == .String("p") && page.value.len() == 1 && page.value[0].range.start == pos(0, 0)
+        assert error_code([frames[1].clone()])? == -32800
+    }
+}
