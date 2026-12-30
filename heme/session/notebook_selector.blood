@@ -64,11 +64,13 @@ priv struct WireNotebookSelector {
 }
 
 // Absence has its own meaning here. A null or repeated member has none.
-priv fn notebook_members(raw: [u8], names: [str]) -> u64 fails { std.json.Bad } {
+priv fn selector_members(raw: [u8], names: [str]) -> u64 fails { std.json.Bad } {
     let found: u64 = 0
     for name in names {
         let .Some(value) = unique_member(std.json.Cursor.new(raw), name)? else { continue }
-        if value.kind()? is .Null { fail notebook_bad(name) }
+        if value.kind()? is .Null {
+            fail std.json.Bad { at: 0, field: .Some(name.clone()), expected: "non-null selector field", found: .Null }
+        }
         found += 1
     }
     found
@@ -93,7 +95,7 @@ impl std.Json for NotebookFilter {
             return .Type(move name)
         }
         let wire: WireNotebookFilter = std.Json.from_json_at(bytes, mut at, depth)?
-        if notebook_members(bytes[start..at], ["notebookType", "scheme", "pattern"])? == 0 { fail notebook_bad("notebook") }
+        if selector_members(bytes[start..at], ["notebookType", "scheme", "pattern"])? == 0 { fail notebook_bad("notebook") }
         .Document(NotebookDocumentFilter {
             notebook_type: move wire.notebook_type, scheme: move wire.scheme, pattern: move wire.pattern
         })
@@ -111,9 +113,9 @@ impl std.Json for NotebookSelector {
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
         let start = std.json.skip_ws(bytes, at)
         let wire: WireNotebookSelector = std.Json.from_json_at(bytes, mut at, depth)?
-        let found = notebook_members(bytes[start..at], ["notebook", "cells"])?
+        let found = selector_members(bytes[start..at], ["notebook", "cells"])?
         // An explicit empty list selects no cells. Never read it as all cells.
-        if found == 0 || (wire.cells.is_empty() && notebook_members(bytes[start..at], ["cells"])? != 0) {
+        if found == 0 || (wire.cells.is_empty() && selector_members(bytes[start..at], ["cells"])? != 0) {
             fail notebook_bad("cells")
         }
         NotebookSelector { notebook: move wire.notebook, cells: move wire.cells }
@@ -141,25 +143,20 @@ priv fn filter_problem(filter: NotebookDocumentFilter) -> Option<SelectorProblem
         return selector_problem(".notebook.scheme",
             "invalid URI scheme '$scheme'. Start with an ASCII letter and use only ASCII letters, digits, '+', '-' or '.'")
     }
-    match filter.pattern {
-        .Some(.Pattern(pattern)) => if !action_label(pattern) {
-            return selector_problem(".notebook.pattern", "a notebook pattern must be a non-blank single-line glob")
+    let .Some(pattern) = filter.pattern else { return .None }
+    match glob_problem(pattern, filter.scheme) {
+        .Some(.Empty) => {
+            let path = if pattern.is_relative() { ".notebook.pattern.pattern" } else { ".notebook.pattern" }
+            selector_problem(move path, "a notebook pattern must be a non-blank single-line glob")
         },
-        .Some(.Relative(relative)) => {
-            let base = match relative.base_uri { .Uri(uri) => uri.clone(), .Folder(folder) => folder.uri.clone() }
-            if !project_uri(base) {
-                return selector_problem(".notebook.pattern.base_uri", "a relative notebook pattern needs an absolute base URI")
-            }
-            if filter.scheme is .Some(scheme) && !uri_has_scheme(base, scheme) {
-                return selector_problem(".notebook.scheme", "scheme '$scheme' can never match the relative pattern's base URI")
-            }
-            if !action_label(relative.pattern) {
-                return selector_problem(".notebook.pattern.pattern", "a notebook pattern must be a non-blank single-line glob")
-            }
+        .Some(.InvalidBase) =>
+            selector_problem(".notebook.pattern.base_uri", "a relative notebook pattern needs an absolute base URI"),
+        .Some(.SchemeMismatch) => {
+            let scheme = filter.scheme ?? ""
+            selector_problem(".notebook.scheme", "scheme '$scheme' can never match the relative pattern's base URI")
         },
-        .None => (),
+        .None => .None,
     }
-    .None
 }
 
 // The first static mistake in one entry. Server.checked reports it and
@@ -221,9 +218,7 @@ priv fn selector_relative(item: NotebookSelector) -> bool {
 
 // Leave out each entry with a relative pattern that the editor cannot read.
 // Dropping only its pattern would select more notebooks than the service asked for.
-priv fn notebook_negotiate(selectors: Vec<NotebookSelector>, settings: Settings) -> Vec<NotebookSelector> {
-    let text = optional_member(std.json.Cursor.new(settings.capabilities), "textDocument") ?? .None
-    let relative = if text is .Some(options) { feature_flag(options, "filters", "relativePatternSupport") } else { false }
+priv fn notebook_negotiate(selectors: Vec<NotebookSelector>, relative: bool) -> Vec<NotebookSelector> {
     [item.clone() for item in selectors if relative || !selector_relative(item)]
 }
 
