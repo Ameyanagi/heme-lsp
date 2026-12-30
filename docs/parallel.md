@@ -67,19 +67,19 @@ The package needs the same `heme_concurrent` dependency and capabilities as an a
 
 A `ReadContext` holds one immutable document and a cancellation flag. It has no service state, no other documents and no `Client`, so a read cannot race with an edit, publish diagnostics or report progress. Register a provider that needs any of these in `Handlers`.
 
-Pass the same named function `reads` to both calls. Blood does not let stored function values cross threads, so `serve_registered` cannot take it from the server. `checked_with_reads` calls `reads` once and each worker calls it once more. It must return the same providers every time. If a worker's record lacks a provider, the request gets an internal error. Heme cannot detect that you passed a different function with the same providers filled in.
+Pass the same named function `reads` to both calls. Blood does not let stored function values cross threads, so `serve_registered` cannot take it from the server. `checked_with_reads`, `serve_registered` and each worker call `reads` once. It must return the same providers every time. Heme checks which methods are present. It cannot compare function identities.
 
 `checked_with_reads` makes every check of [`Server.checked`](registration.md) and also covers the reads. A `document_symbol_label` works with an outline from `reads`. A `RegistrationError` rejects an empty record, a provider registered in both places and an option that a read cannot honor.
 
-`serve_registered` checks the server before it reads any input. It fails with `Empty` if the server has no reads and `Started` if it has already been initialized.
+`serve_registered` checks the server before reading input. It fails with `Empty` if the server has no reads or the workers implement a different set of methods. It fails with `Started` if the server has already been initialized.
 
 ## Register reads separately
 
-`serve_parallel` takes a server without reads, adds them with `Server.register_reads` and then calls `serve_registered`. These setup errors come from `register_reads`:
+`serve_parallel` takes a server without reads, adds them with `Server.register_reads` and starts the same workers. The setup errors below apply to both entry points.
 
 | `heme.ReadsError` | Cause |
 | --- | --- |
-| `Empty` | `reads` returned no providers, or `serve_registered` got a server without any. |
+| `Empty` | `reads` returned no providers or the worker methods differ from the registered methods. |
 | `Duplicate { method }` | `Handlers` already has a provider for this method. Heme never picks one silently. |
 | `AlreadyRegistered` | The server already has reads. Use `serve_registered` for it. |
 | `Started` | The server has already been initialized. |
@@ -189,4 +189,4 @@ Heme keeps ordinary dispatch in these cases.
 
 ## Other hosts
 
-A custom transport can create `heme.Execution.with_reads(limits, reads)`, build the server with `checked_with_reads`, confirm it with `require_reads()` and run `run_reads(reads)` on `read_workers()` threads next to the roles described in the [architecture](architecture.md#scheduling-boundary). Without those threads, reads never get a reply. `Execution.read_load()` reports the current load.
+A custom transport can create `heme.Execution.with_reads(limits, reads)`, build the server with `checked_with_reads`, check its worker factory with `require_matching_reads(reads)` and run `run_reads(reads)` on `read_workers()` threads next to the roles described in the [architecture](architecture.md#scheduling-boundary). Without those threads, reads never get a reply. `Execution.read_load()` reports the current load.
