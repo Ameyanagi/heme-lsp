@@ -1,0 +1,149 @@
+namespace heme
+
+// Paths that hold text the user could lose, with the number of them at or
+// below every folder. Adding, dropping and testing one path only visits its
+// parents, however many buffers are open.
+priv struct PathIndex {
+    paths: Set<str> = Set.new<str>()
+    below: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn index_add(mut index: PathIndex, path: str) {
+    if !index.paths.insert(path.clone()) { return }
+    let end: Option<u64> = .Some(path.len())
+    while end is .Some(n) {
+        index.below.insert(path[..n].clone(), (index.below.lookup(path[..n]) ?? 0) + 1)
+        end = resource_parent(path, n)
+    }
+}
+
+priv fn index_drop(mut index: PathIndex, path: str) {
+    if !index.paths.remove(path) { return }
+    let end: Option<u64> = .Some(path.len())
+    while end is .Some(n) {
+        let count = index.below.lookup(path[..n]) ?? 1
+        if count > 1 { index.below.insert(path[..n].clone(), count - 1) } else { let _ = index.below.remove(path[..n]) }
+        end = resource_parent(path, n)
+    }
+}
+
+priv fn index_under(index: PathIndex, folder: str) -> Vec<str> from {} {
+    let .Some(count) = index.below.lookup(folder) else { return [] }
+    // Moving one file is by far the most common case.
+    if count == 1 && index.paths.contains(folder) { return [folder.clone()] }
+    [path.clone() for path in index.paths.items_view() if resource_covers(folder, path)]
+}
+
+// Whether some path above this one is in the index.
+priv fn index_above(index: PathIndex, path: str) -> bool {
+    let end = resource_parent(path, path.len())
+    while end is .Some(n) {
+        if index.paths.contains(path[..n]) { return true }
+        end = resource_parent(path, n)
+    }
+    false
+}
+
+@derive(Copy)
+priv enum ResourceState { Present, Absent, Unknown }
+
+@derive(Copy)
+priv struct ResourceMark { state: ResourceState, order: u64 }
+
+// One reading of what the earlier operations of a proposal did. Heme cannot
+// tell whether a disk distinguishes letter case, so ResourcePlan keeps one
+// disk of each kind and a step has to be safe on both.
+priv struct ResourceDisk {
+    folds: bool
+    // A path without a mark is untouched, and only then does an open snapshot
+    // still describe it.
+    marks: Map<str, ResourceMark> = Map.new<str, ResourceMark>()
+    order: u64 = 0
+    // Where each open buffer and edited closed file is now, and where one was
+    // before a step moved or deleted it.
+    live: PathIndex = PathIndex {}
+    past: PathIndex = PathIndex {}
+}
+
+// All spellings of one file have the same key. URIs without a file path are
+// opaque, apart from trailing slashes.
+priv fn disk_key(disk: ResourceDisk, uri: str) -> str from {} {
+    let .Some(id) = file_identity(uri, disk.folds) else { return resource_key(uri).to_owned() }
+    // Only a root has no key. The empty path is above every local file.
+    id.key ?? ""
+}
+
+priv fn protect_path(mut disk: ResourceDisk, uri: str) {
+    let key = disk_key(disk, uri)
+    if !key.is_empty() { index_add(mut disk.live, key) }
+}
+
+priv fn resource_state(disk: ResourceDisk, key: str) -> Option<ResourceState> {
+    let latest = disk.marks.lookup(key)
+    let end = resource_parent(key, key.len())
+    while end is .Some(n) {
+        let parent = key[..n]
+        if disk.marks.lookup(parent) is .Some(mark) {
+            let newer = if latest is .Some(own) { mark.order > own.order } else { true }
+            if newer {
+                // Contents of a folder disappear with it. Nothing else is
+                // known about the children of a created or moved folder.
+                let state: ResourceState = if mark.state is .Absent { .Absent } else { .Unknown }
+                latest = .Some(ResourceMark { state, order: mark.order })
+            }
+        }
+        end = resource_parent(key, n)
+    }
+    let .Some(mark) = latest else { return .None }
+    .Some(mark.state)
+}
+
+priv fn mark_resource(mut disk: ResourceDisk, key: str, state: ResourceState) {
+    disk.order += 1
+    disk.marks.insert(key.clone(), ResourceMark { state, order: disk.order })
+    if state is .Absent { return }
+    // Creating a child can bring a deleted folder back.
+    let end = resource_parent(key, key.len())
+    while end is .Some(n) {
+        let parent = key[..n]
+        if disk.marks.lookup(parent) is .Some(mark) && mark.state is .Absent {
+            disk.marks.insert(parent.clone(), ResourceMark { state: .Unknown, order: mark.order })
+        }
+        end = resource_parent(key, n)
+    }
+}
+
+priv fn delete_path(mut disk: ResourceDisk, uri: str) {
+    let key = disk_key(disk, uri)
+    for path in index_under(disk.live, key) {
+        index_drop(mut disk.live, path)
+        index_add(mut disk.past, path)
+    }
+    mark_resource(mut disk, key, .Absent)
+}
+
+// Take the buffers along with a file or folder. An ignored rename may leave
+// them behind, so then both places stay protected. Returns how many were
+// duplicated in this way.
+priv fn move_path(mut disk: ResourceDisk, old_uri: str, new_uri: str, policy: IfExists, maybe_buffer: bool) -> u64 {
+    let source = disk_key(disk, old_uri)
+    let target = disk_key(disk, new_uri)
+    let known = resource_state(disk, target)
+    let certain = !(policy is .Ignore) || known is .Some(.Absent)
+    let copied: u64 = 0
+    // An existing target makes the editor skip an ignored rename.
+    if source != target && (certain || !(known is .Some(.Present))) {
+        let moved = index_under(disk.live, source)
+        if certain {
+            for path in moved {
+                index_drop(mut disk.live, path)
+                index_add(mut disk.past, path)
+            }
+        } else { copied = moved.len() }
+        for path in moved { index_add(mut disk.live, "$target${path[source.len()..]}") }
+        if maybe_buffer { index_add(mut disk.live, target) }
+    }
+    mark_resource(mut disk, source, if certain { .Absent } else { .Unknown })
+    mark_resource(mut disk, target, .Present)
+    copied
+}

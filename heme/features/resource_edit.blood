@@ -82,8 +82,8 @@ pub fn WorkspaceEdit.delete_file(mut edit: WorkspaceEdit, uri: view str, options
     }, note: .None })
 }
 
-// Keys drop trailing slashes, so a folder has one spelling. All other
-// characters are opaque. No path is resolved or normalized.
+// Drop trailing slashes, so a folder has one spelling. All other characters
+// are opaque. disk_key also recognizes the other spellings of a file.
 priv fn resource_key(uri: str) -> view str from { uri } {
     let end = uri.len()
     while end > 0 && uri.byte(end - 1) == '/' { end -= 1 }
@@ -134,86 +134,78 @@ priv fn resource_uri(uri: str) -> bool {
     named > 1 || (named == 1 && !drive)
 }
 
-@derive(Copy)
-priv enum ResourceState { Present, Absent, Unknown }
-
-@derive(Copy)
-priv struct ResourceMark { state: ResourceState, order: u64 }
-
-// What the earlier operations of one proposal did. A URI without a mark is
-// untouched, and only then does an open snapshot still describe it.
+// What the earlier operations of one proposal did, and which text a later one
+// could destroy.
 priv struct ResourcePlan {
     support: ResourceSupport
-    marks: Map<str, ResourceMark> = Map.new<str, ResourceMark>()
-    order: u64 = 0
+    files: ClosedFiles
+    exact: ResourceDisk = ResourceDisk { folds: false }
+    folded: ResourceDisk = ResourceDisk { folds: true }
+    // The number of edited closed files already protected.
+    closed: u64 = 0
+    copied: u64 = 0
     size: u64 = 0
 }
 
-priv fn resource_state(plan: ResourcePlan, key: str) -> Option<ResourceState> {
-    let latest = plan.marks.lookup(key)
-    let end = resource_parent(key, key.len())
-    while end is .Some(n) {
-        let parent = key[..n]
-        if plan.marks.lookup(parent) is .Some(mark) {
-            let newer = if latest is .Some(own) { mark.order > own.order } else { true }
-            if newer {
-                // Contents of a folder disappear with it. Nothing else is
-                // known about the children of a created or moved folder.
-                let state: ResourceState = if mark.state is .Absent { .Absent } else { .Unknown }
-                latest = .Some(ResourceMark { state, order: mark.order })
-            }
-        }
-        end = resource_parent(key, n)
+// Each ignored rename can double the places a buffer may be in.
+priv const MAX_COPIED_PATHS: u64 = 100_000
+
+// Index every buffer once, including those Heme has no text for.
+priv fn new_resource_plan(workspace: Workspace) -> ResourcePlan from {} {
+    let plan = ResourcePlan { support: workspace.resource_support(), files: workspace.closed_files() }
+    for uris in open_names(workspace.documents) {
+        for uri in uris { protect_buffer(mut plan, uri) }
     }
-    let .Some(mark) = latest else { return .None }
-    .Some(mark.state)
+    plan
 }
 
-priv fn mark_resource(mut plan: ResourcePlan, move key: str, state: ResourceState) {
-    plan.order += 1
-    plan.marks.insert(key.clone(), ResourceMark { state, order: plan.order })
-    if state is .Absent { return }
-    // Creating a child can bring a deleted folder back.
-    let end = resource_parent(key, key.len())
-    while end is .Some(n) {
-        let parent = key[..n]
-        if plan.marks.lookup(parent) is .Some(mark) && mark.state is .Absent {
-            plan.marks.insert(parent.clone(), ResourceMark { state: .Unknown, order: mark.order })
-        }
-        end = resource_parent(key, n)
-    }
+priv fn protect_buffer(mut plan: ResourcePlan, uri: str) {
+    protect_path(mut plan.exact, uri)
+    protect_path(mut plan.folded, uri)
 }
 
-// Include buffers whose text was invalidated. They are still open.
-priv fn resource_open(docs: Documents, key: str) -> bool {
-    if docs.version(key).is_some() { return true }
-    for uri in docs.open.keys_view() { if resource_covers(key, uri) { return true } }
-    for uri in docs.invalid.keys_view() { if resource_covers(key, uri) { return true } }
-    false
+// Replacing a file that is open, or edited by an earlier step, would discard
+// text without a version check. A change of letter case replaces nothing on a
+// disk that ignores case. There the file moves onto itself.
+priv fn check_resource_target(plan: ResourcePlan, uri: str, policy: IfExists, source: str = "") fails { EditError } {
+    if policy is .Ignore { return }
+    let exact = disk_key(plan.exact, uri)
+    let folded = disk_key(plan.folded, uri)
+    let recased = !source.is_empty() && disk_key(plan.folded, source) == folded
+    if plan.exact.live.below.contains(exact) || index_above(plan.exact.live, exact) ||
+        (!recased && plan.folded.live.below.contains(folded)) { fail EditError.TargetExists }
+    let state = resource_state(plan.exact, exact)
+    if policy is .Fail && state is .Some(.Present) { fail EditError.TargetExists }
+    // The editor itself refuses to replace another file here.
+    if policy is .Fail && recased { return }
+    // A step that removed the file has settled what an unclear open may name.
+    let vacant = state is .Some(.Absent) && resource_state(plan.folded, folded) is .Some(.Absent)
+    if !vacant && unclear_open(plan.files, folded) { fail EditError.TargetExists }
 }
 
-// Replacing an open file would discard a buffer without a version check.
-priv fn check_resource_target(plan: ResourcePlan, docs: Documents, key: str, policy: IfExists) fails { EditError } {
-    let state = resource_state(plan, key)
-    if policy is .Ignore || state is .Some(.Absent) { return }
-    if (policy is .Fail && state is .Some(.Present)) || resource_open(docs, key) { fail EditError.TargetExists }
+// An editor may keep a buffer after its file has gone. Contents have no
+// version, so they must not go anywhere a buffer has been.
+priv fn check_contents_target(plan: ResourcePlan, uri: str) fails { EditError } {
+    let exact = disk_key(plan.exact, uri)
+    let folded = disk_key(plan.folded, uri)
+    if plan.exact.past.below.contains(exact) || plan.folded.past.below.contains(folded) ||
+        unclear_open(plan.files, folded) { fail EditError.TargetExists }
 }
 
-priv fn plan_resource(mut plan: ResourcePlan, docs: Documents, operation: ResourceOperation) fails { EditError } {
+priv fn plan_resource(mut plan: ResourcePlan, operation: ResourceOperation) fails { EditError } {
     match operation {
         .Create { uri, if_exists, contents } => {
             if !plan.support.create { fail EditError.Unsupported }
             if !resource_uri(uri) { fail EditError.InvalidUri }
-            let key = resource_key(uri)
             if !contents.is_empty() {
                 if !(if_exists is .Fail) { fail EditError.InvalidOptions }
-                // Even after deleting it, an editor may keep the old buffer.
-                if resource_open(docs, key) { fail EditError.TargetExists }
+                check_contents_target(plan, uri)?
                 plan.size += contents.len()
                 if plan.size > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
             }
-            check_resource_target(plan, docs, key, if_exists)?
-            mark_resource(mut plan, key.to_owned(), .Present)
+            check_resource_target(plan, uri, if_exists)?
+            mark_resource(mut plan.exact, disk_key(plan.exact, uri), .Present)
+            mark_resource(mut plan.folded, disk_key(plan.folded, uri), .Present)
         },
         .Rename { old_uri, new_uri, if_exists } => {
             if !plan.support.rename { fail EditError.Unsupported }
@@ -221,21 +213,21 @@ priv fn plan_resource(mut plan: ResourcePlan, docs: Documents, operation: Resour
             let source = resource_key(old_uri)
             let target = resource_key(new_uri)
             if resource_covers(source, target) || resource_covers(target, source) { fail EditError.InvalidRename }
-            if resource_state(plan, source) is .Some(.Absent) { fail EditError.TargetMissing }
-            check_resource_target(plan, docs, target, if_exists)?
-            // An ignored rename leaves the source in place, unless the target
-            // is known to be vacant.
-            let vacant = resource_state(plan, target) is .Some(.Absent)
-            let left: ResourceState = if if_exists is .Ignore && !vacant { .Unknown } else { .Absent }
-            mark_resource(mut plan, source.to_owned(), left)
-            mark_resource(mut plan, target.to_owned(), .Present)
+            if resource_state(plan.exact, disk_key(plan.exact, old_uri)) is .Some(.Absent) { fail EditError.TargetMissing }
+            check_resource_target(plan, new_uri, if_exists, old_uri)?
+            let unclear = unclear_open(plan.files, disk_key(plan.folded, old_uri))
+            plan.copied += move_path(mut plan.exact, old_uri, new_uri, if_exists, unclear)
+            plan.copied += move_path(mut plan.folded, old_uri, new_uri, if_exists, unclear)
+            if plan.copied > MAX_COPIED_PATHS { fail EditError.TooLarge }
         },
         .Delete { uri, ignore_missing, .. } => {
             if !plan.support.delete { fail EditError.Unsupported }
             if !resource_uri(uri) { fail EditError.InvalidUri }
-            let key = resource_key(uri)
-            if !ignore_missing && resource_state(plan, key) is .Some(.Absent) { fail EditError.TargetMissing }
-            mark_resource(mut plan, key.to_owned(), .Absent)
+            if !ignore_missing && resource_state(plan.exact, disk_key(plan.exact, uri)) is .Some(.Absent) {
+                fail EditError.TargetMissing
+            }
+            delete_path(mut plan.exact, uri)
+            delete_path(mut plan.folded, uri)
         },
     }
 }

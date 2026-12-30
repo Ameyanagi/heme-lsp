@@ -39,8 +39,22 @@ One invalid step rejects the entire edit. `workspace.prepare_edit(move edit)` ru
 - A file operation needs an absolute URI that names something below the root. Dot segments such as `/../` are refused (`InvalidUri`).
 - A rename cannot target itself, its parent or its own child (`InvalidRename`).
 - A step cannot use a file that an earlier step deleted or renamed (`TargetMissing`). It cannot create a file twice (`TargetExists`).
-- A create or rename cannot replace an open document or a folder containing one, because the editor could not check its version (`TargetExists`). Edit the text, use `.Ignore`, or delete the file in an earlier step to state the intent.
-- `contents` needs the default `.Fail` policy (`InvalidOptions`) and a URI that is not open, even if an earlier step deletes it (`TargetExists`).
+- A create or rename cannot replace an open buffer, a closed file edited by an earlier step, or a folder containing one, because the editor could not check its version (`TargetExists`). Edit the text, use `.Ignore`, or delete the file in an earlier step to state the intent.
+- `contents` needs the default `.Fail` policy (`InvalidOptions`) and a place where no such file is or was, even if an earlier step deleted or moved it (`TargetExists`).
+
+### Which files are protected
+
+Every buffer the editor reported counts as open, with the same rules as for [closed files](closed-files.md#what-heme-checks). This includes files excluded by `language_ids`, files that lost synchronization, notebooks and their cells, and any other spelling of the path. After an open that Heme could not identify, only `.Ignore` and targets deleted or moved away by an earlier step are accepted.
+
+The protection moves with the file. After `rename_file("file:///a", "file:///b")` a later step cannot replace `b`, while `a` is free again. A change of letter case is allowed, but it does not free the old spelling, because both name one file on many disks:
+
+```blood
+edit.rename_file("file:///notes", "file:///Notes")
+// TargetExists if notes is open or was edited above.
+edit.create_file("file:///notes", if_exists: .Overwrite)
+```
+
+After a rename with `.Ignore` the file can be in either place, so both stay protected.
 
 A before callback has one more rule. Its edit runs before the operation the user asked for, so it cannot create, rename or delete the affected files or a parent folder. It also cannot put anything at or below a pending target. Such a proposal fails with `-32603`.
 
@@ -63,6 +77,10 @@ assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "fil
 
 - Heme knows only the open documents. The editor finds out whether a closed file exists. If an operation fails there, the editor's `failureHandling` strategy decides whether earlier steps are undone.
 - LSP has no version on a delete or rename. A document can change after Heme replies and before the editor acts.
-- URIs are compared as text, apart from trailing slashes. Two spellings of the same file, such as different case or percent encoding, are treated as separate files.
+- `TargetMissing`, `LateTextEdit` and a repeated create treat different letter case as separate files. The check of a before callback against the pending files and `InvalidRename` compare URIs as text, apart from trailing slashes.
+- Heme never knows whether the disk ignores letter case. It refuses a step that would lose text on either kind, so with `Notes` open it does not create `notes` on Linux either.
+- A chain of `.Ignore` renames can protect a place the file never reached. An edit that multiplies the possible places without end fails with `TooLarge`.
+- An open path containing `..` may name another directory through a link. Heme protects its lexical path, and any exact target with the same ending. It does not refuse to replace a folder that might contain it.
+- If the user declines one annotated operation, later steps still run. Heme checks the plan as if every step is accepted.
 - An editor may leave the inserted `contents` unsaved.
 - To describe an operation or ask for approval, use a [change annotation](change-annotations.md).

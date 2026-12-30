@@ -207,6 +207,11 @@ test "invalid operations and snapshots reject the complete edit" {
     let nested = w.documents.get("file:///dir/open").get()?
     folder.add(nested, move [replacement(0, 1, "J")])
     assert prepare_error(w, folder) == .Some(.LateTextEdit)
+    // An encoded spelling names the same file on every disk.
+    let encoded = WorkspaceEdit.new()
+    encoded.rename_file("file:///d%69r", "file:///z")
+    encoded.add(nested, move [replacement(0, 1, "J")])
+    assert prepare_error(w, encoded) == .Some(.LateTextEdit)
     let child = WorkspaceEdit.new()
     child.delete_file("file:///x", recursive: true)
     child.rename_file("file:///x/y", "file:///z")
@@ -324,7 +329,14 @@ priv enum FileStep {
 }
 
 @derive(Copy)
-priv struct DiskWorld { alive: bool, a: bool, b: bool }
+priv struct DiskWorld {
+    alive: bool
+    a: bool
+    b: bool
+    // Which of the two files the buffer belongs to now.
+    buffer_a: bool = true
+    buffer_b: bool = false
+}
 
 // Run one step as an editor would, on a disk where only a and b can exist.
 priv fn disk_step(world: DiskWorld, step: FileStep) -> DiskWorld {
@@ -339,11 +351,14 @@ priv fn disk_step(world: DiskWorld, step: FileStep) -> DiskWorld {
             let source = if from_a { world.a } else { world.b }
             let target = if from_a { world.b } else { world.a }
             if !source || (target && policy == .Fail) { next.alive = false }
-            if !(target && policy == .Ignore) { next = DiskWorld { alive: next.alive, a: !from_a, b: from_a } }
+            if !(target && policy == .Ignore) {
+                let buffer = if from_a { world.buffer_a } else { world.buffer_b }
+                next = DiskWorld { alive: next.alive, a: !from_a, b: from_a, buffer_a: buffer && !from_a, buffer_b: buffer && from_a }
+            }
         },
         .Delete { a, lenient } => {
             if !(if a { world.a } else { world.b }) && !lenient { next.alive = false }
-            if a { next.a = false } else { next.b = false }
+            if a { next.a = false; next.buffer_a = false } else { next.b = false; next.buffer_b = false }
         },
     }
     next
@@ -375,6 +390,12 @@ priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails {
         let valid = true
         let unsafe_step = false
         let ignored = false
+        // A threat to the buffer on a disk where an earlier step failed. Heme
+        // cannot always tell, so it may refuse.
+        let doubtful = false
+        // Two ignored renames can depend on the same unknown file. Heme treats
+        // them as independent and may protect one place too many.
+        let skipped: u64 = 0
         let touched = false
         let written = false
         let code = n
@@ -382,6 +403,7 @@ priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails {
             let step = steps[code % 17]
             code /= 17
             let replaces_a = false
+            let replaces_b = false
             match step {
                 .Text => {
                     edit.add(doc, move [replacement(0, 1, "J")])
@@ -391,6 +413,7 @@ priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails {
                 .Create { a, policy } => {
                     edit.create_file(if a { "file:///a" } else { "file:///b" }, if_exists: policy)
                     replaces_a = a && policy != .Ignore
+                    replaces_b = !a && policy != .Ignore
                     ignored = ignored || policy == .Ignore
                     touched = touched || a
                 },
@@ -398,6 +421,8 @@ priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails {
                     if from_a { edit.rename_file("file:///a", "file:///b", if_exists: policy) }
                     else { edit.rename_file("file:///b", "file:///a", if_exists: policy) }
                     replaces_a = !from_a && policy != .Ignore
+                    replaces_b = from_a && policy != .Ignore
+                    if policy == .Ignore { skipped += 1 }
                     ignored = ignored || policy == .Ignore
                     touched = true
                 },
@@ -408,14 +433,16 @@ priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails {
             }
             for i in 0..2 {
                 // The open buffer must be gone before anything takes its place.
-                if replaces_a && worlds[i].alive && worlds[i].a { unsafe_step = true }
+                if (replaces_a && worlds[i].buffer_a) || (replaces_b && worlds[i].buffer_b) {
+                    if worlds[i].alive { unsafe_step = true } else { doubtful = true }
+                }
                 worlds[i] = disk_step(worlds[i], step)
             }
             if !worlds[0].alive && !worlds[1].alive { valid = false }
         }
         let result = try s.workspace().prepare_edit(move edit)
         if unsafe_step { assert result.is_err() }
-        else if valid { assert result.is_ok() }
+        else if valid { assert result.is_ok() || doubtful || skipped > 1 }
         // An ignored operation leaves less certainty than two exact disks.
         else if !ignored { assert result.is_err() }
         if result is .Ok(prepared) {
@@ -431,13 +458,13 @@ priv fn compare_sequences(length: u64) -> u64 needs { std.test.Asserts } fails {
 
 test "all pairs of steps agree with an independent disk simulation" {
     assert compare_sequences(1)? == 13
-    assert compare_sequences(2)? == 147
+    assert compare_sequences(2)? == 143
 }
 
 // These 4,913 sequences exceed the step budget of the VM.
 @tag("native")
 test "all sequences of three steps agree with an independent disk simulation" {
-    assert compare_sequences(3)? == 1550
+    assert compare_sequences(3)? == 1488
 }
 
 test "client applyEdit preserves the complete operation order and checks the negotiated kinds before sending" {
@@ -473,4 +500,272 @@ test "client applyEdit preserves the complete operation order and checks the neg
         assert s.handle(reply)?.is_empty() && s.pending_client_requests() == 0
         assert s.documents().get("file:///a").get()?.text() == "hello"
     }
+}
+
+// Places on a disk: d/b, d/B and z. A disk that ignores case has one place
+// for the first two.
+@derive(Copy)
+priv enum Held { Nothing, Buffer, Other }
+
+@derive(Copy)
+priv struct CaseStep { from: u64, to: u64, policy: IfExists }
+
+priv const CASE_NAMES: [str; 3] = ["file:///d/b", "file:///d/B", "file:///z"]
+
+// Follow the buffer of d/b on disks that do and do not ignore case, with every
+// combination of other files. A step with from 3 creates and one with to 3
+// deletes. Accepting a step that destroys the buffer on any disk is a bug.
+// So is refusing a proposal that works when nothing could threaten it, apart
+// from chains of ignored renames.
+priv fn compare_cases(length: u64, open: bool) -> (u64, u64) needs { std.test.Asserts } fails { ProtocolError, EditError } {
+    let s = resource_ready(CLOSED_CAPS)?
+    if open { let _ = s.handle(OPEN.replace("file:///a", CASE_NAMES[0]))? }
+    let base = if open { WorkspaceEdit.new() } else { also_closed(s.workspace(), WorkspaceEdit.new(), CASE_NAMES[0])? }
+    let steps: Vec<CaseStep> = []
+    for from in 0u64..4 {
+        for to in 0u64..4 {
+            if from == to { continue }
+            if to == 3 {
+                steps.push(CaseStep { from, to, policy: .Fail })
+                continue
+            }
+            for policy in [IfExists.Fail, IfExists.Ignore, IfExists.Overwrite] { steps.push(CaseStep { from, to, policy }) }
+        }
+    }
+    let total: u64 = 1
+    for _ in 0..length { total *= steps.len() }
+    let accepted: u64 = 0
+    let threats: u64 = 0
+    for n in 0..total {
+        let chosen: Vec<CaseStep> = []
+        let skipped: u64 = 0
+        let code = n
+        let edit = base.clone()
+        for _ in 0..length {
+            let step = steps[code % steps.len()]
+            code /= steps.len()
+            chosen.push(step)
+            if step.from == 3 { edit.create_file(CASE_NAMES[step.to], if_exists: step.policy) }
+            else if step.to == 3 { edit.delete_file(CASE_NAMES[step.from]) }
+            else {
+                edit.rename_file(CASE_NAMES[step.from], CASE_NAMES[step.to], if_exists: step.policy)
+                if step.policy == .Ignore { skipped += 1 }
+            }
+        }
+        let destroyed = false
+        let doubtful = false
+        let works = false
+        for kind in 0u64..6 {
+            // The first four disks distinguish case.
+            let folds = kind >= 4
+            let cells: Vec<Held> = [
+                .Buffer, if !folds && kind / 2 == 1 { .Other } else { .Nothing }, if kind % 2 == 1 { .Other } else { .Nothing }
+            ]
+            let alive = true
+            for step in chosen {
+                let from = if folds && step.from == 1 { 0u64 } else { step.from }
+                let to = if folds && step.to == 1 { 0u64 } else { step.to }
+                let moving: Held = if from == 3 { .Other } else { cells[from] }
+                if moving is .Nothing { alive = false }
+                if from == to { continue }
+                if to == 3 {
+                    cells[from] = .Nothing
+                    continue
+                }
+                if !(cells[to] is .Nothing) && step.policy == .Ignore { continue }
+                if cells[to] is .Buffer { if alive { destroyed = true } else { doubtful = true } }
+                if !(cells[to] is .Nothing) && step.policy == .Fail { alive = false }
+                if from != 3 { cells[from] = .Nothing }
+                cells[to] = moving
+            }
+            if alive && !folds { works = true }
+        }
+        let result = try s.workspace().prepare_edit(move edit)
+        if destroyed {
+            threats += 1
+            assert result is .Err(error) && (error == .TargetExists || error == .TargetMissing)
+        } else if works && !doubtful && skipped < 2 { assert result.is_ok() }
+        if result.is_ok() { accepted += 1 }
+    }
+    (accepted, threats)
+}
+
+test "no pair of steps can replace a buffer on a disk of either kind" {
+    let closed = compare_cases(2, false)?
+    assert closed == compare_cases(2, true)?
+    assert closed == (352, 462)
+}
+
+@tag("native")
+test "no three steps can replace a buffer on a disk of either kind" {
+    let closed = compare_cases(3, false)?
+    assert closed == (5840, 16324)
+    assert closed == compare_cases(3, true)?
+}
+
+test "every kind of open buffer blocks a new file under any spelling" {
+    let s = Server.new(move SavedEdit {}, move Handlers<SavedEdit> {
+        language_ids: ["test"]
+        rename: .Some({ mut s, _ctx, _at, _name, mut _client => Answer.Value(s.edit.clone()) })
+        notebooks: NotebookHandlers { notebook_types: ["test"] }
+    })
+    let _ = s.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#).replace("CAPS", RESOURCE_CAPS))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///Dir/Open me"))?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///x/sub/../up"))?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///hidden").replace(r#""test""#, r#""other""#))?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///lost"))?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///lost","version":2},"contentChanges":[{}]}}"#)?
+    // One notebook the server follows and one it does not.
+    for (book, kind) in [("file:///book", "test"), ("file:///other", "other")] {
+        let open = r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{"notebookDocument":{"uri":"BOOK","notebookType":"KIND","version":1,"cells":[{"kind":2,"document":"BOOK-cell"}]},"cellTextDocuments":[{"uri":"BOOK-cell","languageId":"test","version":1,"text":"x"}]}}"#
+        let _ = s.handle(open.replace("BOOK", book).replace("KIND", kind))?
+    }
+    let w = s.workspace()
+    for uri in ["file:///Dir/Open me", "file:///dir/open%20me", "file://localhost/Dir/Open%20me", "file:///Dir//Open%20me",
+        "file:///Dir%2FOpen%20me", "file:/DIR", "file:///x/up", "file:///link/up", "file:///hidden", "file:///Hidden", "file:///%6cost",
+        "file:///book", "file:///BOOK", "file:///book-cell", "file:///other", "file:///%6fther-cell"] {
+        let target = uri.replace(" ", "%20")
+        for policy in [IfExists.Fail, IfExists.Overwrite, IfExists.Ignore] {
+            let want: Option<EditError> = if policy == .Ignore { .None } else { .Some(.TargetExists) }
+            let create = WorkspaceEdit.new()
+            create.create_file(target, if_exists: policy)
+            assert prepare_error(w, create) == want
+            let rename = WorkspaceEdit.new()
+            rename.rename_file("file:///z", target, if_exists: policy)
+            assert prepare_error(w, rename) == want
+        }
+        let filled = WorkspaceEdit.new()
+        filled.create_file(target, contents: "new")
+        assert prepare_error(w, filled) == .Some(.TargetExists)
+    }
+    for uri in ["file:///free", "file:///dir/other", "file:///x/other", "file:///hidden2", "file:///hid", "file://host/share/hidden", "mem:/hidden"] {
+        let free = WorkspaceEdit.new()
+        free.create_file(uri, contents: "new")
+        free.rename_file("file:///z", "$uri-2", if_exists: .Overwrite)
+        assert prepare_error(w, free).is_none()
+    }
+    // The refusal covers the text edits, and the editor sees none of it.
+    let whole = first_letter(w.documents, "J")
+    whole.rename_file("file:///z", "file:///HIDDEN", if_exists: .Overwrite)
+    s.service.edit = move whole
+    let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+    assert project_test_error(reply)? == -32603 && !reply[0].to_str()?.contains("newText")
+    // Closing releases every spelling.
+    let _ = s.handle(CLOSE.replace("file:///a", "file:///hidden"))?
+    assert prepare_error(s.workspace(), s.service.edit).is_none()
+}
+
+test "an open buffer keeps its protection when it moves" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///dir/open"))?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:Draft"))?
+    let w = s.workspace()
+    let cases: Vec<(Vec<(str, str)>, Vec<str>, str)> = [
+        ([("file:///dir/open", "file:///dir/OPEN")], ["file:///dir/open", "file:///dir/OPEN", "file:///DIR"], "file:///free"),
+        ([("file:///dir", "file:///Dir")], ["file:///dir/open", "file:///Dir/open", "file:///dir"], "file:///free"),
+        ([("file:///dir", "file:///lib"), ("file:///lib/open", "file:///end")], ["file:///end", "file:///END", "file:///%65nd"], "file:///dir/open"),
+        ([("file:///dir/%6fpen", "file:///one"), ("file:///one", "file:///two")], ["file:///two", "file:///Two", "file:///tw%6f"], "file:///dir/open"),
+        ([("untitled:Draft", "untitled:Next")], ["untitled:Next", "untitled:Next/", "file:///a"], "untitled:Draft")
+    ]
+    for (moves, live, vacated) in cases {
+        let edit = WorkspaceEdit.new()
+        let doc = w.documents.get("file:///dir/open").get()?
+        edit.add(doc, move [replacement(0, 1, "J")])
+        for (from, to) in moves { edit.rename_file(from, to) }
+        for uri in live {
+            for policy in [IfExists.Overwrite, IfExists.Ignore] {
+                let next = edit.clone()
+                next.rename_file("file:///z", uri, if_exists: policy)
+                assert prepare_error(w, next) == (if policy == .Ignore { .None } else { .Some(.TargetExists) })
+            }
+        }
+        let reused = edit.clone()
+        reused.rename_file("file:///z", vacated, if_exists: .Overwrite)
+        assert prepare_error(w, reused).is_none()
+        if vacated == "file:///free" { continue }
+        // An editor may still hold the old buffer, so new contents could land in it.
+        let filled = edit.clone()
+        filled.create_file(vacated, contents: "new")
+        assert prepare_error(w, filled) == .Some(.TargetExists)
+    }
+    // Three renames swap two buffers.
+    let swap = WorkspaceEdit.new()
+    swap.rename_file("file:///a", "file:///tmp")
+    swap.rename_file("file:///dir/open", "file:///a")
+    swap.rename_file("file:///tmp", "file:///dir/open")
+    assert prepare_error(w, swap).is_none()
+    swap.create_file("file:///A", if_exists: .Overwrite)
+    assert prepare_error(w, swap) == .Some(.TargetExists)
+    // A link can make an open path with a parent segment name this source.
+    let _ = s.handle(OPEN.replace("file:///a", "file:///x/sub/../up"))?
+    let linked = WorkspaceEdit.new()
+    linked.rename_file("file:///link/up", "file:///c")
+    assert prepare_error(s.workspace(), linked).is_none()
+    linked.create_file("file:///c", if_exists: .Overwrite)
+    assert prepare_error(s.workspace(), linked) == .Some(.TargetExists)
+    // An open file named BUILD does not reserve a build folder.
+    let _ = s.handle(OPEN.replace("file:///a", "file:///p/BUILD"))?
+    let beside = WorkspaceEdit.new()
+    beside.create_file("file:///p/build/out")
+    assert prepare_error(s.workspace(), beside).is_none()
+    beside.create_file("file:///p/BUILD/out")
+    assert prepare_error(s.workspace(), beside) == .Some(.TargetExists)
+}
+
+test "an unidentified open rules out every replacement until a step settles the target" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let _ = s.handle("{")?
+    let w = s.workspace()
+    for (policy, contents, refused) in [
+        (IfExists.Fail, "", true), (.Fail, "new", true), (.Overwrite, "", true), (.Ignore, "", false)
+    ] {
+        let create = WorkspaceEdit.new()
+        create.create_file("file:///x", if_exists: policy, contents: contents.clone())
+        assert prepare_error(w, create) == (if refused { .Some(.TargetExists) } else { .None })
+    }
+    for (first, second, refused) in [("file:///x", "file:///x", false), ("file:///X", "file:///x", true)] {
+        let edit = WorkspaceEdit.new()
+        edit.delete_file(first)
+        edit.create_file(second, if_exists: .Overwrite)
+        assert prepare_error(w, edit) == (if refused { .Some(.TargetExists) } else { .None })
+    }
+    let recased = WorkspaceEdit.new()
+    recased.rename_file("file:///x", "file:///X")
+    assert prepare_error(w, recased).is_none()
+    recased.create_file("file:///x", if_exists: .Overwrite)
+    assert prepare_error(w, recased) == .Some(.TargetExists)
+    // The source may be the unidentified buffer, so its new place counts too.
+    let moved = WorkspaceEdit.new()
+    moved.delete_file("file:///y")
+    moved.rename_file("file:///x", "file:///y")
+    moved.create_file("file:///y", if_exists: .Overwrite)
+    assert prepare_error(w, moved) == .Some(.TargetExists)
+}
+
+// The steps before the limit exceed the budget of the VM.
+@tag("native")
+test "ignored renames cannot multiply the possible places without limit" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///d0/f0"))?
+    let edit = WorkspaceEdit.new()
+    for i in 0..40 {
+        edit.rename_file("file:///d$i", "file:///d$i-copy", if_exists: .Ignore)
+        edit.rename_file("file:///d$i-copy", "file:///d${i + 1}/sub", if_exists: .Ignore)
+        edit.rename_file("file:///d$i", "file:///d${i + 1}/sub2", if_exists: .Ignore)
+    }
+    assert prepare_error(s.workspace(), edit) == .Some(.TooLarge)
+}
+
+@tag("native")
+test "file operations index the open buffers once" {
+    let s = resource_ready(RESOURCE_CAPS)?
+    for i in 0..200 { let _ = s.handle(OPEN.replace("file:///a", "file:///work/open-$i"))? }
+    let edit = WorkspaceEdit.new()
+    for i in 0..200 { edit.rename_file("file:///work/open-$i", "file:///work/moved-$i") }
+    let before = std.perf.heap_bytes()
+    assert prepare_error(s.workspace(), edit).is_none()
+    // Reading every buffer name again for every step takes over 100 MiB.
+    assert std.perf.heap_bytes() - before < 8 * 1024 * 1024
 }

@@ -76,7 +76,7 @@ Heme refuses the whole edit for any of the following reasons.
 - Any document was opened, changed or closed after `closed_document`, including a change to notebook metadata (`Stale`, sent as `-32801`). Closed contents are meant for one callback.
 - A range is outside the contents, splits a character or overlaps another (`InvalidRange`, `Overlap`).
 - A file occurs twice, under any spelling (`DuplicateDocument`), or annotated groups were computed from different contents (`Stale`).
-- An earlier step created, renamed or deleted the file or its folder (`LateTextEdit`). A later step may move or delete the file, but cannot put another one in its place (`TargetExists`).
+- An earlier step created, renamed or deleted the file or its folder (`LateTextEdit`). A later step may move or delete the file, but cannot put another one in its place (`TargetExists`). This [protection](resource-edits.md#which-files-are-protected) follows the file when it moves, and a change of letter case does not free its old name.
 - A before callback edits a file at the pending target (`-32603`).
 
 ## Read a prepared edit
