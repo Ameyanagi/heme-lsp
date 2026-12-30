@@ -1,0 +1,177 @@
+namespace downstream
+
+@derive(Eq, Show, std.Json)
+priv struct NbBookMeta {
+    title: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NbCellMeta {
+    tag: str
+}
+
+@derive(std.Json)
+priv struct NbInspectParams {
+    uri: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NbInspectReply {
+    notebook: str
+    index: u64
+    text: str
+    version: i32
+}
+
+priv struct NbConsumerState {
+    events: Vec<str> = []
+    invalidations: u64 = 0
+}
+
+priv fn nb_consumer_analyze(mut state: NbConsumerState, ctx: heme.Context, mut client: heme.Client) {
+    let uri = ctx.document.uri()
+    if ctx.workspace.notebooks().for_cell(uri) is .Some(book) {
+        state.events.push("analyze:$uri:${book.version()}")
+    } else {
+        state.events.push("doc:$uri")
+    }
+    client.publish_diagnostics(ctx.document, move [])
+}
+
+priv fn nb_consumer_removed(mut state: NbConsumerState, _ws: heme.Workspace, uri: str, reason: heme.Removal,
+    mut _client: heme.Client) {
+    let tag = if reason is .Closed { "closed" } else { "lost" }
+    state.events.push("removed:$tag:$uri")
+}
+
+priv fn nb_consumer_inspect(mut _state: NbConsumerState, ws: heme.Workspace, params: heme.CustomParams,
+    mut _client: heme.Client) -> heme.CustomReply {
+    params.reply<NbInspectParams>(|query| {
+        let .Some(book) = ws.notebooks().for_cell(query.uri) else { return heme.CustomReply.null() }
+        let .Some(index) = book.index_of(query.uri) else { return heme.CustomReply.null() }
+        let .Some(doc) = ws.documents.get(query.uri) else { return heme.CustomReply.null() }
+        heme.CustomReply.value(NbInspectReply {
+            notebook: book.uri().to_owned()
+            index
+            text: doc.text().to_owned()
+            version: doc.version()
+        })
+    })
+}
+
+priv fn nb_consumer_server(language_ids: Vec<str> = [], notebook_types: Vec<str> = []) -> heme.Server<NbConsumerState> {
+    let custom = heme.CustomMethods.new<NbConsumerState>()
+    let _ = try custom.request("downstream/inspectCell", nb_consumer_inspect)
+    let handlers = heme.Handlers<NbConsumerState> {
+        language_ids: language_ids.clone()
+        notebooks: heme.NotebookHandlers {
+            notebook_types: notebook_types.clone()
+            did_open: .Some({ mut s, ctx, mut _c => s.events.push("open:${ctx.notebook.version()}") })
+            did_change: .Some({ mut s, ctx, _ev, mut _c => s.events.push("change:${ctx.notebook.version()}") })
+            did_save: .Some({ mut s, ctx, mut _c => s.events.push("save:${ctx.notebook.version()}") })
+            did_close: .Some({ mut s, ctx, mut _c => s.events.push("close:${ctx.notebook.version()}") })
+            did_invalidate: .Some({ mut s, _ctx, mut _c => s.invalidations += 1 })
+        }
+        analyze: .Some(nb_consumer_analyze)
+        removed: .Some(nb_consumer_removed)
+        custom
+    }
+    heme.Server.new(move NbConsumerState {}, move handlers)
+}
+
+test "downstream authors can drive full notebook lifecycle via TestClient without raw JSON" {
+    let c = heme.TestClient.new(nb_consumer_server([], ["jupyter-notebook"]))?
+    let caps = c.capabilities().notebooks.clone().get()?
+    assert caps.save && caps.selector.len() == 1 && caps.selector[0].notebook == "jupyter-notebook"
+
+    let code = heme.NotebookCellInput.code("cell:code", "python", "x = 1")
+    code.set_metadata(NbCellMeta { tag: "main" })
+    code.execution_summary = .Some(heme.ExecutionSummary { execution_order: 1, success: .Some(true) })
+    let open = heme.NotebookOpen {
+        uri: "file:///demo.ipynb"
+        notebook_type: "jupyter-notebook"
+        cells: [heme.NotebookCellInput.markup("cell:doc", "markdown", "# Demo"), move code]
+    }
+    open.set_metadata(NbBookMeta { title: "v1" })
+    c.open_notebook_with(move open)?
+
+    // Ordinary text document sync works alongside synced notebook cells.
+    c.open("file:///helper.py", "python", "def f(): pass")?
+    c.change_notebook_cell("file:///demo.ipynb", "cell:code", move [
+        heme.TextEdit {
+            range: heme.Range {
+                start: heme.Position { line: 0, character: 4 }
+                end: heme.Position { line: 0, character: 5 }
+            }
+            new_text: "42"
+        },
+    ])?
+    let reply = c.request("downstream/inspectCell", NbInspectParams { uri: "cell:code" })?
+        .decode<Option<NbInspectReply>>()?.get()?
+    assert reply == NbInspectReply { notebook: "file:///demo.ipynb", index: 1, text: "x = 42", version: 2 }
+
+    c.replace_notebook_cell("file:///demo.ipynb", "cell:code", "x = 99")?
+    c.set_notebook_metadata("file:///demo.ipynb", NbBookMeta { title: "v2" })?
+    assert c.workspace().notebooks().get("file:///demo.ipynb").get()?.metadata<NbBookMeta>()?.get()?.title == "v2"
+
+    // Reorder cells, insert a new cell, update metadata and send a version-only cell bump.
+    c.splice_notebook("file:///demo.ipynb", move heme.NotebookSpliceInput {
+        start: 0
+        delete_count: 2
+        cells: [
+            heme.NotebookCellInput.descriptor("cell:code", .Code),
+            heme.NotebookCellInput.descriptor("cell:doc", .Markup),
+            heme.NotebookCellInput.code("cell:extra", "python", "y = x"),
+        ]
+    })?
+    c.change_notebook("file:///demo.ipynb", move heme.NotebookChangeInput {
+        text_content: [heme.NotebookCellTextChange.version_only("cell:code")]
+    })?
+    assert c.workspace().notebooks().get("file:///demo.ipynb").get()?.index_of("cell:extra") == .Some(2)
+    assert c.workspace().documents.get("cell:code").get()?.version() == 4
+
+    c.save_notebook("file:///demo.ipynb")?
+    assert c.state().events[c.state().events.len() - 1] == "save:6"
+    c.close_notebook("file:///demo.ipynb")?
+    assert c.workspace().notebooks().len() == 0 && c.workspace().documents.len() == 1
+    c.close("file:///helper.py")?
+    c.shutdown()?
+}
+
+test "downstream notebook tests exercise filtering, server validation and recovery without raw JSON" {
+    let c = heme.TestClient.new(nb_consumer_server(["python"], ["lab"]))?
+    c.open_notebook("file:///lab.nb", "lab", move [
+        heme.NotebookCellInput.descriptor("cell:notes", .Markup),
+        heme.NotebookCellInput.code("cell:run", "python", "ok = True"),
+    ])?
+    assert c.workspace().documents.len() == 1 && c.workspace().documents.version("cell:notes").is_none()
+
+    // Invalid ranged edit invalidates the cell; replace_notebook_cell recovers it automatically.
+    c.change_notebook_cell("file:///lab.nb", "cell:run", move [
+        heme.TextEdit {
+            range: heme.Range {
+                start: heme.Position { line: 9, character: 0 }
+                end: heme.Position { line: 9, character: 0 }
+            }
+            new_text: "bad"
+        },
+    ])?
+    assert c.workspace().documents.needs_refresh("cell:run")
+    assert !c.workspace().notebooks().needs_refresh("file:///lab.nb")
+    c.replace_notebook_cell("file:///lab.nb", "cell:run", "ok = False")?
+    assert !c.workspace().documents.needs_refresh("cell:run")
+    assert c.workspace().documents.get("cell:run").get()?.text() == "ok = False"
+
+    // Invalid splice loses the notebook; direct reopen restores a clean lifetime.
+    c.splice_notebook("file:///lab.nb", move heme.NotebookSpliceInput { start: 10, delete_count: 1 })?
+    assert c.workspace().notebooks().needs_refresh("file:///lab.nb") && c.state().invalidations == 1
+    c.open_notebook("file:///lab.nb", "lab", move [
+        heme.NotebookCellInput.code("cell:run", "python", "restored = 1"),
+    ])?
+    assert !c.workspace().notebooks().needs_refresh("file:///lab.nb")
+    assert c.workspace().documents.get("cell:run").get()?.text() == "restored = 1"
+
+    c.close_notebook_with("file:///lab.nb", ["cell:run"])?
+    assert c.workspace().notebooks().len() == 0
+    c.shutdown()?
+}

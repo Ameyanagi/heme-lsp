@@ -1,0 +1,448 @@
+namespace heme
+
+@derive(Eq, Show, std.Json)
+priv struct NbTestMeta {
+    name: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct NbTestEmptyMeta {}
+
+@derive(std.Json)
+priv struct NbTestCellQuery {
+    uri: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NbTestCellSnapshot {
+    notebook: str
+    index: u64
+    text: str
+    version: i32
+}
+
+priv struct NbTestLog {
+    calls: Vec<str> = []
+    changes: Vec<NotebookChange> = []
+}
+
+priv fn nb_test_analyze(mut log: NbTestLog, ctx: Context, mut client: Client) {
+    let uri = ctx.document.uri()
+    let prev = if ctx.previous is .Some(old) { old.text().to_owned() } else { "-" }
+    if ctx.workspace.notebooks().for_cell(uri) is .Some(book) {
+        log.calls.push("analyze-cell $uri $prev ${ctx.document.text()} ${book.version()}")
+    } else {
+        log.calls.push("analyze-doc $uri $prev ${ctx.document.text()}")
+    }
+    client.publish_diagnostics(ctx.document, move [])
+}
+
+priv fn nb_test_removed(mut log: NbTestLog, _ws: Workspace, uri: str, reason: Removal, mut _client: Client) {
+    let kind = if reason is .Closed { "closed" } else { "invalidated" }
+    log.calls.push("removed-$kind $uri")
+}
+
+priv fn nb_test_inspect(mut _log: NbTestLog, ws: Workspace, params: CustomParams, mut _client: Client) -> CustomReply {
+    params.reply<NbTestCellQuery>(|query| {
+        let .Some(book) = ws.notebooks().for_cell(query.uri) else { return CustomReply.null() }
+        let .Some(index) = book.index_of(query.uri) else { return CustomReply.null() }
+        let .Some(doc) = ws.documents.get(query.uri) else { return CustomReply.null() }
+        CustomReply.value(NbTestCellSnapshot {
+            notebook: book.uri().to_owned()
+            index
+            text: doc.text().to_owned()
+            version: doc.version()
+        })
+    })
+}
+
+priv fn nb_test_server(language_ids: Vec<str> = [], notebook_types: Vec<str> = []) -> Server<NbTestLog> {
+    let custom = CustomMethods.new<NbTestLog>()
+    let _ = try custom.request("test/cellSnapshot", nb_test_inspect)
+    let handlers = Handlers<NbTestLog> {
+        language_ids: language_ids.clone()
+        notebooks: NotebookHandlers {
+            notebook_types: notebook_types.clone()
+            did_open: .Some({ mut log, ctx, mut client =>
+                log.calls.push("open ${ctx.notebook.uri()} ${ctx.notebook.version()}")
+                client.log_message(.Info, "opened:${ctx.notebook.notebook_type()}")
+            })
+            did_change: .Some({ mut log, ctx, event, mut _client =>
+                log.calls.push("change ${ctx.notebook.uri()} ${ctx.notebook.version()}")
+                log.changes.push(event.clone())
+            })
+            did_save: .Some({ mut log, ctx, mut _client =>
+                log.calls.push("save ${ctx.notebook.uri()} ${ctx.notebook.version()}")
+            })
+            did_close: .Some({ mut log, ctx, mut _client =>
+                log.calls.push("close ${ctx.notebook.uri()} ${ctx.notebook.version()}")
+            })
+            did_invalidate: .Some({ mut log, ctx, mut _client =>
+                log.calls.push("invalidate ${ctx.notebook.uri()} ${ctx.notebook.version()}")
+            })
+        }
+        analyze: .Some(nb_test_analyze)
+        removed: .Some(nb_test_removed)
+        custom
+    }
+    Server.new(move NbTestLog {}, move handlers)
+}
+
+test "TestClient drives notebook open, cell text edits, save and close without raw JSON" {
+    let c = TestClient.new(nb_test_server([], ["lab"]))?
+    let caps = c.capabilities().notebooks.clone().get()?
+    assert caps.save && caps.selector.len() == 1 && caps.selector[0].notebook == "lab"
+
+    let code = NotebookCellInput {
+        document: "cell:code"
+        kind: .Code
+        execution_summary: .Some(ExecutionSummary { execution_order: 2, success: .Some(false) })
+        text: .Some(NotebookCellText { language_id: "test", text: "a🔬b", version: 7 })
+    }
+    code.set_metadata(NbTestMeta { name: "code" })
+    let open = NotebookOpen {
+        uri: "file:///book"
+        notebook_type: "lab"
+        version: 4
+        cells: [NotebookCellInput.markup("untitled:title", "markdown", "Title"), move code]
+    }
+    open.set_metadata(NbTestMeta { name: "book" })
+    c.open_notebook_with(move open)?
+
+    assert c.diagnostics("cell:code").get()?.version == .Some(7)
+    assert c.diagnostics("untitled:title").get()?.version == .Some(1)
+    assert c.messages()[2].params<WindowMessage>()?.message == "opened:lab"
+    let book = c.workspace().notebooks().get("file:///book").get()?
+    assert book.version() == 4 && book.metadata<NbTestMeta>()?.get()?.name == "book"
+    let cell = book.cell("cell:code").get()?
+    assert cell.execution_summary == .Some(ExecutionSummary { execution_order: 2, success: .Some(false) })
+    assert cell.metadata<NbTestMeta>()?.get()?.name == "code"
+
+    // Ordinary text document edits coexist with synced notebook cells, while
+    // ordinary textDocument notifications for a notebook-owned cell are ignored by the server.
+    c.open("file:///ordinary", "test", "plain")?
+    c.change("file:///ordinary", move [TextEdit { range: Range { start: pos(0, 5), end: pos(0, 5) }, new_text: "!" }])?
+    assert c.workspace().documents.get("file:///ordinary").get()?.text() == "plain!"
+
+    c.open("cell:code", "test", "hijack")?
+    assert c.messages().is_empty() && c.workspace().documents.get("cell:code").get()?.text() == "a🔬b"
+    c.replace("cell:code", "hijack2")?
+    assert c.messages().is_empty() && c.workspace().documents.get("cell:code").get()?.text() == "a🔬b"
+    c.close("cell:code")?
+    assert c.messages().is_empty() && c.workspace().documents.get("cell:code").get()?.text() == "a🔬b"
+
+    // Ordinary text cell edits travel through notebookDocument/didChange and advance both versions.
+    c.change_notebook_cell("file:///book", "cell:code", move [
+        TextEdit { range: Range { start: pos(0, 1), end: pos(0, 3) }, new_text: "\r\nX" },
+        TextEdit { range: Range { start: pos(1, 1), end: pos(1, 2) }, new_text: "!" },
+    ])?
+    assert c.diagnostics("cell:code").get()?.version == .Some(8)
+    let snap = c.request("test/cellSnapshot", NbTestCellQuery { uri: "cell:code" })?.decode<Option<NbTestCellSnapshot>>()?.get()?
+    assert snap == NbTestCellSnapshot { notebook: "file:///book", index: 1, text: "a\r\nX!", version: 8 }
+    assert c.workspace().notebooks().get("file:///book").get()?.version() == 5
+
+    c.replace_notebook_cell("file:///book", "cell:code", "done")?
+    assert c.workspace().notebooks().get("file:///book").get()?.version() == 6
+    assert c.workspace().documents.get("cell:code").get()?.version() == 9
+    assert c.workspace().documents.get("cell:code").get()?.text() == "done"
+
+    // Save preserves versions and state; close releases the notebook and clears diagnostics.
+    c.save_notebook("file:///book")?
+    assert c.messages().is_empty() && c.workspace().notebooks().get("file:///book").get()?.version() == 6
+    assert c.state().calls[c.state().calls.len() - 1] == "save file:///book 6"
+
+    c.close_notebook("file:///book")?
+    assert c.diagnostics("cell:code").get()?.diagnostics.is_empty()
+    assert c.diagnostics("untitled:title").get()?.diagnostics.is_empty()
+    assert c.workspace().notebooks().len() == 0 && c.workspace().documents.len() == 1
+    assert c.workspace().documents.get("file:///ordinary").get()?.text() == "plain!"
+
+    // Once closed, the former cell URI can be opened as an ordinary text document or reopened as a notebook.
+    c.open("cell:code", "test", "standalone")?
+    assert c.workspace().documents.get("cell:code").get()?.text() == "standalone"
+    c.close("cell:code")?
+    c.open_notebook("file:///book", "lab", move [NotebookCellInput.code("cell:code", "test", "fresh")])?
+    assert c.workspace().notebooks().get("file:///book").get()?.version() == 1
+    assert c.workspace().documents.get("cell:code").get()?.version() == 1
+    c.close_notebook("file:///book")?
+    c.close("file:///ordinary")?
+    c.shutdown()?
+}
+
+test "TestClient drives notebook splices, moves, metadata, cell data and multi-batch text changes" {
+    let c = TestClient.new(nb_test_server())?
+    c.open_notebook("file:///book", "lab", move [
+        NotebookCellInput.markup("cell:a", "markdown", "A"),
+        NotebookCellInput.code("cell:b", "test", "B"),
+    ])?
+
+    // Empty object metadata is distinct from absent metadata.
+    assert c.workspace().notebooks().get("file:///book").get()?.metadata<NbTestEmptyMeta>()?.is_none()
+    c.set_notebook_metadata("file:///book", NbTestEmptyMeta {})?
+    assert c.workspace().notebooks().get("file:///book").get()?.metadata<NbTestEmptyMeta>()?.is_some()
+
+    // Move/reorder preserves cell versions and SnapshotId without running analyze.
+    let before_b = c.workspace().documents.get("cell:b").get()?.snapshot_id()
+    c.splice_notebook("file:///book", move NotebookSpliceInput {
+        start: 0
+        delete_count: 2
+        cells: [
+            NotebookCellInput.descriptor("cell:b", .Code),
+            NotebookCellInput.descriptor("cell:a", .Markup),
+        ]
+    })?
+    assert c.messages().is_empty()
+    assert c.workspace().documents.lookup(before_b).is_some()
+    let moved = c.workspace().notebooks().get("file:///book").get()?
+    assert moved.index_of("cell:b") == .Some(0) && moved.index_of("cell:a") == .Some(1)
+    assert c.state().changes[1].opened.is_empty() && c.state().changes[1].closed.is_empty()
+
+    // Combined atomic didChange: replace cell:a with cell:c, update cell:b data,
+    // edit both cell:c (auto version 2 from newly opened v1) and cell:b (two sequential batches).
+    let updated_b = NotebookCellInput.descriptor("cell:b", .Markup)
+    updated_b.execution_summary = .Some(ExecutionSummary { execution_order: 3, success: .None })
+    updated_b.set_metadata(NbTestMeta { name: "updated" })
+    let mixed = NotebookChangeInput {
+        structure: .Some(NotebookSpliceInput {
+            start: 1
+            delete_count: 1
+            cells: [NotebookCellInput.code("cell:c", "test", "start")]
+        })
+        data: [move updated_b]
+        text_content: [
+            NotebookCellTextChange.full("cell:c", "ready"),
+            NotebookCellTextChange {
+                document: "cell:b"
+                edits: [.Ranged { range: Range { start: pos(0, 0), end: pos(0, 1) }, range_length: .Some(1), text: "b1" }]
+            },
+            NotebookCellTextChange.edits("cell:b", move [
+                TextEdit { range: Range { start: pos(0, 2), end: pos(0, 2) }, new_text: "!" },
+            ]),
+        ]
+    }
+    mixed.set_metadata(NbTestMeta { name: "mixed" })
+    c.change_notebook("file:///book", move mixed)?
+
+    let book = c.workspace().notebooks().get("file:///book").get()?
+    assert book.version() == 4 && book.metadata<NbTestMeta>()?.get()?.name == "mixed"
+    assert book.cells().len() == 2 && book.cells()[0].document == "cell:b" && book.cells()[1].document == "cell:c"
+    assert book.cells()[0].kind == .Markup && book.cells()[0].metadata<NbTestMeta>()?.get()?.name == "updated"
+    assert book.cells()[0].execution_summary == .Some(ExecutionSummary { execution_order: 3, success: .None })
+    assert c.workspace().documents.version("cell:a").is_none()
+    assert c.workspace().documents.get("cell:c").get()?.text() == "ready"
+    assert c.workspace().documents.get("cell:c").get()?.version() == 2
+    assert c.workspace().documents.get("cell:b").get()?.text() == "b1!"
+    assert c.workspace().documents.get("cell:b").get()?.version() == 3
+
+    // Version-only cell change retires SnapshotId without invoking analyze.
+    let snap_b = c.workspace().documents.get("cell:b").get()?.snapshot_id()
+    c.change_notebook("file:///book", move NotebookChangeInput {
+        text_content: [NotebookCellTextChange.version_only("cell:b")]
+    })?
+    assert c.messages().is_empty()
+    assert c.workspace().documents.lookup(snap_b).is_none()
+    assert c.workspace().documents.get("cell:b").get()?.version() == 4
+
+    // Delete-only splice auto-closes the removed cell; later re-add starts fresh at version 1.
+    c.splice_notebook("file:///book", move NotebookSpliceInput { start: 1, delete_count: 1 })?
+    assert c.diagnostics("cell:c").get()?.diagnostics.is_empty()
+    assert c.workspace().documents.version("cell:c").is_none()
+    c.splice_notebook("file:///book", move NotebookSpliceInput {
+        start: 1
+        cells: [NotebookCellInput.code("cell:c", "test", "reborn")]
+    })?
+    assert c.workspace().documents.get("cell:c").get()?.version() == 1
+    assert c.workspace().documents.get("cell:c").get()?.text() == "reborn"
+    c.close_notebook("file:///book")?
+    c.shutdown()?
+}
+
+test "TestClient supports language-filtered notebooks with omitted and excluded cell text" {
+    let c = TestClient.new(nb_test_server(["python"], ["jupyter"]))?
+    let caps = c.capabilities().notebooks.clone().get()?
+    assert caps.selector[0].cells.len() == 1 && caps.selector[0].cells[0].language == "python"
+
+    c.open_notebook("file:///filtered", "jupyter", move [
+        NotebookCellInput.descriptor("cell:omitted", .Markup),
+        NotebookCellInput.markup("cell:excluded", "markdown", "# heading"),
+        NotebookCellInput.code("cell:py", "python", "x = 1"),
+    ])?
+    assert c.workspace().documents.len() == 1
+    assert c.workspace().documents.version("cell:omitted").is_none()
+    assert c.workspace().documents.version("cell:excluded").is_none()
+    assert c.workspace().notebooks().get("file:///filtered").get()?.index_of("cell:py") == .Some(2)
+
+    // Editing an excluded cell advances the notebook version without storing text.
+    c.replace_notebook_cell("file:///filtered", "cell:excluded", "# updated")?
+    assert c.messages().is_empty() && c.workspace().documents.version("cell:excluded").is_none()
+
+    // Deleting a descriptor-only cell emits no didClose for it; deleting an excluded-text cell closes cleanly.
+    c.splice_notebook("file:///filtered", move NotebookSpliceInput { start: 0, delete_count: 1 })?
+    assert c.workspace().notebooks().get("file:///filtered").get()?.cells().len() == 2
+    c.close_notebook("file:///filtered")?
+    assert c.workspace().notebooks().len() == 0 && c.workspace().documents.len() == 0
+    c.shutdown()?
+}
+
+test "TestClient preserves server validation, version monotonicity and recovery paths" {
+    let c = TestClient.new(nb_test_server())?
+    // Negative starting version and explicit version jump.
+    c.open_notebook_with(move NotebookOpen {
+        uri: "file:///v"
+        notebook_type: "lab"
+        version: -1
+        cells: [NotebookCellInput.code("cell:1", "test", "hello")]
+    })?
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == -1
+    c.change_notebook("file:///v", move NotebookChangeInput {})?
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == 0
+    c.change_notebook("file:///v", move NotebookChangeInput { version: .Some(10) })?
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == 10
+
+    // Stale explicit notebook version is sent and ignored by the server without lowering client tracking.
+    c.change_notebook("file:///v", move NotebookChangeInput {
+        version: .Some(5)
+        text_content: [NotebookCellTextChange.full("cell:1", "ignored")]
+    })?
+    assert c.messages().is_empty() && c.workspace().documents.get("cell:1").get()?.text() == "hello"
+    c.replace_notebook_cell("file:///v", "cell:1", "world")?
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == 11
+    assert c.workspace().documents.get("cell:1").get()?.version() == 2
+    assert c.workspace().documents.get("cell:1").get()?.text() == "world"
+
+    // Duplicate open on a live notebook is dispatched, ignored by server, and preserves tracked version.
+    c.open_notebook("file:///v", "lab", move [NotebookCellInput.code("cell:1", "test", "dup")])?
+    assert c.messages().is_empty() && c.workspace().documents.get("cell:1").get()?.text() == "world"
+    c.replace_notebook_cell("file:///v", "cell:1", "still-live")?
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == 12
+    assert c.workspace().documents.get("cell:1").get()?.version() == 3
+
+    // Bad ranged edit invalidates only the cell; auto-versioned replace recovers it.
+    c.change_notebook_cell("file:///v", "cell:1", move [
+        TextEdit { range: Range { start: pos(5, 0), end: pos(5, 0) }, new_text: "?" },
+    ])?
+    assert c.messages().len() == 2 && c.messages()[1].method == "window/showMessage"
+    assert c.workspace().documents.needs_refresh("cell:1")
+    assert !c.workspace().notebooks().needs_refresh("file:///v")
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == 13
+    c.replace_notebook_cell("file:///v", "cell:1", "recovered")?
+    assert !c.workspace().documents.needs_refresh("cell:1")
+    assert c.workspace().documents.get("cell:1").get()?.text() == "recovered"
+    assert c.workspace().documents.get("cell:1").get()?.version() == 5
+
+    // Stale explicit cell version invalidates cell without lowering watermark; replace recovers at next version.
+    c.change_notebook("file:///v", move NotebookChangeInput {
+        text_content: [NotebookCellTextChange { document: "cell:1", version: .Some(2), edits: [.Full { text: "stale" }] }]
+    })?
+    assert c.workspace().documents.needs_refresh("cell:1")
+    assert c.workspace().documents.version("cell:1") == .Some(5)
+    c.replace_notebook_cell("file:///v", "cell:1", "recovered2")?
+    assert c.workspace().documents.get("cell:1").get()?.text() == "recovered2"
+    assert c.workspace().documents.get("cell:1").get()?.version() == 6
+
+    // Incomplete close_notebook_with is rejected by server without dropping client tracking.
+    c.close_notebook_with("file:///v", [])?
+    assert c.workspace().notebooks().get("file:///v").is_some()
+
+    // Invalid splice (out-of-bounds) loses the whole notebook; direct reopen recovers without close.
+    c.splice_notebook("file:///v", move NotebookSpliceInput { start: 99, delete_count: 1 })?
+    assert c.workspace().notebooks().needs_refresh("file:///v")
+    assert c.state().calls[c.state().calls.len() - 1] == "invalidate file:///v 16"
+    c.open_notebook("file:///v", "lab", move [NotebookCellInput.code("cell:1", "test", "reopened")])?
+    assert !c.workspace().notebooks().needs_refresh("file:///v")
+    assert c.workspace().notebooks().get("file:///v").get()?.version() == 1
+    assert c.workspace().documents.get("cell:1").get()?.text() == "reopened"
+
+    // Non-object metadata also reaches the server and invalidates the notebook; close_notebook releases it.
+    c.set_notebook_metadata("file:///v", false)?
+    assert c.workspace().notebooks().needs_refresh("file:///v")
+    c.close_notebook("file:///v")?
+    assert !c.workspace().notebooks().needs_refresh("file:///v")
+    assert c.workspace().documents.version("cell:1").is_none()
+
+    // Explicit empty did_close overrides auto-close so server rejection of missing didClose is testable.
+    c.open_notebook("file:///v", "lab", move [NotebookCellInput.code("cell:1", "test", "keep")])?
+    c.splice_notebook("file:///v", move NotebookSpliceInput {
+        start: 0
+        delete_count: 1
+        did_close: .Some([])
+    })?
+    assert c.workspace().notebooks().needs_refresh("file:///v")
+    c.close_notebook("file:///v")?
+
+    // Opening a notebook whose cell URI collides with an ordinary open document is rejected by the server,
+    // and retrying the same notebook URI with a non-colliding cell succeeds.
+    c.open("file:///owned", "test", "ordinary")?
+    c.open_notebook("file:///v", "lab", move [NotebookCellInput.code("file:///owned", "test", "clash")])?
+    assert c.workspace().notebooks().len() == 0 && c.workspace().documents.get("file:///owned").get()?.text() == "ordinary"
+    c.open_notebook("file:///v", "lab", move [NotebookCellInput.code("cell:ok", "test", "ok")])?
+    assert c.workspace().notebooks().len() == 1 && c.workspace().documents.get("cell:ok").get()?.text() == "ok"
+    c.close_notebook("file:///v")?
+    c.close("file:///owned")?
+
+    // Explicit close/save/change on an untracked URI travel through dispatch and stay silent.
+    c.save_notebook("file:///unknown")?
+    c.change_notebook("file:///unknown", move NotebookChangeInput { version: .Some(2) })?
+    c.close_notebook_with("file:///unknown", ["cell:x"])?
+    assert c.messages().is_empty()
+    c.shutdown()?
+}
+
+test "TestClient notebook helpers keep disabled servers silent and support negotiated encodings" {
+    // Server with notebooks disabled stays silent for all four notifications.
+    let disabled = TestClient.new(Server.new(move NbTestLog {}, move Handlers<NbTestLog> {}))?
+    assert disabled.capabilities().notebooks.is_none()
+    disabled.open_notebook("file:///off", "lab", move [NotebookCellInput.code("cell:1", "test", "x")])?
+    assert disabled.messages().is_empty() && disabled.workspace().notebooks().len() == 0
+    disabled.replace_notebook_cell("file:///off", "cell:1", "y")?
+    disabled.save_notebook("file:///off")?
+    disabled.close_notebook("file:///off")?
+    assert disabled.messages().is_empty() && disabled.workspace().documents.len() == 0
+    disabled.shutdown()?
+
+    // Unaccepted notebookType is ignored by the server; retrying the same URI with an accepted type succeeds.
+    let typed = TestClient.new(nb_test_server([], ["lab"]))?
+    typed.open_notebook("file:///retry", "other", move [NotebookCellInput.code("cell:1", "test", "no")])?
+    assert typed.messages().is_empty() && typed.workspace().notebooks().len() == 0
+    typed.open_notebook("file:///retry", "lab", move [NotebookCellInput.code("cell:1", "test", "yes")])?
+    assert typed.workspace().notebooks().len() == 1 && typed.workspace().documents.get("cell:1").get()?.text() == "yes"
+    typed.close_notebook("file:///retry")?
+    typed.shutdown()?
+
+    // Negotiated UTF-8 / UTF-16 / UTF-32 coordinates apply to cell edits.
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let c = TestClient.with_options(nb_test_server(), move TestOptions { encoding: enc })?
+        c.open_notebook("file:///enc", "lab", move [NotebookCellInput.code("cell:e", "test", "a🔬b")])?
+        let end = enc.units("a🔬")
+        c.change_notebook_cell("file:///enc", "cell:e", move [
+            TextEdit { range: Range { start: pos(0, 1), end: pos(0, end) }, new_text: "X" },
+        ])?
+        assert c.workspace().documents.get("cell:e").get()?.text() == "aXb"
+        c.close_notebook("file:///enc")?
+        c.shutdown()?
+    }
+}
+
+test "TestClient notebook fixture guards clear stale messages and catch misuse" {
+    let c = TestClient.new(nb_test_server())?
+    c.open_notebook("file:///g", "lab", move [NotebookCellInput.code("cell:1", "test", "a")])?
+    assert c.diagnostics("cell:1").is_some()
+
+    // Unopened notebook / cell / text in data / exhausted version all clear messages and fail Unexpected.
+    assert (try c.change_notebook("file:///missing", move NotebookChangeInput {})) is .Err(.Unexpected)
+    assert c.messages().is_empty()
+    assert (try c.close_notebook("file:///missing")) is .Err(.Unexpected)
+    assert (try c.change_notebook_cell("file:///g", "cell:missing", move [])) is .Err(.Unexpected)
+    assert (try c.change_notebook("file:///g", move NotebookChangeInput {
+        data: [NotebookCellInput.code("cell:1", "test", "not-allowed-in-data")]
+    })) is .Err(.Unexpected)
+
+    c.change_notebook("file:///g", move NotebookChangeInput { version: .Some(2147483647) })?
+    assert (try c.replace_notebook_cell("file:///g", "cell:1", "overflow")) is .Err(.Unexpected)
+    assert c.workspace().notebooks().get("file:///g").get()?.version() == 2147483647
+
+    c.close_notebook("file:///g")?
+    c.shutdown()?
+    assert (try c.open_notebook("file:///after", "lab", move [])) is .Err(.Unexpected)
+    assert (try c.save_notebook("file:///g")) is .Err(.Unexpected)
+}
