@@ -1,0 +1,230 @@
+namespace heme
+
+priv struct InlineProbe {
+    calls: u64 = 0
+    seen: str = ""
+    prefix: str = ""
+    // Selects an answer in inline_probe.
+    mode: str = ""
+}
+
+priv fn inline_span(line: u64, a: u64, b: u64) -> Range { Range { start: pos(line, a), end: pos(line, b) } }
+
+priv fn inline_probe(mut s: InlineProbe, ctx: Context, input: InlineCompletionParams) -> Answer<InlineCompletionList> {
+    s.calls += 1
+    s.prefix = (ctx.line_prefix(input.position) ?? "?").to_owned()
+    let kind = if input.trigger is .Automatic { "Automatic" } else { "Invoked" }
+    s.seen = "$kind ${input.position.line}:${input.position.character}"
+    if input.selected is .Some(info) {
+        s.seen.push(" ${info.range.start.line}:${info.range.start.character}-${info.range.end.line}:${info.range.end.character} ${info.text}")
+    }
+    let here = Range { start: input.position, end: input.position }
+    match s.mode {
+        "empty" => return .Empty,
+        "none" => return .Value(InlineCompletionList { items: [] }),
+        "error" => return Answer.error_with_data(REQUEST_FAILED, "No model", 7u64),
+        "multiline" => {
+            let item = InlineCompletionItem.text("SECRET")
+            item.range = .Some(Range { start: pos(0, 0), end: pos(1, 0) })
+            return .Value(InlineCompletionList { items: [InlineCompletionItem.text("ok"), move item] })
+        },
+        "reversed" | "split" | "outside" => {
+            let item = InlineCompletionItem.text("SECRET")
+            item.range = .Some(if s.mode == "reversed" { inline_span(0, 1, 0) }
+                else if s.mode == "split" { inline_span(0, 0, 2) } else { inline_span(0, 0, 99) })
+            return .Value(InlineCompletionList { items: [move item] })
+        },
+        "command" => {
+            let item = InlineCompletionItem.text("SECRET")
+            item.command = .Some(Command { title: "Accept", command: " " })
+            return .Value(InlineCompletionList { items: [move item] })
+        },
+        _ => (),
+    }
+    let command = Command { title: "", command: "probe.accepted" }
+    command.add_argument(3i64)
+    let full = InlineCompletionItem.snippet("for ${"$"}{1:x} in $$0")
+    full.filter_text = .Some("for")
+    full.range = .Some(here)
+    full.command = .Some(move command)
+    .Value(InlineCompletionList { items: [InlineCompletionItem.text("a\n\"$$1\""), move full] })
+}
+
+priv fn inline_server(mode: str) -> Server<InlineProbe> {
+    Server.new(move InlineProbe { mode: mode.clone() }, inline_completion: .Some(inline_probe))
+}
+
+priv fn inline_ready(mode: str, text: str) -> Server<InlineProbe> fails { ProtocolError } {
+    let s = inline_server(mode)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", text))?
+    s
+}
+
+priv const INLINE: str = r#"{"jsonrpc":"2.0","id":"i/1","method":"textDocument/inlineCompletion","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3},"context":{"triggerKind":2},"workDoneToken":"w","partialResultToken":4}}"#
+priv const INLINE_SELECTED: str = r#""triggerKind":1,"selectedCompletionInfo":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":"abc","future":true}"#
+
+test "inline completion emits literal text, snippets and only the supplied optional fields" {
+    let s = inline_server("")
+    let reply = s.handle(INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    assert caps.field("inlineCompletionProvider")?.as_bool()?
+    assert caps.get_field("completionProvider")?.is_none()
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "a🍵b"))?
+    let result = s.handle(INLINE)?
+    assert result.len() == 1
+    let want = r#"{"jsonrpc":"2.0","result":{"items":[{"insertText":"a\n\"$1\""},{"insertText":{"kind":"snippet","value":"for ${1:x} in $0"},"filterText":"for","range":{"start":{"line":0,"character":3},"end":{"line":0,"character":3}},"command":{"title":"","command":"probe.accepted","arguments":[3]}}]},"id":"i/1"}"#
+    assert result[0].to_str()? == want
+    assert s.service.seen == "Automatic 0:3" && s.service.prefix == "a🍵"
+    // A notification never runs a request provider.
+    assert s.handle(INLINE.replace(r#""id":"i/1","#, ""))?.is_empty()
+    assert s.service.calls == 1
+}
+
+test "inline completion resolves the caret and selected range in document coordinates" {
+    let s = inline_ready("", "a🍵b")?
+    let call = INLINE.replace(r#""triggerKind":2"#, INLINE_SELECTED)
+    let _ = s.handle(call)?
+    assert s.service.seen == "Invoked 0:3 0:0-0:1 abc"
+    let _ = s.handle(call.replace(r#""character":1}"#, r#""character":99}"#).replace(r#""character":3"#, r#""character":50"#))?
+    assert s.service.seen == "Invoked 0:4 0:0-0:4 abc" && s.service.prefix == "a🍵b"
+    // Editors can send an explicit null for an optional member.
+    let _ = s.handle(INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":1,"selectedCompletionInfo":null"#))?
+    assert s.service.seen == "Invoked 0:3" && s.service.calls == 3
+}
+
+test "inline completion rejects malformed input before the provider runs" {
+    let s = inline_ready("", "a🍵b")?
+    let selected = INLINE.replace(r#""triggerKind":2"#, INLINE_SELECTED)
+    for call in [
+        INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":0"#),
+        INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":3"#),
+        INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":"2""#),
+        INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":1,"trigger\u004bind":2"#),
+        INLINE.replace(r#""triggerKind":2"#, ""),
+        INLINE.replace(r#""context":{"triggerKind":2},"#, ""),
+        INLINE.replace(r#""context":{"triggerKind":2}"#, r#""context":null"#),
+        INLINE.replace("file:///a", " "),
+        INLINE.replace(r#""uri":"file:///a""#, ""),
+        INLINE.replace(r#""character":3"#, r#""character":2"#),
+        INLINE.replace(r#""character":3"#, r#""character":-1"#),
+        INLINE.replace(r#""character":3"#, r#""character":2147483648"#),
+        INLINE.replace(r#""line":0"#, r#""line":1"#),
+        selected.replace(r#""text":"abc","#, ""),
+        selected.replace(r#""text":"abc""#, r#""text":null"#),
+        selected.replace(r#""character":1}"#, r#""character":2}"#),
+        selected.replace(r#""character":1}"#, r#""character":2147483648}"#),
+        selected.replace(r#"{"line":0,"character":0}"#, r#"{"line":0,"character":3}"#),
+        selected.replace(r#""end":{"line":0"#, r#""end":{"line":7"#),
+        selected.replace(r#""range""#, r#""span""#)
+    ] {
+        let result = s.handle(call)?
+        assert result.len() == 1 && error_code(result)? == -32602
+        assert std.json.Cursor.new(result[0]).field("id")?.as_str()? == "i/1"
+    }
+    assert s.service.calls == 0
+}
+
+test "inline completion stays unavailable without a provider and separate from the menu" {
+    let s = Server.new(move Index {}, completion: .Some(complete))
+    let reply = s.handle(INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    assert caps.get_field("inlineCompletionProvider")?.is_none()
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    for call in [INLINE, INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":9"#)] {
+        assert error_code(s.handle(call)?)? == -32601
+    }
+}
+
+test "inline completion returns null, an empty list or an error unchanged" {
+    for mode in ["empty", "none", "error"] {
+        let s = inline_ready(mode, "hello")?
+        let root = s.handle(INLINE)?
+        let json = std.json.Cursor.new(root[0])
+        match mode {
+            "empty" => { assert json.field("result")?.kind()? is .Null },
+            "none" => { assert json.field("result")?.decode<InlineCompletionList>()?.items.is_empty() },
+            _ => {
+                assert error_code(root)? == -32803
+                assert json.field("error")?.field("data")?.as_i64()? == 7
+            },
+        }
+        // The overlay owns the text. A closed document has nothing to complete.
+        let calls = s.service.calls
+        let other = s.handle(INLINE.replace("file:///a", "file:///closed"))?
+        assert std.json.Cursor.new(other[0]).field("result")?.kind()? is .Null
+        assert s.service.calls == calls
+    }
+}
+
+test "inline completion rejects a whole result with an invalid item" {
+    for mode in ["multiline", "reversed", "split", "outside", "command"] {
+        let s = inline_ready(mode, r"a🍵b\nx")?
+        let result = s.handle(INLINE)?
+        assert result.len() == 1 && error_code(result)? == -32603
+        assert !result[0].to_str()?.contains("SECRET") && s.service.calls == 1
+    }
+}
+
+test "inline completion refuses a document that lost an edit" {
+    let s = inline_ready("", "hello")?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"text":7}]}}"#)?
+    assert error_code(s.handle(INLINE)?)? == -32801
+    assert s.service.calls == 0
+}
+
+@tag("native")
+test "inline completion sees cancellation and leaves the next request alone" {
+    let s = Server.new(move InlineProbe {}, inline_completion: .Some({ mut probe, ctx, _input =>
+        if ctx.is_cancelled() { probe.calls += 1 }
+        Answer.Empty
+    }))
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let reply = s.handle_cancellable(INLINE, flag)?
+    assert reply.len() == 1 && error_code(reply)? == -32800
+    assert s.service.calls == 1
+    let next = s.handle_cancellable(INLINE, Cancellation.new())?
+    assert std.json.Cursor.new(next[0]).get_field("result")?.is_some() && s.service.calls == 1
+}
+
+test "inline text accepts only strings and the snippet kind" {
+    let text = std.json.decode<InlineCompletionText>(r#" "$1" "#)?
+    assert text == .Text("$$1")
+    let snippet = std.json.decode<InlineCompletionText>(r#"{"value":"$1","kind":"snippet"}"#)?
+    assert snippet == .Snippet("$$1")
+    for value in [text, snippet] { assert std.json.decode<InlineCompletionText>(std.json.encode(value))? == value }
+    for wire in ["null", "3", "[]", "{}", r#"{"value":"x"}"#, r#"{"kind":"snippet"}"#,
+        r#"{"kind":"plaintext","value":"x"}"#, r#"{"kind":"snippet","value":1}"#] {
+        assert (try std.json.decode<InlineCompletionText>(wire)).is_err()
+    }
+    assert (try std.json.decode<InlineCompletionItem>("{}")).is_err()
+}
+
+test "typed client requests inline completion in every encoding" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let c = TestClient.with_options(move inline_server(""), move TestOptions { encoding })?
+        assert c.capabilities().inline_completion == .Some(true)
+        let uri = "untitled:α"
+        c.open(uri, "test", "a🍵b")?
+        let point = pos(0, encoding.units("a🍵"))
+        let list = c.inline_completion(uri, position: point)?.get()?
+        assert list.items.len() == 2
+        assert list.items[0].insert_text == .Text("a\n\"$$1\"") && list.items[0].range.is_none()
+        assert list.items[1].insert_text is .Snippet(_)
+        assert list.items[1].range == .Some(Range { start: point, end: point })
+        assert list.items[1].command is .Some(command) && command.argument<i64>(0)? == .Some(3)
+        assert c.state().seen == "Invoked 0:${point.character}"
+        let info = SelectedCompletionInfo { range: Range { start: pos(0, 0), end: point }, text: "a🍵c" }
+        let _ = c.inline_completion(uri, position: point, trigger: .Automatic, selected: .Some(info))?
+        assert c.state().seen == "Automatic 0:${point.character} 0:0-0:${point.character} a🍵c"
+        assert c.inline_completion("untitled:closed", position: point)?.is_none()
+        c.shutdown()?
+    }
+}

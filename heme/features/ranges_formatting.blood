@@ -1,0 +1,97 @@
+namespace heme
+
+/// Encodes as true for clients without rangesSupport. A client must
+/// explicitly opt in before the server can return an options object.
+@derive(Copy, Eq, Show)
+pub struct RangeFormattingProvider { pub ranges: bool }
+
+@derive(Copy, std.Json)
+priv struct RangeFormattingOptions {
+    @std.Json(rename: "rangesSupport") ranges: bool = false
+}
+
+impl std.Json for RangeFormattingProvider {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.ranges { std.json.put(mut out, mut at, r#"{"rangesSupport":true}"#) }
+        else { std.json.put(mut out, mut at, "true") }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let flag = try std.Json.from_json_at<bool>(bytes, mut at, depth)
+        if flag is .Ok(true) { return RangeFormattingProvider { ranges: false } }
+        at = start
+        let options: RangeFormattingOptions = std.Json.from_json_at(bytes, mut at, depth)?
+        RangeFormattingProvider { ranges: options.ranges }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "range formatting support", found: .Missing }
+    }
+}
+
+/// Ranges keep the editor's order, including duplicates and overlaps.
+pub struct RangesFormattingParams {
+    pub ranges: Vec<Range>
+    pub options: FormattingOptions
+}
+
+// The provider capability always implies textDocument/rangeFormatting, so
+// multiple ranges are available only on top of the single-range provider.
+priv fn offers_ranges<S>(handlers: Handlers<S>, prefs: Presentation) -> bool {
+    prefs.ranges_formatting && handlers.range_formatting.is_some() && handlers.ranges_formatting.is_some()
+}
+
+// Resolve every endpoint exactly like formatting_range. One sorted sweep
+// avoids rescanning a long line for each of its selections.
+priv fn formatting_ranges(doc: Document, spans: Vec<Range>) -> Option<Vec<Range>> {
+    let points = Vec.with_capacity<Position>(spans.len() * 2)
+    for span in spans {
+        if !span.valid() { return .None }
+        let past_end = span.end.line == doc.line_count() && span.end.character == 0
+        points.push(span.start)
+        points.push(if past_end && span.start != span.end { doc.position_at(doc.text().len())? } else { span.end })
+    }
+    if !structure_resolve_positions(doc, mut points) { return .None }
+    let result = Vec.with_capacity<Range>(spans.len())
+    for i in 0..spans.len() { result.push(Range { start: points[2 * i], end: points[2 * i + 1] }) }
+    .Some(result)
+}
+
+// Return false without parsing if the method is unavailable. A true return
+// means one response has been written.
+priv fn ranges_formatting_request<S: std.Storable>(mut service: S, handlers: Handlers<S>, workspace: Workspace,
+    prefs: Presentation, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    if !offers_ranges(handlers, prefs) { return false }
+    let .Some(run) = handlers.ranges_formatting else { return false }
+    let raw: view str = if req.params is .Some(body) { body } else { "" }
+    let params = std.json.Cursor.new(raw)
+    let uri = required_member(required_member(params, "textDocument")?, "uri")?.as_str()?
+    if uri.trim_view().is_empty() {
+        reject(req.id, INVALID_PARAMS, "Expected a document URI", mut out)
+        return true
+    }
+    let .Some(options) = formatting_options(params)? else {
+        reject(req.id, INVALID_PARAMS, "Invalid formatting options", mut out)
+        return true
+    }
+    let spans = required_member(params, "ranges")?.decode<Vec<Range>>()?
+    let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+    let .Some(ranges) = formatting_ranges(doc, spans) else {
+        reject(req.id, INVALID_PARAMS, "Invalid formatting range", mut out)
+        return true
+    }
+    // No selection must never read as a request to format everything.
+    if ranges.is_empty() {
+        jsonrpc.encode_result_into(req.id, ranges, mut out)
+        return true
+    }
+    let input = RangesFormattingParams { ranges: move ranges, options }
+    let edits = run(mut service, Context { document: doc, workspace }, input)
+    encode_formatting(req.id, mut edits, doc, mut out)
+    true
+}
