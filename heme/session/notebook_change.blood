@@ -1,0 +1,145 @@
+namespace heme
+
+// Construct the post-splice order without touching the current notebook.
+// A URI in both halves of the splice is a move and keeps its text lifetime.
+priv fn notebook_splice<S: std.Storable>(server: Server<S>, book: NotebookDocument, structure: std.json.Cursor,
+    mut event: NotebookChange, mut edits: NotebookEdits) -> Map<str, NotebookCell> fails { std.json.Bad } {
+    let array = required_member(structure, "array")?
+    let start = notebook_uint(array, "start")?
+    let delete_count = notebook_uint(array, "deleteCount")?
+    let before = book.cells()
+    if start > before.len() || delete_count > before.len() - start { fail notebook_bad("array") }
+    let end = start + delete_count
+    let insert = if unique_member(array, "cells")? is .Some(items) {
+        notebook_cells(items)?
+    } else { Map.new<str, NotebookCell>() }
+    let insert_count = insert.len()
+    event.structure = .Some(NotebookSplice { start, delete_count, insert_count })
+    for uri in insert.keys_view() {
+        if book.index_of(uri) is .Some(i) {
+            if i < start || i >= end { fail notebook_bad("document") }
+        } else { event.opened.push(uri.clone()) }
+    }
+    for i in start..end {
+        let key = before[i].document
+        if !insert.contains(key) { event.closed.push(key.clone()) }
+    }
+    notebook_open_text(server, book.uri, event.opened, unique_member(structure, "didOpen")?, mut edits)?
+    notebook_close_text(server.documents, event.closed, unique_member(structure, "didClose")?)?
+    let next = Map.with_capacity<str, NotebookCell>(before.len() - delete_count + insert_count)
+    for i in 0..start { next.insert(before[i].document.clone(), before[i].clone()) }
+    for item in move Map.into_entries(move insert) {
+        let (uri, cell) = move item
+        next.insert(move uri, move cell)
+    }
+    for i in end..before.len() { next.insert(before[i].document.clone(), before[i].clone()) }
+    next
+}
+
+priv fn notebook_base(store: Documents, edits: NotebookEdits, uri: str) -> Option<view Document> from { store, edits } {
+    if edits.writes.get_view(uri) is .Some(doc) { return .Some(doc) }
+    store.get(uri)
+}
+
+// Only a registered change hook needs the input edits in addition to the
+// resulting snapshots. Preserve every batch, including superseded edits.
+priv fn notebook_text_event(uri: str, version: i32, changes: Vec<Change>) -> NotebookTextChange {
+    let edits = Vec.with_capacity<NotebookTextEdit>(changes.len())
+    for change in changes {
+        if change.range is .Set(range) {
+            let length: Option<u64> = if change.range_length is .Set(n) { .Some(n) } else { .None }
+            edits.push(.Ranged { range, range_length: length, text: change.text.clone() })
+        } else { edits.push(.Full(change.text.clone())) }
+    }
+    NotebookTextChange { document: uri.clone(), version, edits }
+}
+
+// A cell can receive multiple nested batches in one notification. Read the
+// private result of the preceding batch, including a version-only change.
+priv fn notebook_content(store: Documents, cells: Map<str, NotebookCell>, input: std.json.Cursor,
+    record: bool, mut event: NotebookChange, mut edits: NotebookEdits) fails { std.json.Bad } {
+    let items = input
+    while items.next_elem()? is .Some(item) {
+        let target = required_member(item, "document")?
+        let uri = notebook_uri(target, "uri")?
+        if !cells.contains(uri) { fail notebook_bad("uri") }
+        let version = required_member(target, "version")?.decode<i32>()?
+        let changes = required_member(item, "changes")?.decode<Vec<Change>>()?
+        let base = notebook_base(store, edits, uri)
+        // A filtered cell retains its place in the notebook, never its text.
+        if base.is_none() && !store.needs_refresh(uri) { continue }
+        if record { event.text_content.push(notebook_text_event(uri, version, changes)) }
+        let next = if base is .Some(doc) {
+            if version <= (edits.versions.lookup(uri) ?? doc.version) { fail notebook_bad("version") }
+            if changes.is_empty() {
+                edits.versions.insert(move uri, version)
+                continue
+            }
+            stage_changes(doc, version, move changes, false)
+        } else {
+            let .Some(lost) = store.invalid.get_view(uri) else { fail notebook_bad("uri") }
+            if version <= lost.version { fail notebook_bad("version") }
+            let empty = Document.new(uri.clone(), lost.language_id.clone(), lost.version, "", lost.encoding)
+            stage_changes(empty, version, move changes, true)
+        }
+        let .Some(doc) = move next else { fail notebook_bad("changes") }
+        let _ = edits.versions.remove(uri)
+        edits.writes.insert(move uri, move doc)
+    }
+}
+
+priv fn notebook_targets(book: NotebookDocument, replacement: Option<Map<str, NotebookCell>>)
+    -> view Map<str, NotebookCell> from { book, replacement } {
+    if replacement is .Some(next) { return next }
+    book.cells
+}
+
+priv fn notebook_change<S: std.Storable>(mut server: Server<S>, params: std.json.Cursor, item: std.json.Cursor,
+    uri: str, mut client: Client) fails { std.json.Bad } {
+    let .Some(index) = server.documents.notebooks.open.index_of_str_opt(uri) else { return }
+    let book = server.documents.notebooks.open.values_view()[index]
+    let version = required_member(item, "version")?.decode<i32>()?
+    if version <= book.version { return }
+    let change = required_member(params, "change")?
+    let metadata = notebook_metadata(change)?
+    let event = NotebookChange { previous_version: book.version, metadata_changed: !metadata.is_empty() }
+    let edits = NotebookEdits {}
+    let replacement: Option<Map<str, NotebookCell>> = .None
+    let data = Map.new<str, NotebookCell>()
+    if unique_member(change, "cells")? is .Some(cells) {
+        if unique_member(cells, "structure")? is .Some(structure) {
+            replacement = .Some(notebook_splice(server, book, structure, mut event, mut edits)?)
+        }
+        let targets = notebook_targets(book, replacement)
+        if unique_member(cells, "data")? is .Some(values) {
+            data = notebook_cells(values)?
+            for key in data.keys_view() {
+                if !targets.contains(key) { fail notebook_bad("document") }
+                event.data.push(key.clone())
+            }
+        }
+        if unique_member(cells, "textContent")? is .Some(values) {
+            let record = server.handlers.notebooks.did_change.is_some()
+            notebook_content(server.documents, targets, values, record, mut event, mut edits)?
+        }
+    }
+    // No validation or fallible operation remains after this point.
+    let updates = Map.into_entries(move data)
+    server.documents.notebooks.open.with_value_mut(index, |mut current| {
+        current.version = version
+        if event.metadata_changed { current.metadata_json = std.mem.take(mut metadata) }
+        if std.mem.take(mut replacement) is .Some(next) { current.cells = move next }
+        for entry in move std.mem.take(mut updates) {
+            let (key, cell) = move entry
+            current.cells.insert(move key, move cell)
+        }
+    })
+    for key in event.closed { let _ = server.documents.notebooks.owners.remove(key) }
+    for key in event.opened { server.documents.notebooks.owners.insert(key.clone(), index) }
+    notebook_commit_text(mut server, event.closed, move edits, mut client)
+    if server.handlers.notebooks.did_change is .Some(callback) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        let notebook = workspace.notebooks().open.values_view()[index]
+        callback(mut server.service, NotebookContext { notebook, workspace }, event, mut client)
+    }
+}

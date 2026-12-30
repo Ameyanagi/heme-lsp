@@ -1,0 +1,208 @@
+namespace conformance
+
+// Two notebooks and an ordinary document compete for the same opaque cell
+// URI. An open, empty notebook can coexist with either competing owner.
+@derive(Copy, Eq, std.Hash)
+priv enum NotebookLife { Closed, Original, Edited, Vacant, Refilled, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv enum NotebookOwner { Free, Book, Peer, File, ChangedFile }
+
+@derive(Copy, Eq, std.Hash)
+priv struct NotebookState {
+    life: NotebookLife = .Closed
+    owner: NotebookOwner = .Free
+}
+
+@derive(Copy, Eq, Show)
+priv enum NotebookAction {
+    Open, Edit, BadBatch, Remove, Insert, Save, Close, CloseVacant,
+    PeerOpen, PeerClose, FileOpen, FileEdit, FileClose, Foreign, Extension
+}
+
+@derive(Copy)
+priv struct NotebookModel {}
+
+priv fn notebook_step(state: NotebookState, op: NotebookAction) -> NotebookState {
+    let next = state
+    match op {
+        .Open => if state.life is .Closed && state.owner is .Free {
+            next.life = .Original
+            next.owner = .Book
+        },
+        .Edit => if state.life is .Original { next.life = .Edited },
+        .Remove => if state.life is .Original | .Edited {
+            next.life = .Vacant
+            next.owner = .Free
+        },
+        .Insert => if state.life is .Vacant && state.owner is .Free {
+            next.life = .Refilled
+            next.owner = .Book
+        },
+        .Close => if state.owner is .Book { return NotebookState {} },
+        .CloseVacant => if state.life is .Vacant { next.life = .Closed },
+        .PeerOpen => if state.owner is .Free { next.owner = .Peer },
+        .PeerClose => if state.owner is .Peer { next.owner = .Free },
+        .FileOpen => if state.owner is .Free { next.owner = .File },
+        .FileEdit => if state.owner is .File { next.owner = .ChangedFile },
+        .FileClose => if state.owner is .File | .ChangedFile { next.owner = .Free },
+        .BadBatch | .Save | .Foreign | .Extension => (),
+    }
+    next
+}
+
+impl verify.Named<NotebookAction> for NotebookModel {
+    fn action_name(_m: Self, op: NotebookAction) -> str { "$op" }
+}
+
+impl verify.Model<NotebookState, NotebookAction> for NotebookModel {
+    fn init(_m: Self, mut out: Vec<NotebookState>) { out.push(NotebookState {}) }
+    fn actions(_m: Self, _s: NotebookState, mut out: Vec<NotebookAction>) {
+        for op in [NotebookAction.Open, NotebookAction.Edit, NotebookAction.BadBatch, NotebookAction.Remove,
+            NotebookAction.Insert, NotebookAction.Save, NotebookAction.Close, NotebookAction.CloseVacant,
+            NotebookAction.PeerOpen, NotebookAction.PeerClose, NotebookAction.FileOpen, NotebookAction.FileEdit,
+            NotebookAction.FileClose, NotebookAction.Foreign, NotebookAction.Extension] {
+            out.push(op)
+        }
+    }
+    fn step(_m: Self, state: NotebookState, op: NotebookAction) -> Option<NotebookState> {
+        .Some(notebook_step(state, op))
+    }
+}
+
+priv const NOTEBOOK_START: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{
+    "notebookDocument":{"uri":"book:a","notebookType":"lab","version":1,"cells":[{"kind":2,"document":"cell:x"}]},
+    "cellTextDocuments":[{"uri":"cell:x","version":1,"languageId":"x","text":"a🔬b"}]}}"#
+priv const NOTEBOOK_END: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{
+    "notebookDocument":{"uri":"book:a"},"cellTextDocuments":[{"uri":"cell:x"}]}}"#
+
+priv fn notebook_delta(version: i32, cells: str) -> str {
+    let wire = r#"{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{
+        "notebookDocument":{"uri":"book:a","version":V},"change":{"cells":CELLS}}}"#
+    wire.replace(":V", ":$version").replace("CELLS", cells)
+}
+
+priv fn notebook_input(op: NotebookAction) -> str {
+    match op {
+        .Open => NOTEBOOK_START,
+        .PeerOpen => NOTEBOOK_START.replace("book:a", "book:b").replace("a🔬b", "peer"),
+        .Foreign => NOTEBOOK_START.replace("lab", "foreign"),
+        .Edit => notebook_delta(2, r#"{"textContent":[{"document":{"uri":"cell:x","version":2},"changes":[
+            {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"text":"X"}]}]}"#),
+        .BadBatch => notebook_delta(5, r#"{"textContent":[{"document":{"uri":"cell:x","version":5},"changes":[
+            {"text":"🔬"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"text":"X"}]}]}"#),
+        .Remove => notebook_delta(3, r#"{"structure":{"array":{"start":0,"deleteCount":1},"didClose":[{"uri":"cell:x"}]}}"#),
+        .Insert => notebook_delta(4, r#"{"structure":{"array":{"start":0,"deleteCount":0,"cells":[{"kind":2,"document":"cell:x"}]},
+            "didOpen":[{"uri":"cell:x","version":1,"languageId":"x","text":"new"}]}}"#),
+        .Save => r#"{"jsonrpc":"2.0","method":"notebookDocument/didSave","params":{"notebookDocument":{"uri":"book:a"}}}"#,
+        .Close => NOTEBOOK_END,
+        .CloseVacant => NOTEBOOK_END.replace(r#"{"uri":"cell:x"}"#, ""),
+        .PeerClose => NOTEBOOK_END.replace("book:a", "book:b"),
+        .FileOpen => r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"cell:x","version":1,"languageId":"x","text":"file"}}}"#,
+        .FileEdit => r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"cell:x","version":8},"contentChanges":[{"text":"edited file"}]}}"#,
+        .FileClose => r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"cell:x"}}}"#,
+        .Extension => NOTEBOOK_END.replace("didClose", "future"),
+    }
+}
+
+priv fn notebook_event(mut _s: Empty, ctx: heme.NotebookContext, mut client: heme.Client) {
+    client.log_message(.Info, ctx.notebook.uri())
+}
+
+priv fn notebook_connected() -> heme.Server<Empty> {
+    let hooks = heme.NotebookHandlers<Empty> {
+        notebook_types: ["lab"], did_open: .Some(notebook_event), did_save: .Some(notebook_event)
+        did_change: .Some({ mut s, ctx, _change, mut client => notebook_event(mut s, ctx, mut client) })
+        did_close: .Some(notebook_event)
+    }
+    let server = heme.Server.new(move Empty {}, move heme.Handlers<Empty> { notebooks: hooks })
+    let _ = exchange(mut server, .Initialize)
+    let _ = exchange(mut server, .Initialized)
+    server
+}
+
+priv fn notebook_observe(server: heme.Server<Empty>) -> NotebookState {
+    let unexpected = NotebookState { life: .Unexpected }
+    let books = server.notebooks()
+    let docs = server.documents()
+    let state = NotebookState {}
+    let count: u64 = 0
+    if books.get("book:a") is .Some(book) {
+        count += 1
+        state.life = match book.version() {
+            1 => .Original, 2 => .Edited, 3 => .Vacant, 4 => .Refilled, _ => .Unexpected,
+        }
+        if state.life is .Vacant {
+            if !book.cells().is_empty() { return unexpected }
+        } else {
+            if book.cells().len() != 1 || book.cells()[0].document != "cell:x" { return unexpected }
+            state.owner = .Book
+        }
+    }
+    if books.get("book:b") is .Some(peer) {
+        count += 1
+        if !(state.owner is .Free) || peer.version() != 1 ||
+            peer.cells().len() != 1 || peer.cells()[0].document != "cell:x" { return unexpected }
+        state.owner = .Peer
+    }
+    if books.len() != count || docs.needs_refresh("cell:x") { return unexpected }
+    let owner = books.for_cell("cell:x")
+    let .Some(doc) = docs.get("cell:x") else {
+        if docs.len() != 0 || owner.is_some() || !(state.owner is .Free) { return unexpected }
+        return state
+    }
+    if docs.len() != 1 || doc.language_id() != "x" { return unexpected }
+    if owner is .Some(book) {
+        if state.owner is .Peer {
+            if book.uri() != "book:b" || doc.version() != 1 || doc.text() != "peer" { return unexpected }
+        } else {
+            if !(state.owner is .Book) || book.uri() != "book:a" { return unexpected }
+            let version: i32 = if state.life is .Edited { 2 } else { 1 }
+            let text = match state.life { .Original => "a🔬b", .Edited => "aXb", _ => "new" }
+            if doc.version() != version || doc.text() != text { return unexpected }
+        }
+    } else {
+        if !(state.owner is .Free) { return unexpected }
+        if doc.version() == 1 && doc.text() == "file" { state.owner = .File }
+        else if doc.version() == 8 && doc.text() == "edited file" { state.owner = .ChangedFile }
+        else { return unexpected }
+    }
+    state
+}
+
+priv fn notebook_output(before: NotebookState, op: NotebookAction, messages: Vec<std.bytes.Bytes>) -> bool
+    fails { std.json.Bad } {
+    if op is .FileOpen | .FileEdit | .FileClose { return messages.is_empty() }
+    let saving = op is .Save && !(before.life is .Closed)
+    if !saving && notebook_step(before, op) == before { return messages.is_empty() }
+    if messages.len() != 1 { return false }
+    let msg = std.json.Cursor.new(messages[0])
+    let uri = if op is .PeerOpen | .PeerClose { "book:b" } else { "book:a" }
+    msg.field("jsonrpc")?.as_str()? == "2.0" && msg.get_field("id")?.is_none() &&
+        msg.field("method")?.as_str()? == "window/logMessage" && msg.field("params")?.field("message")?.as_str()? == uri
+}
+
+priv struct NotebookSession { server: heme.Server<Empty>, drop_close: bool = false }
+
+impl verify.Sut<NotebookState, NotebookAction> for NotebookSession {
+    fn reset(mut s: Self) { s.server = notebook_connected() }
+    fn observe(s: Self) -> NotebookState { notebook_observe(s.server) }
+    fn apply(mut s: Self, op: NotebookAction) fails { verify.Refused } {
+        if s.drop_close && op is .Close { return }
+        let before = s.observe()
+        let .Ok(messages) = try s.server.handle(notebook_input(op)) else { fail verify.Refused {} }
+        if !(notebook_output(before, op, messages) ?? false) { fail verify.Refused {} }
+    }
+}
+
+test "notebook and ordinary text ownership conform across all reachable lifetimes" {
+    let spec = verify.spec<NotebookModel, NotebookState, NotebookAction>(NotebookModel {})
+    let space = spec.explore(.{ name: "notebook", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 11
+    assert space.generated_edges() == 165
+    let session = NotebookSession { server: notebook_connected() }
+    spec.conform(space, mut session, .{ name: "notebook" })
+    let mutant = NotebookSession { server: notebook_connected(), drop_close: true }
+    assert spec.try_conform(space, mut mutant, .{ name: "missed notebook close" }) is .Violated
+}

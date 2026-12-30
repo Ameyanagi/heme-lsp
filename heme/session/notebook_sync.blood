@@ -1,0 +1,212 @@
+namespace heme
+
+priv fn notebook_bad(field: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .Some(field.clone()), expected: "valid notebook field", found: .Missing }
+}
+
+priv fn notebook_uri(item: std.json.Cursor, name: str) -> str fails { std.json.Bad } {
+    let uri = required_member(item, name)?.as_str()?
+    if uri.is_empty() { fail notebook_bad(name) }
+    uri
+}
+
+priv fn notebook_metadata(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(value) = unique_member(item, "metadata")? else { return "" }
+    if !(value.kind()? is .Object) { fail notebook_bad("metadata") }
+    let .Ok(raw) = try std.text.from_utf8_slice(value.raw()?) else { fail notebook_bad("metadata") }
+    raw
+}
+
+priv fn notebook_uint(item: std.json.Cursor, name: str) -> u64 fails { std.json.Bad } {
+    let n = required_member(item, name)?.as_u64()?
+    if n > 2147483647 { fail notebook_bad(name) }
+    n
+}
+
+priv fn notebook_cell(item: std.json.Cursor) -> NotebookCell fails { std.json.Bad } {
+    let document = notebook_uri(item, "document")?
+    let kind: NotebookCellKind = match required_member(item, "kind")?.as_u64()? {
+        1 => .Markup, 2 => .Code,
+        _ => fail notebook_bad("kind"),
+    }
+    let cell = NotebookCell { document, kind, metadata_json: notebook_metadata(item)? }
+    if unique_member(item, "executionSummary")? is .Some(summary) {
+        let execution_order = notebook_uint(summary, "executionOrder")?
+        let success: Option<bool> = .None
+        if unique_member(summary, "success")? is .Some(value) { success = .Some(value.as_bool()?) }
+        cell.execution_summary = .Some(ExecutionSummary { execution_order, success })
+    }
+    cell
+}
+
+priv fn notebook_cells(input: std.json.Cursor) -> Map<str, NotebookCell> fails { std.json.Bad } {
+    let items = input
+    let cells = Map.new<str, NotebookCell>()
+    while items.next_elem()? is .Some(item) {
+        let cell = notebook_cell(item)?
+        if cells.contains(cell.document) { fail notebook_bad("document") }
+        cells.insert(cell.document.clone(), move cell)
+    }
+    cells
+}
+
+// Stage only the text of added or edited cells. A notebook transaction
+// never clones another open buffer or publishes an intermediate snapshot.
+priv struct NotebookEdits {
+    writes: Map<str, Document> = Map.new<str, Document>()
+    versions: Map<str, i32> = Map.new<str, i32>()
+}
+
+priv fn notebook_open_text<S: std.Storable>(server: Server<S>, uri: str, added: [str],
+    input: Option<std.json.Cursor>, mut edits: NotebookEdits) fails { std.json.Bad } {
+    let pending = Set.new<str>()
+    for cell in added {
+        if cell == uri || server.documents.notebooks.open.contains(cell) ||
+            server.documents.notebooks.owners.contains(cell) || server.documents.version(cell).is_some() {
+            fail notebook_bad("document")
+        }
+        let _ = pending.insert(cell.clone())
+    }
+    if input is .Some(values) {
+        let items = values
+        while items.next_elem()? is .Some(item) {
+            let key = notebook_uri(item, "uri")?
+            if !pending.remove(key) { fail notebook_bad("uri") }
+            let language = required_member(item, "languageId")?.as_str()?
+            let version = required_member(item, "version")?.decode<i32>()?
+            let content = required_member(item, "text")?
+            if !accepts_language(server.handlers, language) {
+                if !(content.kind()? is .Str) { fail notebook_bad("text") }
+                continue
+            }
+            let text = content.as_str()?
+            let doc = Document.new(key.clone(), move language, version, move text, server.encoding)
+            edits.writes.insert(move key, move doc)
+        }
+    }
+    // A language selector can leave descriptors without synchronized text.
+    // Keep their URIs and positions for later structure and data changes.
+    if pending.len() != 0 && server.handlers.language_ids.is_empty() { fail notebook_bad("cellTextDocuments") }
+}
+
+priv fn notebook_close_text(store: Documents, removed: [str], input: Option<std.json.Cursor>) fails { std.json.Bad } {
+    let pending = Set.new<str>()
+    for cell in removed { let _ = pending.insert(cell.clone()) }
+    if input is .Some(values) {
+        let items = values
+        while items.next_elem()? is .Some(item) {
+            let key = notebook_uri(item, "uri")?
+            if !pending.remove(key) { fail notebook_bad("uri") }
+        }
+    }
+    for uri in pending.items_view() {
+        if store.version(uri).is_some() { fail notebook_bad("cellTextDocuments") }
+    }
+}
+
+priv struct NotebookCallbacks {
+    detached: Vec<u64> = []
+    previous: Vec<(str, Option<Document>)> = []
+}
+
+priv fn notebook_apply_text(mut store: Documents, closed: [str], move edits: NotebookEdits,
+    analyze: bool, notify_removed: bool, mut client: Client) -> NotebookCallbacks {
+    let callbacks = NotebookCallbacks {}
+    for i in 0..closed.len() {
+        if overlay_detach(mut store, closed[i], analyze, mut client) && notify_removed {
+            callbacks.detached.push(i)
+        }
+    }
+    let writes = Map.into_entries(move edits.writes)
+    for item in move writes {
+        let (uri, doc) = move item
+        let old = overlay_commit(mut store, move doc)
+        if analyze { callbacks.previous.push((move uri, move old)) }
+    }
+    for uri in edits.versions.keys_view() {
+        let .Some(version) = edits.versions.lookup(uri) else { continue }
+        if store.open.index_of_str_opt(uri) is .Some(i) {
+            store.open.with_value_mut(i, |mut doc| { doc.version = version })
+        }
+    }
+    callbacks
+}
+
+priv fn notebook_commit_text<S: std.Storable>(mut server: Server<S>, closed: [str], move edits: NotebookEdits,
+    mut client: Client) {
+    let callbacks = notebook_apply_text(mut server.documents, closed, move edits,
+        server.handlers.analyze.is_some(), server.handlers.removed.is_some(), mut client)
+    for i in callbacks.detached { removed(mut server, closed[i], .Closed, mut client) }
+    for (uri, old) in callbacks.previous { overlay_analyze(mut server, uri, old, mut client) }
+}
+
+priv fn notebook_open<S: std.Storable>(mut server: Server<S>, params: std.json.Cursor, item: std.json.Cursor,
+    uri: str, mut client: Client) fails { std.json.Bad } {
+    if server.documents.notebooks.open.contains(uri) || server.documents.notebooks.owners.contains(uri) { return }
+    let notebook_type = required_member(item, "notebookType")?.as_str()?
+    let types = server.handlers.notebooks.notebook_types
+    if !types.is_empty() && !types.contains("*") && !types.contains(notebook_type) { return }
+    let book = NotebookDocument {
+        uri: uri.clone(), notebook_type, version: required_member(item, "version")?.decode<i32>()?
+        metadata_json: notebook_metadata(item)?, cells: notebook_cells(required_member(item, "cells")?)?
+    }
+    let edits = NotebookEdits {}
+    let texts = required_member(params, "cellTextDocuments")?
+    notebook_open_text(server, uri, book.cells.keys_view(), .Some(texts), mut edits)?
+    let index = server.documents.notebooks.open.len()
+    for cell in book.cells.keys_view() { server.documents.notebooks.owners.insert(cell.clone(), index) }
+    server.documents.notebooks.open.insert(uri.clone(), move book)
+    notebook_commit_text(mut server, [], move edits, mut client)
+    if server.handlers.notebooks.did_open is .Some(callback) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        let notebook = workspace.notebooks().open.values_view()[index]
+        callback(mut server.service, NotebookContext { notebook, workspace }, mut client)
+    }
+}
+
+priv fn notebook_close<S: std.Storable>(mut server: Server<S>, params: std.json.Cursor, uri: str, mut client: Client)
+    fails { std.json.Bad } {
+    let .Some(index) = server.documents.notebooks.open.index_of_str_opt(uri) else { return }
+    let texts = required_member(params, "cellTextDocuments")?
+    let keys = server.documents.notebooks.open.values_view()[index].cells.keys_view()
+    notebook_close_text(server.documents, keys, .Some(texts))?
+    let .Some(notebook) = server.documents.notebooks.open.remove(uri) else { return }
+    for cell in notebook.cells.keys_view() { let _ = server.documents.notebooks.owners.remove(cell) }
+    // Map.remove fills the hole with the last entry. Repair its reverse index.
+    if index < server.documents.notebooks.open.len() {
+        for cell in server.documents.notebooks.open.values_view()[index].cells.keys_view() {
+            server.documents.notebooks.owners.insert(cell.clone(), index)
+        }
+    }
+    notebook_commit_text(mut server, notebook.cells.keys_view(), move NotebookEdits {}, mut client)
+    if server.handlers.notebooks.did_close is .Some(callback) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        callback(mut server.service, NotebookContext { notebook, workspace }, mut client)
+    }
+}
+
+priv fn notebook_dispatch<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
+    fails { std.json.Bad } {
+    let raw = note.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    let item = required_member(params, "notebookDocument")?
+    let uri = notebook_uri(item, "uri")?
+    match note.method {
+        "notebookDocument/didOpen" => notebook_open(mut server, params, item, uri, mut client)?,
+        "notebookDocument/didChange" => notebook_change(mut server, params, item, uri, mut client)?,
+        "notebookDocument/didSave" => {
+            let .Some(callback) = server.handlers.notebooks.did_save else { return }
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            let .Some(notebook) = workspace.notebooks().get(uri) else { return }
+            callback(mut server.service, NotebookContext { notebook, workspace }, mut client)
+        },
+        "notebookDocument/didClose" => notebook_close(mut server, params, uri, mut client)?,
+        _ => (),
+    }
+}
+
+priv fn notebook_notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
+    if !notebook_enabled(server.handlers.notebooks) { return }
+    // Invalid notifications have no reply. Each operation validates before commit.
+    try { notebook_dispatch(mut server, note, mut client)? } catch { std.json.Bad { .. } => return }
+}
