@@ -254,7 +254,7 @@ jq '.detections[] | select(.fault.file == "heme/execution/execution.blood") |
 
 Choose a regression, such as accepting a reply after its deadline. Find a small test that observes the consequence and add a unique replacement and test selector to the [catalog](../checks/mutations.blood). Heme runs the selected test twice with verdict caching disabled. The [report validator](../checks/mutation_report.blood) requires a completed baseline and a failure in the same test on the changed source. A surviving fault, compiler error, stale replacement, cached result, timeout, crash or skipped test fails the check. The report includes the actual source replacements and both observations. Detection applies only to the faults in the catalog.
 
-CI divides the catalog among four workers. After building `heme-checks`, use `./heme-checks mutations 2 4 > shard-2.json` to replay worker two. Worker numbers start at one. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
+CI divides the catalog among six workers. After building `heme-checks`, use `./heme-checks mutations 2 6 > shard-2.json` to replay worker two. Worker numbers start at one. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
 
 ## CI and releases
 
