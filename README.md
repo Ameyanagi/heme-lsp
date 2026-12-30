@@ -2,6 +2,8 @@
 
 [![Heme checks](https://github.com/Ameyanagi/heme-lsp/actions/workflows/ci.yml/badge.svg)](https://github.com/Ameyanagi/heme-lsp/actions/workflows/ci.yml)
 
+[Documentation](https://ameyanagi.github.io/heme-lsp/) · [VS Code walkthrough with screenshots](docs/vscode.md) · [Provider reference](#find-a-feature)
+
 Build and test a language server in Blood. Write a typed handler and let Heme manage editor messages, Unicode positions, incremental edits and connection state.
 
 - **[Write your first handler](#build-your-first-server)** and run it over standard I/O.
@@ -82,6 +84,8 @@ If your provider caches analysis, [separate the update rule from session state](
 To check the same behavior across several editor configurations, add the optional [verification package](docs/verify-provider.md) to your tests. It counts the inputs that met each requirement. You can also [describe an editing workflow as a table](docs/verify-provider.md#check-edits-over-time) and have Blood replay each reachable transition against your server.
 
 ## Try the included VS Code example
+
+[Follow the screenshot walkthrough](docs/vscode.md) to see the diagnostic, hover, Quick Fix and Undo in VS Code.
 
 From a checkout of **this repository**, build the Notes sample, install the example client dependencies, and launch a development window.
 

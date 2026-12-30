@@ -2,6 +2,8 @@
 
 The Linux x64 demo contains six VSIX packages, fictional examples and an isolated launcher. You need desktop VS Code. The demo includes the compiled servers and leaves your usual profile alone.
 
+[See the six screenshots](#screenshots) or [follow a Quick Fix from start to finish](vscode.md) with the smaller Notes example.
+
 1. Download `heme-vscode-example` from the latest successful main run of [VS Code examples](https://github.com/Ameyanagi/heme-lsp/actions/workflows/demo.yml). GitHub may require you to sign in to download a workflow artifact. Extract the artifact to get the example ZIP and its checksum.
 2. Run these commands in the extracted folder.
 
@@ -30,6 +32,46 @@ To install only the Japanese patent server in the temporary profile, use `bash s
 If you installed the previous combined extensions in your usual profile, disable or uninstall `heme-local.heme-law` and `heme-local.heme-patent` there before adding their successors. The historical repositories keep their original commits. The new packages retain the draft file extensions and language IDs. Each uses a distinct extension ID, command, process and diagnostic source.
 
 The programs inspect open text. A service that uses another document needs it open. The programming examples use lexical analysis. The drafting examples check structure and references. They do not determine compliance, validity or filing readiness.
+
+## Screenshots
+
+These screenshots use the six [pinned extensions](../demos/vscode/servers.lock) in VS Code's Restricted Mode. Open the files from the extracted `examples` folder. For cross-file navigation, keep both tabs open.
+
+### Blood
+
+Open `Blood/receipt.blood` and `Blood/order.blood`. In the loop in `order.blood`, put the caret on `subtotal` and run **Peek Definition**. The preview shows the function in `receipt.blood` while the call stays visible above it.
+
+![Peek Definition connects the subtotal call in order.blood to its definition on line 15 of receipt.blood.](screenshots/blood.png)
+
+### Python
+
+In `Python/greeter.py`, run **Find All References** on `greet` on line 14. Check the three locations. They include the definition and two calls. The identical spelling in the comment on line 15 is absent.
+
+![The References view lists three results for greet in greeter.py, with the call after the rocket emoji selected.](screenshots/python.png)
+
+### US patent claims
+
+Open `US-Patent/dew.uspat`. On line 17, claim 5 refers to a missing claim 9. Invoke **Quick Fix** on the underlined digit. Compare the three excerpts and select **Change reference to Claim 2**. Only the digit changes. Use **Undo** to restore the warning.
+
+![Three Quick Fix choices appear under the missing reference in claim 5. Claim 2 is highlighted.](screenshots/us-patent.png)
+
+### Japanese patent claims
+
+In `JP-Patent/dew.jppat`, delete only the full-width `９` on line 19. Run **Trigger Suggest** after `請求項` and choose `請求項２`. The entry inserts the full-width digit `２` at the caret.
+
+![The Japanese completion menu offers four claim numbers with 請求項２ selected and an excerpt beside it.](screenshots/jp-completion.png)
+
+### US law
+
+Open `US-Law/station.uslaw` and `US-Law/observatory.uslaw`. In the observatory draft, use **Peek Definition** on `98 U.S.C. § 101`. Both drafts have a section 101. The title number selects **Comet log** in the station draft.
+
+![The reference on line 4 of observatory.uslaw opens section 101, Comet log, in station.uslaw.](screenshots/us-law.png)
+
+### Japanese law
+
+Open `JP-Law/lantern.jplaw` and `JP-Law/chart.jplaw`. On line 9 of the chart draft, hover over `第二条` after `「星灯法」`. The hover identifies the other draft and its heading `（灯火）`. Run **Go to Definition** to visit it.
+
+![The hover in chart.jplaw identifies 星灯法 第二条 and its heading 灯火 in the other open draft.](screenshots/jp-law-hover.png)
 
 ## Rebuild and verify
 
