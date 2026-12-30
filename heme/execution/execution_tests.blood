@@ -470,3 +470,67 @@ test "shutdown and removals during failed input observe the host stop flag" {
     assert std.json.Cursor.new(replies[0]).field("result")?.kind()? is .Null
     assert server.service.analyzed == ["removed", "removed", "removed", "shutdown"]
 }
+
+priv const RUN_WITH_PROGRESS: str = r#"{"jsonrpc":"2.0","id":1,"method":"test/run","params":{"workDoneToken":"7"}}"#
+
+priv fn progress_probe() -> Server<Probe> fails { ProtocolError, CustomRouteError } {
+    let hooks = Handlers<Probe> {}
+    hooks.custom.request("test/run", { mut probe, _workspace, _params, mut client =>
+        if client.work_done_token() is .Some(token) && (try client.progress(token, "Reading")).is_ok() {
+            probe.calls += 1
+        }
+        client.log_message(.Info, "Running")
+        let _ = try client.progress(.Integer(7), "Other work")
+        let _ = try client.send_request_no_params("test/inspect")
+        // The framework automatically ends the request's progress.
+        CustomReply.null()
+    })?
+    let server = Server.new(move Probe {}, move hooks)
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    server.client.work.insert(.Integer(7), .Ready)
+    server
+}
+
+@tag("native")
+test "a cancelled response drops only progress owned by its request" {
+    let server = progress_probe()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, RUN_WITH_PROGRESS)
+    let .Run(job) = next_job(x) else { assert false; return }
+    assert accepted(x, cancel_body("1"))
+    assert perform_job(x, mut server, move job)?
+    assert server.service.calls == 1 && server.pending_client_requests() == 1
+    assert sent(x)? == ["1 -32800", "window/logMessage", "$$/progress", "test/inspect"]
+    assert server.client.work.len() == 1 && server.client.work.contains(.Integer(7))
+}
+
+@tag("native")
+test "direct cancellation removes request progress and keeps independent messages in order" {
+    let server = progress_probe()?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let out = server.handle_cancellable(RUN_WITH_PROGRESS, flag)?
+    assert out.len() == 4 && server.service.calls == 1
+    assert std.json.Cursor.new(out[0]).field("method")?.as_str()? == "window/logMessage"
+    assert std.json.Cursor.new(out[1]).field("params")?.field("token")?.as_i64()? == 7
+    assert std.json.Cursor.new(out[2]).field("method")?.as_str()? == "test/inspect"
+    assert std.json.Cursor.new(out[3]).field("error")?.field("code")?.as_i64()? == -32800
+}
+
+@tag("native")
+test "workspace partial results do not follow a cancelled response" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 1
+    let server = pull_ready(move handlers)?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let request = pull_more(PULL_ALL, r#""partialResultToken":"page""#)
+    assert accepted(x, request)
+    let .Run(job) = next_job(x) else { assert false; return }
+    assert accepted(x, cancel_body("-2147483648"))
+    assert perform_job(x, mut server, move job)?
+    assert sent(x)? == ["-2147483648 -32800"]
+    assert server.handle(request)?.len() > 1
+}
