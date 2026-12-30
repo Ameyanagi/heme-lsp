@@ -1,0 +1,227 @@
+namespace heme
+
+priv struct RangesProbe {
+    single: u64 = 0
+    calls: u64 = 0
+    seen: Vec<Range> = []
+    options: Option<FormattingOptions> = .None
+    mode: str = ""
+}
+
+priv fn ranges_single(mut s: RangesProbe, _ctx: Context, span: Range, _opts: FormattingOptions) -> Answer<Vec<TextEdit>> {
+    s.single += 1
+    .Value([TextEdit { range: span, new_text: "one" }])
+}
+
+priv fn ranges_probe(mut s: RangesProbe, _ctx: Context, input: RangesFormattingParams) -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    s.seen = input.ranges.clone()
+    s.options = .Some(input.options)
+    if s.mode == "empty" { return .Empty }
+    if s.mode == "error" { return .Error { code: REQUEST_FAILED, message: "Syntax error" } }
+    let edits: Vec<TextEdit> = []
+    for range in input.ranges { edits.push(TextEdit { range, new_text: "NEW" }) }
+    .Value(move edits)
+}
+
+priv fn ranges_server(mode: str) -> Server<RangesProbe> {
+    Server.new(move RangesProbe { mode: mode.clone() }, range_formatting: .Some(ranges_single),
+        ranges_formatting: .Some(ranges_probe))
+}
+
+priv const RANGES_INIT: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"rangeFormatting":{"rangesSupport":true}}}}}"#
+priv const RANGES: str = r#"{"jsonrpc":"2.0","id":"r","method":"textDocument/rangesFormatting","params":{"textDocument":{"uri":"file:///a"},"ranges":[{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}],"options":{"tabSize":2,"insertSpaces":false,"trimFinalNewlines":false,"custom":1}}}"#
+priv const ONE_RANGE: str = r#"{"jsonrpc":"2.0","id":"s","method":"textDocument/rangeFormatting","params":{"textDocument":{"uri":"file:///a"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"options":{"tabSize":2,"insertSpaces":false}}}"#
+
+priv fn ranges_ready(mode: str, text: str) -> Server<RangesProbe> fails { ProtocolError } {
+    let s = ranges_server(mode)
+    let _ = s.handle(RANGES_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", text))?
+    s
+}
+
+test "ranges formatting passes ordered ranges and options, then returns document-ordered edits" {
+    let s = ranges_server("")
+    let reply = s.handle(RANGES_INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    assert caps.field("documentRangeFormattingProvider")?.field("rangesSupport")?.as_bool()?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "a🍵b"))?
+    let result = s.handle(RANGES)?
+    let want = r#"{"jsonrpc":"2.0","result":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"NEW"},{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}},"newText":"NEW"}],"id":"r"}"#
+    assert result.len() == 1 && result[0].to_str()? == want
+    assert s.service.seen == [Range { start: pos(0, 3), end: pos(0, 4) }, Range { start: pos(0, 0), end: pos(0, 1) }]
+    assert s.service.options == .Some(FormattingOptions { tab_size: 2, insert_spaces: false, trim_final_newlines: .Some(false) })
+    assert s.handle(RANGES.replace(r#""id":"r","#, ""))?.is_empty()
+    assert s.service.calls == 1 && s.service.single == 0
+    let single = s.handle(ONE_RANGE)?
+    assert single[0].to_str()?.contains("one") && s.service.single == 1 && s.service.calls == 1
+}
+
+test "a client without exact ranges support keeps the boolean single-range provider" {
+    for caps in ["{}", r#"{"textDocument":{"rangeFormatting":{}}}"#,
+        r#"{"textDocument":{"rangeFormatting":{"dynamicRegistration":true}}}"#,
+        r#"{"textDocument":{"rangeFormatting":{"rangesSupport":false}}}"#,
+        r#"{"textDocument":{"rangeFormatting":{"rangesSupport":1}}}"#,
+        r#"{"textDocument":{"rangeFormatting":{"rangesSupport":true,"ranges\u0053upport":true}}}"#,
+        r#"{"textDocument":{"formatting":{"rangesSupport":true},"rangeFormatting":null}}"#] {
+        let s = ranges_server("")
+        let reply = s.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#.replace("CAPS", caps)))?
+        assert std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+            .field("documentRangeFormattingProvider")?.as_bool()?
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN)?
+        assert error_code(s.handle(RANGES)?)? == -32601
+        assert error_code(s.handle(RANGES.replace(r#""ranges""#, r#""none""#))?)? == -32601
+        let single = s.handle(ONE_RANGE)?
+        assert std.json.Cursor.new(single[0]).field("result")?.decode<Vec<TextEdit>>()?.len() == 1
+        assert s.service.calls == 0 && s.service.single == 1
+    }
+}
+
+test "either range formatter alone never advertises multiple ranges" {
+    for single in [true, false] {
+        let handlers = Handlers<RangesProbe> {}
+        if single { handlers.range_formatting = .Some(ranges_single) }
+        else { handlers.ranges_formatting = .Some(ranges_probe) }
+        let s = Server.new(move RangesProbe {}, move handlers)
+        let reply = s.handle(RANGES_INIT)?
+        let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?.decode<ServerCapabilities>()?
+        assert caps.range_formatting == (if single { .Some(RangeFormattingProvider { ranges: false }) } else { .None })
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN)?
+        assert error_code(s.handle(RANGES)?)? == -32601
+        assert (try error_code(s.handle(ONE_RANGE)?)).is_err() == single
+        assert s.service.calls == 0
+    }
+}
+
+test "ranges formatting rejects malformed input before the provider runs" {
+    let s = ranges_ready("", "a🍵b")?
+    let list = RANGES[RANGES.find(r#""ranges":"#)? .. RANGES.find(r#","options""#)?]
+    for call in [
+        RANGES.replace(list, r#""ranges":null"#),
+        RANGES.replace(list, r#""ranges":{}"#),
+        RANGES.replace(list, r#""ranges":[null]"#),
+        RANGES.replace(list, r#""ranges":[],"ranges":[]"#),
+        RANGES.replace("$list,", ""),
+        RANGES.replace(r#""character":4"#, r#""character":2"#),
+        RANGES.replace(r#""character":3"#, r#""character":2"#),
+        RANGES.replace(r#""character":1"#, r#""character":2"#),
+        RANGES.replace(r#""character":4"#, r#""character":2147483648"#),
+        RANGES.replace(r#""end":{"line":0,"character":1}"#, r#""end":{"line":1,"character":1}"#),
+        RANGES.replace(r#""start":{"line":0,"character":3}"#, r#""start":{"line":1,"character":0}"#),
+        RANGES.replace(r#""tabSize":2"#, r#""tabSize":0"#),
+        RANGES.replace(r#""insertSpaces":false,"#, ""),
+        RANGES.replace(r#""options""#, r#""option""#),
+        RANGES.replace("file:///a", "")
+    ] {
+        let result = s.handle(call)?
+        assert result.len() == 1 && error_code(result)? == -32602
+        assert std.json.Cursor.new(result[0]).field("id")?.as_str()? == "r"
+    }
+    assert s.service.calls == 0
+    // Selecting nothing changes nothing. The provider cannot widen it.
+    let none = s.handle(RANGES.replace(list, r#""ranges":[]"#))?
+    assert none[0].to_str()? == r#"{"jsonrpc":"2.0","result":[],"id":"r"}"#
+    let closed = s.handle(RANGES.replace("file:///a", "file:///closed"))?
+    assert std.json.Cursor.new(closed[0]).field("result")?.kind()? is .Null
+    assert s.service.calls == 0
+}
+
+test "ranges formatting passes null and errors through and rejects overlapping edits" {
+    for mode in ["empty", "error"] {
+        let s = ranges_ready(mode, "hello")?
+        let result = s.handle(RANGES)?
+        if mode == "error" { assert error_code(result)? == -32803 }
+        else { assert std.json.Cursor.new(result[0]).field("result")?.kind()? is .Null }
+    }
+    let s = ranges_ready("", "hello")?
+    // The requested ranges may overlap. The probe turns them into bad edits.
+    let result = s.handle(RANGES.replace(r#""character":0"#, r#""character":2"#).replace(r#""character":1"#, r#""character":4"#))?
+    assert s.service.calls == 1 && s.service.seen.len() == 2
+    assert error_code(result)? == -32603 && !result[0].to_str()?.contains("NEW")
+}
+
+test "ranges formatting refuses a document that lost an edit" {
+    let s = ranges_ready("", "hello")?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"text":7}]}}"#)?
+    assert error_code(s.handle(RANGES)?)? == -32801
+    assert s.service.calls == 0
+}
+
+@tag("native")
+test "ranges formatting sees cancellation and leaves the next request alone" {
+    let s = Server.new(move RangesProbe {}, range_formatting: .Some(ranges_single),
+        ranges_formatting: .Some({ mut probe, ctx, _input =>
+            if ctx.is_cancelled() { probe.calls += 1 }
+            Answer.Empty
+        }))
+    let _ = s.handle(RANGES_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let reply = s.handle_cancellable(RANGES, flag)?
+    assert reply.len() == 1 && error_code(reply)? == -32800 && s.service.calls == 1
+    let next = s.handle_cancellable(RANGES, Cancellation.new())?
+    assert std.json.Cursor.new(next[0]).get_field("result")?.is_some() && s.service.calls == 1
+}
+
+test "a batch of ranges resolves exactly like the same single ranges" {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture("a🍵b\r\n猫", enc)
+        let points: Vec<Position> = []
+        for line in 0..4u64 { for column in 0..8u64 { points.push(pos(line, column)) } }
+        points.push(pos(0, 2147483648))
+        let all: Vec<Range> = []
+        let resolved: Vec<Range> = []
+        for start in points {
+            for end in points {
+                let span = Range { start, end }
+                let one = formatting_range(doc, span)
+                let batch = formatting_ranges(doc, [span])
+                assert batch.is_some() == one.is_some()
+                if one is .Some(range) {
+                    assert batch.get()? == [range]
+                    all.push(span)
+                    resolved.push(range)
+                }
+            }
+        }
+        all.reverse()
+        resolved.reverse()
+        assert !all.is_empty() && formatting_ranges(doc, all) == .Some(resolved)
+        all.push(Range { start: pos(1, 0), end: pos(0, 0) })
+        assert formatting_ranges(doc, all).is_none()
+    }
+}
+
+test "range formatting capability decodes both provider shapes" {
+    for wire in ["true", r#"{"rangesSupport":true}"#] {
+        assert std.json.encode(std.json.decode<RangeFormattingProvider>(wire)?) == wire
+    }
+    assert !std.json.decode<RangeFormattingProvider>("{}")?.ranges
+    assert (try std.json.decode<RangeFormattingProvider>("3")).is_err()
+}
+
+test "typed client formats several selections in every encoding" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let c = TestClient.with_options(move ranges_server(""), move TestOptions { encoding })?
+        assert c.capabilities().range_formatting == .Some(RangeFormattingProvider { ranges: true })
+        let uri = "untitled:α"
+        c.open(uri, "test", "a🍵b\n猫")?
+        let opts = FormattingOptions { tab_size: 4, insert_spaces: true }
+        let tail = Range { start: pos(1, 0), end: pos(2, 0) }
+        let head = Range { start: pos(0, 0), end: pos(0, encoding.units("a🍵")) }
+        let edits = c.ranges_formatting(uri, ranges: [tail, head], options: opts)?.get()?
+        assert c.state().seen[0].end == pos(1, encoding.units("猫"))
+        assert c.workspace().documents.get(uri).get()?.apply_edits(move edits)? == "NEWb\nNEW"
+        assert c.ranges_formatting("untitled:closed", ranges: [head], options: opts)?.is_none()
+        c.shutdown()?
+    }
+    let old = TestClient.with_options(move ranges_server(""), move TestOptions { capabilities_json: .Some("{}") })?
+    let request = try old.ranges_formatting("untitled:α", ranges: [], options: FormattingOptions { tab_size: 1, insert_spaces: true })
+    assert request is .Err(.Rejected { code, .. }) && code == -32601
+}
