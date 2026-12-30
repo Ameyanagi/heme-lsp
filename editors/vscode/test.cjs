@@ -35,6 +35,26 @@ async function quickFixes(doc, range) {
   }, 'No Quick Fixes for ' + doc.uri + ' version ' + version)
 }
 
+async function testSelection() {
+  const content = 'TODO keep\n測定 🔬 TODO\n猫 TODO\nTODO leave'
+  const doc = await vscode.workspace.openTextDocument({ language: 'heme-notes', content })
+  const editor = await vscode.window.showTextDocument(doc)
+  const diagnostics = () => vscode.languages.getDiagnostics(doc.uri)
+  await waitFor(() => diagnostics().length === 4, 'Expected four tasks before selection')
+  editor.selection = new vscode.Selection(1, 0, 3, 0)
+  const actions = await quickFixes(doc, editor.selection)
+  const choice = actions.find(a => a.title === 'Mark 2 selected tasks as done')
+  assert.ok(choice?.edit && !choice.isPreferred && !choice.disabled)
+  assert.equal(choice.edit.get(doc.uri).length, 2)
+  assert.ok(await vscode.workspace.applyEdit(choice.edit))
+  assert.equal(doc.getText(), 'TODO keep\n測定 🔬 DONE\n猫 DONE\nTODO leave')
+  await waitFor(() => diagnostics().length === 2, 'Expected both selected warnings to clear')
+  assert.deepEqual(diagnostics().map(d => d.range.start.line).sort(), [0, 3])
+  await vscode.commands.executeCommand('undo')
+  assert.equal(doc.getText(), content)
+  await waitFor(() => diagnostics().length === 4, 'One undo should restore both tasks')
+}
+
 async function testUnsaved(source) {
   const peer = await vscode.workspace.openTextDocument({ content: '日本語 🔬 TODO', language: 'heme-notes' })
   const editor = await vscode.window.showTextDocument(peer)
@@ -134,5 +154,6 @@ exports.run = async function () {
     await vscode.commands.executeCommand('workbench.action.files.revert')
   }
   await testUnsaved(doc)
-  console.log('Heme Notes passed VS Code hover, UTF-16 diagnostics, Quick Fix, undo, unsaved buffers and late peer edits')
+  await testSelection()
+  console.log('Heme Notes passed VS Code hover, UTF-16 diagnostics, Quick Fix, selection, undo, unsaved buffers and late peer edits')
 }

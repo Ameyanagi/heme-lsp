@@ -4,6 +4,7 @@ local function run()
   vim.api.nvim_buf_set_name(buf, vim.fn.tempname() .. ".notes")
   vim.api.nvim_set_current_buf(buf)
   vim.bo[buf].filetype = "notes"
+  vim.bo[buf].endofline = false
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, {"Article 1", "測定 🔬 TODO review"})
   local exit_status
   -- The Neovim workspace edit helper accepts documentChanges. Explicitly
@@ -52,6 +53,18 @@ local function run()
     local warning = vim.diagnostic.get(buf)[1]
     return warning and warning.lnum == 0 and warning.col == #"🔬 "
   end)
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, { "🔬 TODO", "TODO 最終行" })
+  wait("whole-line selection", function() return #vim.diagnostic.get(buf) == 2 end)
+  local all = assert(client:request_sync("textDocument/codeAction", {
+    textDocument = { uri = vim.uri_from_bufnr(buf) },
+    range = { start = { line = 0, character = 0 }, ["end"] = { line = 2, character = 0 } },
+    context = { diagnostics = {}, only = { "quickfix" } },
+  }, 3000, buf))
+  assert(not all.err and #all.result == 1, vim.inspect(all))
+  assert(all.result[1].title == "Mark 2 selected tasks as done")
+  vim.lsp.util.apply_workspace_edit(all.result[1].edit, client.offset_encoding)
+  assert(vim.deep_equal(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "🔬 DONE", "DONE 最終行" }))
+  wait("selection clears both warnings", function() return #vim.diagnostic.get(buf) == 0 end)
   print("Neovim",vim.version().major,vim.version().minor,"encoding",client.offset_encoding,"sync",client.server_capabilities.textDocumentSync.change)
   client:stop()
   wait("graceful shutdown",function() return exit_status~=nil end)

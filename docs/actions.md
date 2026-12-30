@@ -1,6 +1,6 @@
 # Offer a Quick Fix
 
-Run the [Notes example](../README.md#try-the-included-vs-code-example) and put the caret on `TODO`. Choose **Quick Fix → Mark task as done**. The server offers a change to `DONE`. The editor applies the edit, sends the new text and clears the warning after analysis. One Undo restores the marker and the warning.
+Run the [Notes example](../README.md#try-the-included-vs-code-example) and put the caret on `TODO`. Choose **Quick Fix → Mark task as done**. The server offers a change to `DONE`. The editor applies the edit, sends the new text and clears the warning after analysis. One Undo restores the marker and the warning. Select several lines to mark all complete tasks in that selection together. Undo restores the entire selection in one step. The example also accepts a selection ending at column zero just beyond the final line. Heme normalizes that endpoint to the actual end of the document.
 
 ## Implement a handler
 
