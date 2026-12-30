@@ -46,12 +46,6 @@ pub fn Documents.version(store: Documents, uri: str) -> Option<i32> {
 /// Borrow the identifiers of all readable documents, without copying the text.
 pub fn Documents.uris(store: Documents) -> [str] from { store } { store.open.keys_view() }
 
-priv fn Documents.accepts(store: Documents, uri: str, version: i32) -> bool {
-    if store.invalid.get_view(uri) is .Some(lost) { return version > lost.version }
-    let .Some(doc) = store.open.get_view(uri) else { return false }
-    version > doc.version
-}
-
 priv fn is_open_method(method: str) -> bool {
     method == "textDocument/didOpen" || method == "notebookDocument/didOpen"
 }
@@ -184,42 +178,42 @@ priv fn overlay_commit(mut store: Documents, move doc: Document) -> Option<Docum
     store.open.replace(doc.uri.clone(), move doc)
 }
 
-priv enum Update { Applied { previous: Option<Document> }, Unchanged, Invalid, Ignored }
+priv enum Update {
+    Applied { previous: Option<Document>, previous_version: i32, changes: Vec<Change> }
+    Invalid
+    Ignored
+}
 
 priv fn Documents.change(mut store: Documents, uri: str, version: i32, batch: Option<[u8]>) -> Update {
-    if !store.accepts(uri, version) {
+    let .Some(previous_version) = store.version(uri) else {
         // The document is open without a snapshot, and it still changed.
-        if store.version(uri).is_none() { store.revision += 1 }
+        store.revision += 1
         return .Ignored
     }
+    if version <= previous_version { return .Ignored }
     let .Some(raw) = batch else { return .Invalid }
-    let edits = try std.json.decode_bytes<Vec<Change>>(raw)
-    if edits is .Ok(changes) {
-        if changes.is_empty() && !store.needs_refresh(uri) {
-            if store.open.index_of_str_opt(uri) is .Some(i) {
-                // Reuse the bytes and line table, but retire any delayed work
-                // that promised the editor the previous version.
-                store.revision += 1
-                let revision = store.revision
-                store.open.with_value_mut(i, |mut doc| {
-                    doc.version = version
-                    doc.revision = revision
-                })
-            }
-            return .Unchanged
-        }
-        let result = if store.invalid.get_view(uri) is .Some(lost) {
-            let empty = Document.new(uri.clone(), lost.language_id.clone(), lost.version, "", lost.encoding)
-            stage_changes(empty, version, move changes, true)
-        } else {
-            let .Some(doc) = store.open.get_view(uri) else { return .Ignored }
-            stage_changes(doc, version, move changes, false)
-        }
-        if move result is .Some(next) {
-            return .Applied(overlay_commit(mut store, move next))
-        }
+    let .Ok(changes) = try std.json.decode_bytes<Vec<Change>>(raw) else { return .Invalid }
+    if changes.is_empty() {
+        let .Some(i) = store.open.index_of_str_opt(uri) else { return .Invalid }
+        // Reuse the bytes and line table, but retire any delayed work
+        // that promised the editor the previous version.
+        store.revision += 1
+        let revision = store.revision
+        store.open.with_value_mut(i, |mut doc| {
+            doc.version = version
+            doc.revision = revision
+        })
+        return .Applied { previous: .None, previous_version, changes }
     }
-    .Invalid
+    let result = if store.invalid.get_view(uri) is .Some(lost) {
+        let empty = Document.new(uri.clone(), lost.language_id.clone(), lost.version, "", lost.encoding)
+        stage_input(empty, version, mut changes, true)
+    } else {
+        let .Some(doc) = store.open.get_view(uri) else { return .Ignored }
+        stage_input(doc, version, mut changes, false)
+    }
+    let .Some(next) = move result else { return .Invalid }
+    .Applied { previous: overlay_commit(mut store, move next), previous_version, changes }
 }
 
 // A lost change makes future relative edits ambiguous. Preserve the highest
@@ -402,6 +396,10 @@ priv fn sync_open<S: std.Storable>(mut server: Server<S>, raw: [u8], mut client:
     let _ = release_text(mut server.documents, uri)
     let doc = Document.new(uri.clone(), language_id.clone(), fields.version, move text, server.encoding)
     let _ = overlay_commit(mut server.documents, move doc)
+    if server.handlers.did_open is .Some(callback) && server.documents.get(uri) is .Some(opened) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+        callback(mut server.service, Context { document: opened, workspace }, mut client)
+    }
     overlay_analyze(mut server, uri, .None, mut client, runtime)
 }
 
@@ -426,32 +424,39 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         }
         return
     }
-    let previous: Option<Document> = .None
     let update = server.documents.change(uri, version, changes)
-    match move update {
-        .Applied(old) => { previous = move old },
+    let previous = match move update {
+        .Applied { previous, previous_version, changes } => {
+            if server.handlers.did_change is .Some(callback) && server.documents.get(uri) is .Some(doc) {
+                let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+                let ctx = analysis_context(doc, workspace, previous)
+                deliver_changes(mut server.service, callback, ctx, previous_version, changes, mut client)
+            }
+            if changes.is_empty() { return }
+            move previous
+        },
         .Invalid => {
             if invalidate(mut server, uri, .Some(version), mut client, runtime) {
                 warn_refresh(mut client, uri)
             }
             return
         },
-        .Unchanged | .Ignored => return,
+        .Ignored => return,
     }
     overlay_analyze(mut server, uri, previous, mut client, runtime)
 }
 
+priv fn analysis_context(doc: Document, workspace: Workspace, previous: Option<Document>)
+    -> Context from { doc, workspace, previous } {
+    if previous is .Some(old) { return Context { document: doc, workspace, previous: .Some(old) } }
+    Context { document: doc, workspace }
+}
+
 priv fn overlay_analyze<S: std.Storable>(mut server: Server<S>, uri: str, previous: Option<Document>, mut client: Client,
     runtime: Option<view CallbackRuntime>) {
-    if server.documents.get(uri) is .Some(doc) {
-        if server.handlers.analyze is .Some(analyze) {
-            let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
-            if previous is .Some(old) {
-                analyze(mut server.service, Context { document: doc, workspace, previous: .Some(old) }, mut client)
-            } else {
-                analyze(mut server.service, Context { document: doc, workspace }, mut client)
-            }
-        }
+    if server.handlers.analyze is .Some(analyze) && server.documents.get(uri) is .Some(doc) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+        analyze(mut server.service, analysis_context(doc, workspace, previous), mut client)
     }
 }
 

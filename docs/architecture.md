@@ -75,7 +75,7 @@ Dynamic overlaps, clamping, uncertain CRLF joins and incompatible orders use the
 
 ### Incremental analysis
 
-An accepted edit batch replaces one map entry. The new snapshot is visible to the whole workspace before `analyze` runs. Only that callback borrows the old value as `ctx.previous`. An invalidation drops the snapshot, so the next successful full replacement starts with no previous text. A version-only empty batch updates the version without invoking analysis.
+An accepted edit batch replaces one map entry. The new snapshot is visible to the whole workspace before the [document event](document-events.md) and `analyze` run. Both `did_change` and `analyze` borrow the old value as `ctx.previous` when a nonempty batch replaces a readable document. An invalidation drops the snapshot, so the next successful full replacement starts with no previous text. A version-only empty batch calls `did_change` without retaining the old snapshot or invoking analysis.
 
 Providers can choose to compare the two texts using `doc.changes_since(old)`. Equal text yields `None`. Otherwise replace old lines `[start, previous_end)` with new lines `[start, end)`. For example, inserting a line at index 2 leaves `previous_end` at 2 and moves `end` to 3. The comparison includes line terminators and preserves equal prefix and suffix lines. When the line counts agree, the first changed line cannot be part of the suffix. This avoids reading the rest of a long changed line. The worst case is linear time with constant extra space. The framework does no diff work unless the provider asks for it.
 

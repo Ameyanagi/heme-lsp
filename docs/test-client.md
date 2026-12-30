@@ -34,6 +34,7 @@ test "changing two words after an emoji uses the original positions" {
 | What happened in the editor | What to call |
 | --- | --- |
 | The user typed several changes in order | `change` computes each edit against the previous result |
+| The editor mixed ranged edits with full replacements | `change_content` takes one ordered batch of `ContentChange` values |
 | A provider returned several text edits | `apply_edits` takes all ranges against the same snapshot |
 | A rename affects several open documents | `apply` checks the versions before sending the first change |
 | The user chooses which changes to accept | `apply_reviewed` asks once per required annotation |
@@ -60,7 +61,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | --- | --- |
 | [Set up an editor](test-profiles.md) | `new`, `with_options`, `capabilities`, `server_info`, `reports_work_done`, `set_trace`, `shutdown`, `exit_code` |
 | [Inspect the last exchange](client.md) | `messages`, `diagnostics`, `state`, `workspace`, `pending_client_requests` |
-| [Open and edit text](editing.md) | `open`, `open_at`, `find`, `find_nth`, `change`, `replace`, `close` |
+| [Open and edit text](editing.md) | `open`, `open_at`, `find`, `find_nth`, `change`, `change_content`, `replace`, `close` |
 | [Compare edits with a clean open](verify-provider.md#compare-edits-with-a-clean-open) | `check_rebuild` |
 | [Save a document](project.md) | `will_save`, `will_save_wait_until`, `did_save` |
 | [Follow a symbol](structure.md) | `hover`, `declaration`, `definition`, `type_definition`, `implementation`, `references` |

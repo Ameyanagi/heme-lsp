@@ -1,0 +1,136 @@
+namespace heme
+
+priv struct DocumentEvents {
+    events: Vec<str> = []
+}
+
+priv fn remember_open(mut s: DocumentEvents, ctx: Context, mut _client: Client) {
+    s.events.push("open ${ctx.document.version()} ${ctx.document.text()}")
+}
+
+priv fn remember_change(mut s: DocumentEvents, ctx: Context, change: DocumentChange, mut _client: Client) {
+    let before = if ctx.previous is .Some(doc) { doc.text().to_owned() } else { "-" }
+    let current = ctx.workspace.documents.get(ctx.document.uri())
+    if current is .Some(doc) {
+        s.events.push("change ${change.previous_version} ${doc.version()} $before > ${doc.text()}")
+    }
+    for item in change.edits {
+        match item {
+            .Full(text) => s.events.push("full $text"),
+            .Ranged { range, range_length, text } => {
+                let units = if range_length is .Some(n) { "$n" } else { "-" }
+                s.events.push("${range.start.line}:${range.start.character}-${range.end.line}:${range.end.character} $units $text")
+            },
+        }
+    }
+}
+
+priv fn remember_analysis(mut s: DocumentEvents, ctx: Context, mut _client: Client) {
+    s.events.push("analyze ${ctx.document.version()}")
+}
+
+priv fn event_server() -> Server<DocumentEvents> {
+    Server.new(move DocumentEvents {}, language_ids: ["test"], did_open: .Some(remember_open),
+        did_change: .Some(remember_change), analyze: .Some(remember_analysis))
+}
+
+test "text events see every sequential edit after commit and before analysis" {
+    let s = event_server()
+    assert s.handle(OPEN)?.is_empty()
+    let init = s.handle(INIT)?
+    assert init.len() == 1 && std.json.Cursor.new(init[0]).field("id")?.as_str()? == "1"
+    let sync = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?.field("textDocumentSync")?
+    assert sync.field("openClose")?.as_bool()? && sync.field("change")?.as_u64()? == 2
+    assert s.handle(READY)?.is_empty()
+    assert s.handle(OPEN.replace("test", "ignored"))?.is_empty()
+    assert s.handle(OPEN)?.is_empty()
+    assert s.handle(OPEN)?.is_empty()
+    let edits = r#"[
+        {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":4}},"text":"\r\n🔬"},
+        {"range":{"start":{"line":1,"character":2},"end":{"line":1,"character":3}},"rangeLength":1,"text":"!"},
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":"猫"}
+    ]"#
+    assert s.handle(change(10, edits))?.is_empty()
+    assert s.handle(change(10, edits))?.is_empty()
+    assert s.handle(change(9, "[]"))?.is_empty()
+    assert s.service.events == [
+        "open 1 hello", "analyze 1", "change 1 10 hello > 猫\r\n🔬!",
+        "0:1-0:4 - \r\n🔬", "1:2-1:3 1 !", "0:0-0:1 - 猫", "analyze 10"
+    ]
+    assert s.handle(change(11, "[]"))?.is_empty()
+    assert s.service.events[7] == "change 10 11 - > 猫\r\n🔬!" && s.service.events.len() == 8
+}
+
+test "text events preserve superseded edits and recover from the last version watermark" {
+    let s = event_server()
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let invalid = change(2, r#"[{"text":"ignored"},{"text":"bad","range":null}]"#)
+    for message in s.handle(invalid)? { assert std.json.Cursor.new(message).get_field("id")?.is_none() }
+    assert s.documents().needs_refresh("file:///a") && s.service.events.len() == 2
+    assert s.handle(change(3, "[]"))?.is_empty()
+    assert s.service.events.len() == 2
+    let recovered = r#"[{"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":0}},"text":"old"},
+        {"text":"first"},{"text":"recovered\ud800"}]"#
+    assert s.handle(change(5, recovered))?.is_empty()
+    assert s.service.events == [
+        "open 1 hello", "analyze 1", "change 3 5 - > recovered�", "9:0-9:0 - old",
+        "full first", "full recovered�", "analyze 5"
+    ]
+    let _ = s.handle(CLOSE)?
+    assert s.handle(change(6, recovered))?.is_empty() && s.service.events.len() == 7
+    assert s.handle(OPEN)?.is_empty() && s.service.events.len() == 9
+}
+
+test "text events can replay a mixed batch through the typed editor without an analyzer" {
+    let provider = Server.new(move DocumentEvents {}, did_change: .Some(remember_change))
+    let c = TestClient.new(move provider)?
+    let uri = "file:///doc"
+    c.open(uri, "test", "source")?
+    assert c.state().events.is_empty() && c.messages().is_empty()
+    let point = Position { line: 0, character: 0 }
+    let range = Range { start: point, end: point }
+    c.change_content(uri, [
+        ContentChange.Full("old"),
+        ContentChange.Full("new"),
+        ContentChange.Ranged { range, text: "a ", range_length: .Some(0) }
+    ])?
+    assert c.messages().is_empty()
+    assert c.state().events == ["change 1 2 source > a new", "full old", "full new", "0:0-0:0 0 a "]
+    c.change_content(uri, [])?
+    assert c.state().events[4] == "change 2 3 - > a new"
+    c.close(uri)?
+    assert c.messages().is_empty() && (try c.change_content(uri, [])).is_err()
+}
+
+priv fn count_text(mut bytes: u64, _ctx: Context, change: DocumentChange, mut _c: Client) {
+    for edit in change.edits {
+        match edit {
+            .Full(text) => bytes += text.len(),
+            .Ranged { text, .. } => bytes += text.len(),
+        }
+    }
+}
+
+@tag("native")
+test "observing a single edit adds no heap allocation even for a large replacement" {
+    let bytes = 1024 * 1024
+    let full = change(2, r#"[{"text":"X"}]"#.replace("X", "x".repeat(bytes)))
+    let patch = change(3, r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":"y"}]"#)
+    let observed = Server.new(move 0u64, did_change: .Some(count_text))
+    let plain = Server.new(move 0u64, Handlers<u64> {})
+    for message in [INIT, READY, OPEN] {
+        let _ = plain.handle(message)?
+        let _ = observed.handle(message)?
+    }
+    for message in [full, patch] {
+        let first = std.perf.heap_allocs()
+        let _ = plain.handle(message)?
+        let second = std.perf.heap_allocs()
+        let _ = observed.handle(message)?
+        let last = std.perf.heap_allocs()
+        assert last - second <= second - first
+    }
+    assert observed.service == bytes + 1
+}

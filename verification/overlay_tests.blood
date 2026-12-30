@@ -4,7 +4,7 @@ namespace conformance
 // and shutdown. The server sees JSON, the model sees a small transition table.
 @derive(Copy, Eq, std.Hash)
 priv enum Image {
-    Closed, Original, Edited, Prefixed, PrefixedEdit, Full, Invalid1, Invalid2, Invalid3, Unexpected
+    Closed, Original, Edited, Unchanged, Prefixed, PrefixedEdit, Full, Invalid1, Invalid2, Invalid3, Unexpected
 }
 
 @derive(Copy, Eq, std.Hash)
@@ -12,7 +12,7 @@ priv struct Overlay { phase: Phase, image: Image = .Closed }
 
 @derive(Copy, Eq, Show)
 priv enum Operation {
-    Ready, Open, BadOpen, ForeignOpen, Edit2, Bad2, BadBatch2, Trace, Prefix3, Full3,
+    Ready, Open, BadOpen, ForeignOpen, Edit2, Empty2, Bad2, BadBatch2, Trace, Prefix3, Full3, Sequence3,
     Close, DamagedClose, BadEnvelopeClose, UnknownClose, Read, Corrupt, Shutdown
 }
 
@@ -30,18 +30,21 @@ priv fn advance(image: Image, op: Operation) -> Image {
         .Edit2 => match image {
             .Original => .Edited, .Invalid1 => .Invalid2, _ => image,
         },
+        .Empty2 => match image {
+            .Original => .Unchanged, .Invalid1 => .Invalid2, _ => image,
+        },
         .Bad2 | .BadBatch2 => match image {
             .Original | .Invalid1 => .Invalid2, _ => image,
         },
         .Prefix3 => match image {
-            .Original => .Prefixed, .Edited => .PrefixedEdit,
+            .Original | .Unchanged => .Prefixed, .Edited => .PrefixedEdit,
             .Invalid1 | .Invalid2 => .Invalid3, _ => image,
         },
-        .Full3 => match image {
-            .Original | .Edited | .Invalid1 | .Invalid2 => .Full, _ => image,
+        .Full3 | .Sequence3 => match image {
+            .Original | .Unchanged | .Edited | .Invalid1 | .Invalid2 => .Full, _ => image,
         },
         .Corrupt => match image {
-            .Original => .Invalid1, .Edited => .Invalid2,
+            .Original => .Invalid1, .Edited | .Unchanged => .Invalid2,
             .Prefixed | .PrefixedEdit | .Full => .Invalid3, _ => image,
         },
         _ => image,
@@ -58,7 +61,7 @@ impl verify.Model<Overlay, Operation> for Editor {
         for op in [Operation.Ready, Operation.Open, Operation.Edit2, Operation.Bad2, Operation.Prefix3,
             Operation.BadBatch2, Operation.Trace, Operation.Full3, Operation.Close, Operation.Read,
             Operation.BadOpen, Operation.ForeignOpen, Operation.DamagedClose, Operation.BadEnvelopeClose, Operation.UnknownClose,
-            Operation.Corrupt, Operation.Shutdown] {
+            Operation.Corrupt, Operation.Shutdown, Operation.Empty2, Operation.Sequence3] {
             out.push(op)
         }
     }
@@ -82,9 +85,12 @@ priv fn input(op: Operation) -> str {
         .BadOpen => r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:x","languageId":"\udc00","text":"lost","version":1}}}"#,
         .ForeignOpen => r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:y","languageId":"y","text":"foreign","version":1}}}"#,
         .Edit2 => edit_message(2, r#"{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"text":"X"}"#),
+        .Empty2 => edit_message(2, ""),
         .Bad2 => edit_message(2, r#"{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"text":"X"}"#),
         .Prefix3 => edit_message(3, r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"text":"!"}"#),
         .Full3 => edit_message(3, r#"{"text":"full"}"#),
+        .Sequence3 => edit_message(3, r#"{"text":"discard"},{"text":"f🔬"},
+            {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"rangeLength":2,"text":"ull"}"#),
         .BadBatch2 => edit_message(2, r#"{"text":"\udc00"},{}"#),
         .Trace => r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"\ud83d"}}"#,
         .Close => r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:x"}}}"#,
@@ -111,12 +117,36 @@ priv fn observe_image(docs: heme.Documents) -> Image {
     if docs.len() != 1 || doc.uri() != uri || doc.language_id() != "x" { return .Unexpected }
     match doc.version() {
         1 => if doc.text() == "a🔬b" { .Original } else { .Unexpected },
-        2 => if doc.text() == "aXb" { .Edited } else { .Unexpected },
+        2 => match doc.text() { "aXb" => .Edited, "a🔬b" => .Unchanged, _ => .Unexpected },
         3 => match doc.text() {
             "!a🔬b" => .Prefixed, "!aXb" => .PrefixedEdit, "full" => .Full, _ => .Unexpected,
         },
         _ => .Unexpected,
     }
+}
+
+priv fn image_version(image: Image) -> i64 {
+    match image {
+        .Original | .Invalid1 => 1,
+        .Edited | .Unchanged | .Invalid2 => 2,
+        _ => 3,
+    }
+}
+
+// Read the observations emitted by the public callbacks. The model knows
+// which prior text is readable and which inputs a cache can replay.
+priv fn expected_event(image: Image, op: Operation) -> str {
+    if op is .Open { return "open a🔬b" }
+    let previous = if op is .Empty2 || hidden(image) { "-" } else if image is .Edited { "aXb" } else { "a🔬b" }
+    let edits = match op {
+        .Edit2 => "1 1-3/-=X",
+        .Empty2 => "0",
+        .Prefix3 => "1 0-0/-=!",
+        .Full3 => "1 =full",
+        .Sequence3 => "2 =discard =f🔬 1-3/2=ull",
+        _ => "unexpected",
+    }
+    "${image_version(image)} $previous $edits"
 }
 
 priv fn check_outputs(s: Overlay, op: Operation, messages: Vec<std.bytes.Bytes>) -> bool fails { std.json.Bad } {
@@ -143,6 +173,14 @@ priv fn check_outputs(s: Overlay, op: Operation, messages: Vec<std.bytes.Bytes>)
     if next == s.image || (hidden(s.image) && (hidden(next) || next is .Closed)) {
         return messages.len() == at
     }
+    if !hidden(next) && !(next is .Closed) {
+        if messages.len() <= at { return false }
+        let event = std.json.Cursor.new(messages[at])
+        if event.field("method")?.as_str()? != "window/logMessage" || event.get_field("id")?.is_some() ||
+            event.field("params")?.field("message")?.as_str()? != expected_event(s.image, op) { return false }
+        at += 1
+        if next is .Unchanged { return messages.len() == at }
+    }
     if messages.len() <= at { return false }
     let note = std.json.Cursor.new(messages[at])
     if note.field("method")?.as_str()? != "textDocument/publishDiagnostics" || note.get_field("id")?.is_some() {
@@ -156,14 +194,28 @@ priv fn check_outputs(s: Overlay, op: Operation, messages: Vec<std.bytes.Bytes>)
         if params.get_field("version")?.is_some() { return false }
     } else {
         let emitted = if next is .Closed { s.image } else { next }
-        let version: i64 = match emitted { .Original => 1, .Edited | .Invalid2 => 2, _ => 3 }
-        if params.field("version")?.as_i64()? != version { return false }
+        if params.field("version")?.as_i64()? != image_version(emitted) { return false }
     }
     if !hidden(next) { return messages.len() == at + 1 }
     if messages.len() != at + 2 { return false }
     let warning = std.json.Cursor.new(messages[at + 1])
     warning.field("method")?.as_str()? == "window/showMessage" && warning.get_field("id")?.is_none() &&
         warning.field("params")?.field("type")?.as_i64()? == 2
+}
+
+priv fn report_edit(mut _state: Empty, ctx: heme.Context, change: heme.DocumentChange, mut client: heme.Client) {
+    let previous = if ctx.previous is .Some(old) { old.text().to_owned() } else { "-" }
+    let report = "${change.previous_version} $previous ${change.effective_edits().len()}"
+    for edit in change.edits {
+        match edit {
+            .Full(text) => report = "$report =$text",
+            .Ranged { range, range_length, text } => {
+                let units = if range_length is .Some(n) { "$n" } else { "-" }
+                report = "$report ${range.start.character}-${range.end.character}/$units=$text"
+            },
+        }
+    }
+    client.log_message(.Info, report)
 }
 
 priv fn publish(mut _state: Empty, ctx: heme.Context, mut client: heme.Client) {
@@ -174,7 +226,13 @@ priv fn no_hover(mut _state: Empty, _ctx: heme.Context, _pos: heme.Position, mut
     -> heme.Answer<heme.Hover> { .Empty }
 
 priv fn connected() -> heme.Server<Empty> {
-    let handlers = heme.Handlers<Empty> { language_ids: ["x"], analyze: .Some(publish), hover: .Some(no_hover) }
+    let handlers = heme.Handlers<Empty> {
+        language_ids: ["x"]
+        did_open: .Some({ mut _s, ctx, mut c => c.log_message(.Info, "open ${ctx.document.text()}") })
+        did_change: .Some(report_edit)
+        analyze: .Some(publish)
+        hover: .Some(no_hover)
+    }
     let server = heme.Server.new(move Empty {}, move handlers)
     let _ = exchange(mut server, .Initialize)
     server
@@ -198,13 +256,16 @@ priv fn overlay_coverage() -> heme_verify.ReplayCoverage needs { std.test.Assert
     let spec = verify.spec<Editor, Overlay, Operation>(Editor {})
     let space = spec.explore(.{ name: "overlay", deadlock: true })
     assert space.is_exhausted()
-    assert space.states_len() == 19
-    assert space.generated_edges() == 323
+    assert space.states_len() == 21
+    assert space.generated_edges() == 399
     let connection = OpenSession { server: connected() }
     heme_verify.replay_graph("overlay", spec, space, mut connection, [
         ("split surrogate hides text", { s, e, t => s.image is .Original && e is .Bad2 && t.image is .Invalid2 }),
         ("malformed batch invalidates", { s, e, t => s.image is .Original && e is .BadBatch2 && t.image is .Invalid2 }),
         ("full replacement restores", { s, e, t => s.image is .Invalid2 && e is .Full3 && t.image is .Full }),
+        ("mixed replacement restores", { s, e, t => s.image is .Invalid2 && e is .Sequence3 && t.image is .Full }),
+        ("version advances without analysis", { s, e, t => s.image is .Original && e is .Empty2 && t.image is .Unchanged }),
+        ("edit after empty batch sees prior text", { s, e, t => s.image is .Unchanged && e is .Prefix3 && t.image is .Prefixed }),
         ("older edit ignored", { s, e, t => s.image is .Full && e is .Edit2 && t.image is .Full }),
     ])
 }
