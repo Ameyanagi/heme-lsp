@@ -34,13 +34,13 @@ priv fn inspect(doc: heme.Document, previous: Option<str>) -> heme.DiagnosticRep
 }
 
 priv fn document(mut _s: Checks, ctx: heme.Context, params: heme.DocumentDiagnosticParams)
-    -> heme.PullAnswer<heme.DocumentDiagnosticReport> {
+    -> heme.Answer<heme.DocumentDiagnosticReport> {
     let report = inspect(ctx.document, params.previous_result_id)
     .Value(heme.DocumentDiagnosticReport { report })
 }
 
 priv fn workspace(mut _s: Checks, ws: heme.Workspace, params: heme.WorkspaceDiagnosticParams)
-    -> heme.PullAnswer<heme.WorkspaceDiagnosticReport> {
+    -> heme.Answer<heme.WorkspaceDiagnosticReport> {
     let answer = heme.WorkspaceDiagnosticReport {}
     for uri in ws.documents.uris() {
         let .Some(doc) = ws.documents.get(uri) else { continue }
@@ -86,7 +86,7 @@ empty full report for each workspace URI whose old findings should clear.
   client. Use `params.request.support` to avoid building optional fields
   the client cannot display. Push and pull support are negotiated separately.
 - `.Error { code, message }` preserves the provider's error. Use
-  `.Cancelled { message, retrigger_request: false }` to return
+  `heme.Answer.cancel_pull(move message, retrigger_request: false)` to return
   `SERVER_CANCELLED` without requesting a retry. Set the flag to true to
   request one. Invalid parameters fail before provider execution.
 
