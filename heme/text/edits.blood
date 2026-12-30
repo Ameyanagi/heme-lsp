@@ -41,6 +41,14 @@ priv fn Staged.offset(mut edit: Staged, pos: Position) -> Option<u64> {
     .Some(at + column_bytes(edit.data.view_range(at, end), pos.character, edit.encoding)?)
 }
 
+// The limit applies after every input change, even if the batch later shrinks.
+priv fn changed_size(old: u64, start: u64, end: u64, inserted: u64) -> Option<u64> {
+    if start > end || end > old { return .None }
+    let size = old - (end - start) + inserted
+    if size > MAX_MESSAGE_BYTES { return .None }
+    .Some(size)
+}
+
 priv fn Staged.apply(mut edit: Staged, range: Range, text: str) -> Option<()> {
     if range.start.line > range.end.line ||
         (range.start.line == range.end.line && range.start.character > range.end.character) {
@@ -48,10 +56,8 @@ priv fn Staged.apply(mut edit: Staged, range: Range, text: str) -> Option<()> {
     }
     let start = edit.offset(range.start)?
     let end = edit.offset(range.end)?
-    if start > end { return .None }
     let old = edit.data.len()
-    let size = old - (end - start) + text.len()
-    if size > MAX_MESSAGE_BYTES { return .None }
+    let size = changed_size(old, start, end, text.len())?
     if size > old { edit.data.resize(size, 0) }
     if size != old { edit.data.copy_within(start + text.len(), end, old - end) }
     if size < old { edit.data.truncate(size) }
@@ -78,11 +84,30 @@ priv fn finish_edit(move edit: Staged, doc: Document, version: i32) -> Option<Do
     })
 }
 
+// Preserve the unchanged prefix. Rescan the preceding line in case a lone
+// carriage return meets a newline across either side of the replacement.
+priv fn finish_splice(doc: Document, version: i32, first_line: u64, move data: std.bytes.Bytes) -> Option<Document> {
+    let keep = std.num.max(1u64, std.num.min(first_line, doc.starts.len() - 1))
+    let starts = doc.starts.slice(0, keep)
+    finish_edit(move Staged { data, starts, encoding: doc.encoding }, doc, version)
+}
+
+priv fn edit_offset(doc: Document, point: Position) -> Option<u64> {
+    if point.line == doc.starts.len() && point.character == 0 { return .Some(doc.text.len()) }
+    doc.offset_at(point)
+}
+
 /// Return a fresh snapshot without modifying the old text.
 pub fn Document.replace(doc: Document, range: Range, replacement: str, version: i32) -> Option<Document> {
-    let edit = Staged.new(doc.text, doc.encoding)
-    edit.apply(range, replacement)?
-    finish_edit(move edit, doc, version)
+    if !range.valid() { return .None }
+    let start = edit_offset(doc, range.start)?
+    let end = if range.start == range.end { start } else { edit_offset(doc, range.end)? }
+    let size = changed_size(doc.text.len(), start, end, replacement.len())?
+    let data = std.bytes.Bytes.with_capacity(size)
+    data.push_str_range(doc.text, 0, start)
+    data.push_str(replacement)
+    data.push_str_range(doc.text, end, doc.text.len() - end)
+    finish_splice(doc, version, range.start.line, move data)
 }
 
 // All entries must be structurally valid. A full snapshot supersedes the
@@ -101,6 +126,17 @@ priv fn stage_changes(doc: Document, version: i32, move changes: Vec<Change>, ne
         if last.text.len() > MAX_MESSAGE_BYTES { return .None }
         return .Some(Document.new(doc.uri.clone(), doc.language_id.clone(), version, move last.text, doc.encoding))
     }
+    if !full && changes.len() == 1 && changes[0].range is .Set(range) {
+        return doc.replace(range, changes[0].text, version)
+    }
+    if !full && plan_batch(doc, changes) is .Some(plan) {
+        return apply_batch(doc, version, changes, plan)
+    }
+    sequential_changes(doc, version, changes, full, begin)
+}
+
+priv fn sequential_changes(doc: Document, version: i32, changes: Vec<Change>, full: bool, begin: u64)
+    -> Option<Document> {
     let edit = if full {
         Staged.new(changes[begin].text, doc.encoding)
     } else {

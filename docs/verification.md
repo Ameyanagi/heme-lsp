@@ -61,7 +61,17 @@ The [Quick Fix probe](../checks/actions.blood) negotiates edit support over stdi
 
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
-The [benchmark](../checks/benchmark.blood) times one pre-encoded request at a time through the complete response, before JSON response validation. It checks the answers, drops ten warm-ups and reports p50, p95, p99 and maximum latency in nanoseconds as a JSON array. It uses one marker at the end of mixed Japanese and ASCII text. Run it once per executable for a paired comparison. A final numeric argument sets the batch size (default 1,000). The batch scenario replaces equal-width characters on successive lines in a 1 MiB document. It favors locality and cannot predict the cost of long-distance insertions or analysis in another service.
+The [benchmark](../checks/benchmark.blood) times one pre-encoded request at a time through the complete response, before JSON response validation. It checks the answers, drops ten warm-ups and reports p50, p95, p99 and maximum latency in nanoseconds as a JSON array. It uses one marker at the end of mixed Japanese and ASCII text. Run it once per executable for a paired comparison. A final numeric argument sets the batch size (default 1,000). The batch scenario replaces equal-width characters on successive lines in a 1 MiB document. The growth scenarios alternate a one-byte name and Japanese text with an emoji across the whole file, in forward and reverse order. They use at most one edit per line. The typing scenario inserts and removes two characters near the end. After each change the peer checks the diagnostic version, count and exact marker range. The timed requests include Notes analysis and pipe I/O. They exclude editor rendering.
+
+Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
+
+```sh
+blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
+blood test --release --seeds 16384 -k 'ordered inserts'
+blood test --release --seeds 65536 -k 'mixed edits'
+```
+
+The ordered generator builds the expected text independently from retained chunks. The mixed generator compares the planner with the general sequential interpreter, including invalid positions and CRLF changes. The standalone peer still checks the real server against its separate Unicode implementation.
 
 ## CI and releases
 

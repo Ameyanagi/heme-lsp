@@ -1,0 +1,147 @@
+namespace heme
+
+priv fn patch(start: Position, end: Position, move text: str) -> Change {
+    Change { text, range: .Set(Range { start, end }) }
+}
+
+priv fn check_batch(doc: Document, move changes: Vec<Change>, expected: str)
+    needs { std.r#test.Asserts } {
+    let .Some(result) = stage_changes(doc, 11, move changes, false) else {
+        assert false
+        return
+    }
+    assert result.text() == expected
+    assert result.version() == 11
+    assert result.starts == fixture(expected.clone(), doc.encoding()).starts
+}
+
+test "forward and reverse edit batches agree on Unicode and preserve insertion order" {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture("ab🍵\r\n例\n", enc)
+        let next = enc.units("🔬")
+        let last = enc.units("例")
+        check_batch(doc, move [
+            patch(pos(0, 0), pos(0, 1), "🔬"),
+            patch(pos(0, next), pos(0, next + 1), "x"),
+            patch(pos(1, 0), pos(1, last), "note")
+        ], "🔬x🍵\r\nnote\n")
+        check_batch(doc, move [
+            patch(pos(1, 0), pos(1, last), "note"),
+            patch(pos(0, 1), pos(0, 2), "x"),
+            patch(pos(0, 0), pos(0, 1), "🔬")
+        ], "🔬x🍵\r\nnote\n")
+        check_batch(doc, move [
+            patch(pos(0, 1), pos(0, 2), "X"),
+            patch(pos(0, 1), pos(0, 1), "1"),
+            patch(pos(0, 1), pos(0, 1), "2")
+        ], "a21X🍵\r\n例\n")
+        assert doc.text() == "ab🍵\r\n例\n"
+    }
+}
+
+test "dependent edits use the intermediate document including merged CRLF and clamping" {
+    let doc = fixture("\rX\nT", .Utf16)
+    check_batch(doc, move [
+        patch(pos(1, 0), pos(1, 1), ""),
+        patch(pos(1, 0), pos(1, 0), "z")
+    ], "\r\nzT")
+    check_batch(doc, move [
+        patch(pos(1, 0), pos(1, 1), ""),
+        patch(pos(1, 0), pos(1, 1), "Y")
+    ], "\r\nY")
+    let one = fixture("abc", .Utf16)
+    check_batch(one, move [
+        patch(pos(0, 1), pos(0, 2), "XYZ"),
+        patch(pos(0, 1), pos(0, 3), "Q")
+    ], "aQZc")
+    check_batch(one, move [
+        patch(pos(0, 10), pos(0, 50), "1"),
+        patch(pos(0, 6), pos(0, 8), "2")
+    ], "abc12")
+    check_batch(one, move [
+        patch(pos(1, 0), pos(1, 0), "\n"),
+        patch(pos(1, 0), pos(1, 0), "end")
+    ], "abc\nend")
+}
+
+@tag("native")
+test "a batch cannot grow beyond the limit even if a later disjoint change would shrink it" {
+    let text = "a\na\n"
+    text.push("b".repeat(MAX_MESSAGE_BYTES - 4))
+    let full = Document.new("large", "text", 1, move text, .Utf8)
+    let head = patch(pos(0, 0), pos(0, 0), "x")
+    let tail = patch(pos(1, 0), pos(1, 1), "")
+    assert stage_changes(full, 2, move [head, tail], false).is_none()
+    let earlier = patch(pos(0, 0), pos(0, 1), "")
+    let later = patch(pos(1, 0), pos(1, 0), "y")
+    assert stage_changes(full, 2, move [later, earlier], false).is_none()
+}
+
+
+@tag("property")
+test "ordered inserts and replacements match a direct reconstruction in either direction" (seed: u64, mut t: std.Tape) {
+    let atoms = ["é", "猫", "🔬", "a", "🧑‍⚖️", "é", "zQ", "\u{0}", ""]
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let original = ""
+        let expected = ""
+        let forward: Vec<Change> = []
+        let reverse: Vec<Change> = []
+        let before = pos(0, 0)
+        let after = pos(0, 0)
+        for _ in 0..(2 + t.pick(15)) {
+            if t.pick(4) == 0 {
+                let newline = if t.pick(2) == 0 { "\r\n" } else { "\n" }
+                original.push(newline)
+                expected.push(newline)
+                before = pos(before.line + 1, 0)
+                after = before
+            }
+            let gap = atoms[t.pick(atoms.len())]
+            let removed = atoms[t.pick(atoms.len())]
+            let inserted = atoms[t.pick(atoms.len())]
+            original.push(gap)
+            original.push(removed)
+            expected.push(gap)
+            expected.push(inserted)
+            before.character += enc.units(gap)
+            after.character += enc.units(gap)
+            let finish = pos(before.line, before.character + enc.units(removed))
+            let current_end = pos(after.line, after.character + enc.units(removed))
+            forward.push(patch(after, current_end, inserted.clone()))
+            reverse.push(patch(before, finish, inserted.clone()))
+            before = finish
+            after.character += enc.units(inserted)
+        }
+        original.push("end")
+        expected.push("end")
+        reverse.reverse()
+        let doc = fixture(original.clone(), enc)
+        check_batch(doc, move forward, expected)
+        check_batch(doc, move reverse, expected)
+        assert doc.text() == original
+    }
+}
+
+@tag("property")
+test "mixed edits and malformed boundaries agree with sequential application" (seed: u64, mut t: std.Tape) {
+    let pieces = ["a", "猫", "🔬", "\r", "\n", "\r\n", "", "é", "🧑‍⚖️", "\t", "\u{0}"]
+    let text = ""
+    for _ in 0..t.pick(16) { text.push(pieces[t.pick(pieces.len())]) }
+    let patches: Vec<Change> = []
+    for _ in 0..(1 + t.pick(7)) {
+        let start = pos(t.pick(4), t.pick(6))
+        let end = if t.pick(3) == 0 { start } else { pos(start.line + t.pick(2), start.character + t.pick(4)) }
+        patches.push(patch(start, end, pieces[t.pick(pieces.len())].clone()))
+    }
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture(text.clone(), enc)
+        let expected = sequential_changes(doc, 11, patches, false, 0)
+        let result = stage_changes(doc, 11, move patches.clone(), false)
+        if expected is .Some(before) {
+            assert result is .Some(after) && after.text() == before.text() && after.starts == before.starts
+        } else {
+            assert result.is_none()
+        }
+        assert doc.text() == text
+    }
+}

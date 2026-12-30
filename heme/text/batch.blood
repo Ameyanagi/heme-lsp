@@ -1,0 +1,80 @@
+namespace heme
+
+// Many editors send a sequence of disjoint replacements, either from the
+// end of the buffer backwards or in increasing order. Convert only batches
+// whose sequential coordinates we can map exactly onto the original text.
+// Everything else goes through Staged.apply in the received order.
+@derive(Copy)
+priv struct Splice {
+    start: u64
+    end: u64
+}
+
+priv struct BatchPlan {
+    reverse: bool
+    first_line: u64
+    offsets: Vec<Splice>
+}
+
+// For increasing changes the next range starts after all text inserted on
+// this line. Translate its columns relative to the last unchanged suffix.
+// Newlines and edits of an earlier replacement use the general interpreter.
+priv fn forward_span(range: Range, original: Position, previous: Position, text: str) -> Option<Range> {
+    if range.start.line != range.end.line || !previous.at_or_before(range.start) { return .None }
+    if std.bytes.find_byte2(text, 0, text.len(), '\r', '\n') != text.len() { return .None }
+    if range.start.line != previous.line { return .Some(range) }
+    let line = range.start.line
+    let start = Position { line, character: original.character + (range.start.character - previous.character) }
+    let end = Position { line, character: start.character + (range.end.character - range.start.character) }
+    .Some(Range { start, end })
+}
+
+priv fn plan_batch(doc: Document, changes: Vec<Change>) -> Option<BatchPlan> {
+    let count = changes.len()
+    let .Set(first) = changes[0].range else { return .None }
+    let .Set(last) = changes[count - 1].range else { return .None }
+    let reverse = last.end.at_or_before(first.start)
+    let first_line = if reverse { last.start.line } else { first.start.line }
+    let offsets = Vec.with_capacity<Splice>(count)
+    let cursor = EditCursor {}
+    let previous = Position { line: 0, character: 0 }
+    for n in 0..count {
+        let i = if reverse { count - 1 - n } else { n }
+        let change = changes[i]
+        let .Set(range) = change.range else { return .None }
+        let span = if reverse { range } else { forward_span(range, cursor.point, previous, change.text)? }
+        let start = advance_endpoint(mut cursor, doc, span.start)?
+        // Inserting LF or deleting up to an LF can turn the preceding CR
+        // into CRLF. The next coordinate may then refer to a different line.
+        if start > 0 && span.start.character == 0 && doc.text.byte(start - 1) == '\r' { return .None }
+        let end = advance_endpoint(mut cursor, doc, span.end)?
+        offsets.push(Splice { start, end })
+        if !reverse {
+            previous = Position { line: range.start.line, character: range.start.character + doc.encoding.units(change.text) }
+        }
+    }
+    .Some(BatchPlan { reverse, first_line, offsets })
+}
+
+priv fn apply_batch(doc: Document, version: i32, changes: Vec<Change>, plan: BatchPlan) -> Option<Document> {
+    // Check each intermediate size in wire order before allocating. The
+    // original byte offsets remain in document order, ready to stream.
+    let size = doc.text.len()
+    let count = changes.len()
+    for i in 0..count {
+        let n = if plan.reverse { count - 1 - i } else { i }
+        let span = plan.offsets[n]
+        size = changed_size(size, 0, span.end - span.start, changes[i].text.len())?
+    }
+    let data = std.bytes.Bytes.with_capacity(size)
+    let at: u64 = 0
+    for n in 0..count {
+        let i = if plan.reverse { count - 1 - n } else { n }
+        let span = plan.offsets[n]
+        data.push_str_range(doc.text, at, span.start - at)
+        data.push_str(changes[i].text)
+        at = span.end
+    }
+    data.push_str_range(doc.text, at, doc.text.len() - at)
+    finish_splice(doc, version, plan.first_line, move data)
+}
