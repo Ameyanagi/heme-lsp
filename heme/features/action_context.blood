@@ -66,6 +66,17 @@ pub struct CodeActionContext {
     pub trigger: CodeActionTrigger = .Invoked
 }
 
+/// Whether this editor accepts versioned workspace edits in code actions.
+/// False on legacy Command[] clients or clients without documentChanges.
+pub fn Context.supports_action_edits(ctx: Context) -> bool {
+    ctx.actions.mode is .Literals && ctx.actions.edits
+}
+
+/// Whether this editor accepts CodeAction literals rather than legacy Command[].
+pub fn Context.supports_action_literals(ctx: Context) -> bool {
+    ctx.actions.mode is .Literals
+}
+
 priv fn action_kind_matches(parent: str, kind: str) -> bool {
     parent.is_empty() || kind == parent ||
         (kind.len() > parent.len() && kind.starts_with(parent) && kind.byte(parent.len()) == '.')
@@ -124,24 +135,69 @@ priv fn action_context(input: std.json.Cursor) -> Option<CodeActionContext> fail
     .Some(move result)
 }
 
+@derive(Copy, Eq, Show)
+priv enum ActionMode { Disabled, Literals, LegacyCommands }
+
 @derive(Copy)
 priv struct ActionSupport {
-    enabled: bool = false
+    mode: ActionMode = .Disabled
+    edits: bool = false
     preferred: bool = false
     disabled: bool = false
+    malformed: bool = false
 }
 
 priv fn supports_document_changes(caps: std.json.Cursor) -> bool fails { std.json.Bad } {
     caps.field("workspace")?.field("workspaceEdit")?.field("documentChanges")?.as_bool()?
 }
 
-priv fn action_support(options: std.json.Cursor) -> ActionSupport fails { std.json.Bad } {
-    let kinds = options.field("codeActionLiteralSupport")?.field("codeActionKind")?.field("valueSet")?
-    while kinds.next_elem()? is .Some(kind) {
-        if !(kind.kind()? is .Str) { return ActionSupport {} }
+priv fn action_literal_support(options: std.json.Cursor, document_changes: bool) -> ActionSupport {
+    let .Ok(literal_opt) = try options.opt_field("codeActionLiteralSupport") else {
+        return ActionSupport { malformed: true }
     }
-    let support = ActionSupport { enabled: true }
+    let .Some(literal) = literal_opt else { return ActionSupport { mode: .LegacyCommands } }
+    if (literal.kind() ?? .Null) is .Null { return ActionSupport { mode: .LegacyCommands } }
+    let .Ok(kinds) = try {
+        literal.field("codeActionKind")?.field("valueSet")?
+    } else {
+        return ActionSupport { malformed: true }
+    }
+    if !((kinds.kind() ?? .Null) is .Array) { return ActionSupport { malformed: true } }
+    let ok = try {
+        while kinds.next_elem()? is .Some(kind) {
+            if !(kind.kind()? is .Str) { return ActionSupport { malformed: true } }
+        }
+        true
+    }
+    if !(ok is .Ok(true)) { return ActionSupport { malformed: true } }
+    let support = ActionSupport { mode: .Literals, edits: document_changes }
     if (options.opt_field("isPreferredSupport") ?? .None) is .Some(v) { support.preferred = v.as_bool() ?? false }
     if (options.opt_field("disabledSupport") ?? .None) is .Some(v) { support.disabled = v.as_bool() ?? false }
     support
+}
+
+priv fn client_action_support(caps: std.json.Cursor, document_changes: bool) -> ActionSupport {
+    let .Ok(text_opt) = try caps.opt_field("textDocument") else { return ActionSupport { malformed: true } }
+    let .Some(text) = text_opt else { return ActionSupport { mode: .LegacyCommands } }
+    match text.kind() ?? .Null {
+        .Null => return ActionSupport { mode: .LegacyCommands },
+        .Object => (),
+        _ => return ActionSupport { malformed: true },
+    }
+    let .Ok(code_opt) = try text.opt_field("codeAction") else { return ActionSupport { malformed: true } }
+    let .Some(options) = code_opt else { return ActionSupport { mode: .LegacyCommands } }
+    match options.kind() ?? .Null {
+        .Null => ActionSupport { mode: .LegacyCommands },
+        .Object => action_literal_support(options, document_changes),
+        _ => ActionSupport { malformed: true },
+    }
+}
+
+priv fn enabled_actions<S>(handlers: Handlers<S>, client: ActionSupport) -> ActionSupport {
+    if handlers.code_actions.is_none() || client.malformed { return ActionSupport {} }
+    match client.mode {
+        .Literals => if client.edits || handlers.legacy_code_actions { client } else { ActionSupport {} },
+        .LegacyCommands => if handlers.legacy_code_actions { client } else { ActionSupport {} },
+        .Disabled => ActionSupport {},
+    }
 }

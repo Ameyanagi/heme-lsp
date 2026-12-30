@@ -1,11 +1,14 @@
 namespace heme
 
-/// An explicitly selectable, versioned edit. A preferred action may be run
+/// An explicitly selectable code action carrying a versioned edit, a command,
+/// or an edit followed by a command. A preferred edit-only action may be run
 /// automatically by an editor, so leave it false for any ambiguous choice.
+/// Command-backed actions are never advertised as preferred.
 pub struct CodeAction {
     pub title: str
     pub kind: str = "quickfix"
-    pub edit: WorkspaceEdit
+    pub edit: WorkspaceEdit = WorkspaceEdit.new()
+    pub command: Option<Command> = .None
     pub diagnostics: Vec<Diagnostic> = []
     pub is_preferred: bool = false
     pub disabled_reason: Option<str> = .None
@@ -13,7 +16,40 @@ pub struct CodeAction {
     pub data_json: str = ""
 }
 
-/// Explain an unavailable action. It never carries changes or becomes preferred.
+/// Offer a quick fix carrying a versioned edit.
+pub fn CodeAction.quick_fix(move title: str, move edit: WorkspaceEdit) -> CodeAction {
+    CodeAction { title, edit }
+}
+
+/// Offer an edit-based action of a specific kind.
+pub fn CodeAction.edit_for(move kind: str, move title: str, move edit: WorkspaceEdit) -> CodeAction {
+    CodeAction { title, kind, edit }
+}
+
+/// Offer a command-only quick fix whose menu title matches command.title.
+pub fn CodeAction.command(move command: Command) -> CodeAction {
+    CodeAction.command_for("quickfix", move command)
+}
+
+/// Offer a command-only action of a specific kind using command.title.
+pub fn CodeAction.command_for(move kind: str, move command: Command) -> CodeAction {
+    let title = command.title.clone()
+    CodeAction { title, kind, command: .Some(move command) }
+}
+
+/// Attach a command to run after the editor applies this action's edit
+/// (immediate or deferred).
+pub fn CodeAction.with_command(move action: CodeAction, move command: Command) -> CodeAction {
+    action.command = .Some(move command)
+    action
+}
+
+/// Attach a command to an existing action in place.
+pub fn CodeAction.set_command(mut action: CodeAction, move command: Command) {
+    action.command = .Some(move command)
+}
+
+/// Explain an unavailable action. It never carries changes, commands or becomes preferred.
 pub fn CodeAction.disabled(move title: str, move reason: str) -> CodeAction {
     CodeAction.disabled_for("quickfix", move title, move reason)
 }
@@ -23,20 +59,61 @@ pub fn CodeAction.disabled_for(move kind: str, move title: str, move reason: str
     CodeAction { title, kind, disabled_reason: .Some(move reason), edit: WorkspaceEdit.new() }
 }
 
-@derive(std.Json)
+/// Encodes as true for legacy Command[] clients and as an options object for
+/// clients advertising codeActionLiteralSupport.
 pub struct CodeActionOptions {
-    @std.Json(rename: "codeActionKinds") pub kinds: Vec<str>
-    @std.Json(rename: "resolveProvider", omit_empty: true) pub resolve: Option<bool> = .None
+    pub kinds: Vec<str> = []
+    pub resolve: Option<bool> = .None
+}
+
+/// Whether the server negotiated legacy Command[] responses instead of literals.
+pub fn CodeActionOptions.is_legacy(options: CodeActionOptions) -> bool {
+    options.kinds.is_empty() && options.resolve.is_none()
+}
+
+@derive(std.Json)
+priv struct WireCodeActionOptions {
+    @std.Json(rename: "codeActionKinds") kinds: Vec<str>
+    @std.Json(rename: "resolveProvider", omit_empty: true) resolve: Option<bool> = .None
+}
+
+impl std.Json for CodeActionOptions {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.is_legacy() {
+            std.json.put(mut out, mut at, "true")
+            return
+        }
+        std.Json.to_json(WireCodeActionOptions { kinds: x.kinds.clone(), resolve: x.resolve }, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let flag = try std.Json.from_json_at<bool>(bytes, mut at, depth)
+        if flag is .Ok(true) { return CodeActionOptions {} }
+        at = start
+        let wire: WireCodeActionOptions = std.Json.from_json_at(bytes, mut at, depth)?
+        CodeActionOptions { kinds: move wire.kinds, resolve: wire.resolve }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "CodeActionOptions", found: .Missing }
+    }
 }
 
 @derive(std.Json)
 pub struct DisabledAction { pub reason: str }
 
 /// A deferred action has data and an empty edit until it is resolved.
+/// A command-only action carries a command and an empty edit.
 pub struct CodeActionResult {
     pub title: str
     pub kind: str
     pub edit: PreparedEdit
+    pub command: Option<Command> = .None
     pub diagnostics: Vec<Diagnostic> = []
     pub is_preferred: Option<bool> = .None
     pub disabled: Option<DisabledAction> = .None
@@ -48,12 +125,18 @@ pub fn CodeActionResult.is_deferred(action: CodeActionResult) -> bool {
     !action.data_json.is_empty() && action.disabled.is_none() && action.edit.changes.is_empty()
 }
 
+/// Whether this action currently carries a workspace edit.
+pub fn CodeActionResult.has_edit(action: CodeActionResult) -> bool {
+    !action.edit.changes.is_empty()
+}
+
 // Decoding only. The writer borrows the edit instead of building this record.
 @derive(std.Json)
 priv struct WireAction {
     title: str
     kind: str
     @std.Json(omit_empty: true) edit: Option<PreparedEdit> = .None
+    @std.Json(omit_empty: true) command: Option<Command> = .None
     @std.Json(omit_empty: true) diagnostics: Vec<Diagnostic> = []
     @std.Json(rename: "isPreferred", omit_empty: true) is_preferred: Option<bool> = .None
     @std.Json(omit_empty: true) disabled: Option<DisabledAction> = .None
@@ -65,17 +148,22 @@ priv struct WireAction {
 @std.Json(transparent: true)
 priv struct RawData { @std.Json(raw: true) json: str }
 
-// Keep edit non-optional for callers, but leave it out of a deferred literal.
-// An editor would otherwise treat the empty edit as the complete action.
+// Keep edit non-optional for callers, but leave it out of deferred and
+// command-only literals. An editor would otherwise treat an empty edit on a
+// deferred action as complete.
 impl std.Json for CodeActionResult {
     fn to_json(x: Self, mut out: [u8], mut at: u64) {
         std.json.put(mut out, mut at, "{\"title\":")
         std.json.put_str(mut out, mut at, x.title)
         std.json.put(mut out, mut at, ",\"kind\":")
         std.json.put_str(mut out, mut at, x.kind)
-        if !x.is_deferred() {
+        if !x.is_deferred() && (!x.edit.changes.is_empty() || x.command.is_none()) {
             std.json.put(mut out, mut at, ",\"edit\":")
             std.Json.to_json(x.edit, mut out, mut at)
+        }
+        if x.command is .Some(command) {
+            std.json.put(mut out, mut at, ",\"command\":")
+            std.Json.to_json(command, mut out, mut at)
         }
         if !x.diagnostics.is_empty() {
             std.json.put(mut out, mut at, ",\"diagnostics\":")
@@ -103,12 +191,12 @@ impl std.Json for CodeActionResult {
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CodeActionResult fails { std.json.Bad } {
         let start = at
         let wire: WireAction = std.Json.from_json_at(bytes, mut at, depth)?
-        if wire.edit.is_none() && wire.data_json.is_empty() {
-            fail std.json.Bad { at: start, field: .Some("edit"), expected: "edit or data", found: .Missing }
+        if wire.edit.is_none() && wire.command.is_none() && wire.data_json.is_empty() {
+            fail std.json.Bad { at: start, field: .Some("edit"), expected: "edit, command or data", found: .Missing }
         }
         CodeActionResult {
             title: move wire.title, kind: move wire.kind, edit: move wire.edit ?? PreparedEdit { changes: [] }
-            diagnostics: move wire.diagnostics, is_preferred: wire.is_preferred
+            command: move wire.command, diagnostics: move wire.diagnostics, is_preferred: wire.is_preferred
             disabled: move wire.disabled, data_json: move wire.data_json
         }
     }
@@ -168,6 +256,25 @@ priv struct ActionFailure {
     data: Option<JsonValue> = .None
 }
 
+priv fn validate_action_command(command: Command) fails { ActionFailure } {
+    if !action_label(command.title) {
+        fail ActionFailure { message: "Expected a single-line command title" }
+    }
+    if !action_label(command.command) || command.command.trim() != command.command {
+        fail ActionFailure { message: "Expected a valid command identifier" }
+    }
+    if command.tooltip is .Some(tip) && !action_label(tip) {
+        fail ActionFailure { message: "Expected a single-line command tooltip" }
+    }
+    if command.arguments is .Some(args) {
+        for arg in args {
+            if arg.raw.len() > MAX_MESSAGE_BYTES || (try jsonrpc.validate_json_value_bytes(arg.raw)).is_err() {
+                fail ActionFailure { message: "Expected valid JSON command arguments" }
+            }
+        }
+    }
+}
+
 priv fn checked_action_edit(workspace: Workspace, move edit: WorkspaceEdit)
     -> PreparedEdit from {} fails { ActionFailure } {
     workspace.prepare_edit(move edit) catch {
@@ -176,40 +283,70 @@ priv fn checked_action_edit(workspace: Workspace, move edit: WorkspaceEdit)
     }
 }
 
-priv fn prepare_action(move action: CodeAction, context: CodeActionContext, ctx: Context,
-    kinds: Vec<str>, prefs: Presentation) -> Option<CodeActionResult> fails { ActionFailure } {
+priv fn offer_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context, context: CodeActionContext,
+    move action: CodeAction, prefs: Presentation) -> Option<CodeActionResult> fails { ActionFailure } {
     if !action_label(action.title) { fail ActionFailure { message: "Expected a single-line title" } }
-    if !advertised_kind(kinds, action.kind) { fail ActionFailure { message: "Expected an advertised kind" } }
+    if !advertised_kind(handlers.code_action_kinds, action.kind) {
+        fail ActionFailure { message: "Expected an advertised kind" }
+    }
     let disabled: Option<DisabledAction> = .None
     if action.disabled_reason is .Some(reason) {
         if !action_label(reason) { fail ActionFailure { message: "Expected a single-line disabled reason" } }
-        if !prefs.actions.disabled { return .None }
+        if !prefs.actions.disabled || !(prefs.actions.mode is .Literals) { return .None }
         disabled = .Some(DisabledAction { reason: reason.clone() })
     }
     if !context.allows(action.kind) { return .None }
     // Disabled literals still satisfy the edit-or-command contract with
-    // an empty edit. A disabled choice must never carry live replacements.
+    // an empty edit. A disabled choice must never carry live edits or commands.
+    if disabled.is_some() {
+        let diagnostics = move action.diagnostics
+        adapt_diagnostics(mut diagnostics, prefs.diagnostics)
+        return .Some(CodeActionResult {
+            title: move action.title, kind: move action.kind, diagnostics
+            edit: PreparedEdit { changes: [] }, command: .None
+            is_preferred: .None, disabled, data_json: ""
+        })
+    }
+    if action.command is .Some(command) { validate_action_command(command)? }
+    let has_edit = !action.edit.proposals.is_empty()
+    if has_edit { action.data_json = "" }
     let deferred = !action.data_json.is_empty()
-    let edit = if disabled.is_some() || deferred { PreparedEdit { changes: [] } }
-        else { checked_action_edit(ctx.workspace, move action.edit)? }
-    let data_json = if deferred {
-        let check = action_check(ctx.document, action.title, action.kind, action.data_json)
-        sealed_data(ctx.document, move check, action.data_json)
-    } else { "" }
-    let preferred = action.is_preferred && prefs.actions.preferred && disabled.is_none()
+    if deferred && !valid_assist_data(action.data_json) {
+        fail ActionFailure { message: "Invalid deferred action data" }
+    }
+    let can_edit = prefs.actions.mode is .Literals && prefs.actions.edits
+    let edit = PreparedEdit { changes: [] }
+    let data_json = ""
+    if has_edit {
+        edit = checked_action_edit(ctx.workspace, move action.edit)?
+        // Never silently drop an edit, even when the action also has a command.
+        if !can_edit { return .None }
+    } else if deferred {
+        if handlers.resolve_code_action.is_none() {
+            fail ActionFailure { message: "Deferred edit has no resolver" }
+        }
+        // Never downgrade a deferred edit (+ command) to a command-only action.
+        if !can_edit { return .None }
+        if ctx.resolution.action_edit {
+            let check = action_check(ctx.document, action.title, action.kind, action.command, action.data_json)
+            data_json = sealed_data(ctx.document, move check, action.data_json)
+        } else {
+            if !settle_action(mut service, handlers, ctx, mut action)? { return .None }
+            edit = checked_action_edit(ctx.workspace, move action.edit)?
+        }
+    } else if action.command.is_none() {
+        edit = checked_action_edit(ctx.workspace, move action.edit)?
+    }
+    // Command-backed actions are never marked preferred, preventing automatic execution.
+    let preferred = action.is_preferred && prefs.actions.preferred && action.command.is_none()
     let diagnostics = move action.diagnostics
     adapt_diagnostics(mut diagnostics, prefs.diagnostics)
     .Some(CodeActionResult {
         title: move action.title, kind: move action.kind, diagnostics, edit
+        command: move action.command
         is_preferred: if preferred { .Some(true) } else { .None }
-        disabled, data_json
+        disabled: .None, data_json
     })
-}
-
-priv fn offer_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context, context: CodeActionContext,
-    move action: CodeAction, prefs: Presentation) -> Option<CodeActionResult> fails { ActionFailure } {
-    if !settle_action(mut service, handlers, ctx, context, mut action)? { return .None }
-    prepare_action(move action, context, ctx, handlers.code_action_kinds, prefs)?
 }
 
 priv fn encode_actions<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<CodeAction>>, context: CodeActionContext,
@@ -249,6 +386,14 @@ priv fn encode_actions<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<C
                 for i in 0..results.len() { results[i].is_preferred = .None }
                 let noun = if rejected == 1 { "action" } else { "actions" }
                 client.log_message(.Warning, "Skipped $rejected invalid $noun. ${problem.message}.")
+            }
+            if prefs.actions.mode is .LegacyCommands {
+                let commands: Vec<Command> = []
+                for item in move results {
+                    if item.command is .Some(command) { commands.push(move command) }
+                }
+                jsonrpc.encode_result_into(id, commands, mut out)
+                return
             }
             jsonrpc.encode_result_into(id, results, mut out)
         },
