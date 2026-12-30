@@ -105,9 +105,30 @@ error. Heme then forgets the prompts, the token and the offered capabilities,
 and ignores late answers. Clear any IDs you saved when the hook runs again.
 Request IDs are not reused by the next attempt.
 
-`TestClient` completes the whole handshake, so `messages()` first holds the
-messages from the `initialize` and `initialized` handlers together. Use
-`Server.handle` to test a work-done token or messages sent before a rejection.
+`TestClient.new` and `TestClient.with_options` complete the whole handshake, so
+`messages()` first holds the messages from the `initialize` and `initialized`
+handlers together. To inspect capabilities, settings, state, work-done progress
+or prompts before `initialized`, start the handshake with
+`TestClient.initialize(move server, move options)` and send `initialized()`
+explicitly once ready. To inspect an `initialize` error alongside any
+pre-rejection messages and server state, or to retry on the same server, use
+`TestClient.try_initialize(move server, move options)`. The [consumer test](../tests/consumer/lifecycle_tests.blood)
+checks a failed configuration, fixes it and answers a prompt on the next attempt.
+
+```blood
+let failed = heme.TestClient.try_initialize(move server, move bad).into_failure()?
+assert failed.error.data<RetryHint>()?.get()?.retry
+assert failed.pending_client_requests() == 0
+let editor = failed.retry(move good).into_client()?
+assert editor.capabilities().encoding == "utf-8"
+editor.initialized()?
+```
+
+`into_failure()` fails the test if the server accepted the first attempt.
+`into_client()` propagates a rejection as a `TestError`. Each editor action
+replaces `messages()`, so inspect prompts before sending the next message.
+Invalid JSON syntax in a verbatim test option is a local `TestError.Unexpected`.
+To send a malformed envelope, use `Server.handle`.
 
 ### Result data
 

@@ -2,6 +2,8 @@
 
 `heme.TestClient` runs your server in the test process. It initializes a session, sends JSON-RPC messages through the server dispatcher and decodes replies into Blood values. Use the same function to build the server in your executable and your tests.
 
+For the usual handshake, call `TestClient.new`. Use [two-phase initialization](lifecycle.md#messages-during-initialize) when a test needs to answer an early prompt or retry a rejected configuration on the same server.
+
 ## Replace two occurrences in one edit
 
 Add `edit_tests.blood` beside the [README hover server](../README.md#build-your-first-server). Run `blood test --frozen` or `blood test --frozen --engine vm`.
@@ -59,7 +61,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 
 | Task | Methods |
 | --- | --- |
-| [Set up an editor](test-profiles.md) | `new`, `with_options`, `capabilities`, `server_info`, `reports_work_done`, `set_trace`, `shutdown`, `exit_code` |
+| [Set up an editor](test-profiles.md) | `new`, `with_options`, `initialize`, `try_initialize`, `initialized`, `capabilities`, `server_info`, `reports_work_done`, `set_trace`, `shutdown`, `exit_code` |
 | [Inspect the last exchange](client.md) | `messages`, `diagnostics`, `state`, `workspace`, `pending_client_requests` |
 | [Open and edit text](editing.md) | `open`, `open_at`, `find`, `find_nth`, `change`, `change_content`, `replace`, `close` |
 | [Compare edits with a clean open](verify-provider.md#compare-edits-with-a-clean-open) | `check_rebuild` |

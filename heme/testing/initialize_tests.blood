@@ -1,0 +1,1138 @@
+namespace heme
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct TwoPhaseRetryData { retry: bool }
+
+@derive(Eq, Show, std.Json)
+priv struct TwoPhaseExperimental {
+    attempt: u64
+    profile: str
+}
+
+@derive(std.Json)
+priv struct TwoPhaseConfig {
+    mode: str
+    ask_prompt: bool = false
+    prompt_timeout: bool = false
+    finish_progress: bool = false
+    follow_up_prompt: bool = false
+    @std.Json(omit_empty: true) custom_code: Option<i32> = .None
+    @std.Json(omit_empty: true) custom_message: Option<str> = .None
+    @std.Json(omit_empty: true) retry: Option<bool> = .None
+    override_info: bool = false
+    fail_shutdown: bool = false
+}
+
+@derive(Copy, std.Json)
+priv struct TwoPhaseSetting { width: u32 }
+
+@derive(Copy, std.Json)
+priv struct TwoPhasePatchHoverDynamic {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool
+}
+
+@derive(Copy, std.Json)
+priv struct TwoPhasePatchTextHover {
+    hover: TwoPhasePatchHoverDynamic
+}
+
+priv struct TwoPhaseState {
+    init_calls: u64 = 0
+    ready_calls: u64 = 0
+    shutdown_calls: u64 = 0
+    hover_calls: u64 = 0
+    custom_req_calls: u64 = 0
+    custom_note_calls: u64 = 0
+    progress_events: u64 = 0
+    progress_cancels: u64 = 0
+    prompts: Vec<i64> = []
+    replies: Vec<str> = []
+    follow_up_on_reply: bool = false
+    fail_shutdown: bool = false
+    expired_token: Option<ProgressToken> = .None
+    response_saw_not_ready: bool = false
+    response_saw_expired_token: bool = false
+    config_id: Option<i64> = .None
+    hover_reg_id: Option<i64> = .None
+    init_cancelled_seen: bool = false
+    last_support: ClientFeatures = ClientFeatures {}
+}
+
+priv fn two_phase_init(mut s: TwoPhaseState, workspace: Workspace, mut reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    s.init_calls += 1
+    s.last_support = client.support()
+    s.init_cancelled_seen = workspace.is_cancelled()
+    let config = workspace.settings.checked_options<TwoPhaseConfig>()? ?? TwoPhaseConfig { mode: "accept" }
+    s.follow_up_on_reply = config.follow_up_prompt
+    s.fail_shutdown = config.fail_shutdown
+
+    client.log_message(.Info, "init #${s.init_calls}")
+    // Diagnostics published during initialize must be dropped.
+    client.publish_unversioned("untitled:early", move [])
+    let token = client.work_done_token()
+    s.expired_token = token.clone()
+    if token is .Some(t) {
+        let begin = WorkDoneProgressBegin { title: "Boot #${s.init_calls}", percentage: .Some(0) }
+        let _ = try client.progress_begin(t, begin)
+        let _ = try client.progress_report(t, WorkDoneProgressReport { percentage: .Some(50) })
+        if config.finish_progress {
+            let _ = try client.progress_end(t, .Some("Finished"))
+        }
+    }
+    if config.ask_prompt {
+        let yes = MessageActionItem.new("Yes")
+        yes.set_data(s.init_calls)
+        if (try client.show_message_request(.Warning, "Proceed?", move [move yes])) is .Ok(id) {
+            if config.prompt_timeout { let _ = client.set_timeout(id, 2500) }
+            s.prompts.push(id)
+        }
+    }
+    if config.mode == "refuse" {
+        let code = config.custom_code ?? REQUEST_FAILED
+        let message = config.custom_message ?? "Refused #${s.init_calls}"
+        return .Err(InitializeError { message, code, retry: config.retry })
+    }
+    if config.mode == "broken" {
+        reply.set_experimental(Broken {})
+        return .Ok(())
+    }
+    if config.override_info {
+        reply.server_info = .Some(ServerInfo { name: "TwoPhase", version: .Some("2.${s.init_calls}") })
+    }
+    let profile_tag = if client.support().configuration { "rich" } else { "plain" }
+    reply.set_experimental(TwoPhaseExperimental { attempt: s.init_calls, profile: profile_tag })
+    .Ok(())
+}
+
+priv fn two_phase_ready(mut s: TwoPhaseState, workspace: Workspace, mut client: Client) {
+    s.ready_calls += 1
+    client.log_message(.Info, "ready #${s.ready_calls}")
+    let _ = try client.log_trace("ready trace", .Some("enc=${workspace.encoding.name()}"))
+    if client.support().configuration {
+        let item = ConfigurationItem { section: .Some("twoPhase") }
+        if (try client.configuration(move [move item])) is .Ok(id) { s.config_id = .Some(id) }
+    }
+    if client.uses_dynamic_registration(.Hover) {
+        if (try client.register_provider("dyn-hover", .Hover)) is .Ok(id) { s.hover_reg_id = .Some(id) }
+    }
+}
+
+priv fn two_phase_response(mut s: TwoPhaseState, _workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    let label = if reply.timed_out() {
+        "timeout"
+    } else if reply.error is .Some(err) {
+        "err:${err.code}:${err.message}"
+    } else if reply.is_null() {
+        "null"
+    } else if (reply.selected_action() ?? .None) is .Some(item) {
+        "action:${item.title}"
+    } else {
+        "other"
+    }
+    s.replies.push("${reply.id}:${reply.method}:$label")
+
+    // Check pre-ready restrictions inside Handlers.response before initialized.
+    if s.ready_calls == 0 {
+        if (try client.send_request_no_params("test/forbidden")) is .Err(.NotReady) {
+            s.response_saw_not_ready = true
+        }
+        if s.expired_token is .Some(token) {
+            if (try client.progress(token, "Late")) is .Err(.InvalidProgress) {
+                s.response_saw_expired_token = true
+            }
+        }
+        client.publish_unversioned("untitled:from-response", move [])
+    }
+    client.log_message(.Info, "reply:${reply.id}")
+
+    if s.follow_up_on_reply && reply.method == "window/showMessageRequest" {
+        s.follow_up_on_reply = false
+        if (try client.show_message_request(.Info, "Confirm?", move [MessageActionItem.new("Ok")])) is .Ok(next_id) {
+            s.prompts.push(next_id)
+        }
+    }
+}
+
+priv fn two_phase_shutdown(mut s: TwoPhaseState, _workspace: Workspace, mut client: Client)
+    -> Result<(), ShutdownError> {
+    s.shutdown_calls += 1
+    client.log_message(.Info, "shutdown #${s.shutdown_calls}")
+    if s.fail_shutdown {
+        return .Err(ShutdownError { message: "Cleanup failed" })
+    }
+    .Ok(())
+}
+
+priv fn two_phase_hover(mut s: TwoPhaseState, ctx: Context, _pos: Position, mut _client: Client) -> Answer<Hover> {
+    s.hover_calls += 1
+    if ctx.workspace.encoding is .Utf8 {
+        return .Value(Hover { text: "utf8:${ctx.document.text()}", markdown: .Some("**utf8**") })
+    }
+    .Value(Hover { text: "hover:${ctx.document.text()}", markdown: .Some("**hover**") })
+}
+
+priv fn two_phase_progress(mut s: TwoPhaseState, _w: Workspace, _p: ProgressParams<JsonValue>, mut _c: Client) {
+    s.progress_events += 1
+}
+
+priv fn two_phase_progress_cancel(mut s: TwoPhaseState, _w: Workspace, _t: ProgressToken, mut _c: Client) {
+    s.progress_cancels += 1
+}
+
+priv fn two_phase_custom_req(mut s: TwoPhaseState, _w: Workspace, _p: CustomParams, mut _c: Client) -> CustomReply {
+    s.custom_req_calls += 1
+    CustomReply.value(s.custom_req_calls)
+}
+
+priv fn two_phase_custom_note(mut s: TwoPhaseState, _w: Workspace, _p: CustomParams, mut _c: Client) {
+    s.custom_note_calls += 1
+}
+
+priv fn two_phase_server(dynamic_hover: bool = false, with_work_done: bool = true) -> Server<TwoPhaseState>
+    fails { CustomRouteError } {
+    let handlers = Handlers<TwoPhaseState> {
+        server_info: .Some(ServerInfo { name: "TwoPhase", version: .Some("1.0") })
+        initialize: .Some(two_phase_init)
+        initialized: .Some(two_phase_ready)
+        shutdown: .Some(two_phase_shutdown)
+        response: .Some(two_phase_response)
+        progress: .Some(two_phase_progress)
+        work_done_progress_cancel: .Some(two_phase_progress_cancel)
+        hover: .Some(two_phase_hover)
+        work_done_progress: if with_work_done { [.Hover] } else { [] }
+        dynamic_providers: if dynamic_hover { [.Hover] } else { [] }
+    }
+    handlers.custom_request("twoPhase/ping", two_phase_custom_req)?
+    handlers.custom_notification("twoPhase/note", two_phase_custom_note)?
+    Server.new(move TwoPhaseState {}, move handlers)
+}
+
+priv fn msg_methods(messages: [TestMessage]) -> Vec<str> {
+    let out: Vec<str> = []
+    for msg in messages { out.push(msg.method.clone()) }
+    out
+}
+
+test "two-phase initialize exposes capabilities, settings, state, work-done and messages before initialized" {
+    let options = TestOptions {
+        profile: .Modern
+        trace: .Verbose
+        encoding: .Utf8
+        prefer_markdown: true
+        root_uri: .Some("file:///workspace")
+        folders: .Some([WorkspaceFolder { uri: "file:///workspace", name: "ws" }])
+        locale: .Some("ja-JP")
+        client_info: .Some(ClientInfo { name: "TwoPhaseEditor", version: .Some("9") })
+        work_done_token: .Some(.String("init-work"))
+    }
+    options.set_initialization_options(TwoPhaseConfig {
+        mode: "accept", ask_prompt: true, override_info: true
+    })
+
+    let client = TestClient.initialize(two_phase_server()?, move options)?
+
+    // Inspect negotiated initialize result before initialized.
+    assert client.capabilities().encoding == "utf-8"
+    assert client.capabilities().hover == .Some(true)
+    assert client.capabilities().definition.is_none()
+    assert client.reports_work_done(.Hover) && !client.reports_work_done(.Definition)
+    let exp = client.capabilities().experimental<TwoPhaseExperimental>()?.get()?
+    assert exp == TwoPhaseExperimental { attempt: 1, profile: "rich" }
+    let info = client.server_info().get()?
+    assert info.name == "TwoPhase" && info.version == .Some("2.1")
+
+    // Inspect settings, state and pending server requests before initialized.
+    let ws = client.workspace()
+    assert ws.encoding == .Utf8 && ws.documents.len() == 0
+    assert ws.settings.root_uri == .Some("file:///workspace")
+    assert ws.settings.locale == .Some("ja-JP")
+    assert ws.settings.trace == .Verbose
+    assert ws.settings.client_info is .Some(ci) && ci.name == "TwoPhaseEditor" && ci.version == .Some("9")
+    assert ws.settings.folders is .Some(fs) && fs.len() == 1 && fs[0].name == "ws"
+    assert ws.settings.options<TwoPhaseConfig>()?.get()?.mode == "accept"
+    assert client.state().init_calls == 1 && client.state().ready_calls == 0
+    assert client.pending_client_requests() == 1
+    assert client.exit_code().is_none()
+
+    // Inspect messages emitted during initialize (diagnostics dropped, progress auto-closed).
+    assert client.diagnostics("untitled:early").is_none()
+    assert msg_methods(client.messages()) == [
+        "window/logMessage", "$/progress", "$/progress", "window/showMessageRequest", "$/progress"
+    ]
+    assert client.messages()[0].params<WindowMessage>()?.message == "init #1"
+    let p_begin = client.messages()[1].params<ProgressParams<JsonValue>>()?
+    assert p_begin.token == .String("init-work") && p_begin.value.raw.contains(r#""kind":"begin""#)
+    let p_end = client.messages()[4].params<ProgressParams<JsonValue>>()?
+    assert p_end.token == .String("init-work") && p_end.value.raw == r#"{"kind":"end"}"#
+    let prompt_id = client.messages()[3].id.get()?
+    assert prompt_id == 1
+
+    // Send initialized explicitly once: messages() now contains only Handlers.initialized output.
+    client.initialized()?
+    assert client.state().ready_calls == 1
+    assert msg_methods(client.messages()) == ["window/logMessage", "$/logTrace", "workspace/configuration"]
+    assert client.messages()[0].params<WindowMessage>()?.message == "ready #1"
+    let trace = client.messages()[1].params<TraceMessage>()?
+    assert trace.message == "ready trace" && trace.verbose == .Some("enc=utf-8")
+    let cfg_id = client.messages()[2].id.get()?
+    assert cfg_id == 2 && client.pending_client_requests() == 2
+
+    // Calling initialized() a second time is rejected and clears stale messages.
+    assert (try client.initialized()) == .Err(.Unexpected("initialized has already been sent"))
+    assert client.messages().is_empty() && client.state().ready_calls == 1
+
+    // Raw duplicate initialized notification on the wire is silent and never re-runs the hook.
+    client.notify("initialized", EmptyParams {})?
+    assert client.messages().is_empty() && client.state().ready_calls == 1
+
+    // Answer both server requests (the prompt from initialize and configuration from initialized).
+    client.respond(prompt_id, MessageActionItem.new("Yes"))?
+    let cfg_reply: Vec<TwoPhaseSetting> = [TwoPhaseSetting { width: 100 }]
+    client.respond(cfg_id, cfg_reply)?
+    assert client.pending_client_requests() == 0
+
+    // Normal ready operation uses the negotiated encoding and Markdown preference.
+    client.open("untitled:doc", "text", "hi")?
+    let answer = client.hover("untitled:doc", pos(0, 0))?.get()?
+    assert answer.contents.kind == "markdown" && answer.contents.value == "**utf8**"
+    assert (try client.definition("untitled:doc", pos(0, 0))) is .Err(.Rejected { code: -32601, .. })
+    client.shutdown()?
+    assert client.exit_code() == .Some(0) && client.state().shutdown_calls == 1
+}
+
+test "two-phase initialize supports answering, chaining, failing and timing out server prompts before initialized" {
+    // 1. Answer initial prompt before initialized, trigger a follow-up prompt, answer it with error+data.
+    let options = TestOptions {
+        profile: .Modern
+        work_done_token: .Some(.Integer(77))
+    }
+    options.set_initialization_options(TwoPhaseConfig {
+        mode: "accept", ask_prompt: true, finish_progress: true, follow_up_prompt: true
+    })
+    let client = TestClient.initialize(two_phase_server()?, move options)?
+    // Explicit progress_end emits no duplicate end notification.
+    assert msg_methods(client.messages()) == [
+        "window/logMessage", "$/progress", "$/progress", "$/progress", "window/showMessageRequest"
+    ]
+    assert client.messages()[1].params<ProgressParams<JsonValue>>()?.token == .Integer(77)
+    assert client.messages()[3].params<ProgressParams<JsonValue>>()?.value.raw.contains(r#""Finished""#)
+    let first_prompt = client.messages()[4].id.get()?
+    assert first_prompt == 1 && client.pending_client_requests() == 1
+
+    // Answer first prompt before initialized: response handler stays restricted and issues follow-up prompt id 2.
+    client.respond(first_prompt, MessageActionItem.new("Yes"))?
+    assert client.state().ready_calls == 0
+    assert client.state().response_saw_not_ready && client.state().response_saw_expired_token
+    assert client.diagnostics("untitled:from-response").is_none()
+    assert msg_methods(client.messages()) == ["window/logMessage", "window/showMessageRequest"]
+    let second_prompt = client.messages()[1].id.get()?
+    assert second_prompt == 2 && client.pending_client_requests() == 1
+
+    // Duplicate/late answer to first prompt and unknown id are completely silent.
+    client.respond_null(first_prompt)?
+    assert client.messages().is_empty() && client.state().replies.len() == 1
+    client.respond_null(999)?
+    assert client.messages().is_empty() && client.state().replies.len() == 1
+
+    // Answer second prompt with structured error before initialized.
+    client.respond_error_with_data(second_prompt, -32050, "Dismissed", TwoPhaseRetryData { retry: false })?
+    assert client.pending_client_requests() == 0
+    assert client.state().replies == ["1:window/showMessageRequest:action:Yes", "2:window/showMessageRequest:err:-32050:Dismissed"]
+    assert msg_methods(client.messages()) == ["window/logMessage"]
+
+    // Now transition to ready.
+    client.initialized()?
+    assert client.state().ready_calls == 1
+    client.shutdown()?
+
+    // 2. Timeout a limited prompt before initialized: no $/cancelRequest emitted, late reply ignored.
+    let timeout_opts = TestOptions {}
+    timeout_opts.set_initialization_options(TwoPhaseConfig {
+        mode: "accept", ask_prompt: true, prompt_timeout: true
+    })
+    let timed = TestClient.initialize(two_phase_server()?, move timeout_opts)?
+    let limited_id = timed.messages()[1].id.get()?
+    assert timed.pending_client_requests() == 1
+    timed.timeout(limited_id)?
+    assert timed.pending_client_requests() == 0
+    assert msg_methods(timed.messages()) == ["window/logMessage"]
+    assert timed.state().replies == ["1:window/showMessageRequest:timeout"]
+    assert timed.state().response_saw_not_ready
+    timed.respond_error(limited_id, -1, "Too late")?
+    assert timed.messages().is_empty() && timed.state().replies.len() == 1
+    timed.initialized()?
+    timed.shutdown()?
+}
+
+test "try_initialize preserves error, pre-rejection messages, state and server across retries" {
+    let server = two_phase_server()?
+
+    // Attempt 1: hook refuses with retry: true after logging, progress and a prompt (id 1).
+    let opts1 = TestOptions {
+        profile: .Modern
+        trace: .Verbose
+        encoding: .Utf8
+        root_uri: .Some("file:///rejected")
+        work_done_token: .Some(.String("attempt-1"))
+    }
+    opts1.set_initialization_options(TwoPhaseConfig {
+        mode: "refuse", ask_prompt: true, retry: .Some(true)
+    })
+    let fail1 = TestClient.try_initialize(move server, move opts1).into_failure()?
+    assert fail1.error is .Rejected { code: REQUEST_FAILED, message, .. } && message == "Refused #1"
+    assert fail1.error.data<TwoPhaseRetryData>()?.get()? == TwoPhaseRetryData { retry: true }
+    assert msg_methods(fail1.messages()) == [
+        "window/logMessage", "$/progress", "$/progress", "window/showMessageRequest", "$/progress"
+    ]
+    assert fail1.messages()[3].id == .Some(1)
+    for msg in fail1.messages() { assert msg.publication.is_none() }
+    assert fail1.state().init_calls == 1 && fail1.state().prompts == [1i64]
+    assert fail1.workspace().settings.root_uri.is_none() && fail1.workspace().encoding == .Utf16
+    assert fail1.workspace().settings.trace == .Off
+    assert fail1.pending_client_requests() == 0 && fail1.exit_code().is_none()
+
+    // Attempt 2: custom code + empty message fallback + retry: false.
+    let opts2 = TestOptions {}
+    opts2.set_initialization_options(TwoPhaseConfig {
+        mode: "refuse", custom_code: .Some(77), custom_message: .Some(""), retry: .Some(false)
+    })
+    let fail2 = fail1.retry(move opts2).into_failure()?
+    assert fail2.error is .Rejected { code: 77, message, .. } && message == "Initialization failed"
+    assert fail2.error.data<TwoPhaseRetryData>()?.get()? == TwoPhaseRetryData { retry: false }
+    assert msg_methods(fail2.messages()) == ["window/logMessage"]
+    assert fail2.state().init_calls == 2
+
+    // Attempt 3: checked_options rejects wrong option type with -32602.
+    let opts3 = TestOptions { initialization_options_json: r#"{"mode":123}"# }
+    let fail3 = fail2.retry(move opts3).into_failure()?
+    assert fail3.error is .Rejected { code: INVALID_PARAMS, message, .. } && message.contains("mode")
+    assert fail3.messages().is_empty() && fail3.state().init_calls == 3
+
+    // Attempt 4: broken experimental encoder produces -32603 after pre-error messages & progress end.
+    let opts4 = TestOptions { work_done_token: .Some(.Integer(4)) }
+    opts4.set_initialization_options(TwoPhaseConfig { mode: "broken", ask_prompt: true })
+    let fail4 = fail3.retry(move opts4).into_failure()?
+    assert fail4.error is .Rejected { code: -32603, message, data: .None } && message == "Invalid initialization result"
+    assert msg_methods(fail4.messages()) == [
+        "window/logMessage", "$/progress", "$/progress", "window/showMessageRequest", "$/progress"
+    ]
+    assert fail4.messages()[3].id == .Some(2)
+    assert fail4.pending_client_requests() == 0 && fail4.state().init_calls == 4
+
+    // Attempt 5: malformed wire capabilities (-32602) never reach the hook.
+    let opts5 = TestOptions { capabilities_json: .Some("4") }
+    let fail5 = fail4.retry(move opts5).into_failure()?
+    assert fail5.error is .Rejected { code: INVALID_PARAMS, .. }
+    assert fail5.messages().is_empty() && fail5.state().init_calls == 4
+
+    // Attempt 6: malformed client-side JSON fails as Unexpected and preserves server untouched.
+    let opts6 = TestOptions { capabilities_json: .Some("{") }
+    let fail6 = fail5.retry(move opts6).into_failure()?
+    assert fail6.error is .Unexpected(_) && fail6.messages().is_empty() && fail6.state().init_calls == 4
+
+    // Attempt 7: invalid capability patch on non-object base fails as Unexpected and preserves server.
+    let opts7 = TestOptions { capabilities_json: .Some("4") }
+    opts7.patch_capability_group(.TextDocument, TwoPhasePatchTextHover {
+        hover: TwoPhasePatchHoverDynamic { dynamic_registration: true }
+    })?
+    let fail7 = fail6.retry(move opts7).into_failure()?
+    assert fail7.error is .Unexpected(_) && fail7.messages().is_empty() && fail7.state().init_calls == 4
+
+    // Attempt 8: Minimal editor succeeds on the same server; no capabilities or trace leak, prompt ID is 3.
+    let opts8 = TestOptions { profile: .Minimal }
+    opts8.set_initialization_options(TwoPhaseConfig { mode: "accept", ask_prompt: true })
+    let attempt = fail7.retry(move opts8)
+    assert attempt is .Accepted
+    let client = attempt.into_client()?
+    assert client.state().init_calls == 5 && client.state().prompts == [1i64, 2i64, 3i64]
+    assert client.state().last_support == ClientFeatures {}
+    assert client.capabilities().experimental<TwoPhaseExperimental>()?.get()?.profile == "plain"
+    assert client.workspace().settings.trace == .Off && client.workspace().settings.root_uri.is_none()
+    assert client.messages()[1].id == .Some(3) && client.pending_client_requests() == 1
+    // Answers to retired prompts 1 and 2 from earlier failed attempts are ignored.
+    client.respond(1, MessageActionItem.new("Yes"))?
+    client.respond(2, MessageActionItem.new("Yes"))?
+    assert client.messages().is_empty() && client.state().replies.is_empty()
+    client.respond(3, MessageActionItem.new("Yes"))?
+    assert client.state().replies == ["3:window/showMessageRequest:action:Yes"]
+    client.initialized()?
+    client.shutdown()?
+
+    // Verify into_failure fails on Accepted and into_client fails with exact error on Failed.
+    let accepted = TestClient.try_initialize(two_phase_server()?)
+    assert (try accepted.into_failure()) is .Err(.Unexpected(_))
+    let bad_opts = TestOptions { capabilities_json: .Some("4") }
+    let rejected = TestClient.try_initialize(two_phase_server()?, move bad_opts)
+    assert (try rejected.into_client()) is .Err(.Rejected { code: INVALID_PARAMS, .. })
+}
+
+test "two-phase initialize covers pre-ready refusals, silence, duplicates, shutdown and exit" {
+    let client = TestClient.initialize(two_phase_server()?)?
+
+    // Pre-ready requests (enabled, unregistered, custom, and initialized-as-request) get -32002.
+    assert (try client.hover("untitled:a", pos(0, 0))) is .Err(.Rejected { code: -32002, .. })
+    assert (try client.definition("untitled:a", pos(0, 0))) is .Err(.Rejected { code: -32002, .. })
+    assert (try client.request("twoPhase/ping", EmptyParams {})) is .Err(.Rejected { code: -32002, .. })
+    assert (try client.request("initialized", EmptyParams {})) is .Err(.Rejected { code: -32002, .. })
+    let pending = client.start_request("twoPhase/ping", EmptyParams {})?
+    assert client.has_response(pending)
+    assert (try client.take_response(pending)) is .Err(.Rejected { code: -32002, .. })
+
+    // Duplicate initialize request is rejected with -32600, not -32002, without re-running the hook.
+    assert (try client.request("initialize", EmptyParams {})) is .Err(.Rejected { code: -32600, .. })
+    assert client.state().init_calls == 1
+
+    // Pre-ready notifications are silent and ignored.
+    client.set_trace(.Verbose)?
+    assert client.messages().is_empty() && client.workspace().settings.trace == .Off
+    client.send_progress(.String("p"), 1u64)?
+    assert client.messages().is_empty() && client.state().progress_events == 0
+    client.cancel_progress(.String("p"))?
+    assert client.messages().is_empty() && client.state().progress_cancels == 0
+    client.notify("twoPhase/note", EmptyParams {})?
+    assert client.messages().is_empty() && client.state().custom_note_calls == 0
+    client.notify("$/cancelRequest", CancelClientRequest { id: 1 })?
+    assert client.messages().is_empty()
+    assert client.state().hover_calls == 0 && client.state().custom_req_calls == 0
+
+    // Raw notify("initialized") transitions server to Ready; subsequent client.initialized() is refused.
+    client.notify("initialized", EmptyParams {})?
+    assert client.state().ready_calls == 1
+    assert (try client.initialized()) == .Err(.Unexpected("initialized has already been sent"))
+    assert client.messages().is_empty() && client.state().ready_calls == 1
+    // Duplicate initialize in Ready is still -32600.
+    assert (try client.request("initialize", EmptyParams {})) is .Err(.Rejected { code: -32600, .. })
+    client.shutdown()?
+
+    // TestClient.new / with_options keep concatenated messages and refuse a second initialized().
+    let full_opts = TestOptions {}
+    full_opts.set_initialization_options(TwoPhaseConfig { mode: "accept", ask_prompt: true })
+    let full = TestClient.with_options(two_phase_server()?, move full_opts)?
+    assert msg_methods(full.messages()) == ["window/logMessage", "window/showMessageRequest", "window/logMessage"]
+    assert full.messages()[0].params<WindowMessage>()?.message == "init #1"
+    assert full.messages()[2].params<WindowMessage>()?.message == "ready #1"
+    assert (try full.initialized()) == .Err(.Unexpected("initialized has already been sent"))
+    assert full.messages().is_empty()
+    full.shutdown()?
+
+    // Shutdown before initialized retires pending prompts, runs shutdown hook, skips initialized, exits 0.
+    let stop_opts = TestOptions {}
+    stop_opts.set_initialization_options(TwoPhaseConfig { mode: "accept", ask_prompt: true })
+    let stopping = TestClient.initialize(two_phase_server()?, move stop_opts)?
+    assert stopping.pending_client_requests() == 1
+    let stop_reply = stopping.request("shutdown", EmptyParams {})?
+    assert stop_reply.decode<Option<u64>>()?.is_none()
+    assert stopping.pending_client_requests() == 0 && stopping.state().shutdown_calls == 1
+    assert stopping.state().ready_calls == 0
+    assert (try stopping.initialized()) == .Err(.Unexpected("Cannot send initialized after shutdown"))
+    // Raw initialized after shutdown is silent and does not run Handlers.initialized.
+    stopping.notify("initialized", EmptyParams {})?
+    assert stopping.messages().is_empty() && stopping.state().ready_calls == 0
+    stopping.notify("exit", EmptyParams {})?
+    assert stopping.exit_code() == .Some(0)
+    assert (try stopping.initialized()) == .Err(.Unexpected("The server has already exited"))
+
+    // Direct c.shutdown() before initialized completes cleanly with exit code 0.
+    let direct_stop = TestClient.initialize(two_phase_server()?)?
+    direct_stop.shutdown()?
+    assert direct_stop.exit_code() == .Some(0) && direct_stop.state().shutdown_calls == 1
+    assert direct_stop.state().ready_calls == 0
+    assert (try direct_stop.initialized()) == .Err(.Unexpected("The server has already exited"))
+
+    // Abrupt exit before initialized skips shutdown and exits with code 1.
+    let abrupt = TestClient.initialize(two_phase_server()?)?
+    abrupt.notify("exit", EmptyParams {})?
+    assert abrupt.exit_code() == .Some(1) && abrupt.state().shutdown_calls == 0 && abrupt.state().ready_calls == 0
+    assert (try abrupt.initialized()) == .Err(.Unexpected("The server has already exited"))
+
+    // Passing an already-initialized, shut-down or exited server to try_initialize fails cleanly.
+    let already_init = two_phase_server()?
+    let _ = already_init.handle(INIT)?
+    let dup_attempt = TestClient.try_initialize(move already_init).into_failure()?
+    assert dup_attempt.error is .Rejected { code: -32600, .. }
+    let recovered = dup_attempt.into_server()
+    let _ = recovered.handle(STOP)?
+    let stop_attempt = TestClient.try_initialize(move recovered).into_failure()?
+    assert stop_attempt.error is .Rejected { code: -32600, .. }
+    let exited_server = stop_attempt.into_server()
+    let _ = exited_server.handle(EXIT)?
+    let exit_attempt = TestClient.try_initialize(move exited_server).into_failure()?
+    assert exit_attempt.error == .Unexpected("The server has already exited")
+    assert exit_attempt.exit_code() == .Some(0)
+}
+
+test "two-phase initialize separates static capability negotiation from dynamic registration and cancellation" {
+    // Modern editor supports dynamic hover: static hover is absent in initialize; registration arrives in initialized.
+    let modern = TestClient.initialize(two_phase_server(true, true)?, move TestOptions { profile: .Modern })?
+    assert modern.capabilities().hover.is_none() && !modern.reports_work_done(.Hover)
+    assert (try modern.hover("untitled:a", pos(0, 0))) is .Err(.Rejected { code: -32002, .. })
+
+    // next_request options survive the initialized notification and apply to the next request.
+    modern.next_request(move TestRequestOptions { cancelled: true })?
+    modern.initialized()?
+    let reg_id = modern.state().hover_reg_id.get()?
+    assert modern.messages()[2].method == "client/registerCapability" && modern.messages()[2].id == .Some(reg_id)
+    // Before acknowledging dynamic registration, hover is still unregistered (-32601), or cancelled (-32800).
+    assert (try modern.hover("untitled:a", pos(0, 0))) is .Err(.Rejected { code: REQUEST_CANCELLED, .. })
+    assert (try modern.hover("untitled:a", pos(0, 0))) is .Err(.Rejected { code: -32601, .. })
+    modern.respond_null(reg_id)?
+    modern.open("untitled:a", "text", "ok")?
+    assert modern.hover("untitled:a", pos(0, 0))?.get()?.contents.value == "hover:ok"
+    modern.shutdown()?
+
+    // Minimal editor does not support dynamic registration: static hover with workDoneProgress is advertised in initialize.
+    let minimal = TestClient.initialize(two_phase_server(true, true)?, move TestOptions { profile: .Minimal })?
+    assert minimal.capabilities().hover == .Some(true) && minimal.reports_work_done(.Hover)
+    // Pre-cancelled duplicate initialize still returns -32600 (cannot be cancelled), pre-cancelled hover returns -32800.
+    minimal.next_request(move TestRequestOptions { cancelled: true })?
+    assert (try minimal.request("initialize", EmptyParams {})) is .Err(.Rejected { code: -32600, .. })
+    minimal.next_request(move TestRequestOptions { cancelled: true })?
+    assert (try minimal.hover("untitled:a", pos(0, 0))) is .Err(.Rejected { code: REQUEST_CANCELLED, .. })
+    // Pre-cancelled shutdown before initialized still succeeds (cannot be cancelled).
+    minimal.next_request(move TestRequestOptions { cancelled: true })?
+    assert minimal.request("shutdown", EmptyParams {})?.decode<Option<u64>>()?.is_none()
+    minimal.notify("exit", EmptyParams {})?
+    assert minimal.exit_code() == .Some(0)
+}
+
+test "lifecycle wire checks preserve exact ids, boundary integers, surrogate errors and notification silence" {
+    let s = two_phase_server()?
+    // Out-of-range id -> null id + -32600.
+    let huge = s.handle(INIT.replace(r#""1""#, "2147483648"))?
+    assert huge.len() == 1 && error_code(huge)? == -32600
+    std.json.Cursor.new(huge[0]).field("id")?.as_null()?
+    // Unpaired surrogate in initialize params -> preserves exact string id + -32602 in New.
+    let bad_unicode = r#"{"jsonrpc":"2.0","id":"u-1","method":"initialize","params":{"capabilities":{},"rootUri":"\ud83d"}}"#
+    let u_new = s.handle(bad_unicode)?
+    assert u_new.len() == 1 && error_code(u_new)? == INVALID_PARAMS.to_i64()
+    assert std.json.Cursor.new(u_new[0]).field("id")?.as_str()? == "u-1"
+    // Notification forms of initialize / shutdown are silent and change nothing.
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{}}}"#)?.is_empty()
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"shutdown"}"#)?.is_empty()
+    assert s.service.init_calls == 0 && s.service.shutdown_calls == 0
+
+    // Minimum signed 32-bit integer id succeeds on initialize.
+    let init = s.handle(INIT.replace(r#""1""#, "-2147483648"))?
+    assert init.len() == 2
+    assert std.json.Cursor.new(init[1]).field("id")?.as_i64()? == -2147483648i64
+    // In Initializing, unpaired surrogate on initialize gets -32600 (state check takes priority) with exact id.
+    let u_dup = s.handle(bad_unicode)?
+    assert u_dup.len() == 1 && error_code(u_dup)? == -32600
+    assert std.json.Cursor.new(u_dup[0]).field("id")?.as_str()? == "u-1"
+    // In Initializing, hover preserves exact string id and returns -32002.
+    let h = s.handle(HOVER.replace(r#""id":3"#, r#""id":"h-1""#))?
+    assert h.len() == 1 && error_code(h)? == -32002
+    assert std.json.Cursor.new(h[0]).field("id")?.as_str()? == "h-1"
+    // Shutdown preserves max signed 32-bit integer id.
+    let stop = s.handle(STOP.replace(r#""id":2"#, r#""id":2147483647"#))?
+    assert stop.len() == 2 && std.json.Cursor.new(stop[1]).field("id")?.as_i64()? == 2147483647i64
+    assert s.handle(EXIT)?.is_empty() && s.exit_code() == .Some(0)
+}
+
+@tag("native")
+test "oversized initialize fails cleanly on try_initialize and cancelled handle_cancellable still completes initialize" {
+    let server = two_phase_server()?
+    let huge = TestOptions { initialization_options_json: "\"${"a".repeat(MAX_MESSAGE_BYTES)}\"" }
+    let failed = TestClient.try_initialize(move server, move huge).into_failure()?
+    assert failed.error == .Unexpected("Encoded message exceeds 16 MiB")
+    assert failed.messages().is_empty() && failed.state().init_calls == 0
+    let ok = failed.retry().into_client()?
+    ok.initialized()?
+    ok.shutdown()?
+
+    // Already-cancelled handle_cancellable cannot cancel initialize, still ends progress and reports is_cancelled().
+    let s = two_phase_server()?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let wire = r#"{"jsonrpc":"2.0","id":"c1","method":"initialize","params":{"capabilities":{},"workDoneToken":"w"}}"#
+    let replies = s.handle_cancellable(wire, flag)?
+    assert replies.len() == 5
+    assert std.json.Cursor.new(replies[4]).field("id")?.as_str()? == "c1"
+    assert std.json.Cursor.new(replies[4]).field("result")?.field("capabilities")?.kind()? is .Object
+    assert s.service.init_cancelled_seen
+}
+
+// --- Differential verification with verify.check_compare and negative controls ---
+
+@derive(Copy, Eq, Show)
+priv enum TrialAttemptKind { Accept, RefuseRetry, RefuseNoRetry, BrokenExp, MalformedCaps, BadJsonOpts }
+
+@derive(Copy, Eq, Show)
+priv enum TrialToken { None, Text, Num }
+
+@derive(Copy, Eq, Show)
+priv enum PreReadyStep {
+    AnswerPrompt, StaleAnswer, TimeoutPrompt, Hover, Unregistered, DupInit, SetTrace, SendProgress
+    CancelHover, CancelDupInit
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClosingKind { InitializedThenWork, ShutdownDirect, ShutdownThenRawInit, ExitAbrupt }
+
+@derive(Copy, Show)
+priv struct TrialAttempt {
+    kind: TrialAttemptKind
+    profile: TestProfile
+    encoding: Encoding
+    token: TrialToken
+    ask_prompt: bool
+    finish_progress: bool
+}
+
+@derive(Show)
+priv struct TwoPhaseTrial {
+    dynamic_hover: bool
+    attempts: Vec<TrialAttempt>
+    pre_ready: Vec<PreReadyStep>
+    closing: ClosingKind
+}
+
+@derive(Eq, Show)
+priv struct AttemptRecord {
+    accepted: bool
+    error_code: Option<i32>
+    retry_hint: Option<bool>
+    methods: Vec<str>
+    prompt_id: Option<i64>
+    pending: u64
+    encoding: Encoding
+    hover_static: Option<bool>
+    hover_work_done: bool
+}
+
+@derive(Eq, Show)
+priv struct TwoPhaseOutcome {
+    attempts: Vec<AttemptRecord>
+    pre_ready_codes: Vec<i32>
+    pre_ready_msgs: Vec<Vec<str>>
+    dup_initialized_rejected: bool
+    ready_calls: u64
+    shutdown_calls: u64
+    pending_after_close: u64
+    exit_code: Option<u8>
+}
+
+@derive(Copy, Eq, Show)
+priv enum TwoPhaseFault {
+    None
+    ResetPromptIdOnFailure
+    LeakEncodingOnFailure
+    DropPreErrorMessages
+    AllowPreReadyHover
+    WrongDupInitCode
+    AllowSecondInitialized
+    SendCancelBeforeInitialized
+    EarlyExitZero
+    KeepPendingAfterShutdown
+    CancelDupInit
+}
+
+priv fn draw_profile(mut t: std.Tape) -> TestProfile {
+    match t.pick(3) { 0 => .Minimal, 1 => .Standard, _ => .Modern }
+}
+
+priv fn draw_encoding(mut t: std.Tape) -> Encoding {
+    match t.pick(3) { 0 => .Utf8, 1 => .Utf16, _ => .Utf32 }
+}
+
+priv fn draw_token(mut t: std.Tape) -> TrialToken {
+    match t.pick(3) { 0 => .None, 1 => .Text, _ => .Num }
+}
+
+priv fn draw_attempt(mut t: std.Tape, force_accept: bool) -> TrialAttempt {
+    let kind: TrialAttemptKind = if force_accept { .Accept } else {
+        match t.pick(6) {
+            0 => .Accept, 1 => .RefuseRetry, 2 => .RefuseNoRetry, 3 => .BrokenExp, 4 => .MalformedCaps, _ => .BadJsonOpts
+        }
+    }
+    TrialAttempt {
+        kind
+        profile: draw_profile(mut t)
+        encoding: draw_encoding(mut t)
+        token: draw_token(mut t)
+        ask_prompt: t.pick(2) == 1
+        finish_progress: t.pick(2) == 1
+    }
+}
+
+priv fn draw_two_phase_trial(mut t: std.Tape) -> TwoPhaseTrial from {} {
+    let attempts: Vec<TrialAttempt> = []
+    let count = 1 + t.pick(3)
+    for i in 0..count {
+        let a = draw_attempt(mut t, i + 1 == count && t.pick(4) != 0)
+        let stop = a.kind is .Accept
+        attempts.push(a)
+        if stop { break }
+    }
+    let pre_ready: Vec<PreReadyStep> = []
+    for _ in 0..t.pick(5) {
+        let step: PreReadyStep = match t.pick(10) {
+            0 => .AnswerPrompt, 1 => .StaleAnswer, 2 => .TimeoutPrompt, 3 => .Hover,
+            4 => .Unregistered, 5 => .DupInit, 6 => .SetTrace, 7 => .SendProgress,
+            8 => .CancelHover, _ => .CancelDupInit
+        }
+        pre_ready.push(step)
+    }
+    let closing: ClosingKind = match t.pick(4) {
+        0 => .InitializedThenWork, 1 => .ShutdownDirect, 2 => .ShutdownThenRawInit, _ => .ExitAbrupt
+    }
+    TwoPhaseTrial { dynamic_hover: t.pick(2) == 1, attempts, pre_ready, closing }
+}
+
+priv fn options_for_attempt(a: TrialAttempt) -> TestOptions {
+    if a.kind is .MalformedCaps { return TestOptions { capabilities_json: .Some("4") } }
+    let token: Option<ProgressToken> = match a.token {
+        .None => .None, .Text => .Some(.String("t")), .Num => .Some(.Integer(9))
+    }
+    let opts = TestOptions { profile: a.profile, encoding: a.encoding, work_done_token: token }
+    if a.kind is .BadJsonOpts {
+        opts.initialization_options_json = "{"
+        return opts
+    }
+    let cfg = match a.kind {
+        .Accept => TwoPhaseConfig {
+            mode: "accept", ask_prompt: a.ask_prompt, prompt_timeout: a.ask_prompt, finish_progress: a.finish_progress
+        },
+        .RefuseRetry => TwoPhaseConfig {
+            mode: "refuse", ask_prompt: a.ask_prompt, finish_progress: a.finish_progress, retry: .Some(true)
+        },
+        .RefuseNoRetry => TwoPhaseConfig {
+            mode: "refuse", ask_prompt: a.ask_prompt, finish_progress: a.finish_progress, retry: .Some(false)
+        },
+        .BrokenExp => TwoPhaseConfig {
+            mode: "broken", ask_prompt: a.ask_prompt, finish_progress: a.finish_progress
+        },
+        _ => TwoPhaseConfig { mode: "accept" },
+    }
+    opts.set_initialization_options(cfg)
+    opts
+}
+
+priv fn find_prompt_id(messages: [TestMessage]) -> Option<i64> {
+    for msg in messages {
+        if msg.method == "window/showMessageRequest" { return msg.id }
+    }
+    .None
+}
+
+priv fn run_two_phase_subject(trial: TwoPhaseTrial) -> TwoPhaseOutcome from {} {
+    let outcome = TwoPhaseOutcome {
+        attempts: [], pre_ready_codes: [], pre_ready_msgs: [], dup_initialized_rejected: false,
+        ready_calls: 0, shutdown_calls: 0, pending_after_close: 0, exit_code: .None
+    }
+    let .Ok(server) = try two_phase_server(trial.dynamic_hover, true) else { return outcome }
+    let client_opt: Option<TestClient<TwoPhaseState>> = .None
+    let current = server
+    let active_prompt: Option<i64> = .None
+    let stale_prompt: Option<i64> = .None
+
+    for attempt in trial.attempts {
+        match TestClient.try_initialize(move current, options_for_attempt(attempt)) {
+            .Accepted(c) => {
+                let prompt_id = find_prompt_id(c.messages())
+                active_prompt = prompt_id
+                outcome.attempts.push(AttemptRecord {
+                    accepted: true, error_code: .None, retry_hint: .None
+                    methods: msg_methods(c.messages()), prompt_id
+                    pending: c.pending_client_requests(), encoding: c.workspace().encoding
+                    hover_static: c.capabilities().hover, hover_work_done: c.reports_work_done(.Hover)
+                })
+                client_opt = .Some(move c)
+                break
+            },
+            .Failed(f) => {
+                let code: Option<i32> = if f.error is .Rejected { code, .. } { .Some(code) } else { .None }
+                let retry = (f.error.data<TwoPhaseRetryData>() ?? .None).map({ move d => d.retry })
+                let prompt_id = find_prompt_id(f.messages())
+                if prompt_id.is_some() { stale_prompt = prompt_id }
+                outcome.attempts.push(AttemptRecord {
+                    accepted: false, error_code: code, retry_hint: retry
+                    methods: msg_methods(f.messages()), prompt_id
+                    pending: f.pending_client_requests(), encoding: f.workspace().encoding
+                    hover_static: .None, hover_work_done: false
+                })
+                current = f.into_server()
+            },
+        }
+    }
+
+    let .Some(client) = move client_opt else { return outcome }
+    for step in trial.pre_ready {
+        match step {
+            .AnswerPrompt => {
+                if active_prompt is .Some(id) {
+                    let _ = try client.respond(id, MessageActionItem.new("Yes"))
+                    stale_prompt = .Some(id)
+                    active_prompt = .None
+                    outcome.pre_ready_codes.push(0)
+                    outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+                }
+            },
+            .StaleAnswer => {
+                let target = stale_prompt ?? 99
+                let _ = try client.respond_null(target)
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .TimeoutPrompt => {
+                if active_prompt is .Some(id) {
+                    let _ = try client.timeout(id)
+                    stale_prompt = .Some(id)
+                    active_prompt = .None
+                    outcome.pre_ready_codes.push(0)
+                    outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+                }
+            },
+            .Hover => {
+                let code = match try client.hover("untitled:x", pos(0, 0)) {
+                    .Err(.Rejected { code, .. }) => code, _ => 0
+                }
+                outcome.pre_ready_codes.push(code)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .Unregistered => {
+                let code = match try client.definition("untitled:x", pos(0, 0)) {
+                    .Err(.Rejected { code, .. }) => code, _ => 0
+                }
+                outcome.pre_ready_codes.push(code)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .DupInit => {
+                let code = match try client.request("initialize", EmptyParams {}) {
+                    .Err(.Rejected { code, .. }) => code, _ => 0
+                }
+                outcome.pre_ready_codes.push(code)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .SetTrace => {
+                let _ = try client.set_trace(.Verbose)
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .SendProgress => {
+                let _ = try client.send_progress(.String("x"), 1u64)
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .CancelHover => {
+                let _ = try client.next_request(move TestRequestOptions { cancelled: true })
+                let code = match try client.hover("untitled:x", pos(0, 0)) {
+                    .Err(.Rejected { code, .. }) => code, _ => 0
+                }
+                outcome.pre_ready_codes.push(code)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+            .CancelDupInit => {
+                let _ = try client.next_request(move TestRequestOptions { cancelled: true })
+                let code = match try client.request("initialize", EmptyParams {}) {
+                    .Err(.Rejected { code, .. }) => code, _ => 0
+                }
+                outcome.pre_ready_codes.push(code)
+                outcome.pre_ready_msgs.push(msg_methods(client.messages()))
+            },
+        }
+    }
+
+    match trial.closing {
+        .InitializedThenWork => {
+            let _ = try client.initialized()
+            outcome.dup_initialized_rejected = (try client.initialized()) is .Err(.Unexpected(_))
+            let _ = try client.notify("initialized", EmptyParams {})
+            let _ = try client.shutdown()
+        },
+        .ShutdownDirect => {
+            let _ = try client.shutdown()
+            outcome.dup_initialized_rejected = (try client.initialized()) is .Err(.Unexpected(_))
+        },
+        .ShutdownThenRawInit => {
+            let _ = try client.request("shutdown", EmptyParams {})
+            outcome.dup_initialized_rejected = (try client.initialized()) is .Err(.Unexpected(_))
+            let _ = try client.notify("initialized", EmptyParams {})
+            let _ = try client.notify("exit", EmptyParams {})
+        },
+        .ExitAbrupt => {
+            let _ = try client.notify("exit", EmptyParams {})
+            outcome.dup_initialized_rejected = (try client.initialized()) is .Err(.Unexpected(_))
+        },
+    }
+    outcome.ready_calls = client.state().ready_calls
+    outcome.shutdown_calls = client.state().shutdown_calls
+    outcome.pending_after_close = client.pending_client_requests()
+    outcome.exit_code = client.exit_code()
+    outcome
+}
+
+priv fn expected_attempt_methods(a: TrialAttempt, accepted: bool, fault: TwoPhaseFault) -> Vec<str> {
+    if !accepted && fault is .DropPreErrorMessages { return [] }
+    let out: Vec<str> = ["window/logMessage"]
+    if !(a.token is .None) {
+        out.push("$/progress")
+        out.push("$/progress")
+        if a.finish_progress { out.push("$/progress") }
+    }
+    if a.ask_prompt { out.push("window/showMessageRequest") }
+    if !(a.token is .None) && !a.finish_progress { out.push("$/progress") }
+    out
+}
+
+priv fn expected_two_phase_trial(trial: TwoPhaseTrial, fault: TwoPhaseFault) -> TwoPhaseOutcome from {} {
+    let outcome = TwoPhaseOutcome {
+        attempts: [], pre_ready_codes: [], pre_ready_msgs: [], dup_initialized_rejected: false,
+        ready_calls: 0, shutdown_calls: 0, pending_after_close: 0, exit_code: .None
+    }
+    let next_server_id = 1i64
+    let committed_encoding = Encoding.Utf16
+    let accepted = false
+    let active_prompt = false
+
+    for a in trial.attempts {
+        match a.kind {
+            .MalformedCaps => {
+                outcome.attempts.push(AttemptRecord {
+                    accepted: false, error_code: .Some(INVALID_PARAMS), retry_hint: .None
+                    methods: [], prompt_id: .None, pending: 0, encoding: committed_encoding
+                    hover_static: .None, hover_work_done: false
+                })
+            },
+            .BadJsonOpts => {
+                outcome.attempts.push(AttemptRecord {
+                    accepted: false, error_code: .None, retry_hint: .None
+                    methods: [], prompt_id: .None, pending: 0, encoding: committed_encoding
+                    hover_static: .None, hover_work_done: false
+                })
+            },
+            .RefuseRetry | .RefuseNoRetry | .BrokenExp => {
+                let prompt_id: Option<i64> = if a.ask_prompt {
+                    let id = next_server_id
+                    if !(fault is .ResetPromptIdOnFailure) { next_server_id += 1 }
+                    .Some(id)
+                } else { .None }
+                let (code, retry): (i32, Option<bool>) = match a.kind {
+                    .RefuseRetry => (REQUEST_FAILED, .Some(true)),
+                    .RefuseNoRetry => (REQUEST_FAILED, .Some(false)),
+                    _ => (-32603, .None),
+                }
+                if fault is .LeakEncodingOnFailure { committed_encoding = a.encoding }
+                let methods = expected_attempt_methods(a, false, fault)
+                outcome.attempts.push(AttemptRecord {
+                    accepted: false, error_code: .Some(code), retry_hint: retry
+                    methods, prompt_id: if fault is .DropPreErrorMessages { .None } else { prompt_id }
+                    pending: 0, encoding: committed_encoding
+                    hover_static: .None, hover_work_done: false
+                })
+            },
+            .Accept => {
+                let prompt_id: Option<i64> = if a.ask_prompt {
+                    let id = next_server_id
+                    next_server_id += 1
+                    active_prompt = true
+                    .Some(id)
+                } else { .None }
+                committed_encoding = a.encoding
+                let dynamic_active = trial.dynamic_hover && a.profile is .Modern
+                let hover_static: Option<bool> = if dynamic_active { .None } else { .Some(true) }
+                outcome.attempts.push(AttemptRecord {
+                    accepted: true, error_code: .None, retry_hint: .None
+                    methods: expected_attempt_methods(a, true, fault), prompt_id
+                    pending: if a.ask_prompt { 1 } else { 0 }, encoding: committed_encoding
+                    hover_static, hover_work_done: !dynamic_active
+                })
+                accepted = true
+                break
+            },
+        }
+    }
+
+    if !accepted { return outcome }
+    for step in trial.pre_ready {
+        match step {
+            .AnswerPrompt => if active_prompt {
+                active_prompt = false
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push(["window/logMessage"])
+            },
+            .StaleAnswer => {
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push([])
+            },
+            .TimeoutPrompt => if active_prompt {
+                active_prompt = false
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push(if fault is .SendCancelBeforeInitialized {
+                    ["$/cancelRequest", "window/logMessage"]
+                } else { ["window/logMessage"] })
+            },
+            .Hover => {
+                outcome.pre_ready_codes.push(if fault is .AllowPreReadyHover { 0 } else { -32002 })
+                outcome.pre_ready_msgs.push([])
+            },
+            .Unregistered => {
+                outcome.pre_ready_codes.push(-32002)
+                outcome.pre_ready_msgs.push([])
+            },
+            .DupInit => {
+                outcome.pre_ready_codes.push(if fault is .WrongDupInitCode { -32002 } else { -32600 })
+                outcome.pre_ready_msgs.push([])
+            },
+            .SetTrace | .SendProgress => {
+                outcome.pre_ready_codes.push(0)
+                outcome.pre_ready_msgs.push([])
+            },
+            .CancelHover => {
+                outcome.pre_ready_codes.push(REQUEST_CANCELLED)
+                outcome.pre_ready_msgs.push([])
+            },
+            .CancelDupInit => {
+                outcome.pre_ready_codes.push(if fault is .CancelDupInit { REQUEST_CANCELLED } else { -32600 })
+                outcome.pre_ready_msgs.push([])
+            },
+        }
+    }
+
+    match trial.closing {
+        .InitializedThenWork => {
+            outcome.dup_initialized_rejected = !(fault is .AllowSecondInitialized)
+            outcome.ready_calls = if fault is .AllowSecondInitialized { 2 } else { 1 }
+            outcome.shutdown_calls = 1
+            outcome.pending_after_close = if fault is .KeepPendingAfterShutdown && active_prompt { 1 } else { 0 }
+            outcome.exit_code = .Some(0)
+        },
+        .ShutdownDirect | .ShutdownThenRawInit => {
+            outcome.dup_initialized_rejected = true
+            outcome.ready_calls = 0
+            outcome.shutdown_calls = 1
+            outcome.pending_after_close = if fault is .KeepPendingAfterShutdown && active_prompt { 1 } else { 0 }
+            outcome.exit_code = .Some(0)
+        },
+        .ExitAbrupt => {
+            outcome.dup_initialized_rejected = true
+            outcome.ready_calls = 0
+            outcome.shutdown_calls = 0
+            outcome.pending_after_close = 0
+            outcome.exit_code = .Some(if fault is .EarlyExitZero { 0 } else { 1 })
+        },
+    }
+    outcome
+}
+
+@tag("native")
+test "two-phase TestClient initialization agrees with an independent LSP 3.18 reference across randomized traces" {
+    let options = verify.TrialOptions { name: "two-phase-initialize", seed: 3181, trials: 512 }
+    let checked = verify.check_compare<TwoPhaseTrial, TwoPhaseOutcome>(options, draw_two_phase_trial,
+        run_two_phase_subject, { trial: TwoPhaseTrial => expected_two_phase_trial(trial, .None) })
+    checked.assert_ok()
+    assert checked is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [
+        TwoPhaseFault.ResetPromptIdOnFailure, .LeakEncodingOnFailure, .DropPreErrorMessages,
+        .AllowPreReadyHover, .WrongDupInitCode, .AllowSecondInitialized,
+        .SendCancelBeforeInitialized, .EarlyExitZero, .KeepPendingAfterShutdown, .CancelDupInit,
+    ] {
+        let wrong = verify.check_compare<TwoPhaseTrial, TwoPhaseOutcome>(options, draw_two_phase_trial,
+            run_two_phase_subject, { trial: TwoPhaseTrial => expected_two_phase_trial(trial, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}

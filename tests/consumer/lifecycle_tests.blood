@@ -85,3 +85,108 @@ test "a downstream service can prompt from its initialize hook" {
     client.respond(id, heme.MessageActionItem.new("Yes"))?
     assert client.state().choice == .Some("Yes") && client.state().prompt.is_none()
 }
+
+priv struct TwoPhaseGreeter {
+    attempts: u64 = 0
+    ready: u64 = 0
+    prompt: Option<i64> = .None
+    choice: Option<str> = .None
+}
+
+priv fn two_phase_greet(mut s: TwoPhaseGreeter, workspace: heme.Workspace, mut reply: heme.InitializeReply,
+    mut client: heme.Client) -> Result<(), heme.InitializeError> {
+    s.attempts += 1
+    let options = workspace.settings.checked_options<LinterOptions>()? ?? LinterOptions { level: 1 }
+    client.log_message(.Info, "Checking level ${options.level}")
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress(token, "Booting")
+    }
+    if (try client.show_message_request(.Info, "Enable rules?", move [heme.MessageActionItem.new("Yes")])) is .Ok(id) {
+        s.prompt = .Some(id)
+    }
+    if options.level > 3 {
+        s.prompt = .None
+        return .Err(heme.InitializeError { message: "level must be at most 3", retry: .Some(true) })
+    }
+    reply.server_info = .Some(heme.ServerInfo { name: "Greeter", version: .Some("1.0") })
+    reply.set_experimental(Extras { batch: options.level > 1 })
+    .Ok(())
+}
+
+priv fn two_phase_ready(mut s: TwoPhaseGreeter, _workspace: heme.Workspace, mut client: heme.Client) {
+    s.ready += 1
+    client.log_message(.Info, "Ready")
+}
+
+priv fn two_phase_choose(mut s: TwoPhaseGreeter, _workspace: heme.Workspace, reply: heme.ClientResponse,
+    mut _client: heme.Client) {
+    if s.prompt != .Some(reply.id) { return }
+    s.prompt = .None
+    if (reply.selected_action() ?? .None) is .Some(item) { s.choice = .Some(item.title.clone()) }
+}
+
+priv fn two_phase_greeter_hover(mut _s: TwoPhaseGreeter, ctx: heme.Context, _pos: heme.Position,
+    mut _client: heme.Client) -> heme.Answer<heme.Hover> {
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn two_phase_greeter() -> heme.Server<TwoPhaseGreeter> {
+    heme.Server.new(
+        move TwoPhaseGreeter {},
+        initialize: .Some(two_phase_greet),
+        initialized: .Some(two_phase_ready),
+        response: .Some(two_phase_choose),
+        hover: .Some(two_phase_greeter_hover),
+        work_done_progress: [.Hover],
+    )
+}
+
+test "a downstream test can inspect initialize, answer prompts before initialized, and inspect and retry rejections" {
+    let bad = heme.TestOptions {
+        encoding: .Utf8
+        work_done_token: .Some(.String("boot"))
+    }
+    bad.set_initialization_options(LinterOptions { level: 5 })
+    let failed = heme.TestClient.try_initialize(two_phase_greeter(), move bad).into_failure()?
+    assert failed.error is .Rejected { code: heme.REQUEST_FAILED, .. }
+    assert failed.error.data<RetryHint>()?.get()?.retry
+    // Pre-rejection log, progress begin, prompt and automatic progress end are preserved.
+    assert failed.messages().len() == 4
+    assert failed.messages()[0].params<heme.WindowMessage>()?.message == "Checking level 5"
+    assert failed.messages()[2].id == .Some(1)
+    assert failed.state().attempts == 1 && failed.state().ready == 0
+    assert failed.workspace().encoding == .Utf16 && failed.pending_client_requests() == 0
+
+    // Retry on the same server without sending initialized yet.
+    let good = heme.TestOptions {
+        encoding: .Utf8
+        locale: .Some("ja-JP")
+        work_done_token: .Some(.Integer(2))
+    }
+    good.set_initialization_options(LinterOptions { level: 2 })
+    let client = failed.retry(move good).into_client()?
+    assert client.capabilities().encoding == "utf-8"
+    assert client.capabilities().experimental<Extras>()?.get()?.batch
+    assert client.server_info().get()?.name == "Greeter"
+    assert client.reports_work_done(.Hover)
+    assert client.workspace().settings.locale == .Some("ja-JP")
+    assert client.state().attempts == 2 && client.state().ready == 0
+    assert client.pending_client_requests() == 1
+    let prompt_id = client.messages()[2].id.get()?
+    assert prompt_id == 2
+
+    // Pre-ready requests are refused while prompts can already be answered.
+    assert (try client.hover("untitled:a", .{ line: 0, character: 0 })) is .Err(.Rejected { code: -32002, .. })
+    client.respond(prompt_id, heme.MessageActionItem.new("Yes"))?
+    assert client.state().choice == .Some("Yes") && client.pending_client_requests() == 0
+
+    // Explicitly finish the handshake once.
+    client.initialized()?
+    assert client.state().ready == 1
+    assert client.messages().len() == 1 && client.messages()[0].params<heme.WindowMessage>()?.message == "Ready"
+    assert (try client.initialized()) is .Err(.Unexpected(_))
+    client.open("untitled:a", "example", "ok")?
+    assert client.hover("untitled:a", .{ line: 0, character: 0 })?.get()?.contents.value == "ok"
+    client.shutdown()?
+    assert client.exit_code() == .Some(0)
+}

@@ -47,25 +47,73 @@ priv struct TestInitialize {
 @derive(Copy, std.Json)
 priv struct EmptyParams {}
 
-pub fn TestClient.new<S: std.Storable>(move server: Server<S>) -> TestClient<S> fails { TestError } {
-    TestClient.with_options(move server, move TestOptions {})?
+/// Details of a failed initialize attempt, preserving the server, error and
+/// any messages emitted before the rejection so tests can inspect them or retry.
+pub struct TestInitializeFailure<S> {
+    pub error: TestError
+    priv server: Server<S>
+    priv messages: Vec<TestMessage> = []
 }
 
-/// Performs the whole handshake. messages() then holds everything sent from
-/// both the initialize and initialized handlers, in order.
-pub fn TestClient.with_options<S: std.Storable>(move server: Server<S>, move options: TestOptions)
+/// All notifications and server requests emitted before the failure, in order.
+pub fn TestInitializeFailure.messages<S: std.Storable>(f: TestInitializeFailure<S>)
+    -> [TestMessage] from { f } {
+    f.messages
+}
+
+pub fn TestInitializeFailure.state<S: std.Storable>(f: TestInitializeFailure<S>) -> view S from { f } {
+    f.server.service
+}
+
+pub fn TestInitializeFailure.workspace<S: std.Storable>(f: TestInitializeFailure<S>) -> Workspace from { f } {
+    f.server.workspace()
+}
+
+pub fn TestInitializeFailure.pending_client_requests<S: std.Storable>(f: TestInitializeFailure<S>) -> u64 {
+    f.server.pending_client_requests()
+}
+
+pub fn TestInitializeFailure.exit_code<S: std.Storable>(f: TestInitializeFailure<S>) -> Option<u8> {
+    f.server.exit_code()
+}
+
+/// Recover the server to retry initialization or continue driving it directly.
+pub fn TestInitializeFailure.into_server<S: std.Storable>(move f: TestInitializeFailure<S>) -> Server<S> {
+    move f.server
+}
+
+/// Retry the initialize request on the same server with new options.
+pub fn TestInitializeFailure.retry<S: std.Storable>(move f: TestInitializeFailure<S>,
+    move options: TestOptions = TestOptions {}) -> TestInitializeAttempt<S> {
+    TestClient.try_initialize(move f.server, move options)
+}
+
+/// Result of attempting the initialize request without sending initialized.
+pub enum TestInitializeAttempt<S> {
+    Accepted { client: TestClient<S> }
+    Failed { failure: TestInitializeFailure<S> }
+}
+
+/// Unwrap an accepted initialize attempt into a TestClient waiting for initialized.
+pub fn TestInitializeAttempt.into_client<S: std.Storable>(move attempt: TestInitializeAttempt<S>)
     -> TestClient<S> fails { TestError } {
-    let capabilities = resolve_test_capabilities(options)?
-    let params = TestInitialize {
-        trace: options.trace
-        capabilities
-        root_uri: move options.root_uri, locale: move options.locale, folders: move options.folders
-        options: move options.initialization_options_json
-        client_info: move options.client_info
-        work_done_token: move options.work_done_token
+    match move attempt {
+        .Accepted(client) => move client,
+        .Failed(failure) => fail failure.error,
     }
-    let messages: Vec<TestMessage> = []
-    let response = test_call(mut server, mut messages, 0, "initialize", params)?
+}
+
+/// Unwrap a failed initialize attempt to inspect its error, messages and state.
+pub fn TestInitializeAttempt.into_failure<S: std.Storable>(move attempt: TestInitializeAttempt<S>)
+    -> TestInitializeFailure<S> fails { TestError } {
+    match move attempt {
+        .Failed(failure) => move failure,
+        .Accepted(_) => fail TestError.Unexpected("Expected initialize to fail"),
+    }
+}
+
+priv fn decode_initialize_result(response: TestResult) -> (InitializeResult, Vec<WorkDoneProvider>) from {}
+    fails { TestError } {
     let wire = response.decode<InitializeWire>()?
     let parsed: Option<ReceivedCapabilities> = try receive_work_done(wire.capabilities)
     let .Some(received) = move parsed else {
@@ -75,8 +123,91 @@ pub fn TestClient.with_options<S: std.Storable>(move server: Server<S>, move opt
         capabilities: decode_test<ServerCapabilities>(received.json)?
         server_info: move wire.server_info
     }
-    let c = TestClient { server, initial, work_done: move received.work_done }
-    c.notify("initialized", EmptyParams {})?
+    (move initial, move received.work_done)
+}
+
+// The profile builder emits valid JSON and patches validate their input.
+// Only a verbatim override needs an extra check before raw JSON encoding.
+priv fn take_test_capabilities(mut options: TestOptions) -> str from {} fails { TestError } {
+    if options.capability_patches.is_empty() {
+        if move std.mem.take(mut options.capabilities_json) is .Some(raw) {
+            if raw.len() > MAX_MESSAGE_BYTES { fail TestError.Unexpected("Encoded message exceeds 16 MiB") }
+            if !(complete_json(raw) ?? false) {
+                fail TestError.Unexpected("Capabilities JSON must be valid JSON")
+            }
+            return move raw
+        }
+    }
+    resolve_test_capabilities(options)?
+}
+
+/// Send only the initialize request without sending initialized. Preserves the
+/// server, error and any pre-rejection messages on failure so tests can inspect
+/// rejections and retry on the same server.
+pub fn TestClient.try_initialize<S: std.Storable>(move server: Server<S>,
+    move options: TestOptions = TestOptions {}) -> TestInitializeAttempt<S> {
+    let messages: Vec<TestMessage> = []
+    let outcome: Result<(InitializeResult, Vec<WorkDoneProvider>), TestError> = try {
+        let capabilities = take_test_capabilities(mut options)?
+        if capabilities.len() > MAX_MESSAGE_BYTES || options.initialization_options_json.len() > MAX_MESSAGE_BYTES {
+            fail TestError.Unexpected("Encoded message exceeds 16 MiB")
+        }
+        if !options.initialization_options_json.is_empty() &&
+            !(complete_json(options.initialization_options_json) ?? false) {
+            fail TestError.Unexpected("Initialization options must be valid JSON")
+        }
+        let params = TestInitialize {
+            trace: options.trace
+            capabilities
+            root_uri: move options.root_uri, locale: move options.locale, folders: move options.folders
+            options: move options.initialization_options_json
+            client_info: move options.client_info
+            work_done_token: move options.work_done_token
+        }
+        let response = test_call(mut server, mut messages, 0, "initialize", params)?
+        decode_initialize_result(response)?
+    }
+    match move outcome {
+        .Ok((initial, work_done)) => .Accepted(TestClient { server, initial, work_done, messages }),
+        .Err(error) => .Failed(TestInitializeFailure { error, server, messages }),
+    }
+}
+
+/// Send only the initialize request without sending initialized. Inspect
+/// capabilities(), server_info(), reports_work_done(), messages(), state() and
+/// workspace(), handle any server requests, then call initialized() once.
+pub fn TestClient.initialize<S: std.Storable>(move server: Server<S>,
+    move options: TestOptions = TestOptions {}) -> TestClient<S> fails { TestError } {
+    TestClient.try_initialize(move server, move options).into_client()?
+}
+
+/// Send the initialized notification explicitly once after TestClient.initialize.
+/// Replaces messages() with the notifications and server requests emitted by
+/// Handlers.initialized.
+pub fn TestClient.initialized<S: std.Storable>(mut c: TestClient<S>) fails { TestError } {
+    c.messages.clear()
+    // A test can also drive the server through notify() and request().
+    // Use the same lifecycle state whichever path got it here.
+    match c.server.phase {
+        .Initializing => c.notify("initialized", EmptyParams {})?,
+        .Exited(_) => fail TestError.Unexpected("The server has already exited"),
+        .Ready => fail TestError.Unexpected("initialized has already been sent"),
+        .Shutdown => fail TestError.Unexpected("Cannot send initialized after shutdown"),
+        .New => fail TestError.Unexpected("Server is not awaiting initialized"),
+    }
+}
+
+pub fn TestClient.new<S: std.Storable>(move server: Server<S>) -> TestClient<S> fails { TestError } {
+    TestClient.with_options(move server, move TestOptions {})?
+}
+
+/// Performs the whole handshake. messages() then holds everything sent from
+/// both the initialize and initialized handlers, in order.
+pub fn TestClient.with_options<S: std.Storable>(move server: Server<S>, move options: TestOptions)
+    -> TestClient<S> fails { TestError } {
+    let c = TestClient.initialize(move server, move options)?
+    let messages = std.mem.take(mut c.messages)
+    c.initialized()?
     for message in move std.mem.take(mut c.messages) { messages.push(move message) }
     c.messages = move messages
     c
