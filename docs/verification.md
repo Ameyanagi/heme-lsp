@@ -31,6 +31,8 @@ Totals sum separate configurations. They measure finite models, not source lines
 
 When extending a model, add an observable requirement to its goals, exercise it through the production API, and inspect any count changes. Keep the expected graph size next to the model. Register new configurations in the reporting test and update its expected configuration and goal counts after reviewing the differences. Use a negative control or a source mutation to demonstrate what regression the check detects. The [framing model](framing-verification.md) is a compact example.
 
+The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
+
 ## Testing a language service
 
 Use `heme.TestClient` in sibling tests when the behavior is visible to an editor. The [README example](../README.md#test-the-handler-without-launching-an-editor) runs in a clean package with no direct dependency on the JSON-RPC package. Both the consumer and the example run on the native and VM engines in `scripts/test-consumer.sh`.
