@@ -52,6 +52,19 @@ The [edit model](../verification/rename_tests.blood) proposes a two-file rename,
 
 The model covers the effects of these seven editor operations on two named targets and a third independent buffer. The client tests also exercise arbitrary positions, encodings, fallback edits and refusal cases. Each mutation test explicitly sets `BLOOD_NO_VERDICT_CACHE=1` for both executions so a reused baseline cannot count as a new run.
 
+## Cancellation and execution
+
+The [execution tests](../heme/execution/execution_tests.blood) place each cancellation in each queue state and after an id is reused. No timing is involved. The `interleaving` test compares random sequences of admissions, cancellations and completions with an independent list of who owes which reply, including output order. The [thread test](../runner/execution_tests.blood) races three threads over queues of four and three messages, requires exactly one reply per request, and also runs under ThreadSanitizer. These tests are native only, because the Blood VM refuses atomics.
+
+The [native peer](../checks/cancellation.blood) drives the [fixture server](../tests/cancellation/main.blood) over real pipes with a time limit on every step. It covers a callback that observes its cancellation, one that ignores it for 700 ms, string and numeric ids, reuse, shutdown, exit and EOF during a callback with stdin open, a broken frame, a hangup behind a full queue, 1 MiB replies to a slow client, and a client that stops reading. The mirror program repeats the edit traces through the queue.
+
+```sh
+blood build --release cancellation_fixture.main -o cancellation-fixture
+./heme-checks cancellation ./cancellation-fixture
+blood test --release --seeds 4096 --tag interleaving
+blood test --tsan --tag threads
+```
+
 ## External checks
 
 ```sh

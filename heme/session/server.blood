@@ -51,7 +51,7 @@ priv fn request_allowed(phase: Phase, id: jsonrpc.Id, method: str, mut out: std.
 }
 
 priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request,
-    mut out: std.bytes.Bytes, mut client: Client) {
+    mut out: std.bytes.Bytes, mut client: Client, cancellation: Option<view Cancellation>) {
     if !request_allowed(server.phase, req.id, req.method, mut out) { return }
     if req.method == "initialize" {
         let raw = req.params ?? ""
@@ -83,10 +83,7 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         run_shutdown(mut server, req.id, mut out, mut client)
     } else {
         try {
-            if resolve_query(server.handlers, req.method, server.presentation) is .Some(query) {
-                query_document(mut server, query, req, mut out, mut client)?
-            } else if !dispatch_provider(mut server, req, mut out, mut client)? &&
-                !dispatch_custom_request(mut server, req, mut out, mut client) {
+            if !dispatch_provider(mut server, req, cancellation, mut out, mut client)? {
                 reject(req.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found", mut out)
             }
         } catch {
@@ -95,32 +92,33 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
     }
 }
 
-priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
+priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
+    cancellation: Option<view Cancellation>) {
     if note.method == "exit" {
         let code: u8 = if server.phase is .Shutdown { 0 } else { 1 }
         server.phase = .Exited(code)
     } else if note.method == "initialized" && server.phase is .Initializing {
         server.phase = .Ready
         if server.handlers.initialized is .Some(callback) {
-            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
             callback(mut server.service, workspace, mut client)
         }
     } else if server.phase is .Ready {
         match note.method {
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
                 // Invalid notifications have no reply. Parse before mutating the document.
-                try { sync_document(mut server, note, mut client)? } catch {
+                try { sync_document(mut server, note, mut client, cancellation)? } catch {
                     std.json.Bad { .. } => {
-                        if note.method == "textDocument/didChange" { invalidate_all(mut server, mut client) }
+                        if note.method == "textDocument/didChange" { invalidate_all(mut server, mut client, false, cancellation) }
                     },
                 }
             },
             "notebookDocument/didOpen" | "notebookDocument/didChange" |
-            "notebookDocument/didSave" | "notebookDocument/didClose" => notebook_notify(mut server, note, mut client),
+            "notebookDocument/didSave" | "notebookDocument/didClose" => notebook_notify(mut server, note, mut client, cancellation),
             "textDocument/willSave" | "textDocument/didSave" | "workspace/didChangeConfiguration" |
             "workspace/didChangeWorkspaceFolders" | "workspace/didCreateFiles" | "workspace/didRenameFiles" |
-            "workspace/didDeleteFiles" | "workspace/didChangeWatchedFiles" => project_notify(mut server, note, mut client),
-            _ => dispatch_custom_notification(mut server, note, mut client),
+            "workspace/didDeleteFiles" | "workspace/didChangeWatchedFiles" => project_notify(mut server, note, mut client, cancellation),
+            _ => dispatch_custom_notification(mut server, note, mut client, cancellation),
         }
     }
 }
@@ -157,6 +155,28 @@ priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], ki
     [move out]
 }
 
+// Shared by the synchronous entry point and the bounded executor.
+priv fn dispatch<S: std.Storable>(mut server: Server<S>, move message: jsonrpc.Message,
+    cancellation: Option<view Cancellation>) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    match message {
+        .Request(req) => {
+            let out = std.bytes.Bytes.new()
+            let client = Client {
+                diagnostics: server.presentation.diagnostics, workspace_symbols: server.presentation.workspace_symbols
+            }
+            server.request(req, mut out, mut client, cancellation)
+            client.messages.push(move out)
+            finish_client(move client)?
+        },
+        .Notification(note) => {
+            let client = Client { diagnostics: server.presentation.diagnostics }
+            server.notify(note, mut client, cancellation)
+            finish_client(move client)?
+        },
+        .Response(_) => [],
+    }
+}
+
 /// Dispatch a single unframed JSON-RPC payload, returning unframed messages in send order.
 pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<std.bytes.Bytes> from {}
     fails { ProtocolError } {
@@ -166,26 +186,10 @@ pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<
         summarize(mut summary, body)
         return skipped_message(mut server, summary)?
     }
-    let out = std.bytes.Bytes.new()
     let message = try {
         parse_input(body, true)?
     } catch {
         jsonrpc.Error { kind, .. } => return reject_unreadable(mut server, body, kind, false)?,
     }
-    match message {
-        .Request(req) => {
-            let client = Client {
-                diagnostics: server.presentation.diagnostics, workspace_symbols: server.presentation.workspace_symbols
-            }
-            server.request(req, mut out, mut client)
-            client.messages.push(move out)
-            finish_client(move client)?
-        },
-        .Notification(note) => {
-            let client = Client { diagnostics: server.presentation.diagnostics }
-            server.notify(note, mut client)
-            finish_client(move client)?
-        },
-        .Response(_) => [],
-    }
+    dispatch(mut server, move message, .None)?
 }

@@ -11,8 +11,14 @@ blood test --frozen --engine vm --skip-tag native
 blood test --frozen --release
 blood test --frozen --release --seeds 256 --tag property
 blood test --frozen --engine vm --tag property --fuzz 256
+blood test --frozen --release --seeds 2048 --tag interleaving
+blood test --frozen --tsan --tag threads
 blood build --frozen --release example.main -o notes-lsp
 blood build --frozen --release checks.main -o heme-checks
 ./heme-checks protocol ./notes-lsp
 ./heme-checks edits ./notes-lsp
+blood build --frozen --release cancellation_fixture.main -o cancellation-fixture
+blood build --frozen --release cancellation_fixture.mirror.main -o cancellation-mirror
+./heme-checks cancellation ./cancellation-fixture
+./heme-checks mirror ./cancellation-mirror
 scripts/test-consumer.sh

@@ -1,0 +1,75 @@
+namespace heme_concurrent
+
+// The public execution API with real threads and an in-memory transport.
+@derive(Copy)
+priv struct Counter {}
+
+priv fn work(mut _service: Counter, ctx: heme.Context, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    // Long enough for cancellations to land before, during and after a call.
+    for _ in 0..200 { if ctx.is_cancelled() { return .Empty } }
+    .Empty
+}
+
+priv fn payload(text: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+
+priv fn deliver(execution: heme.Execution, text: str) {
+    let pending = execution.offer(heme.Incoming.new(payload(text)))
+    while move pending is .Some(incoming) {
+        execution.wait_room(1000000000)
+        pending = execution.offer(move incoming)
+    }
+}
+
+priv fn feed(execution: heme.Execution, count: u64) {
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"a"}}}"#)
+    for i in 0..count {
+        deliver(execution, r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#.replace("ID", "$i"))
+        // Vary the distance between a request and its cancellation.
+        if i % 3 != 0 {
+            let target = i - i % 3
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$target"))
+        }
+    }
+    execution.end_input()
+}
+
+priv fn collect(execution: heme.Execution) -> Vec<str> {
+    let messages: Vec<str> = []
+    while execution.next_output() is .Some(batch) {
+        for bytes in batch { messages.push(bytes.to_str() ?? "") }
+    }
+    messages
+}
+
+@tag("native", "threads")
+test "threads racing over small queues answer every request exactly once" {
+    let count: u64 = 3000
+    provide { std.tasks.PoolTasks } {
+        let limits = heme.ExecutionLimits { messages: 4, output_messages: 3 }
+        let execution = heme.Execution.new(limits)
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.new(move Counter {}, move heme.Handlers<Counter> { hover: .Some(work) })
+        let messages = scope {
+            let output = fork { collect(execution) }
+            let input = fork { feed(execution, count) }
+            let code = execution.run(mut server) ?? 9u8
+            assert code == 1
+            input.join_ok()
+            output.join_ok()
+        }
+        assert messages.len() == count + 1
+        let answers = Vec.filled(count, 0u64)
+        for text in messages {
+            let message = std.json.Cursor.new(text)
+            let id = message.field("id")?.as_i64()?
+            if id < 0 { continue }
+            answers[id.to_u64()] += 1
+            if message.get_field("error")? is .Some(error) {
+                assert error.field("code")?.as_i64()? == -32800 && id % 3 == 0
+            }
+        }
+        for n in answers { assert n == 1 }
+    }
+}

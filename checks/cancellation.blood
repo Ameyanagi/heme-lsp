@@ -1,0 +1,235 @@
+namespace checks
+
+// Drive the threaded runner over real pipes. Every step has a time limit, so
+// a server blocked on input or output fails the check instead of hanging it.
+priv const MS: u64 = 1000000
+priv const LIMIT: u64 = 5000 * MS
+
+priv struct Session { child: std.sys.IoChild, input: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn Session.send(mut s: Session, body: str) fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    append(mut wire, body)
+    s.child.write_all(wire)?
+}
+
+// One complete frame, or None if it has not arrived within the time given.
+priv fn Session.receive(mut s: Session, within: u64) -> Option<str> fails { Failure, std.sys.IoError } {
+    let start = std.perf.now_ns()
+    loop {
+        let size = s.input.len()
+        let end = std.bytes.find(s.input, 0, size, "\r\n\r\n")
+        if end < size {
+            let length = read_length(s.input.to_str_range(0, end) ?? "")?
+            if size - end - 4 >= length {
+                let body = s.input.to_str_range(end + 4, end + 4 + length) ?? ""
+                s.input.consume(end + 4 + length)
+                return .Some(body)
+            }
+        }
+        let waited = std.perf.now_ns() - start
+        if waited >= within { return .None }
+        try { let _ = s.child.read_stdout_within(mut s.input, within - waited)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            _ => ?,
+        }
+        if s.input.len() == size && s.child.try_wait()?.is_some() { return .None }
+    }
+}
+
+priv fn expect_reply(mut s: Session, id: str, failure: i64) -> str
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let .Some(body) = s.receive(LIMIT)? else { fail Failure { message: "No reply for $id" } }
+    let message = std.json.Cursor.new(body)
+    let raw = std.text.from_utf8_slice(message.field("id")?.raw()?) ?? ""
+    let got = if message.get_field("error")?.is_some() { code(body)? } else { 0i64 }
+    expect(raw == id && got == failure, "Expected $id with code $failure, received $body")?
+    body
+}
+
+priv fn begin(mut s: Session)
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    for text in ["wait", "quick", "stubborn"] { open_document(mut wire, "untitled:$text", text) }
+    s.child.write_all(wire)?
+    let _ = expect_reply(mut s, "\"init\"", 0)?
+    for _ in 0..3 {
+        let .Some(body) = s.receive(LIMIT)? else { fail Failure { message: "Missing diagnostics" } }
+        expect(body.contains("publishDiagnostics"), "Unexpected $body")?
+    }
+}
+
+priv fn request(mut s: Session, id: str, document: str) fails { std.sys.IoError } {
+    s.send(r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:DOC"},"position":{"line":0,"character":0}}}"#
+        .replace("ID", id).replace("DOC", document))?
+}
+
+priv fn cancel(mut s: Session, id: str) fails { std.sys.IoError } {
+    s.send(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", id))?
+}
+
+priv fn expect_exit(mut s: Session, status: u8, within: u64)
+    fails { Failure, std.sys.IoError } {
+    let exit = s.child.wait_within(within)?
+    expect(exit == .Some(.Code(status)), "Expected exit $status within ${within / MS} ms, got $exit")?
+}
+
+// The fixture reports how many callbacks observed their own cancellation.
+// Retry until one was certainly running when the cancellation arrived.
+priv fn cancel_running(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    for _ in 0..100 {
+        request(mut s, "1", "wait")?
+        expect(s.receive(20 * MS)?.is_none(), "The waiting callback returned early")?
+        // The same digits as a string name a different request.
+        cancel(mut s, "\"1\"")?
+        expect(s.receive(5 * MS)?.is_none(), "A string id cancelled a numeric request")?
+        cancel(mut s, "1")?
+        let _ = expect_reply(mut s, "1", -32800)?
+        request(mut s, "1", "quick")?
+        if expect_reply(mut s, "1", 0)?.contains("quick 1") { return }
+    }
+    fail Failure { message: "No callback observed its cancellation" }
+}
+
+priv fn cancel_queued(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    request(mut s, "5", "stubborn")?
+    request(mut s, "6", "quick")?
+    request(mut s, "\"6\"", "quick")?
+    let start = std.perf.now_ns()
+    for id in ["99", "\"5\"", "\"6\"", "5"] { cancel(mut s, id)? }
+    // The provider ignores the flag for 700 ms. Its client does not wait.
+    let _ = expect_reply(mut s, "\"6\"", -32800)?
+    let _ = expect_reply(mut s, "5", -32800)?
+    expect(std.perf.now_ns() - start < 500 * MS, "A cancellation waited for a stubborn provider")?
+    cancel(mut s, "5")?
+    let _ = expect_reply(mut s, "6", 0)?
+    // Neither the late answer nor a second error may follow.
+    expect(s.receive(20 * MS)?.is_none(), "Unexpected reply after a cancellation")?
+    cancel(mut s, "6")?
+    request(mut s, "6", "quick")?
+    let _ = expect_reply(mut s, "6", 0)?
+}
+
+priv fn stop_running(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    request(mut s, "7", "wait")?
+    s.send(r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)?
+    let _ = expect_reply(mut s, "7", -32800)?
+    let _ = expect_reply(mut s, "\"stop\"", 0)?
+    // Standard input stays open. The reader still has to let go of it.
+    s.send(r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    expect_exit(mut s, 0, 2000 * MS)?
+}
+
+priv fn disconnect(mut s: Session, trailer: [u8], status: u8) needs { std.sys.Process }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    request(mut s, "1", "wait")?
+    s.child.write_all(trailer)?
+    if trailer.is_empty() { s.child.close_stdin() }
+    let _ = expect_reply(mut s, "1", -32800)?
+    expect_exit(mut s, status, 2000 * MS)?
+}
+
+// Eight queued messages, one decoder buffer and the pipe are all that may be
+// accepted while a callback runs. Then hang up on the full queue.
+priv fn fill_queue(mut s: Session) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    request(mut s, "1", "wait")?
+    let message = std.bytes.Bytes.new()
+    append(mut message, r#"{"jsonrpc":"2.0","method":"x/pad","params":["PAD"]}"#.replace("PAD", "p".repeat(4000)))
+    let accepted: u64 = 0
+    let blocked = for _ in 0..2048 {
+        if (try s.child.write_some(message)) is .Ok(count) {
+            accepted += count
+            if count < message.len() { break true }
+            continue
+        }
+        // Leave time for the reader to prove it would have taken more.
+        if s.receive(20 * MS)?.is_some() { fail Failure { message: "Unexpected output from a full queue" } }
+        if (try s.child.write_some(message)) is .Ok(count) { accepted += count } else { break true }
+    } else { false }
+    expect(blocked && accepted < 1048576, "The queue accepted $accepted bytes without blocking")?
+    s.child.close_stdin()
+    let _ = expect_reply(mut s, "1", -32800)?
+    let exit = s.child.wait_within(2000 * MS)?
+    // A partial last frame is a framing error, a whole one a plain EOF.
+    expect(exit == .Some(.Code(1)) || exit == .Some(.Code(5)), "A full queue hid the disconnect: $exit")?
+}
+
+// Large replies arrive whole when the client is slow but keeps reading.
+priv fn read_slowly(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    open_document(mut wire, "untitled:large", "large")
+    s.child.write_all(wire)?
+    let _ = s.receive(LIMIT)?
+    for id in 10..14 { request(mut s, "$id", "large")? }
+    // Let the pipe and the output queue fill up first.
+    let pause = std.perf.now_ns()
+    while std.perf.now_ns() - pause < 100 * MS { }
+    for id in 10..14 {
+        expect(expect_reply(mut s, "$id", 0)?.len() > 1048576, "A large reply was cut short")?
+    }
+}
+
+// Send output to a pipe that nobody drains, held open by an idle process.
+priv fn stalled_output(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    if !std.os.linux() { return }
+    let holder = spawn(binary)?
+    defer holder.abort()
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .File { path: "/proc/${holder.pid()}/fd/1", append: true }
+    let command = std.sys.command(binary)
+    command.timeout_ns = 10000 * MS
+    let child = std.sys.spawn_io(command, options)?
+    let s = Session { child: move child }
+    try {
+        let wire = std.bytes.Bytes.new()
+        start(mut wire, "utf-16")
+        open_document(mut wire, "untitled:large", "large")
+        s.child.write_all(wire)?
+        request(mut s, "1", "large")?
+        request(mut s, "2", "large")?
+        expect_exit(mut s, 3, LIMIT)?
+    } catch { err => { finish_session(move s); fail err } }
+    finish_session(move s)
+}
+
+priv fn finish_session(move s: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move s
+    child.abort()
+}
+
+@derive(Copy, Show)
+priv enum Scenario { Running, Queued, Shutdown, EndOfInput, Exit, BadFrame, FullQueue, SlowReader }
+
+priv fn play(mut s: Session, scenario: Scenario) needs { std.sys.Process }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let trailer = std.bytes.Bytes.new()
+    match scenario {
+        .Running => cancel_running(mut s)?,
+        .Queued => cancel_queued(mut s)?,
+        .Shutdown => stop_running(mut s)?,
+        .EndOfInput => disconnect(mut s, trailer, 1)?,
+        .Exit => {
+            append(mut trailer, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+            disconnect(mut s, trailer, 1)?
+        },
+        .BadFrame => {
+            trailer.push_str("Content-Length: nope\r\n\r\n")
+            disconnect(mut s, trailer, 5)?
+        },
+        .FullQueue => fill_queue(mut s)?,
+        .SlowReader => read_slowly(mut s)?,
+    }
+}
+
+priv fn cancellation(binary: str) needs { std.sys.Process } fails { Failure, std.sys.IoError, std.json.Bad } {
+    for scenario in [Scenario.Running, .Queued, .Shutdown, .EndOfInput, .Exit, .BadFrame, .FullQueue, .SlowReader] {
+        let s = Session { child: spawn(binary)? }
+        try { begin(mut s)?; play(mut s, scenario)? } catch {
+            Failure { message } => { finish_session(move s); fail Failure { message: "$scenario: $message" } },
+            err => { finish_session(move s); fail err },
+        }
+        finish_session(move s)
+    }
+    stalled_output(binary)?
+}

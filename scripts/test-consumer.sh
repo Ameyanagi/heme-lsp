@@ -11,13 +11,15 @@ if [[ $# -eq 1 ]]; then
   tar -xzf "$1" --strip-components=1 -C "$work/repo"
   readme="$work/repo/README.md"
 else
-  cp -R heme "$work/repo/"
+  cp -R heme runner "$work/repo/"
 fi
+version=$(awk -F '"' '/toolchain:/ {print $2}' workspace.blood)
+# The runner finds Heme through the workspace at the fetched repository root.
+printf 'Workspace { toolchain: "%s", members: ["heme", "runner"] }\n' "$version" >"$work/repo/workspace.blood"
 git -C "$work/repo" init --quiet --initial-branch=main
-git -C "$work/repo" add heme
+git -C "$work/repo" add heme runner workspace.blood
 git -C "$work/repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m "Packaged Heme"
 revision=$(git -C "$work/repo" rev-parse HEAD)
-version=$(awk -F '"' '/toolchain:/ {print $2}' workspace.blood)
 cp tests/consumer/*.blood "$work/app/"
 cd "$work/app"
 cat >package.blood <<BLOOD
@@ -44,6 +46,42 @@ blood test --frozen
 blood test --frozen --engine vm
 blood build --release --frozen downstream.main -o mirror
 "$work/checks" mirror ./mirror
+
+# The threaded runner is a second dependency with its own capabilities. The
+# application above never granted them. Local URLs need an explicit opt-in
+# because the runner depends on Heme in turn.
+mkdir "$work/threaded"
+cd "$work/threaded"
+sed -e 's/namespace downstream/namespace threaded/' -e 's/ needs { std.sys.Stdio } {$/ {/' \
+  -e 's/server.serve_stdio() ?? 1u8/provide { std.sys.Host, std.tasks.PoolTasks } { heme_concurrent.serve_stdio(mut server, .{}) ?? 1u8 }/' \
+  "$work/app/main.blood" >main.blood
+cat >package.blood <<BLOOD
+Package {
+    name: "threaded"
+    toolchain: "$version"
+    entry: "threaded.main"
+    caps: [.Stdio, .Scheduler, .Tty]
+    deps: [
+        Dep {
+            name: "heme"
+            source: .Git { url: "$work/repo", rev: "$revision", path: "heme" }
+            caps: [.Stdio]
+        }
+        Dep {
+            name: "heme_concurrent"
+            source: .Git { url: "$work/repo", rev: "$revision", path: "runner" }
+            caps: [.Stdio, .Scheduler, .Tty]
+        }
+    ]
+}
+BLOOD
+export BLOOD_PKG_ALLOW_LOCAL=1
+blood pkg lock
+blood pkg fetch --frozen
+blood check --frozen
+blood build --release --frozen threaded.main -o mirror
+"$work/checks" mirror ./mirror
+unset BLOOD_PKG_ALLOW_LOCAL
 
 # Keep the first-server walkthrough executable even before this revision has
 # been published. Replace the public Git URL with the exact source under test.

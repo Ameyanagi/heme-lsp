@@ -116,7 +116,36 @@ The return type `Answer<T>` separates a value, an empty result and an applicatio
 - Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
 - For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
 
-Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). The standard runner processes one callback at a time. A long synchronous handler can delay later input. The current document store represents open documents only. The limit is 16 MiB per JSON body including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages).
+## Cancel long requests
+
+`serve_stdio` handles one message at a time, so a cancellation arrives too late to matter. The optional `heme_concurrent` package keeps reading while a callback runs. Add it next to `heme`, using the same revision for both.
+
+```sh
+blood pkg add https://github.com/Ameyanagi/heme-lsp.git \
+  --name heme_concurrent --branch main --path runner --caps Stdio,Scheduler,Tty
+```
+
+```text
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = heme.Server.new(move Greeting {}, move handlers)
+        heme_concurrent.serve_stdio(mut server, heme_concurrent.Options {}) ?? 1u8
+    }
+}
+```
+
+Poll the flag between units of work and return anything. The editor has already received the cancellation error.
+
+```text
+for section in sections {
+    if ctx.is_cancelled() { return .Empty }
+    inspect(section)
+}
+```
+
+Callbacks still run one at a time, in order, on the calling thread. A callback that never polls cannot be interrupted. It delays later messages and shutdown until it returns. Blood 0.0.26 refuses to run atomics on its test VM, so test a provider that polls with the native engine. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
+
+Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). Both runners process one callback at a time. Under the standard runner a long handler also delays reading later input. The current document store represents open documents only. The limit is 16 MiB per JSON body including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages).
 
 ## Verify a change
 

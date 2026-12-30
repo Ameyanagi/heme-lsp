@@ -1,0 +1,402 @@
+namespace heme
+
+/// Bounds on what one connection holds in memory. A full queue makes the
+/// transport stop reading, so the peer eventually blocks. Nothing is dropped.
+@derive(Copy)
+pub struct ExecutionLimits {
+    /// Messages waiting for the service. The running one is not counted.
+    pub messages: u64 = 1024
+    /// Encoded bytes waiting. One larger message may enter an empty queue.
+    pub bytes: u64 = 33554432
+    /// Stop accepting output at either limit. One reply may exceed the bytes.
+    pub output_messages: u64 = 1024
+    pub output_bytes: u64 = 8388608
+}
+
+/// A consistent snapshot of the queues, for metrics and tests.
+@derive(Copy, Eq, Show)
+pub struct ExecutionLoad {
+    pub queued: u64
+    pub queued_bytes: u64
+    pub running: bool
+    pub output_messages: u64
+    pub output_bytes: u64
+}
+
+priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64 }
+
+// Everything the three threads share. A request is outstanding while it is
+// queued or named by running. Under the lock it leaves that state exactly
+// once, through a cancellation or a completion, and that side owns its reply.
+// A reused id is therefore a new request, never the one already answered.
+priv struct Traffic {
+    limits: ExecutionLimits
+    queue: Vec<Job> = []
+    bytes: u64 = 0
+    busy: bool = false
+    running: Option<jsonrpc.Id> = .None
+    output: Vec<std.bytes.Bytes> = []
+    output_bytes: u64 = 0
+    writing: u64 = 0
+    writing_bytes: u64 = 0
+    // Input is over. The executor finishes the queue and then stops.
+    ended: bool = false
+    // The peer is gone, or said exit. Pending document work has no audience.
+    departed: bool = false
+    // No more output will be queued. The writer finishes and stops.
+    closed: bool = false
+    aborted: bool = false
+    // Set once a stop is expected. Progress pushes the deadline back.
+    stopping: Option<u64> = .None
+    expired: bool = false
+}
+
+priv enum Step { Run { job: Job }, Idle, Done }
+
+/// Runs one connection with cancellation, independent of any transport. Use
+/// one thread for each role. An input thread calls offer, wait_room, expire
+/// and end_input. The thread that owns the service calls run. An output
+/// thread calls next_output. The heme_concurrent package does this for stdio.
+pub struct Execution {
+    priv traffic: std.sync.Mutex<Traffic>
+    priv current: Cancellation
+    // One pending wake per waiting role. A waiter rechecks the state, so a
+    // wake that finds the slot full is already covered by the one inside.
+    priv work: std.sync.Channel<()>
+    priv input_room: std.sync.Channel<()>
+    priv output_room: std.sync.Channel<()>
+    priv output: std.sync.Channel<()>
+}
+
+pub fn Execution.new(limits: ExecutionLimits) -> Execution {
+    // A zero limit would accept nothing and wait forever.
+    let bounded = ExecutionLimits {
+        messages: std.num.max(limits.messages, 1)
+        bytes: limits.bytes
+        output_messages: std.num.max(limits.output_messages, 1)
+        output_bytes: std.num.max(limits.output_bytes, 1)
+    }
+    Execution {
+        traffic: std.sync.Mutex.new(Traffic { limits: bounded })
+        current: Cancellation.new()
+        work: std.sync.Channel.new(1)
+        input_room: std.sync.Channel.new(1)
+        output_room: std.sync.Channel.new(1)
+        output: std.sync.Channel.new(1)
+    }
+}
+
+/// Release the queues after all three roles have returned.
+pub fn Execution.close(move execution: Execution) {
+    let Execution { traffic, current, work, input_room, output_room, output } = move execution
+    let _ = std.sync.Mutex.into_inner(move traffic)
+    let Cancellation { flag } = move current
+    let _ = std.sync.Atomic.into_inner(move flag)
+    std.sync.Channel.release(move work)
+    std.sync.Channel.release(move input_room)
+    std.sync.Channel.release(move output_room)
+    std.sync.Channel.release(move output)
+}
+
+priv fn wake(channel: std.sync.Channel<()>) { let _ = channel.try_send(()) }
+
+priv fn Execution.wake_all(execution: Execution) {
+    wake(execution.work)
+    wake(execution.input_room)
+    wake(execution.output_room)
+    wake(execution.output)
+}
+
+pub fn Execution.load(execution: Execution) -> ExecutionLoad {
+    execution.traffic.with { mut t => ExecutionLoad {
+        queued: t.queue.len(), queued_bytes: t.bytes, running: t.busy
+        output_messages: t.output.len() + t.writing, output_bytes: t.output_bytes + t.writing_bytes
+    } }
+}
+
+/// False after exit, end_input, an abort or a fatal service error. The input
+/// thread should then stop reading.
+pub fn Execution.accepts_input(execution: Execution) -> bool {
+    execution.traffic.with { mut t => !t.ended && !t.closed }
+}
+
+priv fn output_full(t: Traffic) -> bool {
+    t.output.len() + t.writing >= t.limits.output_messages ||
+        t.output_bytes + t.writing_bytes >= t.limits.output_bytes
+}
+
+priv fn queue_output(mut t: Traffic, move bytes: std.bytes.Bytes) {
+    t.output_bytes += bytes.len()
+    t.output.push(move bytes)
+}
+
+priv fn same_id(id: Option<jsonrpc.Id>, target: jsonrpc.Id) -> bool {
+    if id is .Some(value) { value == target } else { false }
+}
+
+// Answer every outstanding request with this id, or all of them for None.
+// Queued work disappears at once. A running callback only learns of it.
+priv fn settle(mut t: Traffic, current: Cancellation, target: Option<jsonrpc.Id>) {
+    let matches = if target is .Some(id) { same_id(t.running, id) } else { t.running.is_some() }
+    if matches {
+        let running = std.mem.replace(mut t.running, move Option<jsonrpc.Id>.None)
+        if move running is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
+        current.cancel()
+    }
+    let i: u64 = 0
+    while i < t.queue.len() {
+        let hit = if target is .Some(id) { same_id(t.queue[i].id, id) } else { t.queue[i].id.is_some() }
+        if !hit { i += 1; continue }
+        if (try t.queue.remove(i)) is .Ok(job) {
+            t.bytes -= job.size
+            if job.id is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
+        }
+    }
+}
+
+priv fn is_outstanding(t: Traffic, target: jsonrpc.Id) -> bool {
+    if same_id(t.running, target) { return true }
+    for job in t.queue { if same_id(job.id, target) { return true } }
+    false
+}
+
+// The only messages that still matter after the peer has left.
+priv fn is_lifecycle(work: Work) -> bool {
+    match work {
+        .Message(.Request(request)) => request.method == "shutdown",
+        .Message(.Notification(note)) => note.method == "exit" || note.method == "initialized",
+        .Reply(_) => true,
+        _ => false,
+    }
+}
+
+priv fn starts_shutdown(work: Work) -> bool {
+    if work is .Message(.Request(request)) { request.method == "shutdown" && valid_id(request.id) } else { false }
+}
+
+/// Queue a message without waiting. Returns it if the queue is full, or if a
+/// cancellation has no room for its reply. Then use wait_room and try again.
+/// A cancellation needs no queue space and takes effect before this returns.
+/// It answers every outstanding request with that id. Messages offered after
+/// exit are ignored.
+pub fn Execution.offer(execution: Execution, move incoming: Incoming) -> Option<Incoming> {
+    offer_at(execution, move incoming, std.perf.now_ns())
+}
+
+priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
+    let left = execution.traffic.with { mut t => admit(mut t, execution.current, move incoming, now) }
+    if left.is_none() {
+        wake(execution.work)
+        wake(execution.output)
+    }
+    left
+}
+
+priv fn admit(mut t: Traffic, current: Cancellation, move incoming: Incoming, now: u64) -> Option<Incoming> {
+    if t.ended || t.closed || incoming.work is .Nothing { return .None }
+    if incoming.work is .Cancel(target) {
+        if !is_outstanding(t, target) { return .None }
+        if output_full(t) { return .Some(move incoming) }
+        let id = target.clone()
+        settle(mut t, current, .Some(move id))
+        return .None
+    }
+    if t.expired && t.departed && incoming.id is .Some(id) {
+        if output_full(t) { return .Some(move incoming) }
+        queue_output(mut t, cancelled_reply(id))
+        return .None
+    }
+    let crowded = t.queue.len() >= t.limits.messages ||
+        (!t.queue.is_empty() && t.bytes + incoming.size > t.limits.bytes)
+    if crowded { return .Some(move incoming) }
+    let exits = if incoming.work is .Message(.Notification(note)) { note.method == "exit" } else { false }
+    if exits {
+        t.ended = true
+        t.departed = true
+    }
+    if exits || starts_shutdown(incoming.work) { begin_stop(mut t, now) }
+    let Incoming { work, id, size } = move incoming
+    t.bytes += size
+    t.queue.push(Job { work: move work, id: move id, size })
+    .None
+}
+
+priv fn begin_stop(mut t: Traffic, now: u64) { if t.stopping.is_none() { t.stopping = .Some(now) } }
+
+/// Block the input thread until space may be available or the time is up.
+pub fn Execution.wait_room(execution: Execution, timeout_ns: u64) {
+    let _ = execution.input_room.recv_timeout(timeout_ns)
+}
+
+/// No more input will arrive. Queued messages still run.
+pub fn Execution.end_input(execution: Execution) {
+    execution.peer_departed()
+    execution.traffic.with { mut t => { t.ended = true } }
+    execution.wake_all()
+}
+
+/// The peer has hung up, though unread input may remain. Starts the time
+/// limit applied by expire.
+pub fn Execution.peer_departed(execution: Execution) {
+    let now = std.perf.now_ns()
+    execution.traffic.with { mut t => {
+        t.departed = true
+        begin_stop(mut t, now)
+    } }
+}
+
+/// After shutdown, exit or a disconnect, work may continue while messages
+/// keep completing. Once nothing has completed for grace_ns, cancel every
+/// outstanding request and set the flag for all later callbacks. Returns the
+/// time left, or None when there is nothing to wait for.
+pub fn Execution.expire(execution: Execution, grace_ns: u64) -> Option<u64> {
+    expire_at(execution, std.perf.now_ns(), grace_ns)
+}
+
+priv fn expire_at(execution: Execution, now: u64, grace_ns: u64) -> Option<u64> {
+    let left: Option<u64> = execution.traffic.with { mut t => {
+        let since = if t.stopping is .Some(at) { at } else { return .None }
+        if t.expired || t.closed { return .None }
+        let waited = if now > since { now - since } else { 0u64 }
+        if waited < grace_ns { return .Some(grace_ns - waited) }
+        t.expired = true
+        // Every reply here replaces one a client is already waiting for.
+        settle(mut t, execution.current, .None)
+        execution.current.cancel()
+        .None
+    } }
+    if left.is_none() { execution.wake_all() }
+    left
+}
+
+/// Output can no longer be delivered. Drop the queues, tell the running
+/// callback, and make every role return.
+pub fn Execution.abort(execution: Execution) {
+    execution.traffic.with { mut t => {
+        t.aborted = true
+        t.ended = true
+        t.closed = true
+        t.running = .None
+        t.queue.clear()
+        t.bytes = 0
+        t.output.clear()
+        t.output_bytes = 0
+        execution.current.cancel()
+    } }
+    execution.wake_all()
+}
+
+priv fn next_job(execution: Execution) -> Step {
+    let step: Step = execution.traffic.with { mut t => {
+        if t.aborted { return Step.Done }
+        if t.expired && t.departed {
+            // Requests were settled. Only the exit status is still of interest.
+            t.queue.retain({ job => is_lifecycle(job.work) || job.id.is_some() })
+            t.bytes = 0
+            for job in t.queue { t.bytes += job.size }
+        }
+        let .Ok(job) = try t.queue.remove(0) else { return if t.ended { Step.Done } else { Step.Idle } }
+        t.bytes -= job.size
+        t.busy = true
+        t.running = job.id.clone()
+        execution.current.flag.store(t.expired, .Release)
+        Step.Run(move job)
+    } }
+    wake(execution.input_room)
+    step
+}
+
+// Claim the reply. False means a cancellation already answered the request.
+// A shutdown the server refused leaves the connection open, so cancel the
+// time limit it started unless the peer has left as well.
+priv fn Execution.complete(execution: Execution, request: bool, refused_shutdown: bool, now: u64) -> bool {
+    execution.traffic.with { mut t => {
+        let owned = !request || t.running.is_some()
+        t.busy = false
+        t.running = .None
+        if t.stopping.is_some() && !t.expired { t.stopping = .Some(now) }
+        if refused_shutdown && !t.departed {
+            t.stopping = .None
+            t.expired = false
+        }
+        owned && !t.aborted
+    } }
+}
+
+// Wait for the writer when the output queue is full. False after an abort.
+priv fn Execution.send(execution: Execution, move bytes: std.bytes.Bytes) -> bool {
+    let pending: Option<std.bytes.Bytes> = .Some(move bytes)
+    loop {
+        let item = std.mem.replace(mut pending, move Option<std.bytes.Bytes>.None)
+        let (left, open) = execution.traffic.with { mut t => {
+            if t.closed { return (Option<std.bytes.Bytes>.None, false) }
+            if output_full(t) { return (move item, true) }
+            if move item is .Some(value) { queue_output(mut t, move value) }
+            (Option<std.bytes.Bytes>.None, true)
+        } }
+        if !open { return false }
+        if left.is_none() {
+            wake(execution.output)
+            return true
+        }
+        pending = move left
+        if (try execution.output_room.recv()).is_err() { return false }
+    }
+}
+
+priv fn Execution.finish_output(execution: Execution) {
+    execution.traffic.with { mut t => {
+        t.ended = true
+        t.closed = true
+    } }
+    execution.wake_all()
+}
+
+/// Run callbacks on the calling thread, one at a time and in order, until
+/// exit or the end of input. Returns the process exit code. Only this method
+/// touches the server, so a service needs no locks.
+pub fn Execution.run<S: std.Storable>(execution: Execution, mut server: Server<S>) -> u8 fails { ProtocolError } {
+    defer execution.finish_output()
+    loop {
+        match next_job(execution) {
+            .Done => return server.exit_code() ?? 1u8,
+            .Idle => if (try execution.work.recv()).is_err() { return server.exit_code() ?? 1u8 },
+            .Run(job) => {
+                if !perform_job(execution, mut server, move job)? { return server.exit_code() ?? 1u8 }
+                if server.exit_code() is .Some(code) { return code }
+            },
+        }
+    }
+}
+
+priv fn perform_job<S: std.Storable>(execution: Execution, mut server: Server<S>, move job: Job) -> bool
+    fails { ProtocolError } {
+    let Job { work, id, .. } = move job
+    let shutdown = starts_shutdown(work)
+    let replies = perform(mut server, move work, execution.current)?
+    let refused = shutdown && !(server.phase is .Shutdown)
+    if !execution.complete(id.is_some(), refused, std.perf.now_ns()) && !replies.is_empty() {
+        // The answer comes last. Anything the callback logged still counts.
+        replies.truncate(replies.len() - 1)
+    }
+    for reply in move replies { if !execution.send(move reply) { return false } }
+    true
+}
+
+/// Block until output is ready, then take all of it in sending order. None
+/// means the connection is finished. Asking again marks the previous batch
+/// as written and releases its space.
+pub fn Execution.next_output(execution: Execution) -> Option<Vec<std.bytes.Bytes>> {
+    loop {
+        let (batch, closed): (Vec<std.bytes.Bytes>, bool) = execution.traffic.with { mut t => {
+            t.writing = t.output.len()
+            t.writing_bytes = t.output_bytes
+            t.output_bytes = 0
+            (std.mem.take(mut t.output), t.closed)
+        } }
+        wake(execution.input_room)
+        wake(execution.output_room)
+        if !batch.is_empty() { return .Some(move batch) }
+        if closed || (try execution.output.recv()).is_err() { return .None }
+    }
+}
