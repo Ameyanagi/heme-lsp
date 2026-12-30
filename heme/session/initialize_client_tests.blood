@@ -1,0 +1,266 @@
+namespace heme
+
+@derive(Copy, Eq)
+priv enum Plan { Accept, Refuse, Broken }
+
+// Attempts follow the plan in order. Every attempt sends the same messages.
+priv struct Starter {
+    plan: Vec<Plan> = []
+    attempts: u64 = 0
+    prompts: Vec<i64> = []
+    replies: Vec<str> = []
+    token: Option<ProgressToken> = .None
+    features: Vec<ClientFeatures> = []
+    leaked: bool = false
+}
+
+priv fn greet(mut s: Starter, workspace: Workspace, mut reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    let plan = if s.attempts < s.plan.len() { s.plan[s.attempts] } else { Plan.Accept }
+    s.attempts += 1
+    s.features.push(client.support())
+    s.token = client.work_done_token()
+    if client.pending_count() != 0 || client.trace_level() != workspace.settings.trace { s.leaked = true }
+    client.log_message(.Info, "Starting")
+    if s.token is .Some(token) {
+        let begin = WorkDoneProgressBegin { title: "Indexing", percentage: .Some(0) }
+        if (try client.progress_begin(token, begin)).is_err() { s.leaked = true }
+        let half = WorkDoneProgressReport { percentage: .Some(50) }
+        if (try client.progress_report(token, half)).is_err() { s.leaked = true }
+    }
+    let retry = MessageActionItem.new("Retry")
+    retry.set_data(7u64)
+    if (try client.show_message_request(.Warning, "Continue?", move [move retry])) is .Ok(id) { s.prompts.push(id) }
+    workspace.flush(mut client)
+    match plan {
+        .Accept => .Ok(()),
+        .Refuse => .Err(InitializeError { message: "Try again", retry: .Some(true) }),
+        .Broken => { reply.set_experimental(Broken {}); .Ok(()) },
+    }
+}
+
+priv fn answered(mut s: Starter, _workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    let choice = if (reply.selected_action() ?? .None) is .Some(item) { item.title.clone() } else { "none" }
+    s.replies.push("${reply.id} $choice")
+    if (try client.send_request_no_params("test/early")) is .Err(.NotReady) { s.replies.push("not ready") }
+    client.publish_unversioned("file:///early", move [])
+    client.log_message(.Info, "Answered")
+}
+
+priv fn starter(move plan: Vec<Plan>) -> Server<Starter> {
+    Server.new(move Starter { plan }, initialize: .Some(greet), response: .Some(answered),
+        initialized: .Some({ mut _s, _w, mut client => client.log_message(.Info, "Ready") }))
+}
+
+// Name every message in order. Replies show their id and error code.
+priv fn wire_names(messages: Vec<std.bytes.Bytes>) -> Vec<str> fails { std.json.Bad } {
+    let names: Vec<str> = []
+    for bytes in messages {
+        let message = std.json.Cursor.new(bytes)
+        if message.get_field("method")? is .Some(method) {
+            let name = method.as_str()?
+            if name == "$$/progress" {
+                name = "progress ${message.field("params")?.field("value")?.field("kind")?.as_str()?}"
+            }
+            names.push(move name)
+        } else if message.get_field("error")? is .Some(error) {
+            names.push("${error.field("code")?.as_i64()?}")
+        } else { names.push("ok") }
+    }
+    names
+}
+
+priv const FULL_INIT: str = r#"{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"workDoneToken":"boot","trace":"verbose","capabilities":{"window":{"workDoneProgress":true,"showDocument":{"support":true},"showMessage":{"messageActionItem":{"additionalPropertiesSupport":true}}},"workspace":{"configuration":true,"workspaceFolders":true,"codeLens":{"refreshSupport":true},"didChangeWatchedFiles":{"dynamicRegistration":true}}}}}"#
+
+priv fn choose(id: i64) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"result":{"title":"Retry"}}"#.replace("ID", "$id")
+}
+
+test "an initialize hook sends exact permitted messages and closes its progress before the result" {
+    let s = starter([])
+    let out = s.handle(FULL_INIT)?
+    assert wire_names(out)? == ["window/logMessage", "progress begin", "progress report", "window/showMessageRequest",
+        "progress end", "ok"]
+    assert out[0].to_str()? == r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"Starting"}}"#
+    assert out[1].to_str()? == r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"boot","value":{"kind":"begin","title":"Indexing","percentage":0,"cancellable":false}}}"#
+    let prompt = std.json.Cursor.new(out[3])
+    assert prompt.field("id")?.as_i64()? == 1
+    // The editor's own capabilities already apply inside the hook.
+    assert prompt.field("params")?.field("actions")?.index(0)?.get_field("data")?.is_some()
+    assert out[4].to_str()? == r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"boot","value":{"kind":"end"}}}"#
+    assert !s.service.leaked && s.service.features[0].configuration
+    assert s.client.work.is_empty() && s.client.work_done_token().is_none()
+}
+
+test "a prompt can be answered between initialize and initialized without opening the session" {
+    let s = starter([])
+    let _ = s.handle(FULL_INIT)?
+    assert s.pending_client_requests() == 1
+    // A string id names nothing. A request is still refused.
+    assert s.handle(r#"{"jsonrpc":"2.0","id":"1","result":null}"#)?.is_empty()
+    assert error_code(s.handle(HOVER)?)? == -32002
+    assert wire_names(s.handle(choose(1))?)? == ["window/logMessage"]
+    assert s.service.replies == ["1 Retry", "not ready"]
+    assert s.pending_client_requests() == 0 && s.handle(choose(1))?.is_empty()
+    assert wire_names(s.handle(READY)?)? == ["window/logMessage"]
+    assert s.client.send_request_no_params("test/later")? == 2
+}
+
+test "a late or malformed answer to an initialization prompt settles it once" {
+    let s = starter([])
+    let _ = s.handle(FULL_INIT)?
+    let broken = r#"{"jsonrpc":"2.0","id":1,"result":null,"error":4}"#
+    assert wire_names(s.handle(broken)?)? == ["window/logMessage"]
+    assert s.service.replies == ["1 none", "not ready"] && s.handle(choose(1))?.is_empty()
+    let stopped = starter([])
+    let _ = stopped.handle(FULL_INIT)?
+    assert wire_names(stopped.handle(STOP)?)? == ["ok"]
+    assert stopped.handle(choose(1))?.is_empty() && stopped.service.replies.is_empty()
+}
+
+test "a failed initialization retires its calls, token, trace and capabilities but never an id" {
+    let s = starter([Plan.Refuse, Plan.Broken])
+    for code in ["-32803", "-32603"] {
+        assert wire_names(s.handle(FULL_INIT)?)? == ["window/logMessage", "progress begin", "progress report",
+            "window/showMessageRequest", "progress end", code.clone()]
+        assert s.pending_client_requests() == 0 && s.client.phase is .Closed
+        assert s.client.support() == ClientFeatures {} && s.client.trace_level() == TraceValue.Off
+        assert s.client.dynamic.is_empty() && s.client.work.is_empty() && s.client.messages.is_empty()
+        assert s.client.diagnostic_support() == DiagnosticSupport {}
+    }
+    assert s.handle(choose(1))?.is_empty() && s.handle(READY)?.is_empty()
+    // The third editor offers nothing and must not inherit anything.
+    let plain = s.handle(INIT)?
+    assert wire_names(plain)? == ["window/logMessage", "window/showMessageRequest", "ok"]
+    assert std.json.Cursor.new(plain[1]).field("params")?.field("actions")?.index(0)?.get_field("data")?.is_none()
+    assert s.service.prompts == [1i64, 2i64, 3i64] && !s.service.leaked
+    assert s.service.token.is_none() && s.service.features[2] == ClientFeatures {}
+    // Answers to the first two prompts cannot reach the third.
+    assert s.handle(choose(1))?.is_empty() && s.handle(choose(2))?.is_empty() && s.service.replies.is_empty()
+    let _ = s.handle(choose(3))?
+    assert s.service.replies[0] == "3 Retry"
+    let _ = s.handle(READY)?
+    assert (try s.client.configuration(move [])) is .Err(.Unsupported)
+}
+
+test "malformed work tokens are ignored and malformed parameters never reach the client" {
+    for token in ["null", "true", "1.5", "2147483648", "[]", r#""boot","workDoneToken":"boot""#,
+        r#""boot","workDone\u0054oken":"boot""#] {
+        let s = starter([])
+        let out = s.handle(FULL_INIT.replace(r#""boot""#, token))?
+        assert wire_names(out)? == ["window/logMessage", "window/showMessageRequest", "ok"]
+        assert s.service.token.is_none()
+    }
+    let numeric = starter([])
+    let _ = numeric.handle(FULL_INIT.replace(r#""boot""#, "7"))?
+    assert numeric.service.token == .Some(ProgressToken.Integer(7))
+    let bad = starter([])
+    assert wire_names(bad.handle(FULL_INIT.replace(r#""trace":"verbose""#, r#""trace":4"#))?)? == ["-32602"]
+    assert bad.service.attempts == 0 && bad.client.phase is .Closed && bad.client.support() == ClientFeatures {}
+}
+
+priv struct Refusals { failures: Vec<str> = [] }
+
+priv fn expect_not_ready<T>(mut r: Refusals, name: str, move result: Result<T, ClientError>) {
+    if !(result is .Err(.NotReady)) { r.failures.push(name.clone()) }
+}
+
+priv fn overreach(mut r: Refusals, workspace: Workspace, mut _reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    let item = ClientProbe { n: 1 }
+    for method in ["workspace/configuration", "window/logMessage", "telemetry/event", "window/showDocument",
+        "client/registerCapability", "window/workDoneProgress/create", "window/ShowMessageRequest", "$$/progress", ""] {
+        expect_not_ready(mut r, "request $method", move try client.send_request(method, item))
+        expect_not_ready(mut r, "bare request $method", move try client.send_request_no_params(method))
+    }
+    expect_not_ready(mut r, "bare prompt", move try client.send_request_no_params("window/showMessageRequest"))
+    let boot = ProgressParams<ClientProbe> { token: .String("boot"), value: item }
+    expect_not_ready(mut r, "raw progress", move try client.send_notification("$$/progress", boot))
+    for method in ["textDocument/publishDiagnostics", "$$/logTrace", "$$/cancelRequest", "window/showMessageRequest",
+        "window/logMessage ", "test/event", ""] {
+        expect_not_ready(mut r, "notification $method", move try client.send_notification(method, item))
+    }
+    for method in ["window/logMessage", "telemetry/event", "$$/progress", "test/event"] {
+        expect_not_ready(mut r, "bare notification $method", move try client.send_notification_no_params(method))
+    }
+    expect_not_ready(mut r, "configuration", move try client.configuration(move []))
+    expect_not_ready(mut r, "folders", move try client.workspace_folders())
+    expect_not_ready(mut r, "document", move try client.show_document(ShowDocumentParams { uri: "file:///a" }))
+    expect_not_ready(mut r, "lenses", move try client.code_lens_refresh())
+    expect_not_ready(mut r, "trace", move try client.log_trace("step"))
+    expect_not_ready(mut r, "create", move try client.create_work_done_progress(.String("own")))
+    let watch = Registration.new("w", "workspace/didChangeWatchedFiles")
+    expect_not_ready(mut r, "register", move try client.register_capability(move [move watch]))
+    expect_not_ready(mut r, "edit", move try client.apply_edit(workspace, move WorkspaceEdit {}))
+    if client.partial_result_token().is_some() { r.failures.push("partial token") }
+    if !((try client.send_partial_result(move item)) is .Err(.InvalidProgress)) { r.failures.push("partial") }
+    for token in [ProgressToken.String("other"), ProgressToken.String("page"), ProgressToken.Integer(1)] {
+        if !((try client.progress(token, "Mine")) is .Err(.InvalidProgress)) { r.failures.push("foreign token") }
+    }
+    client.publish_unversioned("file:///a", move [])
+    if client.pending_count() != 0 || !client.messages.is_empty() { r.failures.push("queued") }
+    // The generic senders remain available for the permitted methods.
+    let note = WindowMessage { level: .Info, message: "hi" }
+    if (try client.send_notification("window/logMessage", note)).is_err() { r.failures.push("log") }
+    client.show_message(.Info, "hi")
+    if (try client.telemetry_event(3u64)).is_err() { r.failures.push("telemetry") }
+    if !((try client.send_request("window/showMessageRequest", note)) is .Ok(1)) { r.failures.push("prompt") }
+    .Ok(())
+}
+
+test "no typed or generic method bypasses the initialization message list" {
+    let s = Server.new(move Refusals {}, initialize: .Some(overreach))
+    let out = s.handle(FULL_INIT.replace(r#""workDoneToken":"boot""#,
+        r#""workDoneToken":"boot","partialResultToken":"page""#))?
+    assert s.service.failures == Vec.new<str>()
+    assert wire_names(out)? == ["window/logMessage", "window/showMessage", "telemetry/event", "window/showMessageRequest", "ok"]
+}
+
+@derive(Copy)
+priv struct Flood { sent: u64 = 0, prompts: u64 = 0, full: bool = false }
+
+priv fn flood(mut f: Flood, _workspace: Workspace, mut _reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    while (try client.show_message_request(.Info, "again", move [])).is_ok() { f.prompts += 1 }
+    while (try client.telemetry_event(f.sent)).is_ok() { f.sent += 1 }
+    f.full = (try client.telemetry_event(0u64)) is .Err(.QueueFull)
+    .Err(InitializeError { message: "Full" })
+}
+
+test "initialization respects queue limits and a refusal releases every slot" {
+    let s = Server.new(move Flood {}, initialize: .Some(flood))
+    for attempt in 1u64..3 {
+        assert s.handle(INIT)?.len() == MAX_CLIENT_MESSAGES + 1
+        assert s.service.full && s.service.prompts == attempt * MAX_CLIENT_REQUESTS
+        assert s.service.sent == attempt * (MAX_CLIENT_MESSAGES - MAX_CLIENT_REQUESTS)
+        assert s.pending_client_requests() == 0
+    }
+}
+
+test "the test editor keeps messages from both halves of the handshake" {
+    let c = TestClient.new(move starter([]))?
+    let notes = c.messages()
+    assert notes.len() == 3 && notes[1].method == "window/showMessageRequest"
+    assert notes[0].params<WindowMessage>()?.message == "Starting"
+    assert notes[2].params<WindowMessage>()?.message == "Ready"
+    let .Some(id) = notes[1].id else { assert false; return }
+    c.respond(id, MessageActionItem.new("Retry"))?
+    assert c.state().replies == ["1 Retry"]
+    // Like any other action, the reply replaced the retained messages.
+    assert c.messages().len() == 3
+}
+
+@tag("native")
+test "progress flushed by a hook survives even though initialize cannot be cancelled" {
+    let s = starter([Plan.Refuse])
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    for code in ["-32803", "ok"] {
+        assert accepted(x, FULL_INIT) && accepted(x, cancel_body("\"1\""))
+        let .Run(job) = next_job(x) else { assert false; return }
+        assert perform_job(x, mut s, move job)?
+        assert sent(x)? == ["window/logMessage", "$$/progress", "$$/progress", "window/showMessageRequest",
+            "$$/progress", "\"1\" $code"]
+    }
+    assert s.service.prompts == [1i64, 2i64]
+}

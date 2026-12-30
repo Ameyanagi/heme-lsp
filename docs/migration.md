@@ -4,6 +4,7 @@ These notes are for applications written against [`cb17d6c`](https://github.com/
 
 | Prototype | Now |
 | --- | --- |
+| `initialize` ends with `mut reply: heme.InitializeReply` | Add `mut _client: heme.Client` after `mut reply`. See [startup messages](lifecycle.md) |
 | Request providers end with their inputs | Add a final `mut _client: heme.Client`, also on inline closures |
 | `definition` returns `Answer<Vec<Location>>` | Return `Answer<GotoResult>` and wrap the list in `.Locations` |
 | `references` takes a `Position` and a `bool` | Take one `heme.ReferenceParams` with `position` and `include_declaration` |

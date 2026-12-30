@@ -74,3 +74,50 @@ test "threads racing over small queues answer every request exactly once" {
         for n in answers { assert n == 1 }
     }
 }
+
+@derive(Copy)
+priv struct Warmup {}
+
+// Initialize cannot be cancelled, but the flag still reports that the editor
+// has left. Waiting for it proves the peer saw the flushed progress first.
+priv fn warm_up(mut _w: Warmup, workspace: heme.Workspace, mut _reply: heme.InitializeReply, mut client: heme.Client)
+    -> Result<(), heme.InitializeError> {
+    let .Some(token) = client.work_done_token() else { return .Ok(()) }
+    if (try client.progress(token, "Loading")).is_err() { return .Ok(()) }
+    workspace.flush(mut client)
+    let started = std.perf.now_ns()
+    while !workspace.is_cancelled() && std.perf.now_ns() - started < 2000000000 { }
+    let outcome = if workspace.is_cancelled() { "Editor left" } else { "Timed out" }
+    let _ = try client.progress_end(token, .Some(outcome))
+    workspace.flush(mut client)
+    .Ok(())
+}
+
+priv fn leave_after_first(execution: heme.Execution) -> Vec<str> {
+    deliver(execution, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{},"workDoneToken":7}}"#)
+    let messages: Vec<str> = []
+    for bytes in execution.next_output() ?? [] { messages.push(bytes.to_str() ?? "") }
+    execution.end_input()
+    let _ = execution.expire(0)
+    for text in collect(execution) { messages.push(text.clone()) }
+    messages
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "an initialize hook streams progress to a live peer before its reply" {
+    provide { std.tasks.PoolTasks } {
+        let execution = heme.Execution.new(heme.ExecutionLimits {})
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.new(move Warmup {}, initialize: .Some(warm_up))
+        let messages = scope {
+            let peer = fork { leave_after_first(execution) }
+            let _ = execution.run(mut server) ?? 9u8
+            peer.join_ok()
+        }
+        assert messages.len() == 3
+        assert messages[0] == r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":7,"value":{"kind":"begin","title":"Loading","cancellable":false}}}"#
+        assert messages[1] == r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":7,"value":{"kind":"end","message":"Editor left"}}}"#
+        assert std.json.Cursor.new(messages[2]).field("result")?.kind()? is .Object
+    }
+}

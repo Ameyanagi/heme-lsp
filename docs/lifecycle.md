@@ -12,13 +12,14 @@ struct Options { level: u64 }
 
 struct State { level: u64 = 0 }
 
-fn configure(mut state: State, workspace: heme.Workspace, mut reply: heme.InitializeReply)
-    -> Result<(), heme.InitializeError> {
+fn configure(mut state: State, workspace: heme.Workspace, mut _reply: heme.InitializeReply,
+    mut client: heme.Client) -> Result<(), heme.InitializeError> {
     let options = workspace.settings.checked_options<Options>()? ?? Options { level: 1 }
     if options.level > 3 {
         return .Err(heme.InitializeError { message: "level must be at most 3", retry: .Some(true) })
     }
     state.level = options.level
+    client.log_message(.Info, "Checking at level ${options.level}")
     .Ok(())
 }
 
@@ -54,7 +55,58 @@ of `retry`. It keeps none of the offered settings, encoding or client
 capabilities. Heme cannot undo the hook's own changes to your state, so
 validate first and assign last.
 
-The hook has no `Client`. Send messages from `initialized`.
+### Messages during initialize
+
+The hook's last argument is the `Client`, already configured with this editor's
+capabilities. LSP 3.18 permits only these messages before the reply:
+
+| Send | Method |
+| --- | --- |
+| `client.log_message` | `window/logMessage` |
+| `client.show_message` | `window/showMessage` |
+| `client.telemetry_event` | `telemetry/event` |
+| `client.show_message_request` | `window/showMessageRequest` |
+| `progress`, `progress_begin`, `progress_report`, `progress_end` | `$/progress` for `client.work_done_token()` |
+
+Other requests and notifications fail with `ClientError.NotReady` and use no
+ID. The generic `send_request` and `send_notification` accept only the first
+four methods in the table, and raw `$/progress` is refused. Diagnostics
+published through `client` are dropped. Progress on any token other than the
+editor's own fails with `.InvalidProgress`. There is never a partial result
+token. `client.support()` describes the editor, so a feature it reports may
+still have to wait for `initialized`.
+
+A prompt returns its ID at once. Store it, return from the hook, and match it
+in `Handlers.response`. Never wait for the answer inside the hook, because no
+other handler can run until it returns. The answer can arrive before
+`initialized`. The same restrictions then still apply to the response handler.
+
+```blood
+fn ask(mut state: State, _workspace: heme.Workspace, mut _reply: heme.InitializeReply,
+    mut client: heme.Client) -> Result<(), heme.InitializeError> {
+    if client.work_done_token() is .Some(token) { let _ = try client.progress(token, "Loading rules") }
+    let enable = heme.MessageActionItem.new("Enable")
+    if (try client.show_message_request(.Info, "Enable extra rules?", move [move enable])) is .Ok(id) {
+        state.prompt = .Some(id)
+    }
+    .Ok(())
+}
+```
+
+Heme ends an unfinished progress stream just before the reply. Under
+`heme_concurrent`, `workspace.flush(mut client)` delivers messages while the
+hook is still running. Other runners send them in order with the reply.
+`initialize` cannot be cancelled, but `workspace.is_cancelled()` turns true
+when a departed editor's grace period expires.
+
+After a rejection or an invalid result, the messages already sent precede the
+error. Heme then forgets the prompts, the token and the offered capabilities,
+and ignores late answers. Clear any IDs you saved when the hook runs again.
+Request IDs are not reused by the next attempt.
+
+`TestClient` completes the whole handshake, so `messages()` first holds the
+messages from the `initialize` and `initialized` handlers together. Use
+`Server.handle` to test a work-done token or messages sent before a rejection.
 
 ### Result data
 

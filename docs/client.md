@@ -1,6 +1,8 @@
 # Asking the editor for information
 
-Every handler except `initialize` ends with a `mut client: heme.Client` argument. Request providers such as `hover` and grouped providers such as `assists.document_links` use the same client as notification and response handlers. Name it `_client` when a handler has nothing to send. A request returns its numeric ID as soon as it is queued. Store the ID and any application context in your service, then return from the handler. Heme flushes the messages in order, before the response when the handler answers a request. The editor can send changes, requests and other replies before it answers.
+Every handler ends with a `mut client: heme.Client` argument. Request providers such as `hover` and grouped providers such as `assists.document_links` use the same client as notification and response handlers. Name it `_client` when a handler has nothing to send. A request returns its numeric ID as soon as it is queued. Store the ID and any application context in your service, then return from the handler. Heme flushes the messages in order, before the response when the handler answers a request. The editor can send changes, requests and other replies before it answers.
+
+During [initialization](lifecycle.md), you can log, show messages, ask a question, send telemetry and report typed work-done progress on the editor's token. Wait for `initialized` before requesting configuration, creating progress tokens or publishing diagnostics.
 
 ## Load a setting
 
