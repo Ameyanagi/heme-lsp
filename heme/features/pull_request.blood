@@ -5,20 +5,46 @@ priv fn pull_string(params: std.json.Cursor, field: str) -> Option<str> from {} 
     .Some(value.as_str()?)
 }
 
-priv fn pull_params(workspace: Workspace, params: std.json.Cursor) -> PullParams from {} fails { std.json.Bad } {
-    let result = PullParams {
+priv const PULL_RELATED: u8 = 1
+priv const PULL_LINKS: u8 = 2
+priv const PULL_UNNECESSARY: u8 = 4
+priv const PULL_DEPRECATED: u8 = 8
+priv const PULL_DATA: u8 = 16
+priv const PULL_RELATED_DOCS: u8 = 32
+
+priv fn pull_support(push: DiagnosticSupport, options: Option<std.json.Cursor>) -> PullSupport {
+    let support = push
+    let related_documents = false
+    if options is .Some(caps) {
+        apply_diagnostic_support(mut support, caps)
+        if (caps.opt_field("relatedDocumentSupport") ?? .None) is .Some(flag) {
+            related_documents = flag.as_bool() ?? false
+        }
+    }
+    let bits: u8 = 0
+    if support.related { bits |= PULL_RELATED }
+    if support.links { bits |= PULL_LINKS }
+    if support.unnecessary { bits |= PULL_UNNECESSARY }
+    if support.deprecated { bits |= PULL_DEPRECATED }
+    if support.data { bits |= PULL_DATA }
+    if related_documents { bits |= PULL_RELATED_DOCS }
+    PullSupport { bits }
+}
+
+priv fn pull_params(pull: PullSupport, params: std.json.Cursor) -> PullParams from {} fails { std.json.Bad } {
+    PullParams {
         identifier: pull_string(params, "identifier")?
+        support: DiagnosticSupport {
+            related: (pull.bits & PULL_RELATED) != 0
+            links: (pull.bits & PULL_LINKS) != 0
+            unnecessary: (pull.bits & PULL_UNNECESSARY) != 0
+            deprecated: (pull.bits & PULL_DEPRECATED) != 0
+            data: (pull.bits & PULL_DATA) != 0
+        }
+        related_documents: (pull.bits & PULL_RELATED_DOCS) != 0
         partial_result_token: progress_token(params, "partialResultToken")?
         work_done_token: progress_token(params, "workDoneToken")?
     }
-    let caps = std.json.Cursor.new(workspace.settings.capabilities)
-    let .Some(text) = caps.opt_field("textDocument") ?? .None else { return result }
-    let .Some(options) = text.opt_field("diagnostic") ?? .None else { return result }
-    result.support = diagnostic_support(options)
-    if (options.opt_field("relatedDocumentSupport") ?? .None) is .Some(flag) {
-        result.related_documents = flag.as_bool() ?? false
-    }
-    result
 }
 
 priv fn pull_previous(params: std.json.Cursor) -> Map<str, str> from {} fails { std.json.Bad } {
@@ -36,24 +62,35 @@ priv fn pull_previous(params: std.json.Cursor) -> Map<str, str> from {} fails { 
 }
 
 priv fn pull_request<S: std.Storable>(mut service: S, handlers: PullHandlers<S>, workspace: Workspace,
-    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    pull: PullSupport, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
     let .Some(document) = handlers.document else { return false }
     let raw = req.params ?? ""
     let params = std.json.Cursor.new(raw)
     if req.method == "textDocument/diagnostic" {
         let uri = required_member(required_member(params, "textDocument")?, "uri")?.as_str()?
+        if uri.trim_view().is_empty() {
+            reject(req.id, INVALID_PARAMS, "Expected a document URI", mut out)
+            return true
+        }
         let input = DocumentDiagnosticParams {
-            request: pull_params(workspace, params)?
+            request: pull_params(pull, params)?
             previous_result_id: pull_string(params, "previousResultId")?
         }
-        let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+        if workspace.documents.needs_refresh(uri) {
+            reject(req.id, CONTENT_MODIFIED, "Document needs a full update", mut out)
+            return true
+        }
+        let .Some(doc) = workspace.documents.get(uri) else {
+            jsonrpc.encode_result_into(req.id, PullFields { kind: "full", items: .Some([]) }, mut out)
+            return true
+        }
         let answer = document(mut service, Context { document: doc, workspace }, input)
         pull_document(mut answer, workspace, uri, input, handlers.partial_batch_size, req.id, mut out, mut client)
         return true
     }
     if req.method == "workspace/diagnostic" && handlers.workspace is .Some(run) {
         let input = WorkspaceDiagnosticParams {
-            request: pull_params(workspace, params)?
+            request: pull_params(pull, params)?
             previous_result_ids: pull_previous(params)?
         }
         let answer = run(mut service, workspace, input)

@@ -170,6 +170,9 @@ test "pull diagnostics reject malformed fields before lookup and preserve exact 
     for request in [
         PULL_DOC.replace("uri", "u"),
         PULL_DOC.replace(r#""uri":"#, r#""uri":"file:///b","u\u0072i":"#),
+        PULL_DOC.replace("file:///a", ""),
+        PULL_DOC.replace("file:///a", "   "),
+        pull_more(PULL_DOC.replace("file:///a", "file:///absent"), r#""previousResultId":33"#),
         pull_more(PULL_DOC, r#""textDocument":{}"#),
         pull_more(PULL_DOC, r#""previousResultId":33"#),
         pull_more(PULL_DOC, r#""previousResultId":"a","previousResult\u0049d":"b""#),
@@ -204,13 +207,30 @@ test "pull diagnostics reject malformed fields before lookup and preserve exact 
     assert server.service.calls == 0
 }
 
-test "pull diagnostics ignore unavailable text and recover after synchronization loss" {
+test "pull diagnostics return empty full reports for unavailable text and preserve sync errors" {
     let handlers = pull_fixture()
     handlers.language_ids = ["test"]
     let server = pull_ready(move handlers)?
     let _ = server.handle(OPEN.replace("file:///a", "file:///b").replace("test", "unrelated"))?
-    let absent = server.handle(PULL_DOC.replace("file:///a", "file:///b"))?
-    std.json.Cursor.new(absent[0]).field("result")?.as_null()?
+    for request in [
+        PULL_DOC.replace("file:///a", "file:///unopened"),
+        PULL_DOC.replace(r#""d.1""#, "42").replace("file:///a", "file:///b"),
+        pull_more(PULL_DOC.replace("file:///a", "file:///unopened"), r#""previousResultId":"old""#)
+    ] {
+        let absent = server.handle(request)?
+        assert absent.len() == 1
+        let root = std.json.Cursor.new(absent[0])
+        if request.contains("42") { assert root.field("id")?.as_i64()? == 42 }
+        else { assert root.field("id")?.as_str()? == "d.1" }
+        let report = root.field("result")?
+        let decoded = report.decode<PullDocument>()?
+        assert decoded.report.kind == "full" && decoded.report.result_id.is_none()
+        assert decoded.report.items.is_some() && decoded.related.is_empty()
+        assert report.field("kind")?.as_str()? == "full"
+        assert report.field("items")?.decode<Vec<Diagnostic>>()?.is_empty()
+        assert report.get_field("resultId")?.is_none()
+        assert report.get_field("relatedDocuments")?.is_none()
+    }
     let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"text":false}]}}"#
     let _ = server.handle(change)?
     let stale = server.handle(PULL_DOC)?
@@ -222,6 +242,15 @@ test "pull diagnostics ignore unavailable text and recover after synchronization
     let report = std.json.Cursor.new(current[0]).field("result")?
     assert report.field("resultId")?.as_str()? == "v3"
     assert report.field("items")?.decode<Vec<Diagnostic>>()?[0].message == "hi 🔔"
+    assert server.service.calls == 1
+    let close = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#
+    let _ = server.handle(close)?
+    let closed = server.handle(PULL_DOC)?
+    let closed_root = std.json.Cursor.new(closed[0])
+    assert closed_root.field("id")?.as_str()? == "d.1"
+    let closed_report = closed_root.field("result")?
+    assert closed_report.field("kind")?.as_str()? == "full"
+    assert closed_report.field("items")?.decode<Vec<Diagnostic>>()?.is_empty()
     assert server.service.calls == 1
 }
 
@@ -249,7 +278,19 @@ test "pull diagnostics partial results carry typed tokens and end with one empty
     }
     let final = std.json.Cursor.new(response[2])
     assert final.field("id")?.as_i64()? == -2147483648i64
-    final.field("result")?.as_null()?
+    assert final.field("result")?.decode<PullWorkspace>()?.items.is_empty()
+    let string_ws = PULL_ALL.replace("-2147483648", r#""ws.1""#)
+    let string_stream = server.handle(pull_more(string_ws, r#""partialResultToken":"ws-tok""#))?
+    assert string_stream.len() == 3
+    let chunk0 = std.json.Cursor.new(string_stream[0]).field("params")?
+    let chunk1 = std.json.Cursor.new(string_stream[1]).field("params")?
+    assert chunk0.field("token")?.as_str()? == "ws-tok"
+    assert chunk1.field("token")?.as_str()? == "ws-tok"
+    assert chunk0.field("value")?.decode<PullWorkspace>()?.items.len() == 2
+    assert chunk1.field("value")?.decode<PullWorkspace>()?.items.len() == 1
+    let string_final = std.json.Cursor.new(string_stream[2])
+    assert string_final.field("id")?.as_str()? == "ws.1"
+    assert string_final.field("result")?.decode<PullWorkspace>()?.items.is_empty()
     let doc = server.handle(pull_more(PULL_DOC, r#""partialResultToken":"1","previousResultId":"v1""#))?
     assert doc.len() == 3
     let main = std.json.Cursor.new(doc[0]).field("params")?
@@ -270,7 +311,7 @@ test "pull diagnostics with no client support strip optional fields and do not s
     let handlers = pull_fixture()
     handlers.pull.partial_batch_size = 1
     let server = Server.new(move PullFixture {}, move handlers)
-    let _ = server.handle(INIT.replace("{}", r#"{"textDocument":{"publishDiagnostics":{"dataSupport":true}}}"#))?
+    let _ = server.handle(INIT)?
     let _ = server.handle(READY)?
     let _ = server.handle(OPEN)?
     let _ = server.handle(OPEN.replace("file:///a", "file:///b"))?
@@ -283,6 +324,87 @@ test "pull diagnostics with no client support strip optional fields and do not s
     for name in ["data", "tags", "relatedInformation", "codeDescription"] {
         assert item.get_field(name)?.is_none()
     }
+}
+
+test "pull diagnostics inherit LSP 3.17 publishDiagnostics flags and honor 3.18 overrides" {
+    // Real LSP 3.17 editor: diagnostic item flags appear only under publishDiagnostics,
+    // while textDocument.diagnostic carries only relatedDocumentSupport.
+    let caps_317 = r#"{"textDocument":{"publishDiagnostics":{"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[1,2]}},"diagnostic":{"dynamicRegistration":true,"relatedDocumentSupport":true}}}"#
+    let s317 = Server.new(move PullFixture {}, move pull_fixture())
+    let _ = s317.handle(INIT.replace("{}", caps_317))?
+    let _ = s317.handle(READY)?
+    let _ = s317.handle(OPEN)?
+    let _ = s317.handle(OPEN.replace("file:///a", "file:///b"))?
+    let doc_317 = s317.handle(PULL_DOC)?
+    let doc_root = std.json.Cursor.new(doc_317[0])
+    assert doc_root.field("id")?.as_str()? == "d.1"
+    let findings = doc_root.field("result")?.field("items")?.decode<Vec<Diagnostic>>()?
+    assert findings.len() == 1 && findings[0].data_json == "1"
+    assert findings[0].code_description.is_some() && findings[0].related_information.len() == 1
+    assert findings[0].tags == [DiagnosticTag.Unnecessary, DiagnosticTag.Deprecated]
+    let peer_items = doc_root.field("result")?.field("relatedDocuments")?.field("file:///b")?.field("items")?.decode<Vec<Diagnostic>>()?
+    assert peer_items.len() == 1 && peer_items[0].data_json == "1"
+    assert peer_items[0].code_description.is_some() && peer_items[0].related_information.len() == 1
+    assert peer_items[0].tags == [DiagnosticTag.Unnecessary, DiagnosticTag.Deprecated]
+    let ws_317 = s317.handle(PULL_ALL)?
+    let ws_root = std.json.Cursor.new(ws_317[0])
+    assert ws_root.field("id")?.as_i64()? == -2147483648i64
+    let ws_items = ws_root.field("result")?.field("items")?
+    let .Some(first_ws) = ws_items.next_elem()? else { assert false; return }
+    let ws_diag = first_ws.field("items")?.decode<Vec<Diagnostic>>()?
+    assert ws_diag.len() == 1 && ws_diag[0].data_json == "1"
+    assert ws_diag[0].code_description.is_some() && ws_diag[0].related_information.len() == 1
+    assert ws_diag[0].tags == [DiagnosticTag.Unnecessary, DiagnosticTag.Deprecated]
+
+    // LSP 3.17 editor omitting textDocument.diagnostic completely still inherits item flags,
+    // without enabling relatedDocuments.
+    let caps_push_only = r#"{"textDocument":{"publishDiagnostics":{"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[2]}}}}"#
+    let s_push = Server.new(move PullFixture {}, move pull_fixture())
+    let _ = s_push.handle(INIT.replace("{}", caps_push_only))?
+    let _ = s_push.handle(READY)?
+    let _ = s_push.handle(OPEN)?
+    let _ = s_push.handle(OPEN.replace("file:///a", "file:///b"))?
+    let doc_push = s_push.handle(PULL_DOC)?
+    let push_result = std.json.Cursor.new(doc_push[0]).field("result")?
+    assert push_result.get_field("relatedDocuments")?.is_none()
+    let push_findings = push_result.field("items")?.decode<Vec<Diagnostic>>()?
+    assert push_findings[0].data_json == "1" && push_findings[0].code_description.is_some()
+    assert push_findings[0].related_information.len() == 1 && push_findings[0].tags == [DiagnosticTag.Deprecated]
+
+    // LSP 3.18 editor: explicit opt-outs under textDocument.diagnostic override publishDiagnostics
+    // field-by-field while omitted fields still inherit, and push diagnostics keep publishDiagnostics.
+    let caps_318_optout = r#"{"textDocument":{"publishDiagnostics":{"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[1,2]}},"diagnostic":{"dataSupport":false,"relatedInformation":false,"tagSupport":{"valueSet":[2]}}}}"#
+    let handlers_318 = pull_fixture()
+    handlers_318.analyze = .Some({ mut _s, ctx, mut client =>
+        client.publish_diagnostics(ctx.document, move [pull_finding(ctx.document)])
+    })
+    let s318 = Server.new(move PullFixture {}, move handlers_318)
+    let _ = s318.handle(INIT.replace("{}", caps_318_optout))?
+    let _ = s318.handle(READY)?
+    let pushed = s318.handle(OPEN)?
+    let push_msg = std.json.Cursor.new(pushed[0]).field("params")?.decode<PublishedDiagnostics>()?
+    assert push_msg.diagnostics[0].data_json == "1" && push_msg.diagnostics[0].related_information.len() == 1
+    assert push_msg.diagnostics[0].code_description.is_some()
+    assert push_msg.diagnostics[0].tags == [DiagnosticTag.Unnecessary, DiagnosticTag.Deprecated]
+    let pulled_318 = s318.handle(PULL_DOC)?
+    let pulled_root = std.json.Cursor.new(pulled_318[0])
+    assert pulled_root.field("id")?.as_str()? == "d.1"
+    let d318 = pulled_root.field("result")?.field("items")?.decode<Vec<Diagnostic>>()?
+    assert d318[0].data_json.is_empty() && d318[0].related_information.is_empty()
+    assert d318[0].code_description.is_some()
+    assert d318[0].tags == [DiagnosticTag.Deprecated]
+
+    // Explicit empty tagSupport.valueSet and codeDescriptionSupport:false strip tags and links
+    // while inheriting omitted dataSupport and relatedInformation.
+    let caps_318_empty_tags = r#"{"textDocument":{"publishDiagnostics":{"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[1,2]}},"diagnostic":{"codeDescriptionSupport":false,"tagSupport":{"valueSet":[]}}}}"#
+    let s_tags = Server.new(move PullFixture {}, move pull_fixture())
+    let _ = s_tags.handle(INIT.replace("{}", caps_318_empty_tags))?
+    let _ = s_tags.handle(READY)?
+    let _ = s_tags.handle(OPEN)?
+    let doc_tags = s_tags.handle(PULL_DOC)?
+    let dt = std.json.Cursor.new(doc_tags[0]).field("result")?.field("items")?.decode<Vec<Diagnostic>>()?
+    assert dt[0].data_json == "1" && dt[0].related_information.len() == 1
+    assert dt[0].code_description.is_none() && dt[0].tags.is_empty()
 }
 
 test "pull diagnostics cancellation error and empty reports are distinct" {
@@ -406,7 +528,9 @@ test "pull diagnostics repeated workspace reports are allowed only in progress o
         let expected = if i == 0 { "a" } else { "b" }
         assert first.field("resultId")?.as_str()? == expected
     }
-    std.json.Cursor.new(stream[2]).field("result")?.as_null()?
+    let stream_final = std.json.Cursor.new(stream[2])
+    assert stream_final.field("id")?.as_i64()? == -2147483648i64
+    assert stream_final.field("result")?.decode<PullWorkspace>()?.items.is_empty()
 }
 
 test "pull diagnostics workspace handler alone cannot register a document provider" {
