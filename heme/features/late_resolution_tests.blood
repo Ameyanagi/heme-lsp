@@ -1,0 +1,166 @@
+namespace heme
+
+// Neovim resolves an item after inserting it, so the offer is always stale.
+// These tests cover the hints, the advertised capability and the fallback.
+priv struct Late { mode: str = "", calls: u64 = 0, hints: Vec<DeferredField> = [] }
+
+priv const LATE_FIELDS: [DeferredField; 6] = [.Detail, .Documentation, .AdditionalEdits, .Command, .ActionEdit, .ActionCommand]
+
+priv fn late_items(mut late: Late, ctx: Context, point: Position, _why: CompletionTrigger, mut _client: Client)
+    -> Answer<CompletionList> {
+    late.hints.clear()
+    for field in LATE_FIELDS { if ctx.can_defer(field) { late.hints.push(field) } }
+    let items: Vec<CompletionItem> = []
+    for name in ["map", "set"] {
+        let item = CompletionItem {
+            label: name.clone(), text_edit: .Some(TextEdit { range: Range { start: pos(1, 0), end: point }, new_text: name.clone() })
+        }
+        item.set_data(name)
+        items.push(move item)
+    }
+    items.push(CompletionItem { label: "now" })
+    .Value(CompletionList { items })
+}
+
+priv fn late_finish(mut late: Late, _ctx: Context, item: CompletionItem, mut _client: Client) -> Answer<CompletionResolution> {
+    late.calls += 1
+    let .Ok(.Some(name)) = try item.data<str>() else { return .Error { code: INVALID_PARAMS, message: "Bad data" } }
+    let edits: Vec<TextEdit> = [replacement(0, 0, "import $name 🔬\n")]
+    match late.mode {
+        "empty" => return .Empty,
+        "error" => return .Error { code: REQUEST_FAILED, message: "Index is not ready" },
+        "overlap" => { edits = [TextEdit { range: Range { start: pos(1, 0), end: pos(1, 1) }, new_text: "x" }] },
+        _ => (),
+    }
+    .Value(CompletionResolution {
+        detail: .Some("type $name"), documentation: .Some("About $name"), additional_edits: move edits
+        command: .Some(Command { title: "Index", command: "late.index" })
+    })
+}
+
+priv fn late_actions(mut _late: Late, _ctx: Context, range: Range, _why: CodeActionContext, mut _client: Client)
+    -> Answer<Vec<CodeAction>> { .Value([CodeAction.deferred("Fix", range)]) }
+
+priv fn late_action(mut _late: Late, ctx: Context, action: DeferredAction, mut _client: Client) -> Answer<ActionResolution> {
+    let .Ok(.Some(range)) = try action.data<Range>() else { return .Empty }
+    .Value(.Edit(ctx.document.edit(range, "L")))
+}
+
+priv const LATE_CAPS: str = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":PROPERTIES}}},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"dataSupport":true,"resolveSupport":{"properties":["edit","command"]}}}}"#
+// The declarations of Neovim 0.11 and 0.13.
+priv const LATE_OLD: str = r#"["additionalTextEdits","command"]"#
+priv const LATE_NEW: str = r#"["additionalTextEdits","command","documentation","detail"]"#
+
+// info is the whole clientInfo member, or empty. Also return resolveProvider.
+priv fn late_server(info: str, properties: str) -> (Server<Late>, bool) fails { ProtocolError, std.json.Bad } {
+    let server = Server.new(move Late {}, move Handlers<Late> {
+        completion: .Some(late_items), resolve_completion: .Some(late_finish)
+        code_actions: .Some(late_actions), resolve_code_action: .Some(late_action)
+    })
+    let caps = LATE_CAPS.replace("PROPERTIES", properties)
+    let hello = server.handle(INIT.replace(r#""capabilities":{}"#, "$info\"capabilities\":$caps"))?
+    let options = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    assert options.field("codeActionProvider")?.bool_or("resolveProvider", false)?
+    let lazy = options.field("completionProvider")?.bool_or("resolveProvider", false)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", LAZY_TEXT))?
+    (server, lazy)
+}
+
+priv fn late_info(name: str, version: str) -> str {
+    let quoted = std.json.encode(name)
+    "\"clientInfo\":{\"name\":$quoted$version},"
+}
+
+priv fn late_list(mut server: Server<Late>) -> Vec<str> fails { ProtocolError, std.json.Bad } {
+    let list = result_text(server.handle(ITEMS)?)?
+    let items: Vec<str> = []
+    let cursor = std.json.Cursor.new(list).field("items")?
+    while cursor.next_elem()? is .Some(item) { items.push(item.raw()?.to_str() ?? "") }
+    items
+}
+
+priv fn late_import(item: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(edits) = std.json.Cursor.new(item).get_field("additionalTextEdits")? else { return .None }
+    .Some(edits.decode<Vec<TextEdit>>()?[0].new_text.clone())
+}
+
+test "every Neovim name and version gets additional edits and commands in the list" {
+    for name in ["Neovim", "neovim", "NVIM", " nvim "] {
+        for version in ["", r#","version":"0.11.6""#, r#","version":"0.13.0""#, r#","version":"nightly""#, r#","version":"""#] {
+            for (properties, lazy_text) in [(LATE_OLD, false), (LATE_NEW, true)] {
+                let (s, lazy) = late_server(late_info(name, version), properties)?
+                // Without any lazy property there is nothing to resolve.
+                assert lazy == lazy_text
+                let items = late_list(mut s)?
+                let hints: Vec<DeferredField> = if lazy_text { [.Detail, .Documentation, .ActionEdit, .ActionCommand] }
+                    else { [.ActionEdit, .ActionCommand] }
+                assert s.service.hints == hints
+                assert s.service.calls == 2 && items.len() == 3
+                assert late_import(items[0])? == .Some("import map 🔬\n")
+                assert late_import(items[1])? == .Some("import set 🔬\n")
+                assert late_import(items[2])?.is_none()
+                let first = std.json.Cursor.new(items[0])
+                assert first.field("command")?.field("command")?.as_str()? == "late.index"
+                assert first.get_field("detail")?.is_none() == lazy_text
+                assert first.get_field("documentation")?.is_none() == lazy_text
+                assert first.get_field("data")?.is_some() == lazy_text
+                let reply = s.handle(resolve_call("completionItem", items[0]))?
+                assert reply.len() == 1
+                if !lazy_text {
+                    assert error_code(reply)? == -32601
+                    continue
+                }
+                let result = result_text(reply)?
+                assert std.json.Cursor.new(result).field("documentation")?.as_str()? == "About map"
+                assert late_import(result)? == .Some("import map 🔬\n")
+                // The snapshot check is as strict as before.
+                let _ = s.handle(CHANGE)?
+                assert error_code(s.handle(resolve_call("completionItem", items[0]))?)? == CONTENT_MODIFIED.to_i64()
+                assert s.service.calls == 3
+            }
+        }
+    }
+}
+
+test "other and unnamed editors keep the lazy completion properties they declare" {
+    for info in ["", "\"clientInfo\":null,", late_info("Visual Studio Code", r#","version":"1.107.0""#), late_info("Neovim Qt", ""),
+        late_info("vim", ""), late_info("", "")] {
+        let (s, lazy) = late_server(info, LATE_NEW)?
+        let items = late_list(mut s)?
+        assert lazy && s.service.calls == 0 && s.service.hints.len() == 6
+        assert late_import(items[0])?.is_none() && !items[0].contains("late.index")
+        let result = result_text(s.handle(resolve_call("completionItem", items[0]))?)?
+        assert late_import(result)? == .Some("import map 🔬\n") && result.contains("late.index")
+    }
+    // VS Code cannot resolve a command. That alone must not finish the list.
+    let (s, _) = late_server(late_info("Visual Studio Code", ""), r#"["documentation","detail","additionalTextEdits"]"#)?
+    let items = late_list(mut s)?
+    assert s.service.calls == 0 && !s.service.hints.contains(DeferredField.Command)
+    let reply = s.handle(resolve_call("completionItem", items[0]))?
+    assert reply.len() == 2 && reply[0].to_str()?.contains("Skipped a completion command")
+}
+
+test "an editor without lazy additional edits gets them in the list" {
+    for properties in [r#"["documentation"]"#, "null", "[]"] {
+        let (s, _) = late_server("", properties)?
+        let items = late_list(mut s)?
+        assert s.service.calls == 2 && late_import(items[1])? == .Some("import set 🔬\n")
+        assert items[1].contains("late.index")
+    }
+}
+
+test "finishing a list early keeps unavailable items and rejects invalid edits" {
+    let (s, _) = late_server(late_info("Neovim", ""), LATE_OLD)?
+    s.service.mode = "empty"
+    let items = late_list(mut s)?
+    assert items.len() == 3 && late_import(items[0])?.is_none()
+    s.service.mode = "error"
+    let partial = s.handle(ITEMS)?
+    assert partial.len() == 2
+    assert partial[0].to_str()?.contains("Could not finish 2 completion items. Index is not ready")
+    assert std.json.Cursor.new(partial[1]).field("result")?.field("items")?.index(2)?.field("label")?.as_str()? == "now"
+    s.service.mode = "overlap"
+    let bad = s.handle(ITEMS)?
+    assert bad.len() == 1 && error_code(bad)? == -32603
+}

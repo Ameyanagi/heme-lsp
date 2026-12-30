@@ -92,7 +92,8 @@ priv fn defers_edit(parts: DeferredParts) -> bool { !(parts is .Command) }
 priv fn defers_command(parts: DeferredParts) -> bool { !(parts is .Edit) }
 
 /// Whether this connection can supply the property later. Compute it now
-/// when this returns false. Deferred actions have an automatic fallback.
+/// when this returns false. Deferred actions have an automatic fallback. So
+/// do completion items with data, if additional edits cannot be deferred.
 pub fn Context.can_defer(ctx: Context, field: DeferredField) -> bool {
     match field {
         .Detail => ctx.resolution.detail,
@@ -176,14 +177,20 @@ priv fn client_resolution(caps: std.json.Cursor) -> ResolutionSupport {
 }
 
 // Advertisement, dispatch and provider hints all use this decision.
-priv fn enabled_resolution<S>(handlers: Handlers<S>, client: ResolutionSupport) -> ResolutionSupport {
+//
+// Neovim asks for lazy edits and commands only after it has inserted the item.
+// That edit makes the offer stale, so neither can ever arrive. This holds for
+// 0.11 through 0.13, so do not depend on the version it reports.
+priv fn enabled_resolution<S>(handlers: Handlers<S>, client: ResolutionSupport, info: Option<ClientInfo>)
+    -> ResolutionSupport {
     let items = handlers.completion.is_some() && handlers.resolve_completion.is_some()
+    let accepts = items && !neovim_client(info)
     let actions = handlers.code_actions.is_some() && handlers.resolve_code_action.is_some()
     ResolutionSupport {
         detail: items && client.detail, documentation: items && client.documentation
-        additional_edits: items && client.additional_edits, action_edit: actions && client.action_edit
+        additional_edits: accepts && client.additional_edits, action_edit: actions && client.action_edit
         action_command: actions && client.action_command
-        command: items && client.command, markdown: client.markdown
+        command: accepts && client.command, markdown: client.markdown
     }
 }
 
@@ -560,11 +567,14 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
             }
             if move resolved.command is .Some(command) {
                 if support.command { patch.command = .Some(move command) }
-                else { client.log_message(.Warning, "Skipped a completion command the editor cannot resolve.") }
+                else if support.additional_edits || item.command.is_none() {
+                    client.log_message(.Warning, "Skipped a completion command the editor cannot resolve.")
+                }
             }
             if !resolved.additional_edits.is_empty() {
                 if !support.additional_edits {
-                    client.log_message(.Warning, "Skipped additional completion edits the editor cannot resolve.")
+                    // The list already had these edits, unless that failed.
+                    if item.additional_edits.is_empty() { client.log_message(.Warning, "Skipped additional completion edits the editor cannot resolve.") }
                 } else {
                     if (try check_additional_edits(doc, primary_span(item), resolved.additional_edits)) is .Err(error) {
                         reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid additional edits ($error)", mut out)
@@ -577,6 +587,55 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
         },
     }
     true
+}
+
+// Finish items now for an editor that cannot ask for their additional edits
+// later. Losing an import breaks the user's code, so do not depend on the
+// provider checking can_defer. Add only what the editor cannot resolve. An
+// item that the resolver cannot finish stays as it was offered.
+priv fn settle_items<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context, point: Position,
+    move answer: Answer<CompletionList>, mut client: Client) -> Answer<CompletionList> {
+    let support = ctx.resolution
+    let .Some(run) = handlers.resolve_completion else { return answer }
+    if support.additional_edits { return answer }
+    match move answer {
+        .Value(list) => {
+            let failed: u64 = 0
+            let reason = ""
+            let checked = CheckedSpans {}
+            for i in 0..list.items.len() {
+                if list.items[i].data_json.is_empty() { continue }
+                // Do not repair an invalid offer. It is rejected with the list.
+                if item_problem(ctx.document, list.items[i], point, mut checked).is_some() { continue }
+                let reply = run(mut service, ctx, list.items[i], mut client)
+                match std.mem.replace(mut reply, .Empty) {
+                    .Empty => (),
+                    .Error { message, .. } => {
+                        if failed == 0 { reason = message }
+                        failed += 1
+                    },
+                    .Value(resolved) => settle_item(mut list.items[i], move resolved, support),
+                }
+            }
+            if failed > 0 {
+                let noun = if failed == 1 { "completion item" } else { "completion items" }
+                client.log_message(.Warning, "Could not finish $failed $noun. $reason")
+            }
+            .Value(move list)
+        },
+        .Empty => .Empty,
+        .Error { code, message, data } => .Error { code, message, data },
+    }
+}
+
+priv fn settle_item(mut item: CompletionItem, move resolved: CompletionResolution, support: ResolutionSupport) {
+    if !support.detail && resolved.detail.is_some() { item.detail = move resolved.detail }
+    if !support.documentation && (resolved.documentation.is_some() || resolved.markdown.is_some()) {
+        item.documentation = move resolved.documentation
+        item.markdown = move resolved.markdown
+    }
+    if !resolved.additional_edits.is_empty() { item.additional_edits = move resolved.additional_edits }
+    if !support.command && resolved.command.is_some() { item.command = move resolved.command }
 }
 
 @derive(std.Json)

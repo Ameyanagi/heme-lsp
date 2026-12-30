@@ -83,13 +83,32 @@ Use `with_command` to attach a known command to a deferred edit. An action that 
 
 | Property | Requirements |
 | --- | --- |
-| `detail`, `documentation`, `additionalTextEdits`, `command` | Both completion handlers, and the property in `completionItem.resolveSupport.properties` |
+| `detail`, `documentation` | Both completion handlers, and the property in `completionItem.resolveSupport.properties` |
+| `additionalTextEdits`, `command` of a completion item | The same, and the editor is not Neovim |
 | `edit` of an action | Both action handlers, literal support, versioned `documentChanges`, `codeAction.dataSupport`, and `edit` in `codeAction.resolveSupport.properties` |
 | `command` of an action | Both action handlers, literal support, `codeAction.dataSupport`, and `command` in `codeAction.resolveSupport.properties` |
 
 `edit` and `command` are negotiated separately. An `.EditOrCommand` action is lazy only if the editor can resolve both. `ctx.can_defer(.ActionEdit)` and `ctx.can_defer(.ActionCommand)` report the two decisions.
 
-An editor that does not declare `resolveSupport` can resolve only `detail` and `documentation`. This is the [LSP default](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_completion), and editors older than 3.16 rely on it. It also applies if `completionItem`, `completion` or `textDocument` is absent or null. Such an editor gets plain text unless it lists Markdown in `documentationFormat`. A malformed or duplicate declaration is not absent. It turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property the editor did not list, Heme omits it. It logs a warning for skipped edits and commands.
+An editor that does not declare `resolveSupport` can resolve only `detail` and `documentation`. This is the [LSP default](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_completion), and editors older than 3.16 rely on it. It also applies if `completionItem`, `completion` or `textDocument` is absent or null. Such an editor gets plain text unless it lists Markdown in `documentationFormat`. A malformed or duplicate declaration is not absent. It turns off the feature it describes. Heme advertises `resolveProvider` only if at least one property qualifies. Otherwise the method returns `-32601` and completion data is not sent. `ctx.can_defer(field)` reports the same decision to a provider. If a resolver returns a completion property that the editor cannot resolve, Heme omits it from the reply. It logs a warning for skipped edits and commands, unless the list had them.
+
+## Editors that cannot resolve additional edits
+
+If `ctx.can_defer(.AdditionalEdits)` is false, Heme calls the completion resolver for every item with data while it answers the list request. It adds the properties that the editor cannot resolve later: always the additional edits, and the detail, documentation or command if needed. So an automatic import works even if the provider does not check the hint. An item stays as offered if the resolver returns `.Empty` or an error. Heme logs one warning for all errors in a list. An invalid edit or command rejects the list, like any other [invalid item](completion.md#validation).
+
+This costs one resolver call per item. For a long list, or a slow resolver, check the hint and attach data only to the items that need it. If only `command` cannot be resolved, as in VS Code, Heme does not do this. Check `ctx.can_defer(.Command)` there.
+
+Neovim is always in this group, although it declares both `additionalTextEdits` and `command`. It inserts an accepted item first and resolves it afterwards. The document has then changed, so Heme [rejects the request](#identity-checks). Heme recognizes the client names `Neovim` and `nvim` in any case and ignores the version, because 0.11.6 and 0.13.0 both work this way. The rule also covers completion plugins, which report the same name. A client without a name keeps the properties it declares.
+
+| | Neovim 0.11.6 | Neovim 0.13.0 |
+| --- | --- | --- |
+| Declares | `additionalTextEdits`, `command` | The same, `documentation` and `detail` |
+| Lazy with Heme | Nothing, so there is no `resolveProvider` | `documentation` and `detail` |
+| Resolves | After it inserts the accepted item | The same, and when an item is selected |
+
+In 0.13.0, lazy documentation appears if selecting an item does not change the text, as with `<Down>`. `<C-n>` inserts the selected word, so the request is stale and Neovim shows the error instead. Set `documentation` immediately if it must always appear. Accepting an item without additional edits also sends a stale request there. Neovim shows that error once and still runs the item's own command.
+
+Lazy code actions are not affected, because Neovim resolves them before it changes the text.
 
 ## Identity checks
 

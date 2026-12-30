@@ -10,6 +10,8 @@ local function start(server)
   vim.lsp.completion.enable(true, id, buf)
   -- Record each reply before Neovim applies the list defaults to it.
   _G.replies = {}
+  _G.commands = {}
+  vim.lsp.commands["fixture.count"] = function(command) table.insert(_G.commands, command.title) end
   local request = client.request
   client.request = function(self, method, params, handler, bufnr)
     params = vim.deepcopy(params)
@@ -19,7 +21,8 @@ local function start(server)
     end, bufnr)
   end
   vim.api.nvim_win_set_cursor(0, { 2, #"朝 🔬 " })
-  return client.offset_encoding
+  local lazy = client.capabilities.textDocument.completion.completionItem.resolveSupport.properties
+  return { client.offset_encoding, not vim.list_contains(lazy, "documentation") }
 end
 
 local function menu()
@@ -51,19 +54,26 @@ local function run()
       error(msg .. ": " .. vim.inspect(lines()))
     end
   end
-  local encoding = call(start, server)
+  local encoding, late = unpack(call(start, server))
+
+  -- 0.11 resolves only when it accepts an item. 0.13 also asks for documentation
+  -- of the selected item. <Down> selects without inserting, so the offer is
+  -- still valid. <C-n> inserts the word and makes it stale.
 
   -- The document is never saved, and the request follows the typed text.
   keys("ime<C-x><C-o>")
   wait("completion menu", function() return call(menu).open end)
   assert(vim.deep_equal(call(menu).labels, { "mean", "measure", "memo", "method" }), vim.inspect(call(menu)))
-  keys("<C-n><C-n>")
+  keys(late and "<C-n><C-n>" or "<Down><Down>")
   wait("documentation of the selected item", function()
     local now = call(menu)
     return now.selected == 1 and now.docs:find("Insert the **measure** template 📘", 1, true)
   end)
   keys("<C-y>")
-  becomes("accepted item", { "Plan", "朝 🔬 測定 🔬: value ± error 終" })
+  becomes("accepted item with its additional edit", { "#measure", "Plan", "朝 🔬 測定 🔬: value ± error 終" })
+  wait("command of the accepted item", function()
+    return vim.deep_equal(call(function() return _G.commands end), { "Count template" })
+  end)
   -- Neovim selects a placeholder with queued keys, so wait before typing.
   local function selected(text)
     wait("placeholder " .. text, function()
@@ -77,27 +87,37 @@ local function run()
   keys("12<Tab>")
   selected("error")
   keys("3")
-  becomes("both placeholders", { "Plan", "朝 🔬 測定 🔬: 12 ± 3 終" })
+  becomes("both placeholders", { "#measure", "Plan", "朝 🔬 測定 🔬: 12 ± 3 終" })
 
   local replies = call(function() return _G.replies end)
   local list = replies["textDocument/completion"].result
   local first = vim.str_utfindex("朝 🔬 ", encoding)
+  -- 0.11 does not declare applyKindSupport. 0.13 does, and shares the data stamp.
+  local stamp = list.itemDefaults.data
+  assert((stamp == nil) == late and vim.deep_equal(list.applyKind, not late and { data = 2 } or nil), vim.inspect(list.applyKind))
   assert(vim.deep_equal(list.itemDefaults, {
+    data = stamp,
     editRange = { start = { line = 1, character = first }, ["end"] = { line = 1, character = first + 2 } },
     insertTextFormat = 2,
   }), vim.inspect(list.itemDefaults))
-  -- Neovim does not declare applyKindSupport, so each item has all of its data.
-  assert(list.applyKind == nil)
   for _, item in ipairs(list.items) do
-    assert(item.textEdit == nil and item.textEditText and item.data.revision and item.documentation, vim.inspect(item))
+    assert(item.textEdit == nil and item.textEditText, vim.inspect(item))
+    -- Neovim resolves an accepted item after it inserts the word, which is too
+    -- late. So the list has the edit and the command.
+    local top = { line = 0, character = 0 }
+    assert(vim.deep_equal(item.additionalTextEdits, { { range = { start = top, ["end"] = top }, newText = "#" .. item.label .. "\n" } }), vim.inspect(item))
+    assert(item.command.command == "fixture.count", vim.inspect(item))
+    assert((item.documentation ~= nil) == late and (item.data == nil) == late, vim.inspect(item))
   end
   local resolve = replies["completionItem/resolve"]
-  assert(resolve.params.label == "measure" and vim.deep_equal(resolve.params.data, list.items[2].data), vim.inspect(resolve))
-  -- Known gap: Neovim inserts the selected word before it resolves the item, so
-  -- Heme treats the offer as stale and the lazy "#measure" line is lost. If this
-  -- starts to succeed, expect that line in the buffer above.
-  assert(resolve.err and resolve.err.code == -32801 and resolve.result == nil, vim.inspect(resolve))
-  print("Neovim completion passed", encoding, "itemDefaults", table.concat(vim.fn.sort(vim.tbl_keys(list.itemDefaults)), ", "), "lazy edit rejected", resolve.err.code)
+  if late then
+    assert(resolve == nil, vim.inspect(resolve))
+  else
+    -- Only the request for documentation, sent before the text changed.
+    assert(resolve.err == nil and resolve.result.documentation.value == "Insert the **measure** template 📘", vim.inspect(resolve))
+    assert(vim.deep_equal(resolve.params.data, vim.tbl_extend("force", stamp, list.items[2].data)), vim.inspect(resolve))
+  end
+  print("Neovim completion passed", tostring(vim.version()), encoding, "itemDefaults", table.concat(vim.fn.sort(vim.tbl_keys(list.itemDefaults)), ", "), late and "nothing lazy" or "lazy documentation")
 end
 
 local ok, err = pcall(run)
