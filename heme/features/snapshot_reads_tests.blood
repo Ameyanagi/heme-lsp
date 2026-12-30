@@ -1,0 +1,169 @@
+namespace heme
+
+// Portable TestClient + registration + VM parity tests for ReadSnapshot<I>.
+priv struct CatalogIndex {
+    epoch: u64 = 0
+    defs: Map<str, str> = Map.new<str, str>()
+}
+
+priv struct CatalogService {
+    index: CatalogIndex = CatalogIndex {}
+    ready: bool = true
+    visit_twice: bool = false
+}
+
+priv fn catalog_analyze(mut s: CatalogService, ctx: Context, mut _client: Client) {
+    s.index.epoch += 1
+    s.index.defs.insert(ctx.document.uri().to_owned(), ctx.document.text().to_owned())
+}
+
+priv fn catalog_removed(mut s: CatalogService, _w: Workspace, uri: str, _reason: Removal, mut _client: Client) {
+    s.index.epoch += 1
+    let _ = s.index.defs.remove(uri)
+}
+
+priv fn catalog_hover(index: CatalogIndex, ctx: ReadContext, _at: Position) -> Answer<Hover> {
+    let target = ctx.document.text()
+    let .Some(body) = index.defs.get_view(target) else { return .Empty }
+    .Value(Hover { text: "epoch=${index.epoch}:$body" })
+}
+
+priv fn catalog_symbols(index: CatalogIndex, ctx: ReadContext) -> Answer<Vec<DocumentSymbol>> {
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    let name = "files=${index.defs.len()}@${index.epoch}"
+    .Value([DocumentSymbol { name, kind: .Module, range, selection_range: range }])
+}
+
+impl ReadSnapshot<CatalogIndex> for CatalogService {
+    fn snapshot_key(service: Self, _document: Document, _workspace: Workspace) -> Option<SnapshotKey> {
+        if !service.ready { return .None }
+        let bytes: u64 = 64
+        for value in service.index.defs.values_view() { bytes += value.len() }
+        .Some(SnapshotKey { scope: 0, revision: service.index.epoch, bytes })
+    }
+
+    fn build_snapshot(service: Self, _document: Document, _workspace: Workspace) -> Option<CatalogIndex> {
+        if !service.ready { return .None }
+        .Some(service.index.clone())
+    }
+
+    fn with_snapshot(service: Self, _document: Document, _workspace: Workspace, visit: |CatalogIndex| -> ()) {
+        if service.ready { visit(service.index) }
+        if service.visit_twice { visit(CatalogIndex {}) }
+    }
+
+    fn reads() -> SnapshotReads<CatalogIndex> {
+        SnapshotReads { hover: .Some(catalog_hover), document_symbols: .Some(catalog_symbols) }
+    }
+}
+
+@derive(Copy)
+priv struct EmptySnapshotService {}
+impl ReadSnapshot<CatalogIndex> for EmptySnapshotService {
+    fn snapshot_key(_s: Self, _d: Document, _w: Workspace) -> Option<SnapshotKey> { .None }
+    fn build_snapshot(_s: Self, _d: Document, _w: Workspace) -> Option<CatalogIndex> { .None }
+    fn reads() -> SnapshotReads<CatalogIndex> { SnapshotReads {} }
+}
+
+priv struct DefaultBorrowService { tag: str = "init" }
+impl ReadSnapshot<str> for DefaultBorrowService {
+    fn snapshot_key(s: Self, _d: Document, _w: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey { revision: 1, bytes: s.tag.len() })
+    }
+    fn build_snapshot(s: Self, _d: Document, _w: Workspace) -> Option<str> { .Some(s.tag.clone()) }
+    fn reads() -> SnapshotReads<str> {
+        SnapshotReads { hover: .Some({ snap, ctx, _at => Answer.Value(Hover { text: "$snap:${ctx.document.text()}" }) }) }
+    }
+}
+
+test "snapshot reads work inline in TestClient on VM and native with cross-file updates" {
+    let server = Server.checked_with_snapshot(
+        move CatalogService {},
+        analyze: .Some(catalog_analyze),
+        removed: .Some(catalog_removed),
+        document_symbol_label: .Some("Project Outline"),
+    )?
+    server.require_snapshot_reads()?
+    // Stateless require_reads refuses a snapshot-read server.
+    assert (try server.require_reads()) is .Err(.Empty)
+    let client = TestClient.new(move server)?
+    assert client.capabilities().hover == .Some(true)
+    let .Some(provider) = client.capabilities().symbols else { assert false; return }
+    assert provider.label == .Some("Project Outline")
+
+    client.open("file:///defs", "x", "fn foo() -> i64")?
+    client.open("file:///use", "x", "file:///defs")?
+    let h1 = client.hover("file:///use", .{ line: 0, character: 0 })?.get()?
+    assert h1.contents.value == "epoch=2:fn foo() -> i64"
+    assert client.symbols("file:///use")?.get()?[0].name == "files=2@2"
+
+    // Editing another file updates the cross-file snapshot observed on file:///use.
+    client.replace("file:///defs", "fn foo() -> str")?
+    let h2 = client.hover("file:///use", .{ line: 0, character: 0 })?.get()?
+    assert h2.contents.value == "epoch=3:fn foo() -> str"
+
+    // Removing the referenced file updates the snapshot so hover returns empty.
+    client.close("file:///defs")?
+    assert client.hover("file:///use", .{ line: 0, character: 0 })?.is_none()
+    assert client.symbols("file:///use")?.get()?[0].name == "files=1@4"
+    client.shutdown()?
+}
+
+test "a second visit cannot replace or append to an inline reply" {
+    let s = Server.checked_with_snapshot(move CatalogService { visit_twice: true }, analyze: .Some(catalog_analyze))?
+    let editor = TestClient.new(move s)?
+    editor.open("file:///a", "x", "file:///a")?
+    let hover = editor.hover("file:///a", .{ line: 0, character: 0 })?.get()?
+    assert hover.contents.value == "epoch=1:file:///a"
+    assert editor.messages().is_empty()
+}
+
+test "snapshot_key returning None answers null and default with_snapshot delegates to build_snapshot" {
+    let server = Server.checked_with_snapshot(move CatalogService { ready: false }, analyze: .Some(catalog_analyze))?
+    let client = TestClient.new(move server)?
+    client.open("file:///a", "x", "file:///a")?
+    assert client.hover("file:///a", .{ line: 0, character: 0 })?.is_none()
+    assert client.symbols("file:///a")?.is_none()
+    client.shutdown()?
+
+    let default_server = Server.checked_with_snapshot(move DefaultBorrowService { tag: "built" },
+        move Handlers<DefaultBorrowService> {})?
+    let editor = TestClient.new(move default_server)?
+    editor.open("untitled:a", "x", "doc")?
+    assert editor.hover("untitled:a", .{ line: 0, character: 0 })?.get()?.contents.value == "built:doc"
+    editor.shutdown()?
+}
+
+test "snapshot read registration enforces the same static and lifecycle checks as Reads" {
+    let empty = try Server.checked_with_snapshot(move EmptySnapshotService {}, move Handlers<EmptySnapshotService> {})
+    assert empty is .Err(e) && e.field == "reads"
+
+    let dup_hover = try Server.checked_with_snapshot(move CatalogService {}, hover: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }))
+    assert dup_hover is .Err(e) && e.field == "reads.hover"
+
+    let dup_sym = try Server.checked_with_snapshot(move CatalogService {},
+        document_symbols: .Some({ mut _s, _c, mut _cl => Answer.Empty }))
+    assert dup_sym is .Err(e) && e.field == "reads.document_symbols"
+
+    let batch = try Server.checked_with_snapshot(move CatalogService {}, document_symbol_batch_size: 2)
+    assert batch is .Err(e) && e.field == "document_symbol_batch_size"
+
+    let progress = try Server.checked_with_snapshot(move CatalogService {}, work_done_progress: [.Hover])
+    assert progress is .Err(e) && e.field == "work_done_progress[0]"
+
+    // Cannot mix stateless Reads and ReadSnapshot on one server.
+    let mixed = Server.new(move CatalogService {}, move Handlers<CatalogService> {})
+    mixed.register_snapshot_reads()?
+    assert (try mixed.register_reads(line_reads)) is .Err(.AlreadyRegistered)
+    assert (try mixed.register_snapshot_reads()) is .Err(.AlreadyRegistered)
+
+    let stateless = Server.new(move CatalogService {}, move Handlers<CatalogService> {})
+    stateless.register_reads(line_reads)?
+    assert (try stateless.register_snapshot_reads()) is .Err(.AlreadyRegistered)
+    assert (try stateless.require_snapshot_reads()) is .Err(.Empty)
+
+    let started = Server.new(move CatalogService {}, move Handlers<CatalogService> {})
+    let _ = started.handle(INIT)?
+    assert (try started.register_snapshot_reads()) is .Err(.Started)
+    assert (try started.require_snapshot_reads()) is .Err(.Started)
+}

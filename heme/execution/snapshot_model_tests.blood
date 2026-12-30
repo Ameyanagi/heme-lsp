@@ -1,0 +1,241 @@
+namespace heme
+
+// Two hovers read the same document. Its dependency changes once. The model
+// knows only which version each request saw on admission, the order in which
+// workers start and the replies visible to the editor. A cancelled worker
+// keeps the old index until it returns.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum IndexPhase { Absent, Waiting, Running, Draining, Cancelled, Answered }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct IndexReader { phase: IndexPhase = .Absent, version: u64 = 0 }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct IndexView {
+    version: u64 = 1
+    first: IndexReader = IndexReader {}
+    second: IndexReader = IndexReader {}
+    builds: u64 = 0
+    active: u64 = 0
+    cached: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum IndexTurn { Ask(u64), Edit, Cancel(u64), Start, Return(u64), Observe }
+
+priv fn index_reader(s: IndexView, id: u64) -> IndexReader {
+    if id == 1 { s.first } else { s.second }
+}
+
+priv fn index_mark(mut s: IndexView, id: u64, reader: IndexReader) {
+    if id == 1 { s.first = reader } else { s.second = reader }
+}
+
+@derive(Copy)
+priv struct IndexModel {}
+
+impl verify.Named<IndexTurn> for IndexModel {
+    fn action_name(_m: Self, turn: IndexTurn) -> str { "$turn" }
+}
+
+impl verify.Model<IndexView, IndexTurn> for IndexModel {
+    fn init(_m: Self, mut out: Vec<IndexView>) { out.push(IndexView {}) }
+
+    fn actions(_m: Self, s: IndexView, mut out: Vec<IndexTurn>) {
+        if s.first.phase is .Absent { out.push(.Ask(1)) }
+        else if s.second.phase is .Absent { out.push(.Ask(2)) }
+        if s.version == 1 { out.push(.Edit) }
+        if s.first.phase is .Waiting || s.second.phase is .Waiting { out.push(.Start) }
+        for id in [1u64, 2] {
+            let reader = index_reader(s, id)
+            if reader.phase is .Waiting | .Running { out.push(.Cancel(id)) }
+            if reader.phase is .Running | .Draining { out.push(.Return(id)) }
+        }
+        out.push(.Observe)
+    }
+
+    fn step(_m: Self, s: IndexView, action: IndexTurn) -> Option<IndexView> {
+        let next = s
+        match action {
+            .Ask(id) => index_mark(mut next, id, IndexReader { phase: .Waiting, version: s.version }),
+            .Edit => next.version = 2,
+            .Start => {
+                if s.first.phase is .Waiting { next.first.phase = .Running }
+                else { next.second.phase = .Running }
+            },
+            .Cancel(id) => {
+                let reader = index_reader(s, id)
+                reader.phase = if reader.phase is .Waiting { IndexPhase.Cancelled } else { IndexPhase.Draining }
+                index_mark(mut next, id, reader)
+            },
+            .Return(id) => {
+                let reader = index_reader(s, id)
+                reader.phase = if reader.phase is .Draining { IndexPhase.Cancelled } else { IndexPhase.Answered }
+                index_mark(mut next, id, reader)
+            },
+            .Observe => (),
+        }
+        // One build per distinct version. Only the most recently requested
+        // version can stay cached after its last reader has finished.
+        next.builds = 0
+        next.active = 0
+        next.cached = 0
+        let newest = std.num.max(next.first.version, next.second.version)
+        for version in [1u64, 2] {
+            if next.first.version != version && next.second.version != version { continue }
+            next.builds += 1
+            let held = false
+            for reader in [next.first, next.second] {
+                if reader.version == version && reader.phase is .Waiting | .Running | .Draining { held = true }
+            }
+            if held { next.active += 1 } else if version == newest { next.cached = 1 }
+        }
+        .Some(next)
+    }
+}
+
+// Replay from an empty connection. Drive the real service and workers by
+// turns, and read their queue, shared index values, counters and wire output.
+priv struct IndexHistory {
+    turns: Vec<IndexTurn> = []
+    read_latest: bool = false
+    free_early: bool = false
+}
+
+priv fn taken_index(rig: SnapRig<ProjectSnap>, id: u64) -> Option<u64> {
+    for i in 0..rig.taken.len_linear() {
+        if rig.taken[i].job.id == jsonrpc.Id.Int(id.to_i64()) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn observe_index(history: IndexHistory) -> IndexView fails { ProtocolError, RegistrationError, std.json.Bad } {
+    let s = snap_server(move SnapProbe { fixed_bytes: .Some(100) })?
+    let _ = s.handle(open_msg("file:///defs", "old"))?
+    let _ = s.handle(open_msg("file:///use", "file:///defs"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2, waiting: 2 })
+    defer close_snap_rig(move rig)
+    let seen = IndexView {}
+    let wrong = IndexView { version: 0 }
+    for turn in history.turns {
+        match turn {
+            .Ask(id) => {
+                if !snap_accept(rig, hover_msg("$id", "file:///use")) || settle_snap_service(mut rig, mut s)? != 1 {
+                    return wrong
+                }
+                let epoch = rig.x.execution.traffic.with { mut t => {
+                    for job in t.reads.waiting {
+                        if job.id != jsonrpc.Id.Int(id.to_i64()) { continue }
+                        for entry in t.reads.indexes {
+                            if job.index_handle == .Some(entry.handle) { return entry.revision }
+                        }
+                    }
+                    0u64
+                } }
+                if epoch < 2 { return wrong }
+                index_mark(mut seen, id, IndexReader { phase: .Waiting, version: epoch - 1 })
+            },
+            .Edit => {
+                if !snap_accept(rig, change_msg("file:///defs", 2, "new")) || settle_snap_service(mut rig, mut s)? != 1 {
+                    return wrong
+                }
+                if s.documents.version("file:///defs") != .Some(2) { return wrong }
+                seen.version = 2
+            },
+            .Start => {
+                if !begin_snap(mut rig) { return wrong }
+                let i = rig.taken.len_linear() - 1
+                let .Int(id) = rig.taken[i].job.id else { return wrong }
+                let .Some(index) = rig.taken[i].snapshot else { return wrong }
+                let epoch = index.with { snapshot => snapshot.epoch }
+                if epoch < 2 { return wrong }
+                index_mark(mut seen, id.to_u64(), IndexReader { phase: .Running, version: epoch - 1 })
+            },
+            .Cancel(id) => {
+                if !snap_accept(rig, cancel_body("$id")) || sent(rig.x.execution)? != ["$id -32800"] { return wrong }
+                let reader = index_reader(seen, id)
+                reader.phase = .Cancelled
+                if taken_index(rig, id) is .Some(i) {
+                    if !rig.x.execution.read_flags[rig.taken[i].slot].is_cancelled() { return wrong }
+                    reader.phase = .Draining
+                }
+                index_mark(mut seen, id, reader)
+            },
+            .Return(id) => {
+                let .Some(i) = taken_index(rig, id) else { return wrong }
+                let reader = index_reader(seen, id)
+                finish_snap(mut rig, i)
+                let replies = snap_bodies(rig)
+                if reader.phase is .Draining {
+                    if !replies.is_empty() { return wrong }
+                    reader.phase = .Cancelled
+                } else {
+                    if replies.len() != 1 { return wrong }
+                    let reply = std.json.Cursor.new(replies[0])
+                    if reply.field("id")?.as_u64()? != id { return wrong }
+                    let body = reply.field("result")?.field("contents")?.field("value")?.as_str()?
+                    reader.version = match body { "e2:old" => 1u64, "e3:new" => 2u64, _ => 0u64 }
+                    if history.read_latest { reader.version = seen.version }
+                    reader.phase = .Answered
+                }
+                index_mark(mut seen, id, reader)
+            },
+            .Observe => (),
+        }
+        if rig.x.execution.load().output_messages != 0 { return wrong }
+    }
+    let load = rig.x.snapshot_load()
+    if load.active_bytes != load.active * 100 || load.cached_bytes != load.cached * 100 { return wrong }
+    let reads = rig.x.execution.read_load()
+    if reads.snapshots != (if load.active == 0 { 0u64 } else { 1u64 }) { return wrong }
+    seen.active = load.active
+    seen.cached = load.cached
+    seen.builds = s.service.builds.load(.Relaxed)
+    if history.free_early && seen.first.phase is .Draining { seen.active = 0 }
+    seen
+}
+
+impl verify.Sut<IndexView, IndexTurn> for IndexHistory {
+    fn reset(mut h: Self) { h.turns.clear() }
+    fn apply(mut h: Self, turn: IndexTurn) fails { verify.Refused } { h.turns.push(turn) }
+    fn observe(h: Self) -> IndexView {
+        let result: Option<IndexView> = try observe_index(h)
+        result ?? IndexView { version: 0 }
+    }
+}
+
+pub fn snapshot_reads_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<IndexModel, IndexView, IndexTurn>(IndexModel {})
+    let space = spec.explore(.{ name: "cross-file snapshots", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 105 && space.generated_edges() == 325
+    let h = IndexHistory {}
+    let report = heme_verify.replay_graph("cross-file snapshots", spec, space, mut h, [
+        ("two requests share one build", { s, a, t => s.first.phase is .Running && a == .Ask(2) && t.builds == 1 }),
+        ("an idle index is reused", { s, a, t => s.first.phase is .Answered && a == .Ask(2) && t.builds == 1 }),
+        ("a worker starts on the older index after an edit", { s, a, t => s.first.phase is .Waiting && a is .Start && t.version == 2 &&
+            t.first.phase is .Running && t.first.version == 1 }),
+        ("two revisions coexist", { _s, a, t => a == .Ask(2) && t.active == 2 }),
+        ("the newer worker answers first", { _s, a, t => a == .Return(2) && t.second.phase is .Answered &&
+            t.active == 1 && t.cached == 1 }),
+        ("cancelled worker keeps its index", { _s, a, t => a == .Cancel(1) && t.first.phase is .Draining && t.active == 1 }),
+        ("late return retires the older index", { s, a, t => a == .Return(1) && s.first.phase is .Draining &&
+            s.active == 2 && t.active == 1 }),
+        ("cancelled waiter releases its pin", { s, a, t => a == .Cancel(1) && s.first.phase is .Waiting && t.active == 0 }),
+    ])
+    h.read_latest = true
+    let late = spec.try_conform(space, mut h, .{ name: "worker reads the latest index" })
+    assert late is .Violated { witness: .Edge { steps, .. }, .. } && steps.len() == 4
+    verify.breaks("worker reads the latest index", late, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    h.read_latest = false
+    h.free_early = true
+    let early = spec.try_conform(space, mut h, .{ name: "release while cancelled worker is running" })
+    assert early is .Violated { witness: .Edge { steps, .. }, .. } &&
+        steps == [IndexTurn.Ask(1), .Start, .Cancel(1)]
+    verify.breaks("early release", early, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model", "native")
+test "workers share immutable indexes and release every pin when their last reader returns" {
+    let _ = snapshot_reads_coverage()
+}

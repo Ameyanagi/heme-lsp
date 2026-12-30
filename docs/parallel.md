@@ -2,7 +2,7 @@
 
 By default every callback runs on one thread, in arrival order. A slow hover then delays the next edit. `heme_concurrent.serve_registered` moves hovers and document symbols to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
 
-Use it when an answer needs only the text of one document and can take more than a few milliseconds. For fast providers `heme_concurrent.serve_stdio` is simpler and just as quick.
+Use it when an answer needs only the text of one document and can take more than a few milliseconds. For answers that need a provider's index, see [indexed reads](indexed-reads.md). For fast providers `heme_concurrent.serve_stdio` is simpler.
 
 ## Write a read provider
 
@@ -95,9 +95,9 @@ test "hover counts the characters before the cursor" {
 | --- | --- | --- |
 | `workers` | 4 | Reads computed at once, from 1 to 64. More than the number of processors rarely helps. |
 | `waiting` | 64 | Reads waiting for a worker. |
-| `snapshot_bytes` | 64 MiB | Text and line indexes copied for waiting and running reads. |
+| `snapshot_bytes` | 64 MiB | Document copies, line tables and any [provider indexes](indexed-reads.md). |
 
-Reads of the same revision share one copy, which is freed after the last of them. An idle server holds none. A read with a larger document than the budget runs only when no other snapshot is held.
+Reads of the same revision share one copy, which is freed after the last of them. An idle server holds no worker copies of documents. Indexed reads may retain an idle provider index within the budget. A read with a larger document than the budget runs only when no other snapshot is held.
 
 A read that finds no room waits on the service thread, and everything behind it waits too. That keeps documents in order. The bounded input queue then fills and the transport stops reading. Nothing is dropped. A `shutdown` or `exit` that finds the queue full still starts the grace period. If another message is waiting ahead of it for space, `ParallelOptions.base.input_stall_ms` applies first: after 30 seconds without a completed message or read, the oldest running read fails with `-32803`. See [input stalls](architecture.md#scheduling-boundary). No read starts while the output queue is full, but each running one may still add its reply, so output can exceed its limit by one reply per worker.
 
@@ -109,9 +109,9 @@ Blood cannot stop a running thread. A provider that does not poll `ctx.is_cancel
 - Once every worker is occupied, new reads wait. Once the waiting places are full too, edits wait as well. If input then stays blocked, one read fails per `input_stall_ms`, which lets the edits behind it through.
 - After `shutdown`, `exit` or a disconnect, all requests Heme has accepted are settled within `grace_ms` of the last completed one. The process still cannot exit until every provider returns. One that never returns keeps it alive.
 
-## Not included
+## Choosing a provider
 
-Only hover and document symbols can run in parallel. Diagnostics, queries across documents and handlers with state stay on the service thread.
+Hover and document symbols can run in parallel. For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics and handlers that change service state stay on the service thread.
 
 Parallel outlines follow the editor’s preferences for nesting, symbol kinds and deprecation tags. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches](symbols.md) or progress. A provider label works with either.
 

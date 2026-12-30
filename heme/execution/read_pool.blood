@@ -8,8 +8,9 @@ pub struct ReadLimits {
     pub workers: u64 = 4
     /// Reads waiting for a worker.
     pub waiting: u64 = 64
-    /// Text and line indexes held for waiting and running reads. Reads of the
-    /// same revision share one copy. One larger document may enter alone.
+    /// Text, line tables and provider snapshot estimates share this budget.
+    /// One larger document with its index may enter alone. At most workers
+    /// plus waiting distinct index entries are retained, including idle ones.
     pub snapshot_bytes: u64 = 67108864
 }
 
@@ -28,13 +29,32 @@ priv struct ReadJob {
     id: jsonrpc.Id
     call: ReadCall
     revision: u64
+    index_handle: Option<u64> = .None
     markdown: bool
     prefs: Presentation
 }
 
 // A worker holds the slot until its provider returns. The id leaves earlier
 // if a cancellation answers it, so the late result has no request to answer.
-priv struct ReadSlot { busy: bool = false, id: Option<jsonrpc.Id> = .None, revision: u64 = 0, order: u64 = 0 }
+priv struct ReadSlot {
+    busy: bool = false
+    id: Option<jsonrpc.Id> = .None
+    revision: u64 = 0
+    index_handle: Option<u64> = .None
+    order: u64 = 0
+}
+
+// Metadata for a provider-supplied immutable snapshot. The typed Shared<I>
+// lives in SnapshotExecution's SnapshotStore, keyed by unique monotonic handle.
+@derive(Copy)
+priv struct IndexSlot {
+    scope: u64
+    revision: u64
+    handle: u64
+    bytes: u64
+    readers: u64
+    used: u64
+}
 
 // Lives exactly as long as a waiting or running read needs it.
 priv linear struct Snapshot { revision: u64, bytes: u64, readers: u64, document: Shared<Document> }
@@ -45,8 +65,13 @@ priv linear struct ReadPool {
     waiting: Vec<ReadJob> = []
     slots: Vec<ReadSlot> = []
     snapshots: Vec<Snapshot>
+    indexes: Vec<IndexSlot> = []
+    // Handles evicted or retired from `indexes` waiting for SnapshotStore.reap.
+    retired: Vec<u64> = []
     // Reads started so far. Orders the running ones without a clock.
     started: u64 = 0
+    // Monotonic LRU order for idle cached index snapshots.
+    uses: u64 = 0
 }
 
 // No slots means that every request runs on the service thread.
@@ -109,6 +134,167 @@ priv fn ReadPool.release(mut pool: ReadPool, revision: u64) {
     if move last is .Some(snapshot) { release_snapshot(move snapshot) }
 }
 
+priv fn pin_read_document(mut pool: ReadPool, revision: u64, bytes: u64, document: Shared<Document>) {
+    let i = pool.find(revision)
+    if i < pool.snapshots.len() {
+        pool.snapshots[i].readers += 1
+        return
+    }
+    if !pool.indexes.is_empty() { evict_idle_for(mut pool, bytes, false) }
+    pool.snapshots.push(Snapshot { revision, bytes, readers: 1, document: document.share() })
+}
+
+priv fn find_index_slot(pool: ReadPool, scope: u64, revision: u64) -> u64 {
+    let i: u64 = 0
+    while i < pool.indexes.len() &&
+        (pool.indexes[i].scope != scope || pool.indexes[i].revision != revision) {
+        i += 1
+    }
+    i
+}
+
+priv fn find_index_handle(pool: ReadPool, handle: u64) -> u64 {
+    let i: u64 = 0
+    while i < pool.indexes.len() && pool.indexes[i].handle != handle { i += 1 }
+    i
+}
+
+priv fn pinned_index_bytes(pool: ReadPool) -> u64 {
+    let total: u64 = 0
+    for entry in pool.indexes { if entry.readers > 0 { total = total.saturating_add(entry.bytes) } }
+    total
+}
+
+priv fn total_index_bytes(pool: ReadPool) -> u64 {
+    let total: u64 = 0
+    for entry in pool.indexes { total = total.saturating_add(entry.bytes) }
+    total
+}
+
+priv fn has_room_with_index(pool: ReadPool, revision: u64, doc_bytes: u64, key: SnapshotKey) -> bool {
+    if !pool.has_room(revision, doc_bytes) { return false }
+    if pool.snapshots.is_empty() { return true }
+    let has_doc = pool.find(revision) < pool.snapshots.len()
+    let idx_pos = find_index_slot(pool, key.scope, key.revision)
+    let has_idx = idx_pos < pool.indexes.len()
+    let need_doc = if has_doc { 0u64 } else { doc_bytes }
+    let need_idx = if has_idx { 0u64 } else { key.bytes }
+    if need_doc == 0 && need_idx == 0 { return true }
+    let keep_cached = if has_idx && pool.indexes[idx_pos].readers == 0 { pool.indexes[idx_pos].bytes } else { 0u64 }
+    let pinned = pool.held_bytes().saturating_add(pinned_index_bytes(pool)).saturating_add(keep_cached)
+    let need = need_doc.saturating_add(need_idx)
+    pinned <= pool.limits.snapshot_bytes && need <= pool.limits.snapshot_bytes - pinned
+}
+
+priv fn retire_index_at(mut pool: ReadPool, i: u64) {
+    if (try pool.indexes.remove(i)) is .Ok(entry) { pool.retired.push(entry.handle) }
+}
+
+priv fn evict_superseded_idle(mut pool: ReadPool, scope: u64) {
+    let i: u64 = 0
+    while i < pool.indexes.len() {
+        let entry = pool.indexes[i]
+        if entry.readers == 0 && entry.scope == scope {
+            retire_index_at(mut pool, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+// Every pinned index has a waiting or running reader. Keep the table at
+// most that size even when the provider reports a tiny or empty index.
+priv fn evict_idle_for(mut pool: ReadPool, need_bytes: u64, adding_index: bool) {
+    let capacity = pool.limits.workers.saturating_add(pool.limits.waiting)
+    loop {
+        let used = pool.held_bytes().saturating_add(total_index_bytes(pool)).saturating_add(need_bytes)
+        let full = adding_index && pool.indexes.len() >= capacity
+        if !full && used <= pool.limits.snapshot_bytes { return }
+        let victim: Option<u64> = .None
+        for i in 0..pool.indexes.len() {
+            let entry = pool.indexes[i]
+            if entry.readers > 0 { continue }
+            if victim is .Some(best) && pool.indexes[best].used <= entry.used { continue }
+            victim = .Some(i)
+        }
+        let .Some(i) = victim else { return }
+        retire_index_at(mut pool, i)
+    }
+}
+
+// A miss with no staged value makes space for a build. When it returns,
+// check again in case an older reader became idle during construction.
+priv fn pin_read_index(mut pool: ReadPool, key: SnapshotKey, revision: u64, doc_bytes: u64,
+    staged: Option<u64>) -> Option<u64> {
+    let i = find_index_slot(pool, key.scope, key.revision)
+    if i == pool.indexes.len() {
+        let need_doc = if pool.find(revision) < pool.snapshots.len() { 0u64 } else { doc_bytes }
+        evict_superseded_idle(mut pool, key.scope)
+        evict_idle_for(mut pool, need_doc.saturating_add(key.bytes), true)
+        let handle = staged?
+        i = pool.indexes.len()
+        pool.indexes.push(IndexSlot {
+            scope: key.scope, revision: key.revision, handle, bytes: key.bytes, readers: 0, used: 0
+        })
+    } else if staged is .Some(unused) {
+        pool.retired.push(unused)
+    }
+    pool.uses += 1
+    pool.indexes[i].readers += 1
+    pool.indexes[i].used = pool.uses
+    .Some(pool.indexes[i].handle)
+}
+
+priv fn has_newer_in_scope(pool: ReadPool, scope: u64, handle: u64) -> bool {
+    for entry in pool.indexes {
+        if entry.scope == scope && entry.handle > handle { return true }
+    }
+    false
+}
+
+priv fn release_index_opt(mut pool: ReadPool, handle: Option<u64>) {
+    let .Some(target) = handle else { return }
+    let i = find_index_handle(pool, target)
+    if i >= pool.indexes.len() { return }
+    pool.indexes[i].readers -= 1
+    if pool.indexes[i].readers > 0 { return }
+    let entry = pool.indexes[i]
+    let total = pool.held_bytes().saturating_add(total_index_bytes(pool))
+    let superseded = has_newer_in_scope(pool, entry.scope, entry.handle)
+    if superseded || pool.limits.snapshot_bytes == 0 || total > pool.limits.snapshot_bytes {
+        retire_index_at(mut pool, i)
+    }
+}
+
+priv fn clear_idle_indexes(mut pool: ReadPool) {
+    let i: u64 = 0
+    while i < pool.indexes.len() {
+        if pool.indexes[i].readers == 0 {
+            retire_index_at(mut pool, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn take_retired_indexes(mut pool: ReadPool) -> Vec<u64> {
+    std.mem.take(mut pool.retired)
+}
+
+priv fn pool_snapshot_load(pool: ReadPool) -> SnapshotLoad {
+    let load = SnapshotLoad { active: 0, active_bytes: 0, cached: 0, cached_bytes: 0 }
+    for entry in pool.indexes {
+        if entry.readers > 0 {
+            load.active += 1
+            load.active_bytes = load.active_bytes.saturating_add(entry.bytes)
+        } else {
+            load.cached += 1
+            load.cached_bytes = load.cached_bytes.saturating_add(entry.bytes)
+        }
+    }
+    load
+}
+
 // True once every admitted read has its reply. A provider that ignored its
 // cancellation may still be running.
 priv fn ReadPool.settled(pool: ReadPool) -> bool {
@@ -138,6 +324,7 @@ priv fn settle_reads(mut t: Traffic, flags: Vec<Cancellation>, target: Option<js
         if !hit { i += 1; continue }
         if (try t.reads.waiting.remove(i)) is .Ok(job) {
             t.reads.release(job.revision)
+            release_index_opt(mut t.reads, job.index_handle)
             queue_output(mut t, cancelled_reply(job.id))
         }
     }
@@ -182,9 +369,63 @@ priv fn snapshot_size(doc: Document) -> u64 {
     doc.text.len() + doc.uri.len() + doc.language_id.len() + 8 * doc.starts.len()
 }
 
-priv enum ReadRoute { Ordinary, Handled, Full, Declined { reply: std.bytes.Bytes } }
+priv enum ReadRoute { Ordinary, Handled, Full, Inline { reply: std.bytes.Bytes } }
 
 priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>> } }
+
+// The service is the only producer. Once it finds room, the other threads
+// can only release space. A request hook may still select a different index.
+priv fn read_room(execution: Execution, revision: u64, bytes: u64, index: Option<SnapshotKey>, callback: bool)
+    -> ReadRoom {
+    let now = if callback { std.perf.now_ns() } else { 0u64 }
+    execution.traffic.with { mut t => {
+        if t.closed || t.running.is_none() {
+            leave_service(mut t)
+            return ReadRoom.Gone
+        }
+        let fits = if index is .Some(key) { has_room_with_index(t.reads, revision, bytes, key) }
+            else { t.reads.has_room(revision, bytes) }
+        if !fits {
+            t.callback = .None
+            t.parked = true
+            return ReadRoom.Full
+        }
+        if callback { resume_parked(mut t, execution, now) }
+        let i = t.reads.find(revision)
+        ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
+    } }
+}
+
+priv fn decline_read<S: std.Storable>(mut service: S, hooks: RequestHooks<S>, workspace: Workspace,
+    info: RequestInfo, id: jsonrpc.Id) -> Option<std.bytes.Bytes> from {} {
+    if hooks.before.is_none() { return .None }
+    let reply = std.bytes.Bytes.new()
+    if !declined(mut service, hooks, workspace, info, id, mut reply) { return .None }
+    if hooks.after is .Some(after) { after(mut service, workspace, info, response_outcome(reply, true)) }
+    .Some(move reply)
+}
+
+priv fn note_handoff<S: std.Storable>(execution: Execution, mut service: S, hooks: RequestHooks<S>,
+    workspace: Workspace, info: RequestInfo, owned: bool) {
+    if hooks.after is .Some(after) {
+        begin_after(execution, std.perf.now_ns())
+        after(mut service, workspace, info, if owned { .HandedOff } else { .Cancelled })
+        execution.traffic.with { mut t => leave_service(mut t) }
+    }
+}
+
+// Invalid input stays on the ordinary path so hooks and wire errors follow
+// precisely the same rules with and without workers.
+priv fn worker_plan(documents: Documents, client: Client, reads: ReadMethods, req: jsonrpc.Request)
+    -> Option<ReadPlan> from { documents } {
+    if !valid_id(req.id) { return .None }
+    let .Some(method) = read_method(reads, req.method) else { return .None }
+    if !provider_enabled(client, req.method) { return .None }
+    if (try request_tokens(req)).is_err() { return .None }
+    let unused = std.bytes.Bytes.new()
+    let .Ok(plan) = try plan_read(documents, method, req, mut unused) else { return .None }
+    plan
+}
 
 // Pass a request from the service thread to the workers. The copy happens
 // outside the lock. Only this thread adds reads, so the room cannot shrink.
@@ -192,49 +433,23 @@ priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>> } }
 priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>, job: Job) -> ReadRoute {
     if execution.read_flags.is_empty() || !(server.phase is .Ready) { return .Ordinary }
     let .Message(.Request(req)) = job.work else { return .Ordinary }
-    if !valid_id(req.id) { return .Ordinary }
-    let .Some(method) = read_method(server.reads, req.method) else { return .Ordinary }
-    if !provider_enabled(server.client, req.method) { return .Ordinary }
-    // The ordinary path repeats this check and sends the rejection.
-    if (try request_tokens(req)).is_err() { return .Ordinary }
-    let unused = std.bytes.Bytes.new()
-    let .Ok(.Some(plan)) = try plan_read(server.documents, method, req, mut unused) else { return .Ordinary }
+    let .Some(plan) = worker_plan(server.documents, server.client, read_methods(server.reads), req) else {
+        return .Ordinary
+    }
     let doc = plan.document
     let bytes = snapshot_size(doc)
     let hooks = server.handlers.requests
-    let hooked = hooks.enabled()
-    let now = if hooked { std.perf.now_ns() } else { 0u64 }
-    let room: ReadRoom = execution.traffic.with { mut t => {
-        // A cancellation or an abort already settled the request.
-        if t.closed || t.running.is_none() {
-            leave_service(mut t)
-            return ReadRoom.Gone
-        }
-        if !t.reads.has_room(doc.revision, bytes) {
-            t.callback = .None
-            t.parked = true
-            return ReadRoom.Full
-        }
-        if hooked { resume_parked(mut t, execution, now) }
-        let i = t.reads.find(doc.revision)
-        ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
-    } }
+    let room = read_room(execution, doc.revision, bytes, .None, hooks.enabled())
     match move room {
         .Gone => .Handled,
         .Full => .Full,
         .Ready(shared) => {
             let runtime = callback_runtime(execution.current, .Some(execution))
             let info = RequestInfo { method: req.method }
-            if hooked {
-                let reply = std.bytes.Bytes.new()
-                let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
-                if declined(mut server.service, hooks, workspace, info, req.id, mut reply) {
-                    if move shared is .Some(held) { Shared.release(move held) }
-                    if hooks.after is .Some(after) {
-                        after(mut server.service, workspace, info, response_outcome(reply, true))
-                    }
-                    return .Declined(move reply)
-                }
+            let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
+            if decline_read(mut server.service, hooks, workspace, info, req.id) is .Some(reply) {
+                if move shared is .Some(held) { Shared.release(move held) }
+                return .Inline(move reply)
             }
             let document: Shared<Document> = match move shared {
                 .Some(held) => move held,
@@ -245,12 +460,7 @@ priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>,
                 markdown: server.markdown, prefs: server.presentation
             }
             let owned = submit_read(execution, move next, move document, bytes)
-            if hooks.after is .Some(after) {
-                let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
-                begin_after(execution, std.perf.now_ns())
-                after(mut server.service, workspace, info, if owned { .HandedOff } else { .Cancelled })
-                execution.traffic.with { mut t => leave_service(mut t) }
-            }
+            note_handoff(execution, mut server.service, hooks, workspace, info, owned)
             .Handled
         },
     }
@@ -285,7 +495,7 @@ priv fn begin_after(execution: Execution, now: u64) {
 }
 
 // The hook's error competes with a cancellation like any other answer.
-priv fn send_declined(execution: Execution, move reply: std.bytes.Bytes) -> bool {
+priv fn send_read_reply(execution: Execution, move reply: std.bytes.Bytes) -> bool {
     if !complete_at(execution, true, false, false, std.perf.now_ns()) { return true }
     send_output(execution, move reply)
 }
@@ -298,12 +508,7 @@ priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shar
         leave_service(mut t)
         t.running = .None
         if !owned { return false }
-        let i = t.reads.find(job.revision)
-        if i < t.reads.snapshots.len() {
-            t.reads.snapshots[i].readers += 1
-        } else {
-            t.reads.snapshots.push(Snapshot { revision: job.revision, bytes, readers: 1, document: document.share() })
-        }
+        pin_read_document(mut t.reads, job.revision, bytes, document)
         t.reads.waiting.push(move job)
         true
     } }
@@ -326,7 +531,8 @@ priv fn take_read(execution: Execution) -> ReadStep {
         let document = t.reads.snapshots[t.reads.find(job.revision)].document.share()
         t.reads.started += 1
         t.reads.slots[slot] = ReadSlot {
-            busy: true, id: .Some(job.id.clone()), revision: job.revision, order: t.reads.started
+            busy: true, id: .Some(job.id.clone()), revision: job.revision
+            index_handle: job.index_handle, order: t.reads.started
         }
         reset_flag(execution.read_flags[slot], t.expired)
         (ReadStep.Run { slot, job: move job, document: move document }, !t.reads.waiting.is_empty())
@@ -355,6 +561,8 @@ priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Docum
     execution.traffic.with { mut t => {
         let done = std.mem.replace(mut t.reads.slots[slot], ReadSlot {})
         t.reads.release(done.revision)
+        release_index_opt(mut t.reads, done.index_handle)
+        if t.closed { clear_idle_indexes(mut t.reads) }
         renew_grace(mut t, now)
         note_progress(mut t, now)
         if done.id.is_some() && !t.closed { queue_output(mut t, move out) }

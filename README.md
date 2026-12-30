@@ -233,6 +233,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
 | Run read-only hovers and outlines on workers | `Server.checked_with_reads`, `serve_registered` | [Parallel reads](docs/parallel.md) |
+| Use a shared analysis index on workers | `Server.checked_with_snapshot`, `serve_snapshot` | [Indexed reads](docs/indexed-reads.md) |
 | Limit the wait for a specific reply | `client.set_timeout`, `reply.timed_out` | [Editor timeouts](docs/editor-timeouts.md) |
 | Advertise progress per provider | `work_done_progress` | [Work-done progress](docs/work-done.md) |
 | Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |

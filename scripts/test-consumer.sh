@@ -108,6 +108,19 @@ blood pkg fetch --frozen
 blood test --frozen
 blood test --frozen --engine vm
 blood build --release --frozen outline.main -o outline-lsp
+
+# A provider index can be borrowed inline or shared across real workers.
+catalog="$(dirname "$readme")/docs/indexed-reads.md"
+mkdir "$work/catalog"
+sed 's/outline/catalog/g' package.blood > "$work/catalog/package.blood"
+cd "$work/catalog"
+extract_example "$catalog" 1 main.blood
+extract_example "$catalog" 2 main_tests.blood
+blood pkg lock
+blood pkg fetch --frozen
+blood test --frozen
+blood test --frozen --engine vm
+blood build --release --frozen catalog.main -o catalog-lsp
 unset BLOOD_PKG_ALLOW_LOCAL
 
 # Keep the first-server walkthrough executable even before this revision has

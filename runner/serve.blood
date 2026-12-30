@@ -123,6 +123,53 @@ pub fn serve_parallel<S: std.Storable>(mut server: heme.Server<S>, reads: fn() -
     serve_registered(mut server, reads, options)?
 }
 
+/// Serve the snapshot providers registered with Server.checked_with_snapshot
+/// or Server.register_snapshot_reads. Workers share an immutable index
+/// captured on the service thread at the request's turn.
+pub fn serve_transport_snapshot<S: std.Storable + heme.ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    mut server: heme.Server<S>, options: ParallelOptions) -> u8
+    needs { Transport, std.tasks.Tasks }
+    fails { heme.ReadsError, std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    server.require_snapshot_reads()?
+    let execution = heme.SnapshotExecution.new<I>(options.base.limits, options.reads)
+    defer heme.SnapshotExecution.close(move execution)
+    let wire = execution.execution()
+    // Keep the service and its mutable session on the calling thread.
+    // Blood treats a closure passed into this scope as a worker callback.
+    let (ran, input, output) = scope {
+        let reader = fork { read_input(wire, options.base) }
+        let writer = fork { write_output(wire, options.base) }
+        let code = try run_with_snapshot_readers(execution, mut server, wire.read_workers())
+        let written = writer.join_ok()
+        std.tasks.scope_token().cancel()
+        (code, reader.join_ok(), written)
+    }
+    connection_result(move ran, move input, move output)?
+}
+
+/// Run registered snapshot providers over standard I/O.
+pub fn serve_snapshot<S: std.Storable + heme.ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    mut server: heme.Server<S>, options: ParallelOptions) -> u8
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    fails { heme.ReadsError, std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    provide { Transport.Stdio() } {
+        serve_transport_snapshot(mut server, options)?
+    }
+}
+
+priv fn run_with_snapshot_readers<S: std.Storable + heme.ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    execution: heme.SnapshotExecution<I>, mut server: heme.Server<S>, workers: u64) -> u8
+    needs { std.tasks.Tasks } fails { heme.ProtocolError } {
+    if workers == 0 { return execution.run(mut server)? }
+    let result = scope {
+        let worker = fork { execution.run_reads<S, I>() }
+        let code = try run_with_snapshot_readers(execution, mut server, workers - 1)
+        worker.join_ok()
+        code
+    }
+    result?
+}
+
 priv fn no_reads() -> heme.Reads { heme.Reads {} }
 
 priv fn serve<S: std.Storable>(move execution: heme.Execution, mut server: heme.Server<S>, workers: u64,
@@ -140,6 +187,12 @@ priv fn serve<S: std.Storable>(move execution: heme.Execution, mut server: heme.
         std.tasks.scope_token().cancel()
         (code, reader.join_ok(), written)
     }
+    connection_result(move ran, move input, move output)?
+}
+
+priv fn connection_result(move ran: std.Result<u8, heme.ProtocolError>,
+    move input: std.Result<(), InputError>, move output: std.Result<(), std.sys.IoError>) -> u8
+    fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
     if move output is .Err(error) { fail error }
     let code = ran?
     if move input is .Err(error) {

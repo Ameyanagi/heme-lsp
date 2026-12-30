@@ -1,0 +1,706 @@
+namespace heme
+
+// Deterministic interleaving tests for SnapshotExecution<I>.
+priv struct ProjectSnap {
+    epoch: u64
+    defs: Map<str, str>
+}
+
+priv struct SnapProbe {
+    epoch: u64 = 0
+    defs: Map<str, str> = Map.new<str, str>()
+    builds: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    refuse: bool = false
+    hook_log: Vec<str> = []
+    per_doc_scope: bool = false
+    doc_epochs: Map<str, u64> = Map.new<str, u64>()
+    doc_scopes: Map<str, u64> = Map.new<str, u64>()
+    next_scope: u64 = 1
+    fixed_bytes: Option<u64> = .None
+    interrupt: Option<BuildStop> = .None
+    stop_in_hook: bool = false
+    return_late: bool = false
+    saw_stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    measure_idle: bool = false
+    idle_at_build: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+priv fn snap_probe_analyze(mut s: SnapProbe, ctx: Context, mut _client: Client) {
+    let uri = ctx.document.uri().to_owned()
+    s.epoch += 1
+    s.defs.insert(uri.clone(), ctx.document.text().to_owned())
+    if !s.doc_scopes.contains(uri) {
+        s.doc_scopes.insert(uri.clone(), s.next_scope)
+        s.next_scope += 1
+    }
+    let next = (s.doc_epochs.lookup(uri) ?? 0u64) + 1
+    s.doc_epochs.insert(uri, next)
+}
+
+priv fn snap_probe_removed(mut s: SnapProbe, _w: Workspace, uri: str, _reason: Removal, mut _client: Client) {
+    s.epoch += 1
+    let _ = s.defs.remove(uri)
+    let _ = s.doc_epochs.remove(uri)
+}
+
+priv fn snap_probe_hover(snap: ProjectSnap, ctx: ReadContext, _at: Position) -> Answer<Hover> {
+    if ctx.is_cancelled() { return .Value(Hover { text: "partial" }) }
+    let key = ctx.document.text()
+    let found = snap.defs.get_view(key) ?? "missing"
+    .Value(Hover { text: "e${snap.epoch}:$found" })
+}
+
+priv fn snap_probe_symbols(snap: ProjectSnap, ctx: ReadContext) -> Answer<Vec<DocumentSymbol>> {
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([DocumentSymbol { name: "e${snap.epoch}:n=${snap.defs.len()}", kind: .Module, range, selection_range: range }])
+}
+
+impl ReadSnapshot<ProjectSnap> for SnapProbe {
+    fn snapshot_key(s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        let bytes = if s.fixed_bytes is .Some(n) { n } else {
+            let total: u64 = 64
+            for v in s.defs.values_view() { total += v.len() }
+            total
+        }
+        if s.per_doc_scope {
+            let scope = s.doc_scopes.get_view(doc.uri())?
+            return .Some(SnapshotKey.for_document(doc, bytes, scope))
+        }
+        .Some(SnapshotKey { scope: 0, revision: s.epoch, bytes })
+    }
+
+    fn build_snapshot(s: Self, doc: Document, w: Workspace) -> Option<ProjectSnap> {
+        let _ = s.builds.fetch_add(1, .Relaxed)
+        if s.measure_idle && hook_execution(w) is .Some(x) {
+            let idle = x.traffic.with { mut t => pool_snapshot_load(t.reads).cached_bytes }
+            s.idle_at_build.store(idle, .Relaxed)
+        }
+        if s.interrupt is .Some(stop) {
+            if !s.stop_in_hook { stop.fire(w) }
+            s.saw_stop.store(w.is_cancelled(), .Relaxed)
+            if !s.return_late { return .None }
+        }
+        if s.per_doc_scope {
+            let rev = s.doc_epochs.get_view(doc.uri())?
+            let single = Map.new<str, str>()
+            if s.defs.get_view(doc.uri()) is .Some(v) { single.insert(doc.uri().to_owned(), v.to_owned()) }
+            return .Some(ProjectSnap { epoch: rev, defs: move single })
+        }
+        .Some(ProjectSnap { epoch: s.epoch, defs: s.defs.clone() })
+    }
+
+    fn reads() -> SnapshotReads<ProjectSnap> {
+        SnapshotReads { hover: .Some(snap_probe_hover), document_symbols: .Some(snap_probe_symbols) }
+    }
+}
+
+priv linear struct TakenSnapRead<I> {
+    slot: u64
+    job: ReadJob
+    document: Shared<Document>
+    snapshot: Option<Shared<I>>
+}
+
+priv linear struct SnapRig<I> {
+    x: SnapshotExecution<I>
+    held: Option<Job> = .None
+    taken: Vec<TakenSnapRead<I>>
+}
+
+priv fn new_snap_rig<I: std.Portable + std.Shareable>(reads: ReadLimits,
+    limits: ExecutionLimits = ExecutionLimits {}) -> SnapRig<I> {
+    SnapRig {
+        x: SnapshotExecution.new<I>(limits, reads)
+        taken: Vec.new_linear<TakenSnapRead<I>>()
+    }
+}
+
+priv fn close_snap_rig<I: std.Portable + std.Shareable>(move rig: SnapRig<I>) {
+    let SnapRig { x, taken, .. } = move rig
+    Vec.drain_with(move taken) { move item => {
+        let TakenSnapRead { document, snapshot, .. } = move item
+        if move snapshot is .Some(held) { Shared.release(move held) }
+        Shared.release(move document)
+    } }
+    SnapshotExecution.close(move x)
+}
+
+priv fn settle_snap_service(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapProbe>) -> u64
+    fails { ProtocolError } {
+    let turns: u64 = 0
+    let x: view SnapshotExecution<ProjectSnap> = rig.x
+    loop {
+        let step = advance_with(x.execution, mut server, mut rig.held, .None, 0) { mut session, job =>
+            route_snapshot_read(x, mut session, job)
+        }?
+        if !(step is .Ran) { break }
+        turns += 1
+    }
+    turns
+}
+
+priv fn begin_snap(mut rig: SnapRig<ProjectSnap>) -> bool {
+    match take_read(rig.x.execution) {
+        .Run { slot, job, document } => {
+            let snapshot: Option<Shared<ProjectSnap>> = if job.index_handle is .Some(h) {
+                share_snapshot_handle(rig.x.store, h)
+            } else { .None }
+            rig.taken.push_linear(TakenSnapRead { slot, job: move job, document: move document, snapshot: move snapshot })
+            true
+        },
+        .Idle | .Done => false,
+    }
+}
+
+priv fn finish_snap(mut rig: SnapRig<ProjectSnap>, index: u64, now: u64 = 0) {
+    let next = rig.taken.try_remove(index)
+    if move next is .Some(item) {
+        let TakenSnapRead { slot, job, document, snapshot } = move item
+        let table = ReadSnapshot.reads<SnapProbe>()
+        let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
+        finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, now)
+    }
+}
+
+priv fn snap_server(move state: SnapProbe = SnapProbe {}) -> Server<SnapProbe> fails { ProtocolError, RegistrationError } {
+    let server = Server.checked_with_snapshot(
+        move state,
+        analyze: .Some(snap_probe_analyze),
+        removed: .Some(snap_probe_removed),
+    )?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    server
+}
+
+priv fn open_msg(uri: str, text: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"URI","languageId":"x","version":1,"text":"TEXT"}}}"#
+        .replace("URI", uri).replace("TEXT", text)
+}
+
+priv fn change_msg(uri: str, version: u64, text: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"URI","version":VER},"contentChanges":[{"text":"TEXT"}]}}"#
+        .replace("URI", uri).replace("VER", "$version").replace("TEXT", text)
+}
+
+priv fn hover_msg(id: str, uri: str) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"URI"},"position":{"line":0,"character":0}}}"#
+        .replace("ID", id).replace("URI", uri)
+}
+
+priv fn snap_accept(rig: SnapRig<ProjectSnap>, body: str) -> bool {
+    rig.x.execution.offer(incoming(body)).is_none()
+}
+
+priv fn snap_bodies(rig: SnapRig<ProjectSnap>) -> Vec<str> {
+    bodies(rig.x.execution)
+}
+
+@tag("native")
+test "dynamic indexed reads wait for the editor and finish work admitted before unregistration" {
+    let s = Server.checked_with_snapshot(move SnapProbe {}, dynamic_providers: [.Hover],
+        analyze: .Some(snap_probe_analyze))?
+    let replies = s.handle(START.replace("{}", CAN_HOVER))?
+    let caps = std.json.Cursor.new(replies[0]).field("result")?.field("capabilities")?
+    assert caps.opt_field("hoverProvider")?.is_none() && caps.opt_field("documentSymbolProvider")?.is_some()
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("file:///use", "file:///use"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+    defer close_snap_rig(move rig)
+
+    assert s.client.register_provider("cross-file", .Hover)? == 1
+    let _ = drain_client(mut s.client)?
+    let hover = hover_msg(r#""look""#, "file:///use")
+    assert snap_accept(rig, hover) && settle_snap_service(mut rig, mut s)? == 1
+    assert sent(rig.x.execution)? == [r#""look" -32601"#]
+    assert !begin_snap(mut rig) && s.service.builds.load(.Relaxed) == 0
+
+    assert snap_accept(rig, ALLOW_FIRST) && snap_accept(rig, hover)
+    assert settle_snap_service(mut rig, mut s)? == 2 && begin_snap(mut rig)
+    assert s.client.unregister_provider("cross-file")? == 2
+    let _ = drain_client(mut s.client)?
+    assert snap_accept(rig, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+    assert snap_accept(rig, hover_msg("7", "file:///use"))
+    assert snap_accept(rig, hover.replace(r#""id":"look","#, ""))
+    assert settle_snap_service(mut rig, mut s)? == 3
+    assert sent(rig.x.execution)? == ["7 -32601"]
+    assert !begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    assert sent(rig.x.execution)? == [r#""look" ok"#]
+    assert s.service.builds.load(.Relaxed) == 1
+}
+
+@tag("native")
+test "snapshot workers reject bad progress tokens before allocating an index" {
+    let s = snap_server()?
+    let _ = s.handle(open_msg("file:///use", "a"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    let bad = hover_msg(r#""bad""#, "file:///use").replace(r#""position":"#, r#""workDoneToken":true,"position":"#)
+    assert snap_accept(rig, bad)
+    assert settle_snap_service(mut rig, mut s)? == 1
+    assert sent(rig.x.execution)? == [r#""bad" -32602"#]
+    assert !begin_snap(mut rig) && s.service.builds.load(.Relaxed) == 0
+}
+
+@derive(Copy)
+priv enum BuildStop { Cancel, Stall }
+
+priv fn BuildStop.fire(stop: BuildStop, w: Workspace) {
+    let .Some(x) = hook_execution(w) else { return }
+    match stop {
+        .Cancel => { let _ = offer_at(x, incoming(cancel_body("7")), 0) },
+        .Stall => {
+            let now = std.perf.now_ns() + 10
+            let _ = x.traffic.with { mut t => give_up_one(mut t, x, now, 1) }
+        },
+    }
+}
+
+@tag("native")
+test "cancelling an index build leaves no worker or answer behind when the ID is reused" {
+    for in_hook in [true, false] {
+        for stall in [false, true] {
+            for late in [false, true] {
+                let stop: BuildStop = if stall { .Stall } else { .Cancel }
+                let s = Server.checked_with_snapshot(
+                    move SnapProbe { interrupt: .Some(stop), stop_in_hook: in_hook, return_late: late },
+                    analyze: .Some(snap_probe_analyze),
+                    requests: .{
+                        before: .Some({ mut p, w, _info => {
+                            if p.stop_in_hook && p.interrupt is .Some(cancel) { cancel.fire(w) }
+                            .Ok(())
+                        } })
+                        after: .Some({ mut p, _w, _info, outcome => p.hook_log.push(outcome_name(outcome)) })
+                    },
+                )?
+                let _ = s.handle(START)?
+                let _ = s.handle(READY)?
+                let _ = s.handle(open_msg("file:///use", "file:///use"))?
+                let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+                defer close_snap_rig(move rig)
+                let req = hover_msg("7", "file:///use")
+                assert snap_accept(rig, req) && settle_snap_service(mut rig, mut s)? == 1
+                assert sent(rig.x.execution)? == [if stall { "7 -32803" } else { "7 -32800" }]
+                assert s.service.hook_log == ["cancelled"]
+                assert s.service.builds.load(.Relaxed) == (if in_hook { 0u64 } else { 1u64 })
+                if !in_hook { assert s.service.saw_stop.load(.Relaxed) }
+                assert !begin_snap(mut rig) && rig.x.execution.read_load().snapshots == 0
+                assert rig.x.snapshot_load() == SnapshotLoad { active: 0, active_bytes: 0, cached: 0, cached_bytes: 0 }
+                s.service.interrupt = .None
+                assert snap_accept(rig, req) && settle_snap_service(mut rig, mut s)? == 1
+                assert begin_snap(mut rig)
+                finish_snap(mut rig, 0)
+                assert sent(rig.x.execution)? == ["7 ok"]
+                assert s.service.hook_log == ["cancelled", "handed off"]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "a parked read that loses its index resumes inline with its own cancellation state" {
+    for cancel in [false, true] {
+        let server = snap_server(move SnapProbe { per_doc_scope: true })?
+        let _ = server.handle(open_msg("file:///use", "file:///use"))?
+        let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1, waiting: 1 })
+        defer close_snap_rig(move rig)
+        for id in ["1", "2"] { assert snap_accept(rig, hover_msg(id, "file:///use")) }
+        assert settle_snap_service(mut rig, mut server)? == 1 && rig.held.is_some()
+
+        // A timer while parked can invalidate an index, and can itself be stopped.
+        let _ = server.service.doc_scopes.remove("file:///use")
+        rig.x.execution.traffic.with { mut t => { t.cancellable = false } }
+        rig.x.execution.current.cancel()
+        server.handlers.requests = RequestHooks {
+            before: .Some({ mut s, w, _info => {
+                let .Some(x) = hook_execution(w) else { return .Err(RequestDecline { message: "No host" }) }
+                let running = x.traffic.with { mut t => t.callback.is_some() && t.cancellable && !t.parked }
+                s.hook_log.push(if running && !w.is_cancelled() { "ready" } else { "stale" })
+                .Ok(())
+            } })
+        }
+        if cancel { assert snap_accept(rig, cancel_body("2")) }
+        assert settle_snap_service(mut rig, mut server)? == 1 && rig.held.is_none()
+        if cancel {
+            assert server.service.hook_log.is_empty()
+            assert sent(rig.x.execution)? == ["2 -32800"]
+        } else {
+            assert server.service.hook_log == ["ready"]
+            let replies = snap_bodies(rig)
+            assert replies.len() == 1 && replies[0].contains("\"result\":null")
+        }
+        assert begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        assert sent(rig.x.execution)? == ["1 ok"]
+    }
+}
+
+@tag("native")
+test "a document index cannot be reused after closing and reopening the same version" {
+    let s = snap_server(move SnapProbe { per_doc_scope: true })?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    let uri = "file:///a"
+    let _ = s.handle(open_msg(uri, "old"))?
+    assert snap_accept(rig, hover_msg("1", uri))
+    assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    assert sent(rig.x.execution)? == ["1 ok"]
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#)?
+    let _ = s.handle(open_msg(uri, uri))?
+    assert snap_accept(rig, hover_msg("2", uri))
+    assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    assert s.service.builds.load(.Relaxed) == 2
+    let replies = snap_bodies(rig)
+    assert replies.len() == 1 && replies[0].contains("e1:file:///a")
+}
+
+@tag("native")
+test "idle indexes have an entry limit even for a zero byte estimate" {
+    let s = snap_server(move SnapProbe { per_doc_scope: true, fixed_bytes: .Some(0) })?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1, waiting: 1 })
+    defer close_snap_rig(move rig)
+    for i in 1..8u64 {
+        let uri = "file:///$i"
+        let _ = s.handle(open_msg(uri, uri))?
+        assert snap_accept(rig, hover_msg("$i", uri))
+        assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        assert sent(rig.x.execution)? == ["$i ok"]
+        let load = rig.x.snapshot_load()
+        assert load.active == 0 && load.cached == std.num.min(i, 2)
+    }
+    // The last two keys fit. The oldest one needs a fresh snapshot.
+    for i in [6u64, 7, 1] {
+        assert snap_accept(rig, hover_msg("$i", "file:///$i"))
+        assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        assert sent(rig.x.execution)? == ["$i ok"]
+    }
+    assert s.service.builds.load(.Relaxed) == 8
+}
+
+@tag("native")
+test "cancelling the last waiting read wakes an idle worker to release an oversized index" {
+    let s = snap_server(move SnapProbe { fixed_bytes: .Some(1000) })?
+    let _ = s.handle(open_msg("file:///use", "one"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1, snapshot_bytes: 32 })
+    defer close_snap_rig(move rig)
+    assert snap_accept(rig, hover_msg("4", "file:///use"))
+    assert settle_snap_service(mut rig, mut s)? == 1
+    assert rig.x.snapshot_load().active == 1
+    // A full output queue can consume the original signal without starting a worker.
+    assert rig.x.execution.reads.try_recv().is_ok()
+    assert snap_accept(rig, cancel_body("4"))
+    assert rig.x.execution.reads.try_recv().is_ok()
+    assert !begin_snap(mut rig)
+    reap_read_indexes(rig.x)
+    assert rig.x.store.inner.with { mut store => store.items.len_linear() } == 0
+    assert rig.x.snapshot_load() == SnapshotLoad { active: 0, active_bytes: 0, cached: 0, cached_bytes: 0 }
+    assert sent(rig.x.execution)? == ["4 -32800"]
+}
+
+@tag("native")
+test "an idle index is evicted before allocating its replacement" {
+    let s = snap_server(move SnapProbe { fixed_bytes: .Some(500), measure_idle: true, per_doc_scope: true })?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { snapshot_bytes: 600 })
+    defer close_snap_rig(move rig)
+    for uri in ["file:///one", "file:///two", "file:///three"] {
+        let _ = s.handle(open_msg(uri, uri))?
+        assert snap_accept(rig, hover_msg("1", uri))
+        assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+        assert s.service.idle_at_build.load(.Relaxed) == 0
+        finish_snap(mut rig, 0)
+        assert sent(rig.x.execution)? == ["1 ok"]
+        assert rig.x.snapshot_load().cached_bytes == 500
+    }
+    assert s.service.builds.load(.Relaxed) == 3
+}
+
+@tag("native")
+test "a hook can select an existing cached index without building it again" {
+    let s = snap_server()?
+    let _ = s.handle(open_msg("file:///use", "file:///use"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    assert snap_accept(rig, hover_msg("1", "file:///use"))
+    assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    let first = snap_bodies(rig)
+    assert first.len() == 1 && first[0].contains("e1:file:///use")
+    // The hook goes back to the earlier view of the same project.
+    s.service.epoch = 2
+    s.handlers.requests = RequestHooks {
+        before: .Some({ mut state, _w, _info => { state.epoch = 1; .Ok(()) } })
+    }
+    assert snap_accept(rig, hover_msg("1", "file:///use"))
+    assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    assert snap_bodies(rig) == first
+    assert s.service.builds.load(.Relaxed) == 1
+}
+
+@tag("native")
+test "a request hook cannot overcommit the worker snapshot budget by changing the index" {
+    for cancel in [false, true] {
+        let s = snap_server(move SnapProbe { fixed_bytes: .Some(128) })?
+        let _ = s.handle(open_msg("file:///use", "a"))?
+        let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2, snapshot_bytes: 256 })
+        defer close_snap_rig(move rig)
+        assert snap_accept(rig, hover_msg("1", "file:///use"))
+        assert settle_snap_service(mut rig, mut s)? == 1 && begin_snap(mut rig)
+        s.service.stop_in_hook = cancel
+        s.handlers.requests = RequestHooks {
+            before: .Some({ mut state, w, _info => {
+                state.hook_log.push("before")
+                state.epoch += 1
+                state.fixed_bytes = .Some(1024)
+                if state.stop_in_hook { BuildStop.Cancel.fire(w) }
+                .Ok(())
+            } })
+            after: .Some({ mut state, _w, _info, outcome => state.hook_log.push(outcome_name(outcome)) })
+        }
+        assert snap_accept(rig, hover_msg("7", "file:///use"))
+        assert settle_snap_service(mut rig, mut s)? == 1
+        assert rig.x.snapshot_load().active_bytes == 128
+        if cancel {
+            assert s.service.builds.load(.Relaxed) == 1
+            assert s.service.hook_log == ["before", "cancelled"]
+            assert sent(rig.x.execution)? == ["7 -32800"]
+        } else {
+            assert s.service.builds.load(.Relaxed) == 2
+            assert s.service.hook_log == ["before", "ok"]
+            assert sent(rig.x.execution)? == ["7 ok"]
+        }
+        assert !begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        assert sent(rig.x.execution)? == ["1 ok"]
+    }
+}
+
+@tag("native")
+test "cross-file edit after hover admission never leaks into an in-flight read on an unchanged document" {
+    let server = snap_server()?
+    let _ = server.handle(open_msg("file:///defs", "v1-int"))?
+    let _ = server.handle(open_msg("file:///use", "file:///defs"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2 })
+    defer close_snap_rig(move rig)
+
+    // Only the dependency changes between requests.
+    assert snap_accept(rig, hover_msg("1", "file:///use"))
+    assert snap_accept(rig, change_msg("file:///defs", 2, "v2-str"))
+    assert snap_accept(rig, hover_msg("2", "file:///use"))
+    assert settle_snap_service(mut rig, mut server)? == 3
+
+    // One document revision is paired with two project indexes.
+    assert rig.x.execution.read_load().snapshots == 1
+    let sl = rig.x.snapshot_load()
+    assert sl.active == 2 && sl.cached == 0
+    assert server.service.builds.load(.Relaxed) == 2
+
+    // Reverse the order of completion.
+    assert begin_snap(mut rig) && begin_snap(mut rig)
+    finish_snap(mut rig, 1)
+    finish_snap(mut rig, 0)
+
+    let replies = snap_bodies(rig)
+    assert replies.len() == 2
+    assert replies[0].contains("\"id\":2") && replies[0].contains("e3:v2-str")
+    assert replies[1].contains("\"id\":1") && replies[1].contains("e2:v1-int")
+
+    // The latest index remains available for reuse.
+    assert rig.x.execution.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+    let after = rig.x.snapshot_load()
+    assert after.active == 0 && after.cached == 1
+}
+
+@tag("native")
+test "repeated sequential and concurrent reads reuse one cached snapshot without rebuilding" {
+    let server = snap_server()?
+    let _ = server.handle(open_msg("file:///defs", "stable"))?
+    let _ = server.handle(open_msg("file:///use", "file:///defs"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2 })
+    defer close_snap_rig(move rig)
+
+    for id in 1..6 {
+        assert snap_accept(rig, hover_msg("$id", "file:///use"))
+        assert settle_snap_service(mut rig, mut server)? == 1
+        assert begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        let out = snap_bodies(rig)
+        assert out.len() == 1 && out[0].contains("e2:stable")
+    }
+    assert server.service.builds.load(.Relaxed) == 1
+    assert rig.x.snapshot_load().active == 0 && rig.x.snapshot_load().cached == 1
+
+    // Three overlapping reads also reuse the same cached snapshot (still 1 build total).
+    for id in 10..13 { assert snap_accept(rig, hover_msg("$id", "file:///use")) }
+    assert settle_snap_service(mut rig, mut server)? == 3
+    assert server.service.builds.load(.Relaxed) == 1
+    assert rig.x.snapshot_load().active == 1 && rig.x.snapshot_load().cached == 0
+    while begin_snap(mut rig) { finish_snap(mut rig, 0) }
+    assert snap_bodies(rig).len() == 3
+    assert server.service.builds.load(.Relaxed) == 1
+}
+
+@tag("native")
+test "per-document scopes evict only the edited document while keeping untouched documents cached" {
+    let server = snap_server(move SnapProbe { per_doc_scope: true })?
+    let _ = server.handle(open_msg("file:///a", "file:///a"))?
+    let _ = server.handle(open_msg("file:///b", "file:///b"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2 })
+    defer close_snap_rig(move rig)
+
+    // Warm one cache entry for each document.
+    for uri in ["file:///a", "file:///b"] {
+        assert snap_accept(rig, hover_msg("1", uri))
+        assert settle_snap_service(mut rig, mut server)? == 1
+        assert begin_snap(mut rig)
+        finish_snap(mut rig, 0)
+        let _ = snap_bodies(rig)
+    }
+    assert server.service.builds.load(.Relaxed) == 2
+    assert rig.x.snapshot_load().cached == 2
+
+    // Editing A leaves B in the cache.
+    assert snap_accept(rig, change_msg("file:///a", 2, "file:///a"))
+    assert snap_accept(rig, hover_msg("2", "file:///a"))
+    assert snap_accept(rig, hover_msg("3", "file:///b"))
+    assert settle_snap_service(mut rig, mut server)? == 3
+    while begin_snap(mut rig) { finish_snap(mut rig, 0) }
+    let out = snap_bodies(rig)
+    assert out.len() == 2 && out[0].contains("e2:file:///a") && out[1].contains("e1:file:///b")
+    assert server.service.builds.load(.Relaxed) == 3
+    assert rig.x.snapshot_load().cached == 2
+}
+
+@tag("native")
+test "tight snapshot budget parks a newer snapshot until the active reader finishes and preserves edit order" {
+    let server = snap_server(move SnapProbe { fixed_bytes: .Some(500) })?
+    let _ = server.handle(open_msg("file:///defs", "v1"))?
+    let _ = server.handle(open_msg("file:///use", "file:///defs"))?
+    // There is room for one document and one index.
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2, snapshot_bytes: 700 })
+    defer close_snap_rig(move rig)
+
+    assert snap_accept(rig, hover_msg("1", "file:///use"))
+    assert snap_accept(rig, change_msg("file:///defs", 2, "v2"))
+    assert snap_accept(rig, hover_msg("2", "file:///use"))
+    assert snap_accept(rig, change_msg("file:///defs", 3, "v3"))
+    // The second hover has to wait, blocking the next edit.
+    assert settle_snap_service(mut rig, mut server)? == 2
+    assert rig.held.is_some() && server.documents.version("file:///defs") == .Some(2)
+    assert begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    // Once the older reader returns, the queue can advance.
+    assert settle_snap_service(mut rig, mut server)? == 2
+    assert rig.held.is_none() && server.documents.version("file:///defs") == .Some(3)
+    assert begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    let out = snap_bodies(rig)
+    assert out.len() == 2 && out[0].contains("e2:v1") && out[1].contains("e3:v2")
+}
+
+@tag("native")
+test "cancellation, request hooks, abort and oversized snapshots keep bounded memory and exact replies" {
+    // An oversized snapshot runs alone and retires on completion.
+    let s0 = snap_server(move SnapProbe { fixed_bytes: .Some(1000) })?
+    let _ = s0.handle(open_msg("file:///defs", "big"))?
+    let _ = s0.handle(open_msg("file:///use", "file:///defs"))?
+    let rig0 = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1, snapshot_bytes: 0 })
+    defer close_snap_rig(move rig0)
+    assert snap_accept(rig0, hover_msg("1", "file:///use"))
+    assert settle_snap_service(mut rig0, mut s0)? == 1
+    assert rig0.x.snapshot_load().active == 1
+    assert begin_snap(mut rig0)
+    finish_snap(mut rig0, 0)
+    assert rig0.x.snapshot_load() == SnapshotLoad { active: 0, active_bytes: 0, cached: 0, cached_bytes: 0 }
+    assert snap_bodies(rig0)[0].contains("e2:big")
+
+    // A declined read skips the builder.
+    let s1 = Server.checked_with_snapshot(
+        move SnapProbe { refuse: true },
+        analyze: .Some(snap_probe_analyze),
+        requests: .{
+            before: .Some({ mut s, _w, info => {
+                s.hook_log.push("before:${info.method}")
+                if s.refuse { .Err(RequestDecline { message: "No" }) } else { .Ok(()) }
+            } })
+            after: .Some({ mut s, _w, _info, outcome => s.hook_log.push("after:${outcome_name(outcome)}") })
+        },
+    )?
+    let _ = s1.handle(START)?
+    let _ = s1.handle(READY)?
+    let _ = s1.handle(open_msg("file:///defs", "v1"))?
+    let _ = s1.handle(open_msg("file:///use", "file:///defs"))?
+    let rig1 = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1 })
+    defer close_snap_rig(move rig1)
+    assert snap_accept(rig1, hover_msg("1", "file:///use"))
+    assert settle_snap_service(mut rig1, mut s1)? == 1
+    assert s1.service.builds.load(.Relaxed) == 0
+    assert s1.service.hook_log == ["before:textDocument/hover", "after:declined -32803"]
+    assert sent(rig1.x.execution)? == ["1 -32803"]
+
+    // Cancellation followed by abort clears active and cached entries.
+    s1.service.refuse = false
+    assert snap_accept(rig1, hover_msg("2", "file:///use"))
+    assert settle_snap_service(mut rig1, mut s1)? == 1
+    assert rig1.x.snapshot_load().active == 1
+    assert snap_accept(rig1, cancel_body("2"))
+    assert sent(rig1.x.execution)? == ["2 -32800"]
+    assert rig1.x.snapshot_load().active == 0
+    rig1.x.execution.abort()
+    assert rig1.x.snapshot_load() == SnapshotLoad { active: 0, active_bytes: 0, cached: 0, cached_bytes: 0 }
+}
+
+// Measure one complete hover through the input, service, worker and output
+// queues. Drive the roles in order so scheduling noise cannot hide copies.
+priv fn project_hover(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapProbe>, request: str) -> u64 {
+    if !snap_accept(rig, request) { return 0 }
+    let .Ok(1) = try settle_snap_service(mut rig, mut server) else { return 0 }
+    if !begin_snap(mut rig) { return 0 }
+    finish_snap(mut rig, 0)
+    let replies = snap_bodies(rig)
+    if replies.len() != 1 || !replies[0].contains("e1:target") { return 0 }
+    replies[0].len()
+}
+
+priv fn indexed_project() -> Server<SnapProbe> fails { ProtocolError, RegistrationError } {
+    let state = SnapProbe { fixed_bytes: .Some(256 * 1024) }
+    for i in 0..1024 { state.defs.insert("file:///unit-$i", "target $i") }
+    let s = snap_server(move state)?
+    let _ = s.handle(open_msg("file:///use", "file:///unit-512"))?
+    s
+}
+
+@tag("native")
+test "cached cross-file hover has a bounded allocation cost on a thousand-entry index" {
+    let s = indexed_project()?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    let request = hover_msg("22", "file:///use")
+    let size = project_hover(mut rig, mut s, request)
+    assert size > 0
+    let before = std.perf.heap_bytes()
+    let next = project_hover(mut rig, mut s, request)
+    let bytes = std.perf.heap_bytes() - before
+    assert next == size
+    assert s.service.builds.load(.Relaxed) == 1
+    assert bytes < 16 * 1024
+}
+
+priv fn time_indexed_hover(mut b: std.perf.Bencher, limit: u64) -> u64 {
+    let prepared: Option<Server<SnapProbe>> = try { indexed_project()? }
+    let .Some(server) = move prepared else { return 0 }
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { snapshot_bytes: limit })
+    defer close_snap_rig(move rig)
+    let request = hover_msg("22", "file:///use")
+    let total = 0u64
+    while b.step() { total += project_hover(mut rig, mut server, request) }
+    total
+}
+
+pub fn bench_snapshot_index_rebuild(mut b: std.perf.Bencher) -> u64 { time_indexed_hover(mut b, 0) }
+pub fn bench_snapshot_index_cached(mut b: std.perf.Bencher) -> u64 { time_indexed_hover(mut b, 1024 * 1024) }

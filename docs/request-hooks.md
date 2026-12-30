@@ -54,6 +54,8 @@ A read registered with `Server.register_reads` runs inline on most hosts and end
 - A read you would decline waits for a place as well.
 - `after` gets `HandedOff` when the worker takes over. The worker's result and duration are not reported, and its reply may already be on the wire. Do not count `HandedOff` as a success or use it to time the read.
 
+For [indexed reads](indexed-reads.md), Heme checks the key again after `before`. Changing the index can make the read too large to run beside the active workers. In that case it runs inline and `after` receives the result of the inline dispatch. Cancellation during index construction gives `after` a `Cancelled` outcome.
+
 A read with invalid parameters or without an open document needs no worker. It ends as `Failed` or `Answered`.
 
 ## What hooks never see

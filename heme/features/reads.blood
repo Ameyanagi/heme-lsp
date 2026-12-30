@@ -25,6 +25,22 @@ pub struct Reads {
     pub document_symbols: Option<fn(ReadContext) -> Answer<Vec<DocumentSymbol>>> = .None
 }
 
+// Validation, capability negotiation and routing need only the methods.
+// In particular they do not need the type of a worker's index.
+@derive(Copy, Eq)
+priv struct ReadMethods {
+    hover: bool = false
+    document_symbols: bool = false
+}
+
+priv fn read_methods(reads: Reads) -> ReadMethods {
+    ReadMethods { hover: reads.hover.is_some(), document_symbols: reads.document_symbols.is_some() }
+}
+
+priv fn effective_reads<S: std.Storable>(server: Server<S>) -> ReadMethods {
+    if server.snapshot_reads.inline.is_some() { server.snapshot_reads.methods } else { read_methods(server.reads) }
+}
+
 /// A mistake in the setup of a server, reported before it handles any input.
 @derive(Eq, Show)
 pub enum ReadsError {
@@ -45,14 +61,19 @@ pub enum ReadsError {
 /// rejects options that reads cannot honor.
 pub fn Server.register_reads<S: std.Storable>(mut server: Server<S>, reads: fn() -> Reads) fails { ReadsError } {
     if !(server.phase is .New) { fail .Started }
-    if server.reads.hover.is_some() || server.reads.document_symbols.is_some() { fail .AlreadyRegistered }
+    let current = effective_reads(server)
+    if current.hover || current.document_symbols { fail .AlreadyRegistered }
     let table = reads()
-    if table.hover.is_none() && table.document_symbols.is_none() { fail .Empty }
-    if table.hover.is_some() && server.handlers.hover.is_some() { fail .Duplicate("textDocument/hover") }
-    if table.document_symbols.is_some() && server.handlers.document_symbols.is_some() {
+    check_read_methods(server.handlers, read_methods(table))?
+    server.reads = table
+}
+
+priv fn check_read_methods<S>(handlers: Handlers<S>, methods: ReadMethods) fails { ReadsError } {
+    if !methods.hover && !methods.document_symbols { fail .Empty }
+    if methods.hover && handlers.hover.is_some() { fail .Duplicate("textDocument/hover") }
+    if methods.document_symbols && handlers.document_symbols.is_some() {
         fail .Duplicate("textDocument/documentSymbol")
     }
-    server.reads = table
 }
 
 /// Check that a server has reads and has not been initialized. A parallel host
@@ -73,10 +94,10 @@ priv enum ReadCall { Hover { at: Position }, Symbols }
 @derive(Copy)
 priv struct ReadPlan { document: view Document, call: ReadCall }
 
-priv fn read_method(reads: Reads, method: str) -> Option<ReadMethod> {
+priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
     match method {
-        "textDocument/hover" => if reads.hover.is_some() { .Some(.Hover) } else { .None },
-        "textDocument/documentSymbol" => if reads.document_symbols.is_some() { .Some(.Symbols) } else { .None },
+        "textDocument/hover" => if reads.hover { .Some(.Hover) } else { .None },
+        "textDocument/documentSymbol" => if reads.document_symbols { .Some(.Symbols) } else { .None },
         _ => .None,
     }
 }
@@ -122,6 +143,12 @@ priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadConte
 priv fn inline_read<S: std.Storable>(server: Server<S>, method: ReadMethod, req: jsonrpc.Request,
     mut out: std.bytes.Bytes, runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
     let .Some(plan) = plan_read(server.documents, method, req, mut out)? else { return }
+    if server.snapshot_reads.inline is .Some(run) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+        run(server.service, workspace, plan.call, req.id, plan.document, server.markdown, server.presentation,
+            runtime, mut out)
+        return
+    }
     let ctx = ReadContext { document: plan.document, runtime }
     answer_read(server.reads, plan.call, req.id, ctx, server.markdown, server.presentation, mut out)
 }

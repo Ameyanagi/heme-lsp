@@ -1,0 +1,160 @@
+namespace heme
+
+/// Identity and estimated size of one immutable provider index. Within a
+/// connection, equal (scope, revision) pairs must always denote the same
+/// contents. An index can outlive the document or callback that created it.
+@derive(Copy, Eq, Show)
+pub struct SnapshotKey {
+    /// Use `0` for a workspace-wide snapshot,
+    /// or a per-document identifier for per-file indexes.
+    pub scope: u64 = 0
+    /// Exact immutable revision within `scope`.
+    pub revision: u64
+    /// Estimated retained bytes, including any heap storage owned by the index.
+    /// Charged once against ReadLimits.snapshot_bytes, even with many readers.
+    pub bytes: u64
+}
+
+/// Key for an index derived solely from this open document. A new edit,
+/// recovery or reopen gets a fresh revision, even if editor versions repeat.
+/// Use a service-owned revision when other files or settings affect the index.
+pub fn SnapshotKey.for_document(document: Document, bytes: u64, scope: u64 = 0) -> SnapshotKey {
+    SnapshotKey { scope, revision: document.revision, bytes }
+}
+
+/// Parallel read providers that receive an immutable snapshot `I` alongside
+/// `ReadContext`. Every field defaults to `.None`.
+@derive(Copy)
+pub struct SnapshotReads<I> {
+    pub hover: Option<fn(I, ReadContext, Position) -> Answer<Hover>> = .None
+    pub document_symbols: Option<fn(I, ReadContext) -> Answer<Vec<DocumentSymbol>>> = .None
+}
+
+/// Supplies connection-local immutable snapshots of type `I` for parallel reads.
+///
+/// Implement this on your service state `S`. All methods are read-only on `S`
+/// and run on the service thread at admission, strictly after preceding edits
+/// and callbacks. Workers receive a shared immutable `I` and never touch `S`.
+/// On synchronous hosts and `TestClient`, `with_snapshot` runs inline without
+/// threads or atomics.
+pub trait ReadSnapshot<I> {
+    /// Identify the index cheaply, or return .None to answer null.
+    /// Admission may call this more than once as space becomes available
+    /// or a request hook updates the service. Keep this function pure.
+    fn snapshot_key(service: Self, document: Document, workspace: Workspace) -> Option<SnapshotKey>
+    /// Construct an owned immutable snapshot for workers when `snapshot_key`
+    /// is not already cached on this connection.
+    fn build_snapshot(service: Self, document: Document, workspace: Workspace) -> Option<I>
+    /// Return the parallel read providers. Must return the same providers on
+    /// every call.
+    fn reads() -> SnapshotReads<I>
+    /// Borrow or build the snapshot for synchronous hosts (`TestClient`,
+    /// `Server.handle`, `Server.serve_stdio`). Override to borrow directly
+    /// from `service` without cloning. Visit once, or skip it to answer null.
+    fn with_snapshot(service: Self, document: Document, workspace: Workspace, visit: |I| -> ()) {
+        if ReadSnapshot.build_snapshot<Self>(service, document, workspace) is .Some(snapshot) {
+            visit(snapshot)
+        }
+    }
+}
+
+// Type-erased inline bridge stored on `Server<S>` so `Server<S>` and
+// `TestClient<S>` keep one type parameter and stay free of atomics on the VM.
+@derive(Copy)
+priv struct SnapshotReadBinding<S> {
+    methods: ReadMethods = ReadMethods {}
+    inline: Option<fn(S, Workspace, ReadCall, jsonrpc.Id, Document, bool, Presentation, Option<view CallbackRuntime>,
+        mut std.bytes.Bytes) -> ()> = .None
+}
+
+priv fn snapshot_binding_empty<S: ?Discard>() -> SnapshotReadBinding<S> { SnapshotReadBinding {} }
+
+priv fn snapshot_methods<I>(reads: SnapshotReads<I>) -> ReadMethods {
+    ReadMethods { hover: reads.hover.is_some(), document_symbols: reads.document_symbols.is_some() }
+}
+
+/// Check handlers together with snapshot read providers.
+/// `Server.checked_with_snapshot` already includes this check.
+pub fn Handlers.validate_with_snapshot_reads<S, I>(handlers: Handlers<S>, reads: SnapshotReads<I>)
+    fails { RegistrationError } {
+    validate_reads(handlers, snapshot_methods(reads))?
+}
+
+/// Validate handlers together with `S`'s `ReadSnapshot<I>` providers, then
+/// create a server with both. The result works with `TestClient`, every serial
+/// host and `heme_concurrent.serve_snapshot`.
+pub fn Server.checked_with_snapshot<S: std.Storable + ReadSnapshot<I>, I>(move service: S, move handlers: Handlers<S>)
+    -> Server<S> fails { RegistrationError } {
+    let table = ReadSnapshot.reads<S>()
+    handlers.validate_with_snapshot_reads(table)?
+    let server = Server.new(move service, move handlers)
+    server.snapshot_reads = make_snapshot_binding<S, I>(table)
+    server
+}
+
+/// Register `S`'s `ReadSnapshot<I>` providers on an unstarted server that has
+/// no reads yet. Prefer `Server.checked_with_snapshot` for new servers.
+pub fn Server.register_snapshot_reads<S: std.Storable + ReadSnapshot<I>, I>(mut server: Server<S>)
+    fails { ReadsError } {
+    if !(server.phase is .New) { fail .Started }
+    let current = effective_reads(server)
+    if current.hover || current.document_symbols { fail .AlreadyRegistered }
+    let table = ReadSnapshot.reads<S>()
+    check_read_methods(server.handlers, snapshot_methods(table))?
+    server.snapshot_reads = make_snapshot_binding<S, I>(table)
+}
+
+/// Check that a server has matching snapshot reads and has not been initialized.
+/// A parallel snapshot host calls this before starting workers.
+pub fn Server.require_snapshot_reads<S: std.Storable + ReadSnapshot<I>, I>(server: Server<S>)
+    fails { ReadsError } {
+    if !(server.phase is .New) { fail .Started }
+    if server.snapshot_reads.inline.is_none() { fail .Empty }
+    let methods = snapshot_methods(ReadSnapshot.reads<S>())
+    if methods != server.snapshot_reads.methods { fail .Empty }
+}
+
+priv fn make_snapshot_binding<S: std.Storable + ReadSnapshot<I>, I>(table: SnapshotReads<I>) -> SnapshotReadBinding<S> {
+    SnapshotReadBinding {
+        methods: snapshot_methods(table)
+        inline: .Some({ service, workspace, call, id, document, markdown, prefs, runtime, mut out =>
+            dispatch_inline_snapshot<S, I>(service, workspace, call, id, document, markdown, prefs, runtime, mut out)
+        })
+    }
+}
+
+// Inline hosts and workers share this. It always writes exactly one response.
+priv fn answer_snapshot_read<I>(reads: SnapshotReads<I>, snapshot: I, call: ReadCall, id: jsonrpc.Id,
+    ctx: ReadContext, markdown: bool, prefs: Presentation, mut out: std.bytes.Bytes) {
+    match call {
+        .Hover(at) => if reads.hover is .Some(run) {
+            encode_hover(id, run(snapshot, ctx, at), ctx.document, markdown, mut out)
+            return
+        },
+        .Symbols => if reads.document_symbols is .Some(run) {
+            let answer = run(snapshot, ctx)
+            let symbols = std.mem.replace(mut answer, .Empty)
+            encode_symbols(id, move symbols, ctx.document, prefs, 0, mut out, mut Client {})
+            return
+        },
+    }
+    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Read provider is missing", mut out)
+}
+
+priv fn dispatch_inline_snapshot<S: std.Storable + ReadSnapshot<I>, I>(service: S, workspace: Workspace,
+    call: ReadCall, id: jsonrpc.Id, document: Document, markdown: bool, prefs: Presentation,
+    runtime: Option<view CallbackRuntime>, mut out: std.bytes.Bytes) {
+    if ReadSnapshot.snapshot_key<S>(service, document, workspace).is_none() {
+        jsonrpc.encode_result_null_into(id, mut out)
+        return
+    }
+    let table = ReadSnapshot.reads<S>()
+    let ctx = ReadContext { document, runtime }
+    let answered = false
+    ReadSnapshot.with_snapshot<S>(service, document, workspace) { snapshot => {
+        if answered { return }
+        answered = true
+        answer_snapshot_read(table, snapshot, call, id, ctx, markdown, prefs, mut out)
+    } }
+    if !answered { jsonrpc.encode_result_null_into(id, mut out) }
+}

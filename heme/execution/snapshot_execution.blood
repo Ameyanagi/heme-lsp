@@ -1,0 +1,301 @@
+namespace heme
+
+/// A consistent view of provider-supplied snapshots held beside the service.
+@derive(Copy, Eq, Show)
+pub struct SnapshotLoad {
+    /// Distinct snapshots currently pinned by waiting or running reads.
+    pub active: u64
+    /// Reported byte budget of active snapshots.
+    pub active_bytes: u64
+    /// Idle snapshots retained for reuse within `ReadLimits.snapshot_bytes`.
+    pub cached: u64
+    /// Reported byte budget of cached idle snapshots.
+    pub cached_bytes: u64
+}
+
+priv linear struct StoredSnapshot<I> {
+    handle: u64
+    value: Shared<I>
+}
+
+priv linear struct StoreInner<I> {
+    next_handle: u64 = 0
+    items: Vec<StoredSnapshot<I>>
+}
+
+// Never hold this lock and Execution.traffic at the same time.
+priv struct SnapshotStore<I> {
+    inner: std.sync.Mutex<StoreInner<I>>
+}
+
+priv fn new_snapshot_store<I: std.Portable + std.Shareable>() -> SnapshotStore<I> {
+    SnapshotStore {
+        inner: std.sync.Mutex.new(StoreInner { items: Vec.new_linear<StoredSnapshot<I>>() })
+    }
+}
+
+priv fn SnapshotStore.stage<I: std.Portable + std.Shareable>(store: SnapshotStore<I>, move value: Shared<I>) -> u64 {
+    store.inner.with { mut inner => {
+        inner.next_handle += 1
+        let handle = inner.next_handle
+        inner.items.push_linear(StoredSnapshot { handle, value: move value })
+        handle
+    } }
+}
+
+priv fn share_snapshot_handle<I: std.Portable + std.Shareable>(store: SnapshotStore<I>, handle: u64)
+    -> Option<Shared<I>> {
+    store.inner.with { mut inner => {
+        for i in 0..inner.items.len_linear() {
+            if inner.items[i].handle == handle { return .Some(inner.items[i].value.share()) }
+        }
+        .None
+    } }
+}
+
+priv fn has_handle(handles: [u64], target: u64) -> bool {
+    for h in handles { if h == target { return true } }
+    false
+}
+
+// Extract retired handles under the store lock, then release them outside all locks.
+priv fn SnapshotStore.reap<I: std.Portable + std.Shareable>(store: SnapshotStore<I>, handles: [u64]) {
+    if handles.is_empty() { return }
+    let doomed: Vec<Shared<I>> = store.inner.with { mut inner => {
+        let taken = Vec.new_linear<Shared<I>>()
+        let i: u64 = 0
+        while i < inner.items.len_linear() {
+            if has_handle(handles, inner.items[i].handle) {
+                if move inner.items.try_remove(i) is .Some(entry) {
+                    let StoredSnapshot { value, .. } = move entry
+                    taken.push_linear(move value)
+                }
+            } else {
+                i += 1
+            }
+        }
+        move taken
+    } }
+    Vec.drain_with(move doomed) { move value => Shared.release(move value) }
+}
+
+priv fn SnapshotStore.close<I: std.Portable + std.Shareable>(move store: SnapshotStore<I>) {
+    let SnapshotStore { inner } = move store
+    let StoreInner { items, .. } = std.sync.Mutex.into_inner(move inner)
+    Vec.drain_with(move items) { move entry => {
+        let StoredSnapshot { value, .. } = move entry
+        Shared.release(move value)
+    } }
+}
+
+/// One connection with a typed store shared by the read workers. Drive I/O
+/// through execution(). Run the service once and run_reads on each worker.
+pub struct SnapshotExecution<I> {
+    priv execution: Execution
+    priv store: SnapshotStore<I>
+}
+
+pub fn SnapshotExecution.new<I: std.Portable + std.Shareable>(limits: ExecutionLimits, reads: ReadLimits)
+    -> SnapshotExecution<I> {
+    SnapshotExecution {
+        execution: Execution.with_reads(limits, reads)
+        store: new_snapshot_store<I>()
+    }
+}
+
+/// Release the queues and every cached snapshot after all roles have returned.
+pub fn SnapshotExecution.close<I: std.Portable + std.Shareable>(move x: SnapshotExecution<I>) {
+    let SnapshotExecution { execution, store } = move x
+    Execution.close(move execution)
+    SnapshotStore.close(move store)
+}
+
+/// Borrow the underlying transport execution handle (for shared I/O loops).
+pub fn SnapshotExecution.execution<I: std.Portable + std.Shareable>(x: SnapshotExecution<I>)
+    -> view Execution from { x } {
+    x.execution
+}
+
+/// Count immutable indexes still held for this connection. Document bytes
+/// are reported separately by execution().read_load().
+pub fn SnapshotExecution.snapshot_load<I: std.Portable + std.Shareable>(x: SnapshotExecution<I>) -> SnapshotLoad {
+    x.execution.traffic.with { mut t => pool_snapshot_load(t.reads) }
+}
+
+priv fn reap_read_indexes<I: std.Portable + std.Shareable>(x: SnapshotExecution<I>) {
+    let retired: Vec<u64> = x.execution.traffic.with { mut t => take_retired_indexes(mut t.reads) }
+    x.store.reap(retired)
+}
+
+@derive(Copy)
+priv enum SubmitOutcome { Submitted, Cancelled, NeedBuild }
+
+// The traffic lock transfers the reply to the worker queue. Keep the ID on
+// the service while building an index so a cancellation can still claim it.
+// Return retired handles to release after leaving the lock.
+priv fn submit_snapshot_read(execution: Execution, job: ReadJob, document: Shared<Document>, doc_bytes: u64,
+    key: SnapshotKey, staged: Option<u64>) -> (SubmitOutcome, Vec<u64>) {
+    let (outcome, drops): (SubmitOutcome, Vec<u64>) = execution.traffic.with { mut t => {
+        if t.closed || t.running.is_none() {
+            leave_service(mut t)
+            t.running = .None
+            if staged is .Some(handle) { t.reads.retired.push(handle) }
+            return (SubmitOutcome.Cancelled, take_retired_indexes(mut t.reads))
+        }
+        let .Some(handle) = pin_read_index(mut t.reads, key, job.revision, doc_bytes, staged) else {
+            return (SubmitOutcome.NeedBuild, take_retired_indexes(mut t.reads))
+        }
+        leave_service(mut t)
+        t.running = .None
+        pin_read_document(mut t.reads, job.revision, doc_bytes, document)
+        t.reads.waiting.push(ReadJob {
+            id: job.id.clone(), call: job.call, revision: job.revision, index_handle: .Some(handle)
+            markdown: job.markdown, prefs: job.prefs
+        })
+        (SubmitOutcome.Submitted, take_retired_indexes(mut t.reads))
+    } }
+    if outcome is .Submitted { wake(execution.reads) }
+    (outcome, move drops)
+}
+
+// A cooperative builder can stop without producing a value. A cancellation
+// or stall may already own the reply. The normal inline path checks ownership
+// once more after the hook, before sending anything.
+priv fn empty_snapshot_reply<S: std.Storable>(mut service: S, hooks: RequestHooks<S>, workspace: Workspace,
+    info: RequestInfo, id: jsonrpc.Id) -> ReadRoute {
+    let reply = std.bytes.Bytes.new()
+    jsonrpc.encode_result_null_into(id, mut reply)
+    if hooks.after is .Some(after) {
+        after(mut service, workspace, info, if workspace.is_cancelled() { .Cancelled } else { .Answered })
+    }
+    .Inline(move reply)
+}
+
+priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    x: SnapshotExecution<I>, mut server: Server<S>, job: Job) -> ReadRoute {
+    let execution: view Execution = x.execution
+    if execution.read_flags.is_empty() || !(server.phase is .Ready) { return .Ordinary }
+    let .Message(.Request(req)) = job.work else { return .Ordinary }
+    let .Some(plan) = worker_plan(server.documents, server.client, server.snapshot_reads.methods, req) else {
+        return .Ordinary
+    }
+    let doc = plan.document
+    let doc_bytes = snapshot_size(doc)
+    let probe_ws = workspace_view(server.documents, server.settings, server.encoding, .None)
+    let .Some(key_before) = ReadSnapshot.snapshot_key<S>(server.service, doc, probe_ws) else { return .Ordinary }
+    let hooks = server.handlers.requests
+    let hooked = hooks.enabled()
+    let room = read_room(execution, doc.revision, doc_bytes, .Some(key_before), true)
+    match move room {
+        .Gone => .Handled,
+        .Full => .Full,
+        .Ready(shared_doc) => {
+            let runtime = callback_runtime(execution.current, .Some(execution))
+            let info = RequestInfo { method: req.method }
+            let ws = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
+            if decline_read(mut server.service, hooks, ws, info, req.id) is .Some(reply) {
+                if move shared_doc is .Some(held) { Shared.release(move held) }
+                return .Inline(move reply)
+            }
+            let chosen: Option<SnapshotKey> = if ws.is_cancelled() {
+                .None
+            } else if hooked {
+                ReadSnapshot.snapshot_key<S>(server.service, doc, ws)
+            } else { .Some(key_before) }
+            let .Some(key) = chosen else {
+                if move shared_doc is .Some(held) { Shared.release(move held) }
+                return empty_snapshot_reply(mut server.service, hooks, ws, info, req.id)
+            }
+            // A before hook may update the index. Never park and replay a
+            // hook that already ran. Answer inline if the new index no longer
+            // fits beside the versions in use by workers.
+            if key != key_before && !(execution.traffic.with { mut t =>
+                has_room_with_index(t.reads, doc.revision, doc_bytes, key)
+            }) {
+                if move shared_doc is .Some(held) { Shared.release(move held) }
+                let reply = std.bytes.Bytes.new()
+                dispatch_inline_snapshot<S, I>(server.service, ws, plan.call, req.id, doc,
+                    server.markdown, server.presentation, .Some(runtime), mut reply)
+                if hooks.after is .Some(after) { after(mut server.service, ws, info, response_outcome(reply, false)) }
+                return .Inline(move reply)
+            }
+            let document: Shared<Document> = match move shared_doc {
+                .Some(held) => move held,
+                .None => Shared.new(doc.to_owned()),
+            }
+            let next = ReadJob {
+                id: req.id.clone(), call: plan.call, revision: doc.revision
+                markdown: server.markdown, prefs: server.presentation
+            }
+            let (outcome, retired) = submit_snapshot_read(execution, next, document, doc_bytes, key, .None)
+            x.store.reap(retired)
+            if outcome is .NeedBuild {
+                let built = ReadSnapshot.build_snapshot<S>(server.service, doc, ws)
+                let .Some(snap) = move built else {
+                    Shared.release(move document)
+                    return empty_snapshot_reply(mut server.service, hooks, ws, info, req.id)
+                }
+                let handle = x.store.stage(Shared.new(move snap))
+                let (second, drops) = submit_snapshot_read(execution, next, document, doc_bytes, key, .Some(handle))
+                x.store.reap(drops)
+                outcome = second
+            }
+            Shared.release(move document)
+            note_handoff(execution, mut server.service, hooks, ws, info, outcome is .Submitted)
+            .Handled
+        },
+    }
+}
+
+/// Run callbacks in order on the caller. Only reads with valid parameters
+/// and a snapshot are handed to the workers.
+pub fn SnapshotExecution.run<S: std.Storable + ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    x: SnapshotExecution<I>, mut server: Server<S>) -> u8 fails { ProtocolError } {
+    defer reap_read_indexes(x)
+    run_ordered_service(x.execution, mut server) { mut session, job => route_snapshot_read(x, mut session, job) }?
+}
+
+priv fn compute_snapshot_read<I: std.Portable + std.Shareable>(execution: Execution, table: SnapshotReads<I>,
+    slot: u64, job: ReadJob, document: Shared<Document>, snapshot: Option<Shared<I>>) -> std.bytes.Bytes from {} {
+    let out = std.bytes.Bytes.new()
+    let .Some(index) = snapshot else {
+        reject(job.id, jsonrpc.ERR_INTERNAL_ERROR, "Read snapshot is missing", mut out)
+        return out
+    }
+    let runtime = callback_runtime(execution.read_flags[slot], .None)
+    document.with { doc => index.with { snap => {
+        let ctx = ReadContext { document: doc, runtime: .Some(runtime) }
+        answer_snapshot_read(table, snap, job.call, job.id, ctx, job.markdown, job.prefs, mut out)
+    } } }
+    out
+}
+
+priv fn finish_snapshot_read<I: std.Portable + std.Shareable>(x: SnapshotExecution<I>, slot: u64,
+    move document: Shared<Document>, move snapshot: Option<Shared<I>>, move out: std.bytes.Bytes, now: u64) {
+    if move snapshot is .Some(held) { Shared.release(move held) }
+    finish_read(x.execution, slot, move document, move out, now)
+    reap_read_indexes(x)
+}
+
+/// Compute snapshot reads until the connection ends. Call this from
+/// `read_workers()` threads beside `SnapshotExecution.run`.
+pub fn SnapshotExecution.run_reads<S: std.Storable + ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    x: SnapshotExecution<I>) {
+    let table = ReadSnapshot.reads<S>()
+    loop {
+        match take_read(x.execution) {
+            .Done => { reap_read_indexes(x); return },
+            .Idle => {
+                reap_read_indexes(x)
+                if (try x.execution.reads.recv()).is_err() { return }
+            },
+            .Run { slot, job, document } => {
+                let snapshot: Option<Shared<I>> = if job.index_handle is .Some(handle) {
+                    share_snapshot_handle(x.store, handle)
+                } else { .None }
+                let out = compute_snapshot_read(x.execution, table, slot, job, document, snapshot)
+                finish_snapshot_read(x, slot, move document, move snapshot, move out, std.perf.now_ns())
+            },
+        }
+    }
+}

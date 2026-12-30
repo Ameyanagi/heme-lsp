@@ -92,6 +92,8 @@ including missing providers, duplicate registrations, labels, batching and
 progress. It checks validation and construction against independent rules
 on every input. For all 17 valid combinations it inspects the initialization
 reply and exercises the registered providers through a serial test client.
+The [cross-file model](../heme/execution/snapshot_model_tests.blood) checks 105 states and 325 transitions. Two hovers can share an index or straddle an edit to a dependency. The model compares the exact dependency observed, build count, live and cached indexes, cancellation and late returns. It rejects using the latest index on an older request and dropping a cancelled worker's pin before return.
+
 The [parallel fixture](../tests/cancellation/parallel.blood) exercises actual workers.
 
 The [action tag and help matrix](../verification/action_presentation_tests.blood)
@@ -282,6 +284,8 @@ Both editors also accept an entry from the [completion fixture](../tests/complet
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
 ## Benchmarks
+
+The [index benchmarks](../heme/execution/snapshot_execution_tests.blood) run a cross-file hover on an unchanged index with 1,024 definitions. `bench_snapshot_index_rebuild` allows one oversized read at a time and discards its index on return. `bench_snapshot_index_cached` retains the index. Both step the input, service, worker and output queues in sequence to measure allocation and encoding costs without transport I/O or thread scheduling. A separate [threaded test](../runner/snapshot_reads_tests.blood) races edits, reads and cancellation on two connections.
 
 The [Notes typing burst](../example/burst_tests.blood) queues 20 single-character insertions in a document with 4,096 lines of review text. `bench_snapshot_burst_every` scans after every edit. `bench_snapshot_burst_latest` consults `ctx.has_pending_change()` before scanning. Both include a copy of the starting server, queue admission, dispatch, editing and encoding diagnostics. Input is prebuilt and there is no pipe I/O. A separate test compares the final notifications byte for byte and checks the version and marker range.
 

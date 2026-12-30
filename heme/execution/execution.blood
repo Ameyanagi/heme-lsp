@@ -234,12 +234,15 @@ pub fn Execution.offer(execution: Execution, move incoming: Incoming) -> Option<
 }
 
 priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
-    let left = execution.traffic.with { mut t => {
+    let (left, retired): (Option<Incoming>, bool) = execution.traffic.with { mut t => {
         let refused = admit(mut t, execution, move incoming, now)
         if refused.is_none() { t.blocked = .None }
         track_output(mut t, now)
-        refused
+        (move refused, !t.reads.retired.is_empty())
     } }
+    // A waiting read can own the last pin on a large provider index. Wake
+    // a worker to release it even if the editor sends nothing else.
+    if retired { wake(execution.reads) }
     if left.is_none() {
         wake(execution.work)
         wake(execution.output)
@@ -391,6 +394,7 @@ pub fn Execution.abort(execution: Execution) {
         t.shutdowns = 0
         t.bytes = 0
         settle_reads(mut t, execution.read_flags, .None)
+        clear_idle_indexes(mut t.reads)
         t.output.clear()
         t.output_bytes = 0
         execution.current.cancel()
@@ -490,6 +494,7 @@ priv fn Execution.finish_output(execution: Execution) {
     execution.traffic.with { mut t => {
         t.ended = true
         t.closed = true
+        clear_idle_indexes(mut t.reads)
         for i in 0..execution.read_flags.len() { execution.read_flags[i].cancel() }
     } }
     execution.wake_all()
@@ -500,6 +505,13 @@ priv fn Execution.finish_output(execution: Execution) {
 /// touches the server, so a service needs no locks. Registered reads go to
 /// the threads in run_reads if the execution has read limits.
 pub fn Execution.run<S: std.Storable>(execution: Execution, mut server: Server<S>) -> u8 fails { ProtocolError } {
+    run_ordered_service(execution, mut server) { mut session, job => route_read(execution, mut session, job) }?
+}
+
+// The two worker policies differ only in how they admit a read. Deadlines,
+// cancellations, backpressure and the order of service turns are shared.
+priv fn run_ordered_service<S: std.Storable>(execution: Execution, mut server: Server<S>,
+    route: |mut Server<S>, Job| -> ReadRoute) -> u8 fails { ProtocolError } {
     defer execution.finish_output()
     defer close_client(mut server.client)
     let held: Option<Job> = .None
@@ -508,7 +520,7 @@ pub fn Execution.run<S: std.Storable>(execution: Execution, mut server: Server<S
         let now = std.perf.now_ns()
         start_limits(mut server.client, now)
         let limit = next_limit(server.client)
-        match advance(execution, mut server, mut held, limit, now)? {
+        match advance_with(execution, mut server, mut held, limit, now, route)? {
             .Ran => (),
             .Idle => if !wait_for_work(execution, limit, now) { return server.exit_code() ?? 1u8 },
             .Done => return server.exit_code() ?? 1u8,
@@ -530,6 +542,13 @@ priv fn parked_call(t: Traffic, limit: Option<ReplyLimit>, now: u64) -> Option<i
 // everything behind it waits, so documents keep changing in order.
 priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mut held: Option<Job>,
     limit: Option<ReplyLimit> = .None, now: u64 = 0) -> Progress fails { ProtocolError } {
+    advance_with(execution, mut server, mut held, limit, now) { mut session, job =>
+        route_read(execution, mut session, job)
+    }?
+}
+
+priv fn advance_with<S: std.Storable>(execution: Execution, mut server: Server<S>, mut held: Option<Job>,
+    limit: Option<ReplyLimit>, now: u64, route: |mut Server<S>, Job| -> ReadRoute) -> Progress fails { ProtocolError } {
     // A parked read still owns its id, but the service thread is available.
     // Never take another input message or complete the read on the timer's behalf.
     if held.is_some() && limit is .Some(next) && next.at <= now {
@@ -559,6 +578,7 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
             return if send_replies(execution, move replies) { .Ran } else { .Done }
         }
     }
+    let retry = held.is_some()
     let waiting = std.mem.replace(mut held, move Option<Job>.None)
     let job = if move waiting is .Some(old) { move old } else {
         match next_job(execution, limit, now) {
@@ -567,11 +587,25 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
             .Done => return .Done,
         }
     }
-    let progress: Progress = match move route_read(execution, mut server, job) {
+    let progress: Progress = match move route(mut server, job) {
         .Handled => .Ran,
         .Full => { held = .Some(move job); .Idle },
-        .Declined(reply) => if send_declined(execution, move reply) { .Ran } else { .Done },
+        .Inline(reply) => if send_read_reply(execution, move reply) { .Ran } else { .Done },
         .Ordinary => {
+            // A timer can remove a parked request's index or registration.
+            // Before falling back to inline dispatch, restore this request's
+            // own deadline and cancellation flag, or drop it if already settled.
+            if retry {
+                let resumed = execution.traffic.with { mut t => {
+                    if t.closed || t.running.is_none() {
+                        leave_service(mut t)
+                        return false
+                    }
+                    resume_parked(mut t, execution, now)
+                    true
+                } }
+                if !resumed { return .Ran }
+            }
             if !perform_job(execution, mut server, move job)? || server.exit_code().is_some() { return .Done }
             .Ran
         },

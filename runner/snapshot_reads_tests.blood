@@ -1,0 +1,312 @@
+namespace heme_concurrent
+
+// Exercise immutable indexes on native workers across independent connections.
+priv struct ConnIndex {
+    conn: str
+    epoch: u64
+    build_id: u64
+    defs: Map<str, str>
+}
+
+priv struct ConnService {
+    conn: str
+    epoch: u64 = 0
+    defs: Map<str, str> = Map.new<str, str>()
+    builds: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+priv fn conn_analyze(mut s: ConnService, ctx: heme.Context, mut _client: heme.Client) {
+    s.epoch += 1
+    s.defs.insert(ctx.document.uri().to_owned(), ctx.document.text().to_owned())
+}
+
+priv fn conn_hover(index: ConnIndex, ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    // Burn a little work so cancellations and later edits race with running workers.
+    for _ in 0..200 { if ctx.is_cancelled() { return .Empty } }
+    let target = ctx.document.text()
+    let .Some(def_text) = index.defs.get_view(target) else { return .Empty }
+    .Value(heme.Hover { text: "${index.conn}:e${index.epoch}:$def_text#b${index.build_id}" })
+}
+
+priv fn conn_symbols(index: ConnIndex, ctx: heme.ReadContext) -> heme.Answer<Vec<heme.DocumentSymbol>> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    let def_text = index.defs.get_view("file:///def.blood") ?? ""
+    .Value([heme.DocumentSymbol {
+        name: "${index.conn}:e${index.epoch}:$def_text#b${index.build_id}", kind: .Module, range, selection_range: range
+    }])
+}
+
+impl heme.ReadSnapshot<ConnIndex> for ConnService {
+    fn snapshot_key(s: Self, _doc: heme.Document, _w: heme.Workspace) -> Option<heme.SnapshotKey> {
+        let bytes: u64 = 64
+        for v in s.defs.values_view() { bytes += v.len() }
+        .Some(heme.SnapshotKey { scope: 0, revision: s.epoch, bytes })
+    }
+
+    fn build_snapshot(s: Self, _doc: heme.Document, _w: heme.Workspace) -> Option<ConnIndex> {
+        let build_id = s.builds.fetch_add(1, .Relaxed) + 1
+        .Some(ConnIndex { conn: s.conn.clone(), epoch: s.epoch, build_id, defs: s.defs.clone() })
+    }
+
+    fn reads() -> heme.SnapshotReads<ConnIndex> {
+        heme.SnapshotReads { hover: .Some(conn_hover), document_symbols: .Some(conn_symbols) }
+    }
+}
+
+priv fn feed_conn(x: heme.SnapshotExecution<ConnIndex>, tag: str, count: u64) {
+    let wire = x.execution()
+    deliver(wire, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#)
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///def.blood","languageId":"x","version":0,"text":"TAG-v0"}}}"#
+        .replace("TAG", tag))
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///use.blood","languageId":"x","version":0,"text":"file:///def.blood"}}}"#)
+    for i in 0..count {
+        if i % 2 == 1 {
+            deliver(wire, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///def.blood","version":VER},"contentChanges":[{"text":"TAG-vVER"}]}}"#
+                .replace("VER", "$i").replace("TAG", tag))
+        }
+        let req = if i % 4 == 0 {
+            r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///use.blood"}}}"#
+                .replace("ID", "$i")
+        } else {
+            r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///use.blood"},"position":{"line":0,"character":0}}}"#
+                .replace("ID", "$i")
+        }
+        deliver(wire, req)
+        if i % 3 != 0 {
+            let target = i - i % 3
+            deliver(wire, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$target"))
+        }
+    }
+    deliver(wire, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+}
+
+priv fn run_one_connection(tag: str, count: u64) -> (u8, Vec<str>)
+    needs { std.tasks.Tasks } fails { heme.RegistrationError } {
+    let limits = heme.ExecutionLimits { messages: 6, output_messages: 4 }
+    let reads = heme.ReadLimits { workers: 4, waiting: 4, snapshot_bytes: 512 }
+    let x = heme.SnapshotExecution.new<ConnIndex>(limits, reads)
+    defer heme.SnapshotExecution.close(move x)
+    let server = heme.Server.checked_with_snapshot(
+        move ConnService { conn: tag.clone() },
+        analyze: .Some(conn_analyze),
+    )?
+    let wire = x.execution()
+    let (code, messages) = scope {
+        let output = fork { collect(wire) }
+        let input = fork { feed_conn(x, tag, count) }
+        let status = run_with_snapshot_readers(x, mut server, 4) ?? 9u8
+        input.join_ok()
+        (status, output.join_ok())
+    }
+    let load = wire.read_load()
+    let snap = x.snapshot_load()
+    if load.waiting != 0 || load.running != 0 || load.snapshot_bytes != 0 || snap.active != 0 || snap.cached != 0 {
+        return (99u8, move messages)
+    }
+    (code, move messages)
+}
+
+priv fn check_conn_messages(tag: str, count: u64, messages: Vec<str>) needs { std.test.Asserts }
+    fails { std.json.Bad, std.Malformed, std.Overflow } {
+    assert messages.len() == count + 2
+    assert std.json.Cursor.new(messages[count + 1]).field("id")?.as_i64()? == -2
+    let answers = Vec.filled(count, 0u64)
+    let max_build: u64 = 0
+    for text in messages {
+        let message = std.json.Cursor.new(text)
+        let id = message.field("id")?.as_i64()?
+        if id < 0 { continue }
+        let n = id.to_u64()
+        answers[n] += 1
+        if message.get_field("error")? is .Some(error) {
+            assert error.field("code")?.as_i64()? == -32800 && n % 3 == 0
+        } else {
+            let latest_ver = if n % 2 == 1 { n } else if n == 0 { 0u64 } else { n - 1 }
+            // Two opens set the initial epoch to 2. Each odd index adds one edit.
+            let edits = (n + 1) / 2
+            let expected_epoch = 2 + edits
+            let expected_prefix = "$tag:e$expected_epoch:$tag-v$latest_ver#b"
+            let value = if n % 4 == 0 {
+                message.field("result")?.index(0)?.field("name")?.as_str()?
+            } else {
+                message.field("result")?.field("contents")?.field("value")?.as_str()?
+            }
+            // The connection and the admitted revision must both match.
+            assert value.starts_with(expected_prefix)
+            let build_id = std.num.parse_u64(value[expected_prefix.len()..])?
+            if build_id > max_build { max_build = build_id }
+        }
+    }
+    for n in answers { assert n == 1 }
+    // Even with concurrent cancellations racing with admission, caching avoids
+    // building a snapshot per request (far fewer than `count` requests).
+    assert max_build > 0 && max_build <= (count * 2) / 3
+}
+
+priv fn feed_shared_epochs(x: heme.SnapshotExecution<ConnIndex>, tag: str, edits: u64, per_epoch: u64) {
+    let wire = x.execution()
+    deliver(wire, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#)
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///def.blood","languageId":"x","version":0,"text":"TAG-v0"}}}"#
+        .replace("TAG", tag))
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///use.blood","languageId":"x","version":0,"text":"file:///def.blood"}}}"#)
+    let id: u64 = 0
+    for step in 0..(edits + 1) {
+        if step > 0 {
+            deliver(wire, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///def.blood","version":VER},"contentChanges":[{"text":"TAG-vVER"}]}}"#
+                .replace("VER", "$step").replace("TAG", tag))
+        }
+        for _ in 0..per_epoch {
+            deliver(wire, r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///use.blood"},"position":{"line":0,"character":0}}}"#
+                .replace("ID", "$id"))
+            id += 1
+        }
+    }
+    deliver(wire, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)
+    deliver(wire, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "parallel workers share one snapshot build across many reads of each epoch" {
+    let edits: u64 = 20
+    let per_epoch: u64 = 15
+    let total = (edits + 1) * per_epoch
+    provide { std.tasks.PoolTasks } {
+        let x = heme.SnapshotExecution.new<ConnIndex>(
+            heme.ExecutionLimits {}, heme.ReadLimits { workers: 4, waiting: 16, snapshot_bytes: 65536 }
+        )
+        defer heme.SnapshotExecution.close(move x)
+        let server = heme.Server.checked_with_snapshot(
+            move ConnService { conn: "shared" },
+            analyze: .Some(conn_analyze),
+        )?
+        let wire = x.execution()
+        let (code, messages) = scope {
+            let output = fork { collect(wire) }
+            let input = fork { feed_shared_epochs(x, "shared", edits, per_epoch) }
+            let status = run_with_snapshot_readers(x, mut server, 4) ?? 9u8
+            input.join_ok()
+            (status, output.join_ok())
+        }
+        assert code == 0 && messages.len() == total + 2
+        let max_build: u64 = 0
+        for text in messages {
+            let message = std.json.Cursor.new(text)
+            let id = message.field("id")?.as_i64()?
+            if id < 0 { continue }
+            let step = id.to_u64() / per_epoch
+            let expected_prefix = "shared:e${2 + step}:shared-v$step#b"
+            let value = message.field("result")?.field("contents")?.field("value")?.as_str()?
+            assert value.starts_with(expected_prefix)
+            let build_id = std.num.parse_u64(value[expected_prefix.len()..])?
+            if build_id > max_build { max_build = build_id }
+        }
+        // All 15 reads in each epoch share one index.
+        assert max_build == edits + 1
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "two concurrent connections and cross-file edits never cross-contaminate or observe later edits" {
+    let count: u64 = 1200
+    provide { std.tasks.PoolTasks } {
+        let (res_a, res_b) = scope {
+            let a = fork { try run_one_connection("connA", count) }
+            let b = fork { try run_one_connection("connB", count) }
+            (a.join_ok(), b.join_ok())
+        }
+        let (code_a, msgs_a) = res_a?
+        let (code_b, msgs_b) = res_b?
+        assert code_a == 0 && code_b == 0
+        check_conn_messages("connA", count, msgs_a)?
+        check_conn_messages("connB", count, msgs_b)?
+    }
+}
+
+priv fn setup_snapshot_refusal(mut server: heme.Server<ConnService>, register: bool) -> Option<heme.ReadsError>
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    try {
+        if register { server.register_snapshot_reads()? }
+        let _ = serve_snapshot(mut server, ParallelOptions {})?
+        .None
+    } catch {
+        heme.ReadsError.Empty => .Some(.Empty),
+        heme.ReadsError.Duplicate { method } => .Some(.Duplicate(method)),
+        heme.ReadsError.AlreadyRegistered => .Some(.AlreadyRegistered),
+        heme.ReadsError.Started => .Some(.Started),
+        _ => ?,
+    }
+}
+
+@tag("native")
+test "serve_snapshot refuses unprepared, duplicate and started servers before reading input" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let plain = heme.Server.new(move ConnService { conn: "x" }, move heme.Handlers<ConnService> {})
+        assert setup_snapshot_refusal(mut plain, false)? == .Some(.Empty)
+
+        let checked = heme.Server.checked_with_snapshot(move ConnService { conn: "x" },
+            move heme.Handlers<ConnService> {})?
+        assert setup_snapshot_refusal(mut checked, true)? == .Some(.AlreadyRegistered)
+
+        let _ = checked.handle(payload(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#))?
+        assert setup_snapshot_refusal(mut checked, false)? == .Some(.Started)
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a duplex snapshot host reads each dependency at the requesting hover's turn" {
+    provide { std.tasks.PoolTasks } {
+        let (host, editor) = Duplex.pair(53)
+        defer Duplex.close(move host)
+        defer Duplex.close(move editor)
+        let s = heme.Server.checked_with_snapshot(move ConnService { conn: "notes" }, analyze: .Some(conn_analyze))?
+        let (code, answers) = scope {
+            let peer = fork {
+                defer editor.close_write()
+                let buf = std.bytes.Bytes.new()
+                editor.write_all(heme.frame(INIT_ZERO))?
+                let _ = duplex_recv_frame(editor, mut buf, 4000 * MS)?
+                editor.write_all(heme.frame(INITIALIZED))?
+                for (uri, text) in [("file:///def", "old"), ("file:///use", "file:///def")] {
+                    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"URI","languageId":"notes","text":"TEXT","version":1}}}"#
+                    editor.write_all(heme.frame(open.replace("URI", uri).replace("TEXT", text)))?
+                }
+                let hover = r#"{"jsonrpc":"2.0","id":"ID","method":"textDocument/hover","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0}}}"#
+                editor.write_all(heme.frame(hover.replace("ID", "first")))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///def","version":2},"contentChanges":[{"text":"new"}]}}"#))?
+                editor.write_all(heme.frame(hover.replace("ID", "second")))?
+                let replies: Vec<str> = []
+                for _ in 0..2 {
+                    let .Some(msg) = duplex_recv_frame(editor, mut buf, 4000 * MS)? else {
+                        fail std.sys.io(.TimedOut, "snapshot hover")
+                    }
+                    replies.push(move msg)
+                }
+                editor.write_all(heme.frame(SHUTDOWN_TWO))?
+                let _ = duplex_recv_frame(editor, mut buf, 4000 * MS)?
+                editor.write_all(heme.frame(EXIT))?
+                replies
+            }
+            let status = provide { Transport.Duplex(host) } {
+                serve_transport_snapshot(mut s, ParallelOptions { reads: heme.ReadLimits { workers: 2 } }) ?? 9u8
+            }
+            (status, peer.join())
+        }
+        assert code == 0
+        let by_id = Map.new<str, str>()
+        for answer in answers? {
+            let msg = std.json.Cursor.new(answer)
+            let value = msg.field("result")?.field("contents")?.field("value")?.as_str()?
+            by_id.insert(msg.field("id")?.as_str()?, move value)
+        }
+        assert by_id.lookup("first") == .Some("notes:e2:old#b1")
+        assert by_id.lookup("second") == .Some("notes:e3:new#b2")
+    }
+}
