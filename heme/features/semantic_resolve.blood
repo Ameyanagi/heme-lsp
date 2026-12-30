@@ -79,7 +79,14 @@ pub fn InlayHint.fits(hint: InlayHint, doc: Document) -> bool {
     semantic_hint_coordinates(.Some(doc), hint)
 }
 
-priv fn semantic_valid_hint(workspace: Workspace, doc: Option<view Document>, hint: InlayHint) -> bool {
+priv fn semantic_valid_location(workspace: Workspace, location: Location, check_open: bool) -> bool {
+    if location.uri.is_empty() || !location.range.valid() { return false }
+    if check_open && workspace.documents.get(location.uri) is .Some(target) &&
+        !semantic_exact_range(target, location.range) { return false }
+    true
+}
+
+priv fn semantic_valid_hint(workspace: Workspace, doc: Option<view Document>, hint: InlayHint, check_locations: bool) -> bool {
     if !semantic_hint_coordinates(doc, hint) || !semantic_tooltip(hint.tooltip) { return false }
     match hint.label {
         .Text(value) => !value.is_empty(),
@@ -87,10 +94,8 @@ priv fn semantic_valid_hint(workspace: Workspace, doc: Option<view Document>, hi
             if parts.is_empty() { return false }
             for part in parts {
                 if part.value.is_empty() || !semantic_tooltip(part.tooltip) { return false }
-                if part.location is .Some(location) {
-                    if location.uri.is_empty() || !location.range.valid() { return false }
-                    if workspace.documents.get(location.uri) is .Some(target) &&
-                        !semantic_exact_range(target, location.range) { return false }
+                if part.location is .Some(location) && !semantic_valid_location(workspace, location, check_locations) {
+                    return false
                 }
                 if part.command is .Some(command) && command.command.is_empty() { return false }
             }
@@ -99,11 +104,22 @@ priv fn semantic_valid_hint(workspace: Workspace, doc: Option<view Document>, hi
     }
 }
 
+priv fn semantic_valid_resolved(workspace: Workspace, original: InlayHint, hint: InlayHint) -> bool {
+    if !semantic_valid_hint(workspace, .None, hint, false) { return false }
+    if original.label is .Parts(before) && hint.label is .Parts(after) {
+        for i in 0..after.len() {
+            if before[i].location.is_none() && after[i].location is .Some(location) &&
+                !semantic_valid_location(workspace, location, true) { return false }
+        }
+    }
+    true
+}
+
 priv fn semantic_encode_hints(id: jsonrpc.Id, ctx: Context, selection: Range, answer: Answer<Vec<InlayHint>>,
     mut out: std.bytes.Bytes) {
     if answer is .Value(hints) {
         for hint in hints {
-            if !selection.touches(hint.position) || !semantic_valid_hint(ctx.workspace, .Some(ctx.document), hint) {
+            if !selection.touches(hint.position) || !semantic_valid_hint(ctx.workspace, .Some(ctx.document), hint, true) {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid inlay hint", mut out)
                 return
             }
@@ -112,16 +128,136 @@ priv fn semantic_encode_hints(id: jsonrpc.Id, ctx: Context, selection: Range, an
     encode_answer(id, answer, mut out)
 }
 
+@derive(Eq)
+priv struct SemanticNumber {
+    negative: bool
+    digits: str
+    exponent: i64
+}
+
+priv fn semantic_canonical_number(text: str) -> Option<SemanticNumber> from {} {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let negative = false
+    if i < bytes.len() && bytes[i] == '-' {
+        negative = true
+        i += 1
+    }
+    let raw = std.bytes.Bytes.with_capacity(bytes.len())
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+        raw.push_byte(bytes[i])
+        i += 1
+    }
+    let frac: i64 = 0
+    if i < bytes.len() && bytes[i] == '.' {
+        i += 1
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            raw.push_byte(bytes[i])
+            frac += 1
+            i += 1
+        }
+    }
+    let exp: i64 = 0
+    if i < bytes.len() && (bytes[i] == 'e' || bytes[i] == 'E') {
+        i += 1
+        let exp_neg = false
+        if i < bytes.len() && (bytes[i] == '+' || bytes[i] == '-') {
+            exp_neg = bytes[i] == '-'
+            i += 1
+        }
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' {
+            if exp > 1000000000000000i64 { return .None }
+            exp = exp * 10 + (bytes[i] - '0').to_i64()
+            i += 1
+        }
+        if exp_neg { exp = -exp }
+    }
+    let start: u64 = 0
+    while start < raw.len() && raw.byte(start) == '0' { start += 1 }
+    if start == raw.len() {
+        return .Some(SemanticNumber { negative: false, digits: "", exponent: 0 })
+    }
+    let end = raw.len()
+    while end > start && raw.byte(end - 1) == '0' {
+        end -= 1
+        exp += 1
+    }
+    let digits = (try std.text.from_utf8_slice(raw.view_range(start, end))).ok()?
+    .Some(SemanticNumber { negative, digits, exponent: exp - frac })
+}
+
+priv fn semantic_same_number(a: std.json.Number, b: std.json.Number) -> bool {
+    if a.text == b.text { return true }
+    let .Some(left) = semantic_canonical_number(a.text) else { return false }
+    let .Some(right) = semantic_canonical_number(b.text) else { return false }
+    left == right
+}
+
+priv fn semantic_same_json_value(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Number(x), .Number(y)) => semantic_same_number(x, y),
+        (.Str(x), .Str(y)) => x == y,
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !semantic_same_json_value(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() { return false }
+            let index = Map.new<str, u64>()
+            for i in 0..bk.len() {
+                if index.contains(bk[i]) { return false }
+                index.insert(bk[i].clone(), i)
+            }
+            let seen = Set.new<str>()
+            for i in 0..ak.len() {
+                if !seen.insert(ak[i].clone()) { return false }
+                let .Some(j) = index.lookup(ak[i]) else { return false }
+                if !semantic_same_json_value(av[i], bv[j]) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn semantic_same_json(a: str, b: str) -> bool {
+    if a == b { return true }
+    let .Ok(left) = try std.json.Value.parse(a) else { return false }
+    let .Ok(right) = try std.json.Value.parse(b) else { return false }
+    semantic_same_json_value(left, right)
+}
+
+priv fn semantic_data_raw(data: std.FieldPatch<JsonValue>) -> Option<str> from {} {
+    match data {
+        .Unchanged => .None,
+        .Clear => .Some("null"),
+        .Set(value) => .Some(value.raw.clone()),
+    }
+}
+
+priv fn semantic_same_data(before: std.FieldPatch<JsonValue>, after: std.FieldPatch<JsonValue>) -> bool {
+    match (semantic_data_raw(before), semantic_data_raw(after)) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => semantic_same_json(a, b),
+        _ => false,
+    }
+}
+
 // A resolver may only add missing properties the client can consume.
 // Preserve label parts, padding, opaque data and all eager fields.
 priv fn semantic_added<T: std.Json>(allowed: bool, before: Option<T>, after: Option<T>) -> bool {
     if before.is_none() { return allowed || after.is_none() }
-    after.is_some() && std.json.encode(before) == std.json.encode(after)
+    after.is_some() && semantic_same_json(std.json.encode(before), std.json.encode(after))
 }
 
 priv fn semantic_enriched(support: InlayHintResolveSupport, before: InlayHint, after: InlayHint) -> bool {
     if before.position != after.position || before.kind != after.kind || before.padding_left != after.padding_left ||
-        before.padding_right != after.padding_right || before.data != after.data ||
+        before.padding_right != after.padding_right || !semantic_same_data(before.data, after.data) ||
         !semantic_added(support.tooltip, before.tooltip, after.tooltip) ||
         !semantic_added(support.text_edits, before.text_edits, after.text_edits) { return false }
     if before.label is .Text(text) { return after.label is .Text(other) && text == other }
@@ -142,9 +278,13 @@ priv fn semantic_resolved(id: jsonrpc.Id, workspace: Workspace, original: InlayH
     match answer {
         .Value(hint) => {
             let support = workspace.settings.inlay_hint_resolve_support()
-            if !semantic_enriched(support, original, hint) || !semantic_valid_hint(workspace, .None, hint) {
+            if !semantic_enriched(support, original, hint) || !semantic_valid_resolved(workspace, original, hint) {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid resolved inlay hint", mut out)
-            } else { jsonrpc.encode_result_into(id, hint, mut out) }
+            } else {
+                let resolved = hint.clone()
+                resolved.data = original.data.clone()
+                jsonrpc.encode_result_into(id, resolved, mut out)
+            }
         },
         // The resolve result is mandatory. A provider with nothing to add
         // can return Empty to keep the original hint unchanged.

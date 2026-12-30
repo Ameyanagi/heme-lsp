@@ -14,10 +14,12 @@ the inputs in the table. Resolution receives a `Workspace` and the hint.
 | `textDocument/inlayHint` | `inlay_hint` and a `Range` | `Vec<InlayHint>` |
 | `inlayHint/resolve` | `inlay_hint_resolve` | `InlayHint` |
 
-The editor must offer the corresponding `textDocument` capability. Heme
-advertises only the intersection with the registered callbacks. Delta
-requires full support on both sides. Resolving a hint requires a hint
-provider and at least one supported lazy property. Unavailable methods
+Semantic token requests require the editor's `textDocument.semanticTokens`
+capability (`relative` format, supported request forms and vocabulary) and
+a valid legend. Delta requires full support on both sides. Baseline inline
+values and inlay hints are advertised statically whenever registered;
+resolving a hint requires a hint provider and at least one supported lazy
+property in `textDocument.inlayHint.resolveSupport`. Unavailable methods
 return `-32601`. A malformed request returns `-32602`. A closed document
 returns `null`, and a lost change returns `CONTENT_MODIFIED` until recovery.
 
@@ -174,6 +176,9 @@ boundaries before and after enrichment. Without that source, Heme can
 check only their structure, integer bounds and edit overlap.
 
 Return an enriched copy of the original hint. Only missing properties that
-the editor supports may be added. `.Empty` returns the original hint
+the editor supports may be added; opaque `data` is compared by JSON value
+and preserved even if the editor reformatted it, and newly added label
+locations are validated against open documents while stale incoming bounds
+remain recoverable by the resolver. `.Empty` returns the original hint
 unchanged because resolution requires a non-null answer. See the
 [typed tests](../heme/features/semantic_tests.blood) for all six handlers.

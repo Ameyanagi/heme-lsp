@@ -129,3 +129,122 @@ test "semantic typed hint data distinguishes omitted payloads from explicit null
     assert decoded.data<Option<str>>()? is .Some(.None)
     assert (try decoded.data<str>()).is_err()
 }
+
+@derive(Eq, std.Json)
+priv struct ReformatKey {
+    a: i64
+    b: i64
+    scale: f64 = 1.0
+    text: str = "水"
+}
+
+priv fn semantic_echo_resolver(mut state: SemanticExample, _workspace: Workspace, original: InlayHint)
+    -> Answer<InlayHint> {
+    state.calls += 1
+    let result = original.clone()
+    result.tooltip = .Some(.Text("resolved"))
+    if state.calls == 1 || state.calls == 2 {
+        let .Some(key) = original.data<ReformatKey>() ?? .None else {
+            return .Error { code: INVALID_PARAMS, message: "Missing key" }
+        }
+        result.set_data(key)
+        if original.label is .Parts(orig_parts) {
+            let parts = orig_parts.clone()
+            if parts[0].command is .Some(cmd) {
+                if (cmd.argument<ReformatKey>(0) ?? .None) is .Some(arg) {
+                    let rebuilt = Command { title: cmd.title.clone(), command: cmd.command.clone() }
+                    rebuilt.add_argument(arg)
+                    parts[0].command = .Some(move rebuilt)
+                }
+            }
+            result.label = .Parts(move parts)
+        }
+    } else if state.calls == 3 {
+        let none: Option<str> = .None
+        result.set_data(none)
+    } else if state.calls == 4 {
+        result.set_data(ReformatKey { a: 99, b: 2 })
+    } else if state.calls == 5 {
+        result.data = .Unchanged
+    } else if state.calls == 6 {
+        result.data = .Clear
+    }
+    .Value(move result)
+}
+
+test "semantic inlay resolution tolerates reformatted opaque JSON data while rejecting changed values" {
+    assert semantic_same_json(r#"{"a":1,"b":-0}"#, r#"{ "b": 0.0, "a": 1.0e0 }"#)
+    assert semantic_same_json(r#"[100, 1.50]"#, r#"[1e2, 1.5]"#)
+    assert !semantic_same_json("9007199254740993", "9007199254740992.0")
+    let group = SemanticHandlers<SemanticExample> {
+        inlay_hint: .Some(semantic_test_hints), inlay_hint_resolve: .Some(semantic_echo_resolver)
+    }
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let offer = r#"{"textDocument":{"inlayHint":{"resolveSupport":{"properties":["tooltip"]}}}}"#
+    let _ = server.handle(INIT.replace("{}", offer))?
+    let _ = server.handle(READY)?
+    let method = "inlayHint/resolve"
+    let spaced = r#"{"position":{"line":0,"character":3},"label":[{"value":"x","command":{"title":"Inspect","command":"test.run","arguments":[{ "b": 2, "a": 1, "scale": 1.00, "text": "\u6c34" }]}}],"data":{ "b": 2, "a": 1, "scale": 1.00, "text": "\u6c34" }}"#
+    let first = semantic_wire_result(mut server, method, spaced)?
+    assert std.json.Cursor.new(first).field("tooltip")?.as_str()? == "resolved"
+    assert std.json.Cursor.new(first).field("data")?.decode<ReformatKey>()? == (ReformatKey { a: 1, b: 2 })
+    let numeric = r#"{"position":{"line":0,"character":3},"label":"arg:","data":{"text":"\u6c34","a":1,"b":2,"scale":1e0}}"#
+    let second = semantic_wire_result(mut server, method, numeric)?
+    assert std.json.Cursor.new(second).field("tooltip")?.as_str()? == "resolved"
+    assert std.json.Cursor.new(second).field("data")?.decode<ReformatKey>()? == (ReformatKey { a: 1, b: 2 })
+    let explicit_null = SEMANTIC_HINT.replace(r#""label":"#, r#""data":null,"label":"#)
+    let third = semantic_wire_result(mut server, method, explicit_null)?
+    assert std.json.Cursor.new(third).field("tooltip")?.as_str()? == "resolved"
+    assert std.json.Cursor.new(third).field("data")?.kind()? is .Null
+    // Mutating value, dropping existing data, or adding data:null to omitted data must still fail.
+    semantic_wire_error(mut server, method, numeric, -32603)?
+    semantic_wire_error(mut server, method, numeric, -32603)?
+    semantic_wire_error(mut server, method, SEMANTIC_HINT, -32603)?
+}
+
+priv fn semantic_stale_loc_resolver(mut state: SemanticExample, workspace: Workspace, original: InlayHint)
+    -> Answer<InlayHint> {
+    state.calls += 1
+    match state.calls {
+        1 => {
+            let result = original.clone()
+            result.tooltip = .Some(.Text("still useful"))
+            .Value(move result)
+        },
+        2 => .Empty,
+        3 => .Error { code: CONTENT_MODIFIED, message: "Target edited" },
+        _ => {
+            let result = original.clone()
+            let .Parts(parts) = move result.label else { return .Empty }
+            let split = Range {
+                start: Position { line: 0, character: 1 }
+                end: Position { line: 0, character: 2 }
+            }
+            parts[1].location = .Some(Location { uri: "file:///a", range: split })
+            result.label = .Parts(move parts)
+            .Value(move result)
+        },
+    }
+}
+
+test "semantic inlay resolution treats stale incoming part locations as recoverable while validating returned locations" {
+    let group = SemanticHandlers<SemanticExample> {
+        inlay_hint: .Some(semantic_test_hints), inlay_hint_resolve: .Some(semantic_stale_loc_resolver)
+    }
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let _ = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let method = "inlayHint/resolve"
+    // Incoming part[0].location has stale bounds against the edited file:///a (mid-surrogate and past EOL).
+    let stale_split = r#"{"position":{"line":0,"character":3},"label":[{"value":"a","location":{"uri":"file:///a","range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}}}},{"value":"b"}]}"#
+    let stale_eof = r#"{"position":{"line":0,"character":3},"label":[{"value":"a","location":{"uri":"file:///a","range":{"start":{"line":9,"character":0},"end":{"line":9,"character":4}}}},{"value":"b"}]}"#
+    let enriched = semantic_wire_result(mut server, method, stale_split)?
+    assert std.json.Cursor.new(enriched).field("tooltip")?.as_str()? == "still useful"
+    let unchanged = semantic_wire_result(mut server, method, stale_eof)?
+    assert std.json.Cursor.new(unchanged).field("label")?.index(0)?.field("location")?.field("range")?.field("start")?.field("line")?.as_u64()? == 9
+    semantic_wire_error(mut server, method, stale_split, -32801)?
+    // A newly added part.location returned by the resolver is still validated against the live document.
+    semantic_wire_error(mut server, method, stale_eof, -32603)?
+    assert server.service.calls == 4
+}
