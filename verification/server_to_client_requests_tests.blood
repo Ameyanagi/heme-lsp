@@ -1,0 +1,688 @@
+namespace conformance
+
+// External-consumer wire conformance tests for all 15 LSP 3.18 server->client
+// requests. Uses ONLY initialized, shutdown, response, work_done_progress_cancel
+// and custom handlers (no other LSP providers).
+
+@derive(Copy, std.Json)
+priv struct S2cProbe { n: i32 }
+
+priv struct S2cReqLog {
+    events: Vec<str> = []
+    saved_edit: Option<heme.WorkspaceEdit> = .None
+}
+
+priv fn s2c_drain_events(mut log: S2cReqLog, _w: heme.Workspace, _p: heme.CustomParams, mut _c: heme.Client)
+    -> heme.CustomReply {
+    heme.CustomReply.value(std.mem.replace(mut log.events, move []))
+}
+
+priv fn s2c_read_events(mut server: heme.Server<S2cReqLog>, id: i64) -> Vec<str>
+    needs { std.test.Asserts } fails { heme.ProtocolError, std.json.Bad, std.NotFound } {
+    let out = server.handle(s2c_custom_req(id, "s2c/events"))?
+    assert out.len() == 1
+    let res = s2c_expect_response(out[0], id)?
+    std.json.decode<Vec<str>>(res.encode())?
+}
+
+priv fn s2c_record_reply(mut log: S2cReqLog, _w: heme.Workspace, reply: heme.ClientResponse, mut _c: heme.Client) {
+    if reply.error is .Some(err) {
+        let extra = (err.data<S2cProbe>() ?? .None)
+        let n = if extra is .Some(p) { p.n } else { 0i32 }
+        log.events.push("err:${reply.id}:${reply.method}:${err.code}:${err.message}:$n")
+        return
+    }
+    let null_tag = if reply.is_null() { "null" } else { "val" }
+    log.events.push("ok:${reply.id}:${reply.method}:$null_tag")
+}
+
+// ---------------------------------------------------------------------------
+// 1. All 7 refresh requests: codeLens, semanticTokens, inlineValue, inlayHint,
+//    diagnostic, foldingRange (3.18), textDocumentContent (3.18).
+// ---------------------------------------------------------------------------
+
+priv fn s2c_tag_id(label: str, result: Result<i64, heme.ClientError>) -> str {
+    match result {
+        .Ok(id) => "$label:$id",
+        .Err(e) => "$label:${s2c_client_err_name(e)}",
+    }
+}
+
+priv fn s2c_emit_refreshes(mut log: S2cReqLog, _w: heme.Workspace, _p: heme.CustomParams, mut client: heme.Client)
+    -> heme.CustomReply {
+    let calls: Vec<str> = [
+        s2c_tag_id("codeLens", try client.code_lens_refresh()),
+        s2c_tag_id("semanticTokens", try client.semantic_tokens_refresh()),
+        s2c_tag_id("inlineValue", try client.inline_value_refresh()),
+        s2c_tag_id("inlayHint", try client.inlay_hint_refresh()),
+        s2c_tag_id("diagnostic", try client.workspace_diagnostic_refresh()),
+        s2c_tag_id("foldingRange", try client.folding_range_refresh()),
+    ]
+    // Invalid URI must fail atomically without consuming an ID or queueing a message.
+    if (try client.text_document_content_refresh("not a uri")) is .Err(.InvalidParams) {
+        log.events.push("bad-uri:InvalidParams")
+    }
+    calls.push(s2c_tag_id("textDocumentContent", try client.text_document_content_refresh("virtual:日本語/doc?k=1")))
+    heme.CustomReply.value(calls)
+}
+
+priv fn s2c_refresh_server(caps: str) -> heme.Server<S2cReqLog> fails { heme.ProtocolError, heme.CustomRouteError } {
+    let handlers = heme.Handlers<S2cReqLog> { response: .Some(s2c_record_reply) }
+    handlers.custom_request("s2c/refreshes", s2c_emit_refreshes)?
+    handlers.custom_request("s2c/events", s2c_drain_events)?
+    let server = heme.Server.new(move S2cReqLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(caps))?
+    let _ = server.handle(s2c_initialized_payload())?
+    server
+}
+
+test "all 7 LSP 3.18 refresh requests emit exact envelopes in order and correlate replies" {
+    let server = s2c_refresh_server(S2C_FULL_CAPS)?
+    let batch = server.handle(s2c_custom_req(10, "s2c/refreshes"))?
+    // 7 outbound requests emitted FIFO BEFORE the custom request's own reply.
+    assert batch.len() == 8
+    assert server.pending_client_requests() == 7
+    let expected = [
+        "workspace/codeLens/refresh",
+        "workspace/semanticTokens/refresh",
+        "workspace/inlineValue/refresh",
+        "workspace/inlayHint/refresh",
+        "workspace/diagnostic/refresh",
+        "workspace/foldingRange/refresh",
+        "workspace/textDocumentContent/refresh",
+    ]
+    for i in 0..6u64 {
+        let _ = s2c_expect_request(batch[i], (i + 1).to_i64(), expected[i], false)?
+    }
+    let vdoc_params = s2c_expect_request(batch[6], 7, expected[6], true)?
+    assert vdoc_params.len() == 1
+    assert s2c_str(vdoc_params, "uri") == .Some("virtual:日本語/doc?k=1")
+    let reply = s2c_expect_response(batch[7], 10)?
+    let calls = std.json.decode<Vec<str>>(reply.encode())?
+    assert calls == [
+        "codeLens:1", "semanticTokens:2", "inlineValue:3", "inlayHint:4",
+        "diagnostic:5", "foldingRange:6", "textDocumentContent:7",
+    ]
+
+    // Correlate out-of-order: whitespace-padded null on 7, error with data on 6, null on 5..1.
+    assert server.handle(s2c_reply_ok(7, " \n null \r\n"))?.is_empty()
+    assert server.handle(s2c_reply_err(6, -32803, "Busy", r#"{"n":9}"#))?.is_empty()
+    for id in [5i64, 4i64, 3i64, 2i64, 1i64] {
+        assert server.handle(s2c_reply_ok(id, "null"))?.is_empty()
+    }
+    assert server.pending_client_requests() == 0
+    assert s2c_read_events(mut server, 11)? == [
+        "bad-uri:InvalidParams",
+        "ok:7:workspace/textDocumentContent/refresh:null",
+        "err:6:workspace/foldingRange/refresh:-32803:Busy:9",
+        "ok:5:workspace/diagnostic/refresh:null",
+        "ok:4:workspace/inlayHint/refresh:null",
+        "ok:3:workspace/inlineValue/refresh:null",
+        "ok:2:workspace/semanticTokens/refresh:null",
+        "ok:1:workspace/codeLens/refresh:null",
+    ]
+}
+
+test "refresh requests enforce strict independent client capability gating" {
+    // Minimal, disabled, misplaced (textDocument.foldingRange, singular workspace.diagnostic),
+    // and duplicate capability objects must reject all 7 refreshes with Unsupported.
+    let denied = [
+        "{}",
+        r#"{"workspace":{"diagnostic":{"refreshSupport":true}},"textDocument":{"foldingRange":{"refreshSupport":true}}}"#,
+        r#"{"workspace":{"codeLens":{"refreshSupport":false},"foldingRange":{"refreshSupport":1},"textDocumentContent":true}}"#,
+        r#"{"workspace":{"inlayHint":{"refreshSupport":true},"inlayHint":{"refreshSupport":true},"textDocumentContent":{},"textDocumentConten\u0074":{}}}"#,
+    ]
+    for caps in denied {
+        let server = s2c_refresh_server(caps)?
+        let batch = server.handle(s2c_custom_req(10, "s2c/refreshes"))?
+        assert batch.len() == 1 && server.pending_client_requests() == 0
+        let calls = std.json.decode<Vec<str>>(s2c_expect_response(batch[0], 10)?.encode())?
+        assert calls == [
+            "codeLens:Unsupported", "semanticTokens:Unsupported", "inlineValue:Unsupported",
+            "inlayHint:Unsupported", "diagnostic:Unsupported", "foldingRange:Unsupported",
+            "textDocumentContent:Unsupported",
+        ]
+    }
+    // Single capability grants ONLY its own refresh (workspace.textDocumentContent:{} suffices without dynamicRegistration).
+    let only_vdoc = s2c_refresh_server(r#"{"workspace":{"textDocumentContent":{}}}"#)?
+    let out = only_vdoc.handle(s2c_custom_req(10, "s2c/refreshes"))?
+    assert out.len() == 2 && only_vdoc.pending_client_requests() == 1
+    let _ = s2c_expect_request(out[0], 1, "workspace/textDocumentContent/refresh", true)?
+    let calls = std.json.decode<Vec<str>>(s2c_expect_response(out[1], 10)?.encode())?
+    assert calls[5] == "foldingRange:Unsupported" && calls[6] == "textDocumentContent:1"
+
+    let only_fold = s2c_refresh_server(r#"{"workspace":{"foldingRange":{"refreshSupport":true}}}"#)?
+    let out2 = only_fold.handle(s2c_custom_req(10, "s2c/refreshes"))?
+    assert out2.len() == 2 && only_fold.pending_client_requests() == 1
+    let _ = s2c_expect_request(out2[0], 1, "workspace/foldingRange/refresh", false)?
+    let calls2 = std.json.decode<Vec<str>>(s2c_expect_response(out2[1], 10)?.encode())?
+    assert calls2[5] == "foldingRange:1" && calls2[6] == "textDocumentContent:Unsupported"
+}
+
+// ---------------------------------------------------------------------------
+// 2. Workspace queries & edits: workspace/configuration, workspace/workspaceFolders,
+//    workspace/applyEdit.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_emit_workspace_ops(mut log: S2cReqLog, workspace: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let items: Vec<heme.ConfigurationItem> = [
+        heme.ConfigurationItem { scope_uri: .Some(S2C_DOC_URI), section: .Some("heme.fmt") },
+        heme.ConfigurationItem { section: .Some("heme.lint") },
+        heme.ConfigurationItem {},
+    ]
+    let out: Vec<str> = [s2c_tag_id("cfg", try client.configuration(move items))]
+    for tag in ["folders-null", "folders-empty", "folders-list", "folders-err"] {
+        out.push(s2c_tag_id(tag, try client.workspace_folders()))
+    }
+    if workspace.documents.get(S2C_DOC_URI) is .Some(doc) {
+        let span = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 4 } }
+        log.saved_edit = .Some(doc.edit(span, move "stale"))
+        out.push(s2c_tag_id("edit-labeled", try client.apply_edit_with_label(workspace, move doc.edit(span, move "新text"), "Refactor")))
+        out.push(s2c_tag_id("edit-plain", try client.apply_edit(workspace, move doc.edit(span, move "plain"))))
+        let oob = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 99 } }
+        out.push(s2c_tag_id("edit-oob", try client.apply_edit(workspace, move doc.edit(oob, move "bad"))))
+    }
+    heme.CustomReply.value(out)
+}
+
+priv fn s2c_retry_stale_edit(mut log: S2cReqLog, workspace: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let .Some(old) = log.saved_edit else { return heme.CustomReply.value("no-edit") }
+    match try client.apply_edit(workspace, move old.clone()) {
+        .Ok(id) => heme.CustomReply.value("ok:$id"),
+        .Err(e) => heme.CustomReply.value(s2c_client_err_name(e)),
+    }
+}
+
+priv fn s2c_workspace_reply(mut log: S2cReqLog, _w: heme.Workspace, reply: heme.ClientResponse, mut _c: heme.Client) {
+    match reply.method {
+        "workspace/configuration" => {
+            let a = (reply.configuration<S2cProbe>(0) ?? .None)
+            let b = (try reply.configuration<str>(1))
+            let c = (reply.configuration<bool>(2) ?? .None)
+            let wrong_type = (try reply.configuration<str>(2)).is_err()
+            let wrong_idx = (try reply.configuration<str>(3)).is_err()
+            let a_val = if a is .Some(p) { p.n } else { -1i32 }
+            let b_null = b is .Ok(.None)
+            let c_val = c ?? false
+            log.events.push("cfg:${reply.id}:$a_val:$b_null:$c_val:$wrong_type:$wrong_idx")
+        },
+        "workspace/workspaceFolders" => {
+            if reply.error.is_some() {
+                let decode_err = (try reply.workspace_folders()).is_err()
+                log.events.push("folders-err:${reply.id}:${!reply.is_null()}:$decode_err")
+                return
+            }
+            match try reply.workspace_folders() {
+                .Ok(.None) => log.events.push("folders-null:${reply.id}:${reply.is_null()}"),
+                .Ok(.Some(list)) => {
+                    let first = if list.is_empty() { "empty" } else { "${list[0].uri}|${list[0].name}" }
+                    log.events.push("folders-list:${reply.id}:${list.len()}:$first")
+                },
+                .Err(_) => log.events.push("folders-bad:${reply.id}"),
+            }
+        },
+        "workspace/applyEdit" => {
+            match try reply.edit_result() {
+                .Ok(res) => {
+                    let reason = res.failure_reason ?? ""
+                    let idx = if res.failed_change is .Some(k) { "$k" } else { "none" }
+                    log.events.push("edit:${reply.id}:${res.applied}:$reason:$idx")
+                },
+                .Err(_) => log.events.push("edit-bad:${reply.id}"),
+            }
+        },
+        _ => log.events.push("other:${reply.id}:${reply.method}"),
+    }
+}
+
+priv fn s2c_workspace_server(caps: str) -> heme.Server<S2cReqLog> fails { heme.ProtocolError, heme.CustomRouteError } {
+    let handlers = heme.Handlers<S2cReqLog> { response: .Some(s2c_workspace_reply) }
+    handlers.custom_request("s2c/workspace", s2c_emit_workspace_ops)?
+    handlers.custom_request("s2c/stale", s2c_retry_stale_edit)?
+    handlers.custom_request("s2c/events", s2c_drain_events)?
+    let server = heme.Server.new(move S2cReqLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(caps))?
+    let _ = server.handle(s2c_initialized_payload())?
+    let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
+    server
+}
+
+test "workspace configuration, folders and applyEdit emit exact wire payloads and typed replies" {
+    let server = s2c_workspace_server(S2C_FULL_CAPS)?
+    let batch = server.handle(s2c_custom_req(20, "s2c/workspace"))?
+    // 1 configuration + 4 workspaceFolders + 2 applyEdit + 1 custom response = 8.
+    assert batch.len() == 8 && server.pending_client_requests() == 7
+
+    // Inspect workspace/configuration envelope.
+    let cfg_params = s2c_expect_request(batch[0], 1, "workspace/configuration", true)?
+    assert s2c_at(cfg_params, "items").get()?.len() == 3
+    assert s2c_str(cfg_params, "items.0.scopeUri") == .Some(S2C_DOC_URI)
+    assert s2c_str(cfg_params, "items.0.section") == .Some("heme.fmt")
+    assert !s2c_has(cfg_params, "items.1.scopeUri")
+    assert s2c_str(cfg_params, "items.1.section") == .Some("heme.lint")
+    assert s2c_at(cfg_params, "items.2").get()?.len() == 0
+
+    // Inspect workspace/workspaceFolders envelopes (no params).
+    for i in 1..5u64 {
+        let _ = s2c_expect_request(batch[i], (i + 1).to_i64(), "workspace/workspaceFolders", false)?
+    }
+
+    // Inspect workspace/applyEdit envelopes (labeled vs unlabeled, versioned documentChanges, no internal revision).
+    let labeled = s2c_expect_request(batch[5], 6, "workspace/applyEdit", true)?
+    assert s2c_str(labeled, "label") == .Some("Refactor")
+    assert s2c_str(labeled, "edit.documentChanges.0.textDocument.uri") == .Some(S2C_DOC_URI)
+    assert s2c_i64(labeled, "edit.documentChanges.0.textDocument.version") == .Some(1)
+    assert !s2c_has(labeled, "edit.documentChanges.0.textDocument.revision")
+    assert s2c_str(labeled, "edit.documentChanges.0.edits.0.newText") == .Some("新text")
+
+    let plain = s2c_expect_request(batch[6], 7, "workspace/applyEdit", true)?
+    assert !s2c_has(plain, "label")
+    let custom_out = std.json.decode<Vec<str>>(s2c_expect_response(batch[7], 20)?.encode())?
+    assert custom_out[7] == "edit-oob:InvalidEdit:EditError.InvalidRange"
+
+    // Deliver typed replies covering every LSP branch.
+    assert server.handle(s2c_reply_ok(1, r#"[{"n":42},null,true]"#))?.is_empty()
+    assert server.handle(s2c_reply_ok(2, "null"))?.is_empty()
+    assert server.handle(s2c_reply_ok(3, "[]"))?.is_empty()
+    assert server.handle(s2c_reply_ok(4, r#"[{"uri":"file:///root","name":"Root"}]"#))?.is_empty()
+    assert server.handle(s2c_reply_err(5, -32803, "No folders"))?.is_empty()
+    assert server.handle(s2c_reply_ok(6, r#"{"applied":true}"#))?.is_empty()
+    assert server.handle(s2c_reply_ok(7, r#"{"applied":false,"failureReason":"conflict","failedChange":0}"#))?.is_empty()
+    assert server.pending_client_requests() == 0
+
+    assert s2c_read_events(mut server, 21)? == [
+        "cfg:1:42:true:true:true:true",
+        "folders-null:2:true",
+        "folders-list:3:0:empty",
+        "folders-list:4:1:file:///root|Root",
+        "folders-err:5:true:true",
+        "edit:6:true::none",
+        "edit:7:false:conflict:0",
+    ]
+
+    // Document change invalidates earlier edit snapshot -> InvalidEdit(Stale).
+    let did_change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///s2c.txt","version":2},"contentChanges":[{"text":"next"}]}}"#
+    assert server.handle(did_change)?.is_empty()
+    let stale_out = server.handle(s2c_custom_req(22, "s2c/stale"))?
+    assert s2c_expect_response(stale_out[0], 22)?.as_str() == .Some("InvalidEdit:EditError.Stale")
+}
+
+test "workspace configuration, folders and applyEdit require exact capabilities and reject uinteger overflow" {
+    // applyEdit requires BOTH workspace.applyEdit AND workspace.workspaceEdit.documentChanges.
+    for caps in ["{}", r#"{"workspace":{"applyEdit":true}}"#, r#"{"workspace":{"workspaceEdit":{"documentChanges":true}}}"#] {
+        let server = s2c_workspace_server(caps)?
+        let batch = server.handle(s2c_custom_req(20, "s2c/workspace"))?
+        assert batch.len() == 1 && server.pending_client_requests() == 0
+        let calls = std.json.decode<Vec<str>>(s2c_expect_response(batch[0], 20)?.encode())?
+        assert calls[0] == "cfg:Unsupported"
+        assert calls[1] == "folders-null:Unsupported"
+        assert calls[5] == "edit-labeled:Unsupported"
+        assert calls[6] == "edit-plain:Unsupported"
+    }
+    // failedChange > 2147483647 must fail ApplyWorkspaceEditResult decoding.
+    let server = s2c_workspace_server(S2C_FULL_CAPS)?
+    let _ = server.handle(s2c_custom_req(20, "s2c/workspace"))?
+    assert server.handle(s2c_reply_ok(6, r#"{"applied":false,"failedChange":2147483648}"#))?.is_empty()
+    assert s2c_read_events(mut server, 21)? == ["edit-bad:6"]
+}
+
+// ---------------------------------------------------------------------------
+// 3. Window requests: window/showDocument and window/showMessageRequest.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_emit_window_reqs(mut _log: S2cReqLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let span = heme.Range { start: heme.Position { line: 1, character: 2 }, end: heme.Position { line: 1, character: 6 } }
+    let full_doc = heme.ShowDocumentParams {
+        uri: "untitled:水", external: .Some(false), take_focus: .Some(true), selection: .Some(span)
+    }
+    let bad_doc = heme.ShowDocumentParams {
+        uri: "file:///a", selection: .Some(heme.Range { start: span.end, end: span.start })
+    }
+    let action = heme.MessageActionItem.new("Open 🔬")
+    let _ = try action.set_property("priority", 7i32)
+    action.set_data(S2cProbe { n: 19 })
+    let out: Vec<str> = [
+        s2c_tag_id("showDoc-full", try client.show_document(full_doc)),
+        s2c_tag_id("showDoc-min", try client.show_document(heme.ShowDocumentParams { uri: "https://example.com" })),
+        s2c_tag_id("showDoc-bad", try client.show_document(bad_doc)),
+        s2c_tag_id("showDoc-empty", try client.show_document(heme.ShowDocumentParams { uri: "" })),
+        s2c_tag_id("prompt-actions", try client.show_message_request(.Warning, "Choose action", move [move action])),
+        s2c_tag_id("prompt-empty", try client.show_message_request(.Info, "Dismissable", move [])),
+    ]
+    heme.CustomReply.value(out)
+}
+
+priv fn s2c_window_reply(mut log: S2cReqLog, _w: heme.Workspace, reply: heme.ClientResponse, mut _c: heme.Client) {
+    match reply.method {
+        "window/showDocument" => {
+            match try reply.document_shown() {
+                .Ok(shown) => log.events.push("doc:${reply.id}:$shown"),
+                .Err(_) => log.events.push("doc-bad:${reply.id}"),
+            }
+        },
+        "window/showMessageRequest" => {
+            match try reply.selected_action() {
+                .Ok(.None) => log.events.push("prompt:${reply.id}:dismissed:${reply.is_null()}"),
+                .Ok(.Some(item)) => {
+                    let prio = (item.property<i32>("priority") ?? .None) ?? -1i32
+                    let data = (item.data<S2cProbe>() ?? .None)
+                    let n = if data is .Some(p) { p.n } else { -1i32 }
+                    log.events.push("prompt:${reply.id}:${item.title}:$prio:$n")
+                },
+                .Err(_) => log.events.push("prompt-bad:${reply.id}"),
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn s2c_window_server(caps: str) -> heme.Server<S2cReqLog> fails { heme.ProtocolError, heme.CustomRouteError } {
+    let handlers = heme.Handlers<S2cReqLog> { response: .Some(s2c_window_reply) }
+    handlers.custom_request("s2c/window", s2c_emit_window_reqs)?
+    handlers.custom_request("s2c/events", s2c_drain_events)?
+    let server = heme.Server.new(move S2cReqLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(caps))?
+    let _ = server.handle(s2c_initialized_payload())?
+    server
+}
+
+test "window showDocument and showMessageRequest enforce capabilities, action properties and typed replies" {
+    // Rich editor: showDocument enabled, action extra properties preserved.
+    let rich = s2c_window_server(S2C_FULL_CAPS)?
+    let batch = rich.handle(s2c_custom_req(30, "s2c/window"))?
+    assert batch.len() == 5 && rich.pending_client_requests() == 4
+    let doc1 = s2c_expect_request(batch[0], 1, "window/showDocument", true)?
+    assert s2c_str(doc1, "uri") == .Some("untitled:水")
+    assert s2c_bool(doc1, "external") == .Some(false)
+    assert s2c_bool(doc1, "takeFocus") == .Some(true)
+    assert s2c_u64(doc1, "selection.start.line") == .Some(1)
+    let doc2 = s2c_expect_request(batch[1], 2, "window/showDocument", true)?
+    assert doc2.len() == 1 && s2c_str(doc2, "uri") == .Some("https://example.com")
+
+    let prompt1 = s2c_expect_request(batch[2], 3, "window/showMessageRequest", true)?
+    assert s2c_u64(prompt1, "type") == .Some(2)
+    assert s2c_str(prompt1, "message") == .Some("Choose action")
+    let act = s2c_at(prompt1, "actions.0").get()?
+    assert s2c_str(act, "title") == .Some("Open 🔬")
+    assert s2c_i64(act, "priority") == .Some(7)
+    assert s2c_i64(act, "data.n") == .Some(19)
+
+    let prompt2 = s2c_expect_request(batch[3], 4, "window/showMessageRequest", true)?
+    assert s2c_u64(prompt2, "type") == .Some(3)
+    assert !s2c_has(prompt2, "actions")
+
+    let results = std.json.decode<Vec<str>>(s2c_expect_response(batch[4], 30)?.encode())?
+    assert results == [
+        "showDoc-full:1", "showDoc-min:2", "showDoc-bad:InvalidParams", "showDoc-empty:InvalidParams",
+        "prompt-actions:3", "prompt-empty:4",
+    ]
+
+    assert rich.handle(s2c_reply_ok(1, r#"{"success":true}"#))?.is_empty()
+    assert rich.handle(s2c_reply_ok(2, r#"{"success":"yes"}"#))?.is_empty()
+    assert rich.handle(s2c_reply_ok(3, act.encode()))?.is_empty()
+    assert rich.handle(s2c_reply_ok(4, "null"))?.is_empty()
+    assert s2c_read_events(mut rich, 31)? == [
+        "doc:1:true",
+        "doc-bad:2",
+        "prompt:3:Open 🔬:7:19",
+        "prompt:4:dismissed:true",
+    ]
+
+    // Minimal editor ({}): showDocument rejected, showMessageRequest still allowed with extra properties stripped.
+    let minimal = s2c_window_server("{}")?
+    let min_batch = minimal.handle(s2c_custom_req(30, "s2c/window"))?
+    assert min_batch.len() == 3 && minimal.pending_client_requests() == 2
+    let min_prompt = s2c_expect_request(min_batch[0], 1, "window/showMessageRequest", true)?
+    let min_act = s2c_at(min_prompt, "actions.0").get()?
+    assert min_act.len() == 1 && s2c_str(min_act, "title") == .Some("Open 🔬")
+    let _ = s2c_expect_request(min_batch[1], 2, "window/showMessageRequest", true)?
+    let min_res = std.json.decode<Vec<str>>(s2c_expect_response(min_batch[2], 30)?.encode())?
+    assert min_res == ["showDoc-full:Unsupported", "showDoc-min:Unsupported", "showDoc-bad:Unsupported",
+        "showDoc-empty:Unsupported", "prompt-actions:1", "prompt-empty:2"]
+    assert minimal.handle(s2c_reply_ok(1, min_act.encode()))?.is_empty()
+    assert s2c_read_events(mut minimal, 31)? == ["prompt:1:Open 🔬:-1:-1"]
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dynamic registration: client/registerCapability and client/unregisterCapability.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_emit_registrations(mut _log: S2cReqLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let out: Vec<str> = []
+    // Validate dynamic registration checks across workspace, textDocument and notebookDocument.
+    let check_ok = client.supports_registration("workspace/didChangeWatchedFiles")
+        && client.supports_registration("workspace/didChangeWorkspaceFolders")
+        && client.supports_registration("workspace/textDocumentContent")
+        && client.supports_registration("textDocument/hover")
+        && client.supports_registration("textDocument/semanticTokens")
+        && client.supports_registration("textDocument/rangesFormatting")
+        && client.supports_registration("notebookDocument/sync")
+        && !client.supports_registration("workspace/willRenameFiles")
+        && !client.supports_registration("textDocument/definition")
+    out.push("caps:$check_ok")
+
+    let r1 = heme.Registration.new("watch-1", "workspace/didChangeWatchedFiles")
+    r1.set_options(S2cProbe { n: 23 })
+    let r2 = heme.Registration.new("vdoc-1", "workspace/textDocumentContent")
+    let u1 = r1.unregistration()
+    let u2 = r2.unregistration()
+
+    // Atomic validation failures consume no IDs (both register and unregister).
+    out.push(s2c_tag_id("empty", try client.register_capability(move [])))
+    out.push(s2c_tag_id("dup", try client.register_capability(move [r1.clone(), r1.clone()])))
+    out.push(s2c_tag_id("unsup", try client.register_capability(move [r1.clone(), heme.Registration.new("bad", "textDocument/definition")])))
+    out.push(s2c_tag_id("unreg-empty", try client.unregister_capability(move [])))
+    out.push(s2c_tag_id("unreg-unsup", try client.unregister_capability(move [heme.Unregistration { id: "u", method: "textDocument/definition" }])))
+    out.push(s2c_tag_id("reg", try client.register_capability(move [move r1, move r2])))
+    out.push(s2c_tag_id("unreg", try client.unregister_capability(move [move u1, move u2])))
+    heme.CustomReply.value(out)
+}
+
+test "client registerCapability and unregisterCapability enforce dynamic gating and LSP wire spelling" {
+    let handlers = heme.Handlers<S2cReqLog> { response: .Some(s2c_record_reply) }
+    handlers.custom_request("s2c/reg", s2c_emit_registrations)?
+    handlers.custom_request("s2c/events", s2c_drain_events)?
+    let server = heme.Server.new(move S2cReqLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS))?
+    let _ = server.handle(s2c_initialized_payload())?
+
+    let batch = server.handle(s2c_custom_req(40, "s2c/reg"))?
+    assert batch.len() == 3 && server.pending_client_requests() == 2
+
+    let reg_params = s2c_expect_request(batch[0], 1, "client/registerCapability", true)?
+    assert s2c_at(reg_params, "registrations").get()?.len() == 2
+    assert s2c_str(reg_params, "registrations.0.id") == .Some("watch-1")
+    assert s2c_str(reg_params, "registrations.0.method") == .Some("workspace/didChangeWatchedFiles")
+    assert s2c_i64(reg_params, "registrations.0.registerOptions.n") == .Some(23)
+    assert s2c_str(reg_params, "registrations.1.id") == .Some("vdoc-1")
+    assert s2c_str(reg_params, "registrations.1.method") == .Some("workspace/textDocumentContent")
+    assert !s2c_has(reg_params, "registrations.1.registerOptions")
+
+    let unreg_params = s2c_expect_request(batch[1], 2, "client/unregisterCapability", true)?
+    // Official LSP 3.x wire spelling is "unregisterations" (with the extra 'e').
+    assert !s2c_has(unreg_params, "unregistrations")
+    assert s2c_at(unreg_params, "unregisterations").get()?.len() == 2
+    assert s2c_str(unreg_params, "unregisterations.0.id") == .Some("watch-1")
+    assert s2c_str(unreg_params, "unregisterations.1.method") == .Some("workspace/textDocumentContent")
+
+    let res = std.json.decode<Vec<str>>(s2c_expect_response(batch[2], 40)?.encode())?
+    assert res == [
+        "caps:true", "empty:InvalidParams", "dup:InvalidParams", "unsup:Unsupported",
+        "unreg-empty:InvalidParams", "unreg-unsup:Unsupported", "reg:1", "unreg:2",
+    ]
+
+    assert server.handle(s2c_reply_ok(1, "null"))?.is_empty()
+    assert server.handle(s2c_reply_err(2, -32803, "Rejected"))?.is_empty()
+    assert server.pending_client_requests() == 0
+    assert s2c_read_events(mut server, 41)? == [
+        "ok:1:client/registerCapability:null",
+        "err:2:client/unregisterCapability:-32803:Rejected:0",
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 5. Work-done progress creation & server-initiated $/progress lifecycle:
+//    window/workDoneProgress/create + $/progress + window/workDoneProgress/cancel.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_start_progress_creates(mut log: S2cReqLog, _w: heme.Workspace, mut client: heme.Client) {
+    for token in [heme.ProgressToken.Integer(7), heme.ProgressToken.String("7"), heme.ProgressToken.Integer(-1)] {
+        match try client.create_work_done_progress(token) {
+            .Ok(id) => log.events.push("create:$id"),
+            .Err(e) => log.events.push("create:${s2c_client_err_name(e)}"),
+        }
+    }
+    // Attempting to begin before editor acknowledges creation must fail InvalidProgress.
+    if (try client.progress(.Integer(7), "Too early")) is .Err(.InvalidProgress) {
+        log.events.push("early:InvalidProgress")
+    }
+}
+
+priv fn s2c_progress_reply(mut log: S2cReqLog, _w: heme.Workspace, reply: heme.ClientResponse,
+    mut client: heme.Client) {
+    let .Some(token) = reply.progress_token else { return }
+    let label = match token { .Integer(n) => "int:$n", .String(s) => "str:$s" }
+    if reply.is_null() {
+        let begin = heme.WorkDoneProgressBegin {
+            title: "Index", message: .Some("Start"), percentage: .Some(0), cancellable: true
+        }
+        if (try client.progress_begin(token, begin)).is_ok() {
+            log.events.push("ack:$label")
+        }
+    } else {
+        let denied = (try client.progress(token, "After reject")) is .Err(.InvalidProgress)
+        log.events.push("rej:$label:$denied")
+    }
+}
+
+priv fn s2c_drive_progress(mut _log: S2cReqLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let out: Vec<str> = []
+    let tok = heme.ProgressToken.String("7")
+    let bad_pct = heme.WorkDoneProgressReport { percentage: .Some(101) }
+    out.push(if (try client.progress_report(tok, bad_pct)) is .Err(.InvalidParams) { "gt100:ok" } else { "gt100:bad" })
+    let rep = heme.WorkDoneProgressReport { message: .Some("Half"), percentage: .Some(50), cancellable: .Some(false) }
+    out.push(if (try client.progress_report(tok, rep)).is_ok() { "rep:ok" } else { "rep:bad" })
+    let dec = heme.WorkDoneProgressReport { percentage: .Some(49) }
+    out.push(if (try client.progress_report(tok, dec)) is .Err(.InvalidParams) { "dec:ok" } else { "dec:bad" })
+    out.push(if (try client.progress_end(tok, .Some("Done"))).is_ok() { "end:ok" } else { "end:bad" })
+    out.push(if (try client.progress_end(tok, .None)) is .Err(.InvalidProgress) { "end2:ok" } else { "end2:bad" })
+    heme.CustomReply.value(out)
+}
+
+priv fn s2c_progress_cancel_cb(mut log: S2cReqLog, _w: heme.Workspace, token: heme.ProgressToken, mut _c: heme.Client) {
+    let label = match token { .Integer(n) => "int:$n", .String(s) => "str:$s" }
+    log.events.push("cancelled:$label")
+}
+
+test "window workDoneProgress create gates lifecycle, enforces token state and handles editor cancel" {
+    let handlers = heme.Handlers<S2cReqLog> {
+        initialized: .Some(s2c_start_progress_creates)
+        response: .Some(s2c_progress_reply)
+        work_done_progress_cancel: .Some(s2c_progress_cancel_cb)
+    }
+    handlers.custom_request("s2c/drive", s2c_drive_progress)?
+    handlers.custom_request("s2c/events", s2c_drain_events)?
+    let server = heme.Server.new(move S2cReqLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS))?
+    let creates = server.handle(s2c_initialized_payload())?
+    assert creates.len() == 3 && server.pending_client_requests() == 3
+
+    let p0 = s2c_expect_request(creates[0], 1, "window/workDoneProgress/create", true)?
+    let p1 = s2c_expect_request(creates[1], 2, "window/workDoneProgress/create", true)?
+    let p2 = s2c_expect_request(creates[2], 3, "window/workDoneProgress/create", true)?
+    assert s2c_i64(p0, "token") == .Some(7)
+    assert s2c_str(p1, "token") == .Some("7")
+    assert s2c_i64(p2, "token") == .Some(-1)
+
+    // Acknowledge string "7" (id 2) and integer 7 (id 1), reject -1 (id 3).
+    let begin_str = server.handle(s2c_reply_ok(2, "null"))?
+    assert begin_str.len() == 1
+    let b_params = s2c_expect_notification(begin_str[0], "$$/progress", true)?
+    assert s2c_str(b_params, "token") == .Some("7")
+    assert s2c_str(b_params, "value.kind") == .Some("begin")
+    assert s2c_str(b_params, "value.title") == .Some("Index")
+    assert s2c_str(b_params, "value.message") == .Some("Start")
+    assert s2c_u64(b_params, "value.percentage") == .Some(0)
+    assert s2c_bool(b_params, "value.cancellable") == .Some(true)
+
+    let begin_int = server.handle(s2c_reply_ok(1, "null"))?
+    assert begin_int.len() == 1
+    assert s2c_i64(s2c_expect_notification(begin_int[0], "$$/progress", true)?, "token") == .Some(7)
+
+    assert server.handle(s2c_reply_err(3, -32803, "No progress"))?.is_empty()
+    assert server.pending_client_requests() == 0
+
+    // Drive report + end on string "7": both $/progress notifications precede the custom reply.
+    let drive = server.handle(s2c_custom_req(50, "s2c/drive"))?
+    assert drive.len() == 3
+    let r_params = s2c_expect_notification(drive[0], "$$/progress", true)?
+    assert s2c_str(r_params, "value.kind") == .Some("report")
+    assert s2c_str(r_params, "value.message") == .Some("Half")
+    assert s2c_u64(r_params, "value.percentage") == .Some(50)
+    assert s2c_bool(r_params, "value.cancellable") == .Some(false)
+    let e_params = s2c_expect_notification(drive[1], "$$/progress", true)?
+    assert s2c_str(e_params, "value.kind") == .Some("end")
+    assert s2c_str(e_params, "value.message") == .Some("Done")
+    let drive_res = std.json.decode<Vec<str>>(s2c_expect_response(drive[2], 50)?.encode())?
+    assert drive_res == ["gt100:ok", "rep:ok", "dec:ok", "end:ok", "end2:ok"]
+
+    // Editor cancels active integer 7 -> server auto-emits end $/progress and calls callback.
+    let cancel_msg = r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":7}}"#
+    let cancel_out = server.handle(cancel_msg)?
+    assert cancel_out.len() == 1
+    let c_params = s2c_expect_notification(cancel_out[0], "$$/progress", true)?
+    assert s2c_i64(c_params, "token") == .Some(7)
+    assert s2c_str(c_params, "value.kind") == .Some("end")
+
+    assert s2c_read_events(mut server, 51)? == [
+        "create:1", "create:2", "create:3", "early:InvalidProgress",
+        "ack:str:7", "ack:int:7", "rej:int:-1:true", "cancelled:int:7",
+    ]
+
+    // Without window.workDoneProgress capability, create fails Unsupported.
+    let unsup = heme.Server.new(move S2cReqLog {}, move heme.Handlers<S2cReqLog> { initialized: .Some(s2c_start_progress_creates) })
+    let _ = unsup.handle(s2c_init_payload("{}"))?
+    assert unsup.handle(s2c_initialized_payload())?.is_empty()
+    assert unsup.pending_client_requests() == 0
+}
+
+// ---------------------------------------------------------------------------
+// 6. Shutdown readiness gating: outbound requests/telemetry/trace fail NotReady,
+//    pending requests are dropped, while log_message still flushes before null.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_shutdown_probe(mut _log: S2cReqLog, _w: heme.Workspace, mut client: heme.Client)
+    -> Result<(), heme.ShutdownError> {
+    let req_blocked = (try client.workspace_folders()) is .Err(.NotReady)
+        && (try client.show_message_request(.Info, "late", move [])) is .Err(.NotReady)
+        && (try client.telemetry_event(S2cProbe { n: 1 })) is .Err(.NotReady)
+        && (try client.log_trace("late")) is .Err(.NotReady)
+    client.log_message(.Info, if req_blocked { "shutdown-gated" } else { "shutdown-leaked" })
+    .Ok(())
+}
+
+test "shutdown drops pending client requests and gates client RPC while flushing shutdown logs" {
+    let handlers = heme.Handlers<S2cReqLog> {
+        initialized: .Some(s2c_start_progress_creates)
+        response: .Some(s2c_record_reply)
+        shutdown: .Some(s2c_shutdown_probe)
+    }
+    let server = heme.Server.new(move S2cReqLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS, "verbose"))?
+    assert server.handle(s2c_initialized_payload())?.len() == 3
+    assert server.pending_client_requests() == 3
+
+    let stop = server.handle(r#"{"jsonrpc":"2.0","id":99,"method":"shutdown"}"#)?
+    assert stop.len() == 2
+    let log_params = s2c_expect_notification(stop[0], "window/logMessage", true)?
+    assert s2c_str(log_params, "message") == .Some("shutdown-gated")
+    assert s2c_expect_response(stop[1], 99)?.is_null()
+    assert server.pending_client_requests() == 0
+    // Late replies to dropped pending calls are silently ignored.
+    assert server.handle(s2c_reply_ok(1, "null"))?.is_empty()
+}
