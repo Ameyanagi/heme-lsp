@@ -130,3 +130,242 @@ test "cancelling a parked read leaves its concurrent timeout callback running" {
     finish_all(mut rig)
     assert sent(rig.x)? == ["7 ok", "9 ok"]
 }
+
+// Hover 7 runs and hover 8 takes the only waiting place, so the next read
+// has to stay with the service.
+priv fn fill_pool<S: std.Storable>(mut rig: Rig, mut server: Server<S>, at: u64) -> bool fails { ProtocolError } {
+    if !arrive(rig.x, hover_body("7"), at) || !(advance(rig.x, mut server, mut rig.held)? is .Ran) { return false }
+    if !begin(mut rig) || !arrive(rig.x, hover_body("8"), at) { return false }
+    advance(rig.x, mut server, mut rig.held)? is .Ran
+}
+
+priv fn read_asker(move handlers: Handlers<Asker>) -> Server<Asker> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Asker {}, move handlers)
+    server.register_reads(text_reads)?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server
+}
+
+// The read arrives in time, but a slow callback keeps it in the queue until
+// the deadline has passed. Parking it may leave nothing ahead of the timer.
+@tag("native")
+test "a read parked after a deadline does not hide the due timer" {
+    for scenario in ["silent", "early", "exact", "cancelled"] {
+        let server = read_asker(move Handlers<Asker> { initialized: .Some(ask_limited), response: .Some(note_finish) })?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+        defer close_rig(move rig)
+        start_limits(mut server.client, 0)
+        assert fill_pool(mut rig, mut server, 0)?
+        assert arrive(rig.x, hover_body("9"), TICK)
+        if scenario == "early" { assert arrive(rig.x, result_body(1), 2 * TICK - 1) }
+        if scenario == "exact" { assert arrive(rig.x, result_body(1), 2 * TICK) }
+        let now = 4 * TICK
+        let parked = advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)?
+        assert rig.held.is_some() && server.service.finished.is_empty()
+        if scenario == "early" {
+            // The timely reply still has to wait for the read in front of it.
+            assert parked is .Idle
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Idle
+            assert server.service.finished.is_empty() && server.client.is_pending(1)
+            finish(mut rig, 0)
+            assert begin(mut rig)
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+            assert server.service.finished == [Finished { id: 1, code: 0, late: false, retired: true }]
+            continue
+        }
+        // Idle would sleep until unrelated input or a finished read.
+        assert parked is .Ran
+        if scenario == "cancelled" {
+            assert accepted(rig.x, cancel_body("9")) && sent(rig.x)? == ["9 -32800"]
+            assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+            assert rig.held.is_none()
+        }
+        assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Ran
+        assert server.service.finished == [Finished { id: 1, code: REQUEST_FAILED, late: true, retired: true }]
+        assert sent(rig.x)? == ["$/cancelRequest", "window/logMessage"]
+        // The late reply drains only when nothing is parked. Never spin.
+        assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Idle
+        assert rig.held.is_some() == (scenario != "cancelled") && server.service.finished.len() == 1
+    }
+}
+
+// Plays an editor that sends nothing while it waits. It gives up after a
+// while so that a lost wake fails an assertion and does not hang the test.
+priv fn silent_until_timeout(x: Execution) -> bool {
+    let seen = false
+    let start = std.perf.now_ns()
+    while !seen && std.perf.now_ns() - start < 5000 * TICK {
+        if x.load().output_messages == 0 {
+            x.wait_room(TICK)
+            continue
+        }
+        for name in sent(x) ?? [] { if name == "window/logMessage" { seen = true } }
+    }
+    for id in ["7", "8", "9"] { let _ = accepted(x, cancel_body(id)) }
+    x.end_input()
+    seen
+}
+
+// A linear rig cannot be captured by a task, so borrow only its execution.
+priv fn run_silent(x: Execution, mut server: Server<Asker>) -> bool needs { std.tasks.Tasks } {
+    scope {
+        let editor = fork { silent_until_timeout(x) }
+        let _ = x.run(mut server) ?? 9u8
+        editor.join_ok()
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "the service runs an overdue timer after parking a read without further input" {
+    provide { std.tasks.PoolTasks } {
+        let server = read_asker(move Handlers<Asker> { initialized: .Some(ask_limited), response: .Some(note_finish) })?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+        defer close_rig(move rig)
+        // These times are long past on the real clock that run reads.
+        start_limits(mut server.client, 0)
+        assert fill_pool(mut rig, mut server, 0)? && arrive(rig.x, hover_body("9"), TICK)
+        // Messages that arrive together share one wake. Here the service spent
+        // it on the slow callback in front of the read.
+        let _ = rig.x.work.try_recv()
+        assert run_silent(rig.x, mut server)
+        assert server.service.finished == [Finished { id: 1, code: REQUEST_FAILED, late: true, retired: true }]
+    }
+}
+
+// Call 1 creates the stream "7" and call 2 is an ordinary request. When call
+// 1 times out, its handler creates the same token again as call 3.
+priv struct Renewer { finished: Vec<i64> = [], hooks: Vec<ProgressToken> = [] }
+
+priv fn renew_start(mut _s: Renewer, _w: Workspace, mut client: Client) {
+    let first = client.create_work_done_progress(reuse_token()) ?? 0
+    let _ = client.set_timeout(first, 2)
+    let second = client.send_request_no_params("test/second") ?? 0
+    let _ = client.set_timeout(second, 6)
+}
+
+priv fn renew_reply(mut s: Renewer, _w: Workspace, reply: ClientResponse, mut client: Client) {
+    if !reply.timed_out() { return }
+    s.finished.push(reply.id)
+    if reply.id == 1 { let _ = try client.create_work_done_progress(reuse_token()) }
+}
+
+priv fn renew_server() -> Server<Renewer> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Renewer {}, move Handlers<Renewer> {
+        initialized: .Some(renew_start), response: .Some(renew_reply)
+        work_done_progress_cancel: .Some({ mut s, _w, token, mut _client => s.hooks.push(token.clone()) })
+    })
+    server.register_reads(text_reads)?
+    let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server
+}
+
+@tag("native")
+test "a dropped progress cancellation blocks neither the next deadline nor the input" {
+    let server = renew_server()?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: 1 })
+    defer close_rig(move rig)
+    start_limits(mut server.client, 0)
+    assert fill_pool(mut rig, mut server, 0)? && arrive(rig.x, hover_body("9"), 0)
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 1)? is .Idle && rig.held.is_some()
+    assert arrive(rig.x, CANCEL_STREAM, 3 * TICK)
+    // A callback may already have polled it. Another one still replaces the stream.
+    assert progress_cancel_pending(rig.x, reuse_token())
+    assert !arrive(rig.x, change_body(2, "two"), 3 * TICK)
+    let _ = rig.x.input_room.try_recv()
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 4 * TICK)? is .Ran
+    assert server.service.finished == [1] && server.client.is_pending(3)
+    // The space is free at once, and a reader waiting for it is told.
+    assert rig.x.load().queued == 0 && rig.x.load().queued_bytes == 0
+    assert rig.x.input_room.try_recv().is_ok()
+    assert !progress_cancel_pending(rig.x, reuse_token())
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 5 * TICK)? is .Idle
+    assert arrive(rig.x, change_body(2, "two"), 7 * TICK)
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 10 * TICK)? is .Ran
+    assert server.service.finished == [1, 2]
+    for _ in 0..3 { assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 10 * TICK)? is .Idle }
+    assert rig.held.is_some() && server.service.hooks.is_empty() && server.client.is_pending(3)
+}
+
+@tag("native")
+test "replacing a stream removes only cancellations of its exact token and keeps the order" {
+    let server = renew_server()?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    start_limits(mut server.client, 0)
+    assert fill_pool(mut rig, mut server, 0)? && arrive(rig.x, hover_body("9"), 0)
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 1)? is .Idle
+    let number = CANCEL_STREAM.replace("\"7\"", "7")
+    let other = CANCEL_STREAM.replace("\"7\"", "\"8\"")
+    let edit = change_body(2, "two")
+    // Neighbouring matches must both go.
+    for body in [CANCEL_STREAM, CANCEL_STREAM, number.clone(), CANCEL_STREAM, edit.clone(), other.clone(), CANCEL_STREAM] {
+        assert arrive(rig.x, body, 3 * TICK)
+    }
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 4 * TICK)? is .Ran
+    let sizes: Vec<u64> = rig.x.traffic.with { mut t => [job.size for job in t.queue] }
+    assert sizes == [number.len(), edit.len(), other.len()]
+    assert rig.x.load().queued_bytes == number.len() + edit.len() + other.len()
+    assert !progress_cancel_pending(rig.x, reuse_token())
+    assert progress_cancel_pending(rig.x, .Integer(7)) && progress_cancel_pending(rig.x, .String("8"))
+    // These arrived before the second deadline, so they still go first.
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 10 * TICK)? is .Idle
+    assert server.service.finished == [1]
+    finish(mut rig, 0)
+    assert begin(mut rig)
+    for _ in 0..4 {
+        assert server.service.finished == [1]
+        assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 10 * TICK)? is .Ran
+    }
+    assert rig.x.load().queued == 0
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), 10 * TICK)? is .Ran
+    assert server.service.finished == [1, 2] && server.client.is_pending(3)
+    // Both polled cancellations keep the promise of a hook.
+    assert server.service.hooks == [.Integer(7), .String("8")]
+}
+
+// Every timeout asks again with the same limit, like a polling service.
+priv fn ask_again(mut asker: Asker, w: Workspace, reply: ClientResponse, mut client: Client) {
+    note_finish(mut asker, w, reply, mut client)
+    let id = client.send_request_no_params("test/again") ?? 0
+    let _ = client.set_timeout(id, 2)
+}
+
+// The grace period measures time without progress. Only a timer that was due
+// before the shutdown arrived can run ahead of it, so renewal is bounded.
+@tag("native")
+test "a timeout beside a parked read renews the stopping grace but a periodic one cannot" {
+    let server = read_asker(move Handlers<Asker> { initialized: .Some(ask_limited), response: .Some(ask_again) })?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    let base = std.perf.now_ns()
+    let grace = 10 * TICK
+    start_limits(mut server.client, base - 100 * TICK)
+    assert fill_pool(mut rig, mut server, base - 100 * TICK)? && arrive(rig.x, hover_body("9"), base - 100 * TICK)
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), base - 99 * TICK)? is .Idle
+    assert arrive(rig.x, STOP_NAMED, base - 50 * TICK)
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), base)? is .Ran
+    assert server.service.finished.len() == 1
+    // The callback finished after base, so the whole period lies ahead.
+    assert expire_at(rig.x, base, grace) == .Some(grace)
+    let quiet = std.perf.now_ns() + grace
+    for i in 1..6 {
+        let now = quiet + i * grace
+        start_limits(mut server.client, now - 5 * TICK)
+        assert next_limit(server.client) is .Some(due) && due.at <= now
+        assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), now)? is .Idle
+    }
+    assert server.service.finished.len() == 1
+    let _ = sent(rig.x)?
+    assert expire_at(rig.x, quiet, grace).is_none() && rig.x.read_flags[0].is_cancelled()
+    assert sent(rig.x)? == ["7 -32800", "8 -32800", "9 -32800"]
+    // The parked read is gone and the shutdown completes.
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), quiet)? is .Ran && rig.held.is_none()
+    assert advance(rig.x, mut server, mut rig.held, next_limit(server.client), quiet)? is .Ran
+    assert sent(rig.x)? == ["\"stop\" ok"] && server.client.pending_count() == 0
+}

@@ -262,6 +262,11 @@ priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now
 
 priv fn begin_stop(mut t: Traffic, now: u64) { if t.stopping.is_none() { t.stopping = .Some(now) } }
 
+// Finished work restarts the grace period, but never undoes its expiry.
+priv fn renew_grace(mut t: Traffic, now: u64) {
+    if t.stopping.is_some() && !t.expired { t.stopping = .Some(now) }
+}
+
 /// Block the input thread until space may be available or the time is up.
 pub fn Execution.wait_room(execution: Execution, timeout_ns: u64) {
     let _ = execution.input_room.recv_timeout(timeout_ns)
@@ -375,7 +380,7 @@ priv fn Execution.complete(execution: Execution, request: bool, shutdown: bool, 
         t.busy = false
         t.running = .None
         t.live_work = .None
-        if t.stopping.is_some() && !t.expired { t.stopping = .Some(now) }
+        renew_grace(mut t, now)
         if shutdown && t.shutdowns > 0 { t.shutdowns -= 1 }
         if shutdown && refused && !t.departed {
             t.stopping = .None
@@ -411,6 +416,8 @@ priv fn send_output(execution: Execution, move bytes: std.bytes.Bytes, role: Out
         if !open { return false }
         if left.is_none() {
             wake(execution.output)
+            // The creation may have removed cancellations from the input queue.
+            if role is .Create(_) { wake(execution.input_room) }
             return true
         }
         pending = move left
@@ -451,6 +458,13 @@ pub fn Execution.run<S: std.Storable>(execution: Execution, mut server: Server<S
 @derive(Copy)
 priv enum Progress { Ran, Idle, Done }
 
+// The timeout that may run while a read is parked. A parked read keeps its id
+// in running, so none means it was cancelled and has to be dropped first.
+priv fn parked_call(t: Traffic, limit: Option<ReplyLimit>, now: u64) -> Option<i64> {
+    if t.closed || t.running.is_none() { return .None }
+    overdue_call(t, limit, now)
+}
+
 // One turn of the service thread. A read without room stays in held, and
 // everything behind it waits, so documents keep changing in order.
 priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mut held: Option<Job>,
@@ -459,8 +473,7 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
     // Never take another input message or complete the read on the timer's behalf.
     if held.is_some() && limit is .Some(next) && next.at <= now {
         let due = execution.traffic.with { mut t => {
-            if t.closed || t.running.is_none() { return Option<i64>.None }
-            let id = overdue_call(t, limit, now)
+            let id = parked_call(t, limit, now)
             // Cancelling the parked read must not cancel this unrelated callback.
             // next_job sets the flag again for the next ordinary request.
             if id.is_some() { t.cancellable = false }
@@ -469,6 +482,10 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
         if due is .Some(id) {
             let replies = perform(mut server, move Work.Overdue(id), execution.current, .Some(execution))?
             replies.created = std.mem.take(mut server.client.created)
+            // This is progress like any other callback. A shutdown in the queue
+            // holds back every later deadline, so only the limits that were due
+            // before it arrived can renew the grace period, once each.
+            execution.traffic.with { mut t => renew_grace(mut t, std.perf.now_ns()) }
             return if send_replies(execution, move replies) { .Ran } else { .Done }
         }
     }
@@ -480,7 +497,7 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
             .Done => return .Done,
         }
     }
-    match route_read(execution, server, job) {
+    let progress: Progress = match route_read(execution, server, job) {
         .Handled => .Ran,
         .Full => { held = .Some(move job); .Idle },
         .Ordinary => {
@@ -488,6 +505,11 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
             .Ran
         },
     }
+    // Parking a read may have removed the last message ahead of a deadline that
+    // passed during an earlier callback. Nothing else would wake the service for
+    // it, so take another turn. Earlier messages still in the queue keep it idle.
+    let due = progress is .Idle && execution.traffic.with { mut t => parked_call(t, limit, now).is_some() }
+    if due { .Ran } else { progress }
 }
 
 priv fn perform_job<S: std.Storable>(execution: Execution, mut server: Server<S>, move job: Job) -> bool

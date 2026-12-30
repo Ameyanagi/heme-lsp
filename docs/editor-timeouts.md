@@ -37,7 +37,7 @@ If the editor cancels the progress token of a `create_work_done_progress` reques
 
 The timed out reply has `reply.timed_out()` set and an error with code `-32803`. Check `timed_out()` and not the code, because an editor can send the same code itself.
 
-After `shutdown`, `exit` or a disconnect, pending requests are discarded without a callback, whether or not they have a limit.
+After `shutdown`, `exit` or a disconnect, pending requests are discarded without a callback, whether or not they have a limit. A `shutdown` still waiting in the queue lets only the deadlines before its arrival run first. Each of those callbacks restarts the `grace_ms` period when it returns. A handler that sends a new limited request each time cannot postpone the shutdown, since the new deadline is later.
 
 ## Testing
 
@@ -62,7 +62,7 @@ assert editor.messages().is_empty()
 ## Precision
 
 - Callbacks still run one at a time. A timeout waits for the running callback and for messages that arrived before the deadline. Messages that arrive after the deadline cannot delay it.
-- A parallel read can wait for a worker or a document snapshot without stopping the timer. An earlier message still queued behind that read keeps its place, including a reply accepted before the deadline.
+- A parallel read can wait for a worker or a document snapshot without stopping the timer. An earlier message still queued behind that read keeps its place, including a reply accepted before the deadline. If nothing older is left in the queue when a read starts to wait, a deadline that has already passed is handled at once.
 - A reply arrives when Heme accepts it into the input queue. If that queue is full, a reply still waiting outside it can miss the deadline.
 - If the editor stops reading and the output queue fills up, a callback waits for space there and so do timeouts. `Options.stall_ms` covers that case.
 - A timeout does not undo work in the editor. An `apply_edit` may still be applied after its limit, so rely on `didChange` for the document text.
