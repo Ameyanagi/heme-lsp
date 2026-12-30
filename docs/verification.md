@@ -64,6 +64,8 @@ Declare expected conditions with [`heme.Matrix`](../heme/testing/matrix_tests.bl
 
 The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
 
+The [pull diagnostics model](pull-verification.md) checks document and workspace results as text changes, becomes unreadable, or is closed and reopened. It exercises both cached replies and new results. The provider owns the result IDs.
+
 The [input stall model](input-stall-verification.md) checks a full input queue while a reader holds one message. Its clock pauses during output backpressure. The replay checks which callback is signalled and what happens to earlier edits and late replies when a cancellation or shutdown arrives.
 
 The [timer and progress model](timer-reuse-verification.md) checks what the service does when a full pool holds a read and a progress token is reused. Its negative controls reproduce a missed wake and the stale cancellation that blocked a second timeout.

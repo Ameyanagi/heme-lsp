@@ -1,0 +1,1096 @@
+namespace conformance
+
+// Public wire conformance model for textDocument/diagnostic and
+// workspace/diagnostic across resultId/unchanged handling, wrong or stale IDs,
+// document edits, close/reopen at the same version, invalidation/recovery,
+// relatedDocuments, unversioned entries and pre-stream validation.
+// Finite bounds, application-vs-Heme boundaries and exclusions are recorded in
+// docs/pull-verification.md.
+priv const PULL_MAIN: str = "untitled:main"
+priv const PULL_PEER: str = "untitled:peer"
+priv const PULL_EXT: str = "untitled:ext"
+priv const PULL_TEXT_BASE: str = "a🔬b"
+priv const PULL_TEXT_ALT: str = "aXb"
+priv const PULL_PEER_BASE: str = "peer"
+priv const PULL_PEER_ALT: str = "peer!"
+priv const PULL_WRONG_ID: str = "wrong-id"
+priv const PULL_MODEL_CAPS: str = r#"{"general":{"positionEncodings":["utf-16"]},"textDocument":{"diagnostic":{"relatedDocumentSupport":true,"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[2]}}}}"#
+
+@derive(Copy, Eq, std.Hash)
+priv enum PullDoc { Closed, Live, Invalid, Unrecognized }
+
+@derive(Copy, Eq, std.Hash)
+priv enum PullCache { None, Fresh, Stale, Reopened }
+
+@derive(Copy, Eq, std.Hash)
+priv enum PullOutcome {
+    Silent,
+    DocFull,
+    DocUnchanged,
+    DocEmpty,
+    WsFull,
+    WsUnchanged,
+    WsOmitted,
+    WsStreamed,
+    ContentModified,
+    InternalError,
+    Unexpected,
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct PullState {
+    doc: PullDoc = .Live
+    cache: PullCache = .None
+    last: PullOutcome = .Silent
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum PullEvent {
+    Open,
+    Edit,
+    EditPeer,
+    Invalidate,
+    Recover,
+    Close,
+    PullDoc,
+    PullDocWrong,
+    PullDocUnearned,
+    PullWs,
+    PullWsWrong,
+    PullWsSaved,
+    PullWsUnversioned,
+    PullWsUnearned,
+}
+
+@derive(Copy)
+priv struct PullModel {}
+
+impl verify.Named<PullEvent> for PullModel {
+    fn action_name(_m: Self, event: PullEvent) -> str { "$event" }
+}
+
+impl verify.Model<PullState, PullEvent> for PullModel {
+    fn init(_m: Self, mut out: Vec<PullState>) { out.push(PullState {}) }
+
+    fn actions(_m: Self, s: PullState, mut out: Vec<PullEvent>) {
+        for event in [
+            PullEvent.Open, PullEvent.Edit, PullEvent.EditPeer, PullEvent.Invalidate,
+            PullEvent.Recover, PullEvent.Close, PullEvent.PullDoc, PullEvent.PullDocWrong,
+            PullEvent.PullDocUnearned, PullEvent.PullWs, PullEvent.PullWsWrong,
+        ] {
+            out.push(event)
+        }
+        if !(s.cache is .None) { out.push(.PullWsSaved) }
+        out.push(.PullWsUnversioned)
+        out.push(.PullWsUnearned)
+    }
+
+    fn step(_m: Self, s: PullState, event: PullEvent) -> Option<PullState> {
+        let stale: PullCache = if s.cache is .None { .None } else { .Stale }
+        match event {
+            .Open => {
+                if s.doc is .Closed {
+                    let reopened: PullCache = if s.cache is .None { .None } else { .Reopened }
+                    return .Some(PullState { doc: .Live, cache: reopened })
+                }
+                .Some(PullState { doc: s.doc, cache: s.cache })
+            },
+            .Edit => {
+                if s.doc is .Live { return .Some(PullState { doc: .Live, cache: stale }) }
+                .Some(PullState { doc: s.doc, cache: s.cache })
+            },
+            .EditPeer => .Some(PullState { doc: s.doc, cache: s.cache }),
+            .Invalidate => {
+                if s.doc is .Live { return .Some(PullState { doc: .Invalid, cache: stale }) }
+                .Some(PullState { doc: s.doc, cache: s.cache })
+            },
+            .Recover => {
+                if s.doc is .Live | .Invalid { return .Some(PullState { doc: .Live, cache: stale }) }
+                .Some(PullState { doc: s.doc, cache: s.cache })
+            },
+            .Close => .Some(PullState { doc: .Closed, cache: stale }),
+            .PullDoc => match s.doc {
+                .Live => {
+                    let outcome: PullOutcome = if s.cache is .Fresh { .DocUnchanged } else { .DocFull }
+                    .Some(PullState { doc: .Live, cache: .Fresh, last: outcome })
+                },
+                .Closed => .Some(PullState { doc: .Closed, cache: s.cache, last: .DocEmpty }),
+                _ => .Some(PullState { doc: s.doc, cache: s.cache, last: .ContentModified }),
+            },
+            .PullDocWrong => match s.doc {
+                .Live => .Some(PullState { doc: .Live, cache: .Fresh, last: .DocFull }),
+                .Closed => .Some(PullState { doc: .Closed, cache: s.cache, last: .DocEmpty }),
+                _ => .Some(PullState { doc: s.doc, cache: s.cache, last: .ContentModified }),
+            },
+            .PullDocUnearned => match s.doc {
+                .Live => .Some(PullState { doc: .Live, cache: s.cache, last: .InternalError }),
+                .Closed => .Some(PullState { doc: .Closed, cache: s.cache, last: .DocEmpty }),
+                _ => .Some(PullState { doc: s.doc, cache: s.cache, last: .ContentModified }),
+            },
+            .PullWs => match s.doc {
+                .Live => {
+                    let outcome: PullOutcome = if s.cache is .Fresh { .WsUnchanged } else { .WsFull }
+                    .Some(PullState { doc: .Live, cache: .Fresh, last: outcome })
+                },
+                _ => .Some(PullState { doc: s.doc, cache: s.cache, last: .WsOmitted }),
+            },
+            .PullWsWrong => match s.doc {
+                .Live => .Some(PullState { doc: .Live, cache: .Fresh, last: .WsFull }),
+                _ => .Some(PullState { doc: s.doc, cache: s.cache, last: .WsOmitted }),
+            },
+            .PullWsSaved => {
+                let outcome: PullOutcome = if s.cache is .Fresh { .WsStreamed } else { .ContentModified }
+                .Some(PullState { doc: s.doc, cache: s.cache, last: outcome })
+            },
+            .PullWsUnversioned => {
+                let outcome: PullOutcome = if s.doc is .Closed { .WsStreamed } else { .ContentModified }
+                .Some(PullState { doc: s.doc, cache: s.cache, last: outcome })
+            },
+            .PullWsUnearned => .Some(PullState { doc: s.doc, cache: s.cache, last: .InternalError }),
+        }
+    }
+}
+
+// Application-owned result-ID cache keyed by Heme's public SnapshotId.
+// Heme itself owns wire forwarding, unearned-unchanged rejection, needs_refresh
+// and closed-document gating, snapshot freshness validation and pre-stream checks.
+priv struct PullModelService {
+    next_id: u64 = 0
+    cached_id: Option<str> = .None
+    cached_doc: Option<heme.Document> = .None
+    cached_snap: Option<heme.SnapshotId> = .None
+}
+
+priv fn pull_model_finding(doc: heme.Document) -> heme.Diagnostic from {} {
+    let start = heme.Position { line: 0, character: 0 }
+    let range = heme.Range { start, end: start }
+    let item = heme.Diagnostic {
+        range, message: doc.text().to_owned(), code: .Some(.Text("P01"))
+        code_description: .Some(heme.CodeDescription { href: "https://example.invalid/p01" })
+        related_information: [heme.RelatedInformation {
+            location: heme.Location { uri: doc.uri().to_owned(), range }, message: "here"
+        }]
+        tags: [.Unnecessary, .Deprecated]
+    }
+    item.set_data(doc.version())
+    item
+}
+
+priv fn pull_model_inspect(mut s: PullModelService, doc: heme.Document, previous: Option<view str>)
+    -> heme.DiagnosticReport {
+    let snap = doc.snapshot_id()
+    if previous is .Some(prev) && s.cached_id is .Some(cur_id) && s.cached_snap is .Some(cur_snap) &&
+        prev == cur_id && cur_snap == snap {
+        return .Unchanged(cur_id.clone())
+    }
+    s.next_id += 1
+    let id = "r${s.next_id}"
+    s.cached_id = .Some(id.clone())
+    s.cached_doc = .Some(doc.clone())
+    s.cached_snap = .Some(snap)
+    .Full { items: [pull_model_finding(doc)], result_id: .Some(id) }
+}
+
+priv fn pull_model_doc(mut s: PullModelService, ctx: heme.Context, params: heme.DocumentDiagnosticParams,
+    mut client: heme.Client) -> heme.Answer<heme.DocumentDiagnosticReport> {
+    client.log_message(.Info, "doc")
+    if params.request.identifier is .Some(name) && name == "unearned" {
+        return .Value(heme.DocumentDiagnosticReport { report: .Unchanged("unearned") })
+    }
+    let prev: Option<view str> = if params.previous_result_id is .Some(v) { .Some(v) } else { .None }
+    let report = pull_model_inspect(mut s, ctx.document, prev)
+    let answer = heme.DocumentDiagnosticReport { report: move report }
+    if ctx.workspace.documents.get(PULL_PEER) is .Some(peer) {
+        answer.related_documents.push(peer.diagnostics(move .Full {
+            items: [pull_model_finding(peer)], result_id: .Some("peer:v${peer.version()}")
+        }))
+    }
+    // Related entries may legally return Unchanged without a per-related previousResultId.
+    answer.related_documents.push(heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move .Unchanged("ext")))
+    .Value(move answer)
+}
+
+priv fn pull_model_workspace(mut s: PullModelService, ws: heme.Workspace, params: heme.WorkspaceDiagnosticParams,
+    mut _client: heme.Client) -> heme.Answer<heme.WorkspaceDiagnosticReport> {
+    if params.request.identifier is .Some(name) {
+        if name == "saved" {
+            let .Some(saved) = s.cached_doc else {
+                return .Error { code: heme.REQUEST_FAILED, message: "No saved snapshot" }
+            }
+            return .Value(heme.WorkspaceDiagnosticReport {
+                items: [
+                    heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move .Full { items: [], result_id: .Some("ext-full") }),
+                    saved.diagnostics(move .Full { items: [pull_model_finding(saved)], result_id: .Some("saved") }),
+                ]
+            })
+        }
+        if name == "unversioned" {
+            return .Value(heme.WorkspaceDiagnosticReport {
+                items: [
+                    heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move .Full { items: [], result_id: .Some("ext-full") }),
+                    heme.DocumentDiagnostics.unversioned(PULL_MAIN.clone(), move .Full { items: [], result_id: .Some("closed-main") }),
+                ]
+            })
+        }
+        if name == "unearned" {
+            return .Value(heme.WorkspaceDiagnosticReport {
+                items: [
+                    heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move .Full { items: [], result_id: .Some("ext-full") }),
+                    heme.DocumentDiagnostics.unversioned("untitled:ext2", move .Unchanged("unearned")),
+                ]
+            })
+        }
+    }
+    let answer = heme.WorkspaceDiagnosticReport {}
+    for uri in ws.documents.uris() {
+        let .Some(doc) = ws.documents.get(uri) else { continue }
+        if uri == PULL_MAIN {
+            let report = pull_model_inspect(mut s, doc, params.previous_result_ids.get_view(uri))
+            answer.items.push(doc.diagnostics(move report))
+        } else {
+            answer.items.push(doc.diagnostics(move .Full {
+                items: [pull_model_finding(doc)], result_id: .Some("peer:v${doc.version()}")
+            }))
+        }
+    }
+    answer.items.push(heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move .Full { items: [], result_id: .Some("ext-full") }))
+    .Value(move answer)
+}
+
+priv fn pull_open_msg(uri: str, version: i32, text: str) -> str {
+    let u = std.json.encode(uri)
+    let t = std.json.encode(text)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":$u,\"languageId\":\"test\",\"version\":$version,\"text\":$t}}}"
+}
+
+priv fn pull_change_msg(uri: str, version: i32, changes: str) -> str {
+    let u = std.json.encode(uri)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":$u,\"version\":$version},\"contentChanges\":$changes}}"
+}
+
+priv fn pull_close_msg(uri: str) -> str {
+    let u = std.json.encode(uri)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":$u}}}"
+}
+
+priv fn pull_doc_req(uri: str, previous: Option<str>, identifier: Option<str>, with_partial: bool) -> str {
+    let u = std.json.encode(uri)
+    let extra = ""
+    if previous is .Some(prev) { extra.push(",\"previousResultId\":${std.json.encode(prev)}") }
+    if identifier is .Some(id) { extra.push(",\"identifier\":${std.json.encode(id)}") }
+    if with_partial { extra.push(r#","partialResultToken":"doc-tok""#) }
+    "{\"jsonrpc\":\"2.0\",\"id\":\"pd-1\",\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":$u}$extra}}"
+}
+
+priv fn pull_ws_req(previous: Option<(str, str)>, identifier: Option<str>, partial_json: Option<str>) -> str {
+    let prev_json = if previous is .Some((uri, val)) {
+        "[{\"uri\":${std.json.encode(uri)},\"value\":${std.json.encode(val)}}]"
+    } else { "[]" }
+    let extra = ""
+    if identifier is .Some(id) { extra.push(",\"identifier\":${std.json.encode(id)}") }
+    if partial_json is .Some(tok) { extra.push(",\"partialResultToken\":$tok") }
+    "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":$prev_json$extra}}"
+}
+
+priv fn pull_model_start() -> heme.Server<PullModelService> fails { heme.ProtocolError } {
+    let handlers = heme.Handlers<PullModelService> {
+        language_ids: ["test"]
+        pull: heme.PullHandlers {
+            identifier: .Some("proof")
+            inter_file_dependencies: true
+            partial_batch_size: 1
+            document: .Some(pull_model_doc)
+            workspace: .Some(pull_model_workspace)
+        }
+    }
+    let server = heme.Server.new(move PullModelService {}, move handlers)
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":$PULL_MODEL_CAPS}}"
+    assert server.handle(init)?.len() == 1
+    assert server.handle(payload(.Initialized))?.is_empty()
+    assert server.handle(pull_open_msg(PULL_MAIN, 1, PULL_TEXT_BASE))?.is_empty()
+    assert server.handle(pull_open_msg(PULL_PEER, 1, PULL_PEER_BASE))?.is_empty()
+    server
+}
+
+priv fn pull_check_diag_item(item: std.json.Cursor, expected_text: str, expected_version: i32) -> bool
+    fails { std.json.Bad } {
+    let d = item.decode<heme.Diagnostic>()?
+    d.message == expected_text && d.data_json == "$expected_version" &&
+        d.code_description.is_some() && d.related_information.len() == 1 &&
+        d.tags == [heme.DiagnosticTag.Deprecated]
+}
+
+priv fn pull_check_related(result: std.json.Cursor, peer_text: str, peer_version: i32) -> bool
+    fails { std.json.Bad } {
+    let .Some(rel) = result.get_field("relatedDocuments")? else { return false }
+    let saw_peer = false
+    let saw_ext = false
+    while rel.next_field()? is .Some(member) {
+        if member.key_eq(PULL_PEER) {
+            if saw_peer { return false }
+            saw_peer = true
+            let peer = member.value
+            if peer.get_field("version")?.is_some() { return false }
+            if peer.field("kind")?.as_str()? != "full" { return false }
+            if peer.field("resultId")?.as_str()? != "peer:v$peer_version" { return false }
+            let items = peer.field("items")?
+            let .Some(first) = items.next_elem()? else { return false }
+            if items.next_elem()?.is_some() { return false }
+            if !pull_check_diag_item(first, peer_text, peer_version)? { return false }
+        } else if member.key_eq(PULL_EXT) {
+            if saw_ext { return false }
+            saw_ext = true
+            let ext = member.value
+            if ext.get_field("version")?.is_some() { return false }
+            if ext.get_field("items")?.is_some() { return false }
+            if ext.field("kind")?.as_str()? != "unchanged" { return false }
+            if ext.field("resultId")?.as_str()? != "ext" { return false }
+        } else {
+            return false
+        }
+    }
+    saw_peer && saw_ext
+}
+
+priv fn pull_check_error(raw: std.bytes.Bytes, expect_string_id: bool) -> Option<i64> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    if root.field("jsonrpc")?.as_str()? != "2.0" { return .None }
+    if root.get_field("method")?.is_some() || root.get_field("result")?.is_some() { return .None }
+    let id = root.field("id")?
+    if expect_string_id {
+        if id.as_str()? != "pd-1" { return .None }
+    } else if id.as_i64()? != 42 { return .None }
+    let err = root.field("error")?
+    if err.field("message")?.as_str()?.is_empty() { return .None }
+    .Some(err.field("code")?.as_i64()?)
+}
+
+priv fn pull_is_doc_log(raw: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    let note = std.json.Cursor.new(raw)
+    note.field("jsonrpc")?.as_str()? == "2.0" && note.get_field("id")?.is_none() &&
+        note.field("method")?.as_str()? == "window/logMessage" &&
+        note.field("params")?.field("message")?.as_str()? == "doc"
+}
+
+priv fn pull_check_doc_reply(messages: Vec<std.bytes.Bytes>, main_text: str, main_version: i32,
+    peer_text: str, peer_version: i32) -> (PullOutcome, Option<str>) fails { std.json.Bad } {
+    if messages.len() == 1 {
+        // Closed or invalidated document never invokes the provider (no logMessage).
+        if pull_check_error(messages[0], true)? is .Some(code) {
+            return if code == heme.CONTENT_MODIFIED.to_i64() { (.ContentModified, .None) } else { (.Unexpected, .None) }
+        }
+        let root = std.json.Cursor.new(messages[0])
+        if root.field("jsonrpc")?.as_str()? != "2.0" || root.field("id")?.as_str()? != "pd-1" {
+            return (.Unexpected, .None)
+        }
+        if root.get_field("error")?.is_some() { return (.Unexpected, .None) }
+        let res = root.field("result")?
+        let empty_items = res.field("items")?
+        let empty = res.field("kind")?.as_str()? == "full" &&
+            res.get_field("resultId")?.is_none() &&
+            res.get_field("relatedDocuments")?.is_none() &&
+            empty_items.next_elem()?.is_none()
+        return if empty { (.DocEmpty, .None) } else { (.Unexpected, .None) }
+    }
+    if messages.len() != 2 || !pull_is_doc_log(messages[0])? { return (.Unexpected, .None) }
+    if pull_check_error(messages[1], true)? is .Some(code) {
+        return if code == -32603 { (.InternalError, .None) } else { (.Unexpected, .None) }
+    }
+    let root = std.json.Cursor.new(messages[1])
+    if root.field("jsonrpc")?.as_str()? != "2.0" || root.field("id")?.as_str()? != "pd-1" {
+        return (.Unexpected, .None)
+    }
+    let res = root.field("result")?
+    if !pull_check_related(res, peer_text, peer_version)? { return (.Unexpected, .None) }
+    let kind = res.field("kind")?.as_str()?
+    let .Some(id_cur) = res.get_field("resultId")? else { return (.Unexpected, .None) }
+    let result_id = id_cur.as_str()?
+    if result_id.is_empty() { return (.Unexpected, .None) }
+    if kind == "unchanged" {
+        if res.get_field("items")?.is_some() { return (.Unexpected, .None) }
+        return (.DocUnchanged, .Some(result_id))
+    }
+    if kind == "full" {
+        let items = res.field("items")?
+        let .Some(first) = items.next_elem()? else { return (.Unexpected, .None) }
+        if items.next_elem()?.is_some() { return (.Unexpected, .None) }
+        if !pull_check_diag_item(first, main_text, main_version)? { return (.Unexpected, .None) }
+        return (.DocFull, .Some(result_id))
+    }
+    (.Unexpected, .None)
+}
+
+priv fn pull_check_ws_reply(messages: Vec<std.bytes.Bytes>, main_text: str, main_version: i32,
+    peer_text: str, peer_version: i32) -> (PullOutcome, Option<str>) fails { std.json.Bad } {
+    if messages.len() != 1 { return (.Unexpected, .None) }
+    let root = std.json.Cursor.new(messages[0])
+    if root.field("jsonrpc")?.as_str()? != "2.0" || root.field("id")?.as_i64()? != 42 {
+        return (.Unexpected, .None)
+    }
+    if root.get_field("error")?.is_some() { return (.Unexpected, .None) }
+    let items = root.field("result")?.field("items")?
+    let saw_main = false
+    let saw_peer = false
+    let saw_ext = false
+    let main_outcome = PullOutcome.WsOmitted
+    let main_id: Option<str> = .None
+    while items.next_elem()? is .Some(entry) {
+        let uri = entry.field("uri")?.as_str()?
+        if uri == PULL_MAIN {
+            if saw_main { return (.Unexpected, .None) }
+            saw_main = true
+            if entry.field("version")?.as_i64()? != main_version.to_i64() { return (.Unexpected, .None) }
+            let kind = entry.field("kind")?.as_str()?
+            let id = entry.field("resultId")?.as_str()?
+            if id.is_empty() { return (.Unexpected, .None) }
+            if kind == "unchanged" {
+                if entry.get_field("items")?.is_some() { return (.Unexpected, .None) }
+                main_outcome = .WsUnchanged
+                main_id = .Some(id)
+            } else if kind == "full" {
+                let diags = entry.field("items")?
+                let .Some(first) = diags.next_elem()? else { return (.Unexpected, .None) }
+                if diags.next_elem()?.is_some() { return (.Unexpected, .None) }
+                if !pull_check_diag_item(first, main_text, main_version)? { return (.Unexpected, .None) }
+                main_outcome = .WsFull
+                main_id = .Some(id)
+            } else {
+                return (.Unexpected, .None)
+            }
+        } else if uri == PULL_PEER {
+            if saw_peer { return (.Unexpected, .None) }
+            saw_peer = true
+            if entry.field("version")?.as_i64()? != peer_version.to_i64() { return (.Unexpected, .None) }
+            if entry.field("kind")?.as_str()? != "full" { return (.Unexpected, .None) }
+            if entry.field("resultId")?.as_str()? != "peer:v$peer_version" { return (.Unexpected, .None) }
+            let diags = entry.field("items")?
+            let .Some(first) = diags.next_elem()? else { return (.Unexpected, .None) }
+            if diags.next_elem()?.is_some() { return (.Unexpected, .None) }
+            if !pull_check_diag_item(first, peer_text, peer_version)? { return (.Unexpected, .None) }
+        } else if uri == PULL_EXT {
+            if saw_ext { return (.Unexpected, .None) }
+            saw_ext = true
+            entry.field("version")?.as_null()?
+            if entry.field("kind")?.as_str()? != "full" { return (.Unexpected, .None) }
+            if entry.field("resultId")?.as_str()? != "ext-full" { return (.Unexpected, .None) }
+            let ext_items = entry.field("items")?
+            if ext_items.next_elem()?.is_some() { return (.Unexpected, .None) }
+        } else {
+            return (.Unexpected, .None)
+        }
+    }
+    if !saw_peer || !saw_ext { return (.Unexpected, .None) }
+    (main_outcome, main_id)
+}
+
+priv fn pull_check_ws_stream(messages: Vec<std.bytes.Bytes>, expect_int_token: bool, expect_token: str,
+    expect_main_version: Option<i32>, expect_main_id: str) -> PullOutcome fails { std.json.Bad } {
+    if messages.len() == 1 {
+        let .Some(code) = pull_check_error(messages[0], false)? else { return .Unexpected }
+        if code == heme.CONTENT_MODIFIED.to_i64() { return .ContentModified }
+        if code == -32603 { return .InternalError }
+        return .Unexpected
+    }
+    if messages.len() != 3 { return .Unexpected }
+    for i in 0..2 {
+        let note = std.json.Cursor.new(messages[i])
+        if note.field("jsonrpc")?.as_str()? != "2.0" || note.get_field("id")?.is_some() ||
+            note.field("method")?.as_str()? != "$/progress" {
+            return .Unexpected
+        }
+        let params = note.field("params")?
+        if expect_int_token {
+            if params.field("token")?.as_i64()? != 7 { return .Unexpected }
+        } else if params.field("token")?.as_str()? != expect_token {
+            return .Unexpected
+        }
+        let items = params.field("value")?.field("items")?
+        let .Some(entry) = items.next_elem()? else { return .Unexpected }
+        if items.next_elem()?.is_some() { return .Unexpected }
+        if i == 0 {
+            if entry.field("uri")?.as_str()? != PULL_EXT { return .Unexpected }
+            entry.field("version")?.as_null()?
+        } else {
+            if entry.field("uri")?.as_str()? != PULL_MAIN { return .Unexpected }
+            if entry.field("resultId")?.as_str()? != expect_main_id { return .Unexpected }
+            if expect_main_version is .Some(v) {
+                if entry.field("version")?.as_i64()? != v.to_i64() { return .Unexpected }
+            } else {
+                entry.field("version")?.as_null()?
+            }
+        }
+    }
+    let fin = std.json.Cursor.new(messages[2])
+    if fin.field("jsonrpc")?.as_str()? != "2.0" || fin.field("id")?.as_i64()? != 42 ||
+        fin.get_field("error")?.is_some() {
+        return .Unexpected
+    }
+    let fin_items = fin.field("result")?.field("items")?
+    if fin_items.next_elem()?.is_some() { return .Unexpected }
+    .WsStreamed
+}
+
+priv fn pull_observe_doc(docs: heme.Documents) -> (PullDoc, bool) {
+    if docs.needs_refresh(PULL_MAIN) {
+        if docs.get(PULL_MAIN).is_some() || docs.version(PULL_MAIN).is_none() { return (.Unrecognized, false) }
+        return (.Invalid, false)
+    }
+    let .Some(doc) = docs.get(PULL_MAIN) else {
+        return if docs.version(PULL_MAIN).is_none() { (.Closed, false) } else { (.Unrecognized, false) }
+    }
+    let valid_text = doc.text() == PULL_TEXT_BASE || doc.text() == PULL_TEXT_ALT
+    if !valid_text || doc.language_id() != "test" { return (.Unrecognized, false) }
+    (.Live, doc.version() == 1)
+}
+
+@derive(Copy, Eq)
+priv enum PullFault {
+    None,
+    ReopenAcceptsSaved,
+    UnversionedAcceptsInvalid,
+    UnearnedWsAccepted,
+    InvalidDocReturnsEmpty,
+}
+
+priv struct PullSut {
+    initial: heme.Server<PullModelService>
+    server: heme.Server<PullModelService>
+    main_version: i32 = 1
+    main_alt: bool = false
+    peer_version: i32 = 1
+    peer_alt: bool = false
+    saved_id: Option<str> = .None
+    saved_snap: Option<heme.SnapshotId> = .None
+    last: PullOutcome = .Silent
+    fault: PullFault = .None
+}
+
+priv fn pull_current_text(s: PullSut) -> str {
+    if s.main_alt { PULL_TEXT_ALT } else { PULL_TEXT_BASE }
+}
+
+priv fn pull_current_peer_text(s: PullSut) -> str {
+    if s.peer_alt { PULL_PEER_ALT } else { PULL_PEER_BASE }
+}
+
+priv fn pull_check_warning(messages: Vec<std.bytes.Bytes>) -> bool fails { std.json.Bad } {
+    if messages.len() != 1 { return false }
+    let note = std.json.Cursor.new(messages[0])
+    note.field("jsonrpc")?.as_str()? == "2.0" && note.get_field("id")?.is_none() &&
+        note.field("method")?.as_str()? == "window/showMessage" &&
+        note.field("params")?.field("type")?.as_i64()? == 2
+}
+
+impl verify.Sut<PullState, PullEvent> for PullSut {
+    fn reset(mut s: Self) {
+        s.server = s.initial.clone()
+        s.main_version = 1
+        s.main_alt = false
+        s.peer_version = 1
+        s.peer_alt = false
+        s.saved_id = .None
+        s.saved_snap = .None
+        s.last = .Silent
+    }
+
+    fn apply(mut s: Self, event: PullEvent) fails { verify.Refused } {
+        let (doc_before, is_v1_before) = pull_observe_doc(s.server.documents())
+        let main_text = pull_current_text(s)
+        let peer_text = pull_current_peer_text(s)
+        match event {
+            .Open => {
+                let .Ok(out) = try s.server.handle(pull_open_msg(PULL_MAIN, 1, PULL_TEXT_BASE)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if doc_before is .Closed {
+                    s.main_version = 1
+                    s.main_alt = false
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .Edit => {
+                let next_v = s.main_version + 1
+                let changes = if !(doc_before is .Live) || !s.main_alt {
+                    r#"[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"text":"X"}]"#
+                } else {
+                    r#"[{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"text":"🔬"}]"#
+                }
+                let .Ok(out) = try s.server.handle(pull_change_msg(PULL_MAIN, next_v, changes)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if doc_before is .Live {
+                    s.main_version = next_v
+                    s.main_alt = !s.main_alt
+                } else if doc_before is .Invalid {
+                    s.main_version = next_v
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .EditPeer => {
+                let next_v = s.peer_version + 1
+                let next_text = if s.peer_alt { PULL_PEER_BASE } else { PULL_PEER_ALT }
+                let changes = "[{\"text\":${std.json.encode(next_text)}}]"
+                let .Ok(out) = try s.server.handle(pull_change_msg(PULL_PEER, next_v, changes)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.peer_version = next_v
+                s.peer_alt = !s.peer_alt
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .Invalidate => {
+                let next_v = s.main_version + 1
+                // Split the UTF-16 surrogate pair in "a🔬b", or target an out-of-range line in "aXb".
+                let changes = if !s.main_alt {
+                    r#"[{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"text":"!"}]"#
+                } else {
+                    r#"[{"range":{"start":{"line":5,"character":0},"end":{"line":5,"character":0}},"text":"!"}]"#
+                }
+                let .Ok(out) = try s.server.handle(pull_change_msg(PULL_MAIN, next_v, changes)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if doc_before is .Live {
+                    s.main_version = next_v
+                    s.last = if pull_check_warning(out) ?? false { .Silent } else { .Unexpected }
+                } else {
+                    if doc_before is .Invalid { s.main_version = next_v }
+                    s.last = if out.is_empty() { .Silent } else { .Unexpected }
+                }
+            },
+            .Recover => {
+                let next_v = s.main_version + 1
+                let changes = "[{\"text\":${std.json.encode(PULL_TEXT_BASE)}}]"
+                let .Ok(out) = try s.server.handle(pull_change_msg(PULL_MAIN, next_v, changes)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if doc_before is .Live | .Invalid {
+                    s.main_version = next_v
+                    s.main_alt = false
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .Close => {
+                let .Ok(out) = try s.server.handle(pull_close_msg(PULL_MAIN)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .PullDoc | .PullDocWrong | .PullDocUnearned => {
+                let prev: Option<str> = match event {
+                    .PullDoc => s.saved_id.clone(),
+                    .PullDocWrong => .Some(PULL_WRONG_ID),
+                    _ => .None,
+                }
+                let ident: Option<str> = if event is .PullDocUnearned { .Some("unearned") } else { .None }
+                let req = pull_doc_req(PULL_MAIN, prev, ident, true)
+                let .Ok(out) = try s.server.handle(req) else {
+                    s.last = .Unexpected
+                    return
+                }
+                let (outcome, result_id) = pull_check_doc_reply(out, main_text, s.main_version,
+                    peer_text, s.peer_version) ?? (PullOutcome.Unexpected, Option.None)
+                if outcome is .DocFull {
+                    let .Some(new_id) = result_id else { s.last = .Unexpected; return }
+                    let .Some(live_doc) = s.server.documents().get(PULL_MAIN) else { s.last = .Unexpected; return }
+                    if event is .PullDocWrong && new_id == PULL_WRONG_ID { s.last = .Unexpected; return }
+                    if s.saved_id is .Some(old_id) && new_id == old_id { s.last = .Unexpected; return }
+                    s.saved_id = .Some(new_id)
+                    s.saved_snap = .Some(live_doc.snapshot_id())
+                } else if outcome is .DocUnchanged {
+                    let .Some(same_id) = result_id else { s.last = .Unexpected; return }
+                    if s.saved_id != .Some(same_id) { s.last = .Unexpected; return }
+                }
+                s.last = outcome
+                if s.fault is .InvalidDocReturnsEmpty && event is .PullDoc && doc_before is .Invalid &&
+                    s.last is .ContentModified {
+                    s.last = .DocEmpty
+                }
+            },
+            .PullWs | .PullWsWrong => {
+                let prev: Option<(str, str)> = if event is .PullWsWrong {
+                    .Some((PULL_MAIN, PULL_WRONG_ID))
+                } else if s.saved_id is .Some(old_id) {
+                    .Some((PULL_MAIN, old_id.clone()))
+                } else { .None }
+                let .Ok(out) = try s.server.handle(pull_ws_req(prev, .None, .None)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                let (outcome, result_id) = pull_check_ws_reply(out, main_text, s.main_version,
+                    peer_text, s.peer_version) ?? (PullOutcome.Unexpected, Option.None)
+                if outcome is .WsFull {
+                    let .Some(new_id) = result_id else { s.last = .Unexpected; return }
+                    let .Some(live_doc) = s.server.documents().get(PULL_MAIN) else { s.last = .Unexpected; return }
+                    if event is .PullWsWrong && new_id == PULL_WRONG_ID { s.last = .Unexpected; return }
+                    if s.saved_id is .Some(old_id) && new_id == old_id { s.last = .Unexpected; return }
+                    s.saved_id = .Some(new_id)
+                    s.saved_snap = .Some(live_doc.snapshot_id())
+                } else if outcome is .WsUnchanged {
+                    let .Some(same_id) = result_id else { s.last = .Unexpected; return }
+                    if s.saved_id != .Some(same_id) { s.last = .Unexpected; return }
+                }
+                s.last = outcome
+            },
+            .PullWsSaved => {
+                if s.saved_snap.is_none() { fail verify.Refused {} }
+                let .Ok(out) = try s.server.handle(pull_ws_req(.None, .Some("saved"), .Some("7"))) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = pull_check_ws_stream(out, true, "", .Some(s.main_version), "saved") ?? .Unexpected
+                let reopened = doc_before is .Live && is_v1_before &&
+                    (s.saved_snap is .Some(snap) && s.server.documents().lookup(snap).is_none())
+                if s.fault is .ReopenAcceptsSaved && reopened && s.last is .ContentModified {
+                    s.last = .WsStreamed
+                }
+            },
+            .PullWsUnversioned => {
+                let .Ok(out) = try s.server.handle(pull_ws_req(.None, .Some("unversioned"), .Some("\"ws-unv\""))) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = pull_check_ws_stream(out, false, "ws-unv", .None, "closed-main") ?? .Unexpected
+                if s.fault is .UnversionedAcceptsInvalid && doc_before is .Invalid && s.last is .ContentModified {
+                    s.last = .WsStreamed
+                }
+            },
+            .PullWsUnearned => {
+                let .Ok(out) = try s.server.handle(pull_ws_req(.None, .Some("unearned"), .Some("\"ws-bad\""))) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = pull_check_ws_stream(out, false, "ws-bad", .None, "unearned") ?? .Unexpected
+                if s.fault is .UnearnedWsAccepted && s.last is .InternalError {
+                    s.last = .WsStreamed
+                }
+            },
+        }
+    }
+
+    // Derive document status and snapshot freshness from Heme's public
+    // Documents view (needs_refresh, get, version, lookup).
+    fn observe(s: Self) -> PullState {
+        if s.last is .Unexpected {
+            return PullState { doc: .Unrecognized, cache: .None, last: .Unexpected }
+        }
+        let docs = s.server.documents()
+        let (doc, is_v1) = pull_observe_doc(docs)
+        let .Some(snap) = s.saved_snap else {
+            return PullState { doc, cache: .None, last: s.last }
+        }
+        let cache: PullCache = match doc {
+            .Closed | .Invalid => .Stale,
+            .Live => if docs.lookup(snap).is_some() { .Fresh } else if is_v1 { .Reopened } else { .Stale },
+            .Unrecognized => .None,
+        }
+        PullState { doc, cache, last: s.last }
+    }
+}
+
+priv fn pull_diagnostics_coverage() -> heme.ReplayCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError } {
+    let spec = verify.spec<PullModel, PullState, PullEvent>(PullModel {})
+    let space = spec.explore(.{ name: "pull_diagnostics", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 36
+    assert space.generated_edges() == 492
+    let server = pull_model_start()?
+    let sut = PullSut { initial: server.clone(), server }
+    heme.replay_graph("pull_diagnostics", spec, space, mut sut, [
+        ("primary full report caches result id", { s, e, t =>
+            s.doc is .Live && s.cache is .None && e is .PullDoc && t.cache is .Fresh && t.last is .DocFull
+        }),
+        ("primary matching id returns unchanged", { s, e, t =>
+            s.doc is .Live && s.cache is .Fresh && e is .PullDoc && t.cache is .Fresh && t.last is .DocUnchanged
+        }),
+        ("primary wrong id refreshes full report", { s, e, t =>
+            s.doc is .Live && s.cache is .Fresh && e is .PullDocWrong && t.cache is .Fresh && t.last is .DocFull
+        }),
+        ("primary stale id after edit refreshes", { s, e, t =>
+            s.doc is .Live && s.cache is .Stale && e is .PullDoc && t.cache is .Fresh && t.last is .DocFull
+        }),
+        ("primary reopened document refreshes at version one", { s, e, t =>
+            s.doc is .Live && s.cache is .Reopened && e is .PullDoc && t.cache is .Fresh && t.last is .DocFull
+        }),
+        ("primary unearned unchanged rejected", { s, e, t =>
+            s.doc is .Live && e is .PullDocUnearned && t.last is .InternalError
+        }),
+        ("closed primary returns empty full report", { s, e, t =>
+            s.doc is .Closed && s.cache is .Stale && e is .PullDoc && t.last is .DocEmpty
+        }),
+        ("invalidated primary rejected before provider", { s, e, t =>
+            s.doc is .Invalid && e is .PullDoc && t.last is .ContentModified
+        }),
+        ("sibling edit preserves cached snapshot", { s, e, t =>
+            s.doc is .Live && s.cache is .Fresh && e is .EditPeer && t.cache is .Fresh
+        }),
+        ("workspace matching id returns unchanged", { s, e, t =>
+            s.doc is .Live && s.cache is .Fresh && e is .PullWs && t.cache is .Fresh && t.last is .WsUnchanged
+        }),
+        ("workspace wrong id refreshes full report", { s, e, t =>
+            s.doc is .Live && s.cache is .Fresh && e is .PullWsWrong && t.cache is .Fresh && t.last is .WsFull
+        }),
+        ("workspace omits invalidated document", { s, e, t =>
+            s.doc is .Invalid && e is .PullWs && t.last is .WsOmitted
+        }),
+        ("workspace streams live saved snapshot", { s, e, t =>
+            s.doc is .Live && s.cache is .Fresh && e is .PullWsSaved && t.last is .WsStreamed
+        }),
+        ("workspace rejects reopened snapshot before streaming", { s, e, t =>
+            s.doc is .Live && s.cache is .Reopened && e is .PullWsSaved && t.last is .ContentModified
+        }),
+        ("workspace accepts unversioned closed document", { s, e, t =>
+            s.doc is .Closed && e is .PullWsUnversioned && t.last is .WsStreamed
+        }),
+        ("workspace rejects unversioned invalidated document", { s, e, t =>
+            s.doc is .Invalid && e is .PullWsUnversioned && t.last is .ContentModified
+        }),
+        ("workspace rejects unearned unchanged before streaming", { s, e, t =>
+            s.doc is .Live && e is .PullWsUnearned && t.last is .InternalError
+        }),
+        ("full update recovers invalidated document", { s, e, t =>
+            s.doc is .Invalid && s.cache is .Stale && e is .Recover && t.doc is .Live && t.cache is .Stale
+        }),
+    ])
+}
+
+@tag("model")
+test "pull diagnostics conform across result ids, edits, reopen, invalidation and workspace streams" {
+    let cov = pull_diagnostics_coverage()?
+    assert cov.states == 36 && cov.edges == 492 && cov.depth == 4 && cov.goals.len() == 18
+}
+
+@tag("model")
+test "pull diagnostics fault for reopened snapshot produces exact shortest counterexample" {
+    let spec = verify.spec<PullModel, PullState, PullEvent>(PullModel {})
+    let space = spec.explore(.{ name: "pull_diagnostics", deadlock: true })
+    let server = pull_model_start()?
+    let sut = PullSut { initial: server.clone(), server, fault: .ReopenAcceptsSaved }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut sut, .{ name: "reopened snapshot accepted" }) else {
+        std.test.fail_msg("Expected a reopened snapshot counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [PullEvent.PullDoc, PullEvent.Close, PullEvent.Open, PullEvent.PullWsSaved]
+}
+
+@tag("model")
+test "pull diagnostics fault for unversioned invalidated target produces exact shortest counterexample" {
+    let spec = verify.spec<PullModel, PullState, PullEvent>(PullModel {})
+    let space = spec.explore(.{ name: "pull_diagnostics", deadlock: true })
+    let server = pull_model_start()?
+    let sut = PullSut { initial: server.clone(), server, fault: .UnversionedAcceptsInvalid }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut sut, .{ name: "unversioned invalidated accepted" }) else {
+        std.test.fail_msg("Expected an unversioned invalidated counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [PullEvent.Invalidate, PullEvent.PullWsUnversioned]
+}
+
+@tag("model")
+test "pull diagnostics fault for unearned workspace unchanged produces exact shortest counterexample" {
+    let spec = verify.spec<PullModel, PullState, PullEvent>(PullModel {})
+    let space = spec.explore(.{ name: "pull_diagnostics", deadlock: true })
+    let server = pull_model_start()?
+    let sut = PullSut { initial: server.clone(), server, fault: .UnearnedWsAccepted }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut sut, .{ name: "unearned workspace unchanged accepted" }) else {
+        std.test.fail_msg("Expected an unearned workspace unchanged counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [PullEvent.PullWsUnearned]
+}
+
+@tag("model")
+test "pull diagnostics fault for invalidated primary doc produces exact shortest counterexample" {
+    let spec = verify.spec<PullModel, PullState, PullEvent>(PullModel {})
+    let space = spec.explore(.{ name: "pull_diagnostics", deadlock: true })
+    let server = pull_model_start()?
+    let sut = PullSut { initial: server.clone(), server, fault: .InvalidDocReturnsEmpty }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut sut, .{ name: "invalidated primary returns empty" }) else {
+        std.test.fail_msg("Expected an invalidated primary doc counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [PullEvent.Invalidate, PullEvent.PullDoc]
+}
+
+priv struct PullEdgeService {
+    saved_peer: Option<heme.Document> = .None
+}
+
+// Companion regression coverage for protocol boundaries kept outside the finite
+// model alphabet: application-owned unchanged replies on mismatched IDs,
+// related-document target collisions/staleness/capability opt-out, unversioned
+// workspace unchanged with matching previousResultIds, duplicate previousResultIds,
+// empty-string IDs and language-filtered targets.
+@tag("model")
+test "pull diagnostics regression covers app-owned result ids, related guards and edge inputs" {
+    let handlers = heme.Handlers<PullEdgeService> {
+        language_ids: ["test"]
+        pull: heme.PullHandlers {
+            identifier: .Some("edge")
+            partial_batch_size: 1
+            document: .Some({ mut s, ctx, params, mut client =>
+                client.log_message(.Info, "edge-doc")
+                match params.request.identifier ?? "" {
+                    // Application explicitly chooses Unchanged even when previousResultId differs:
+                    // Heme owns only the presence check, not application caching semantics.
+                    "app-unchanged" => return heme.Answer.Value(heme.DocumentDiagnosticReport {
+                        report: .Unchanged("app-owned-id")
+                    }),
+                    "dup-primary" => return heme.Answer.Value(heme.DocumentDiagnosticReport {
+                        report: .Full { items: [], result_id: .Some("p") }
+                        related_documents: [ctx.document.diagnostics(move .Full { items: [], result_id: .Some("dup") })]
+                    }),
+                    "save-peer" => {
+                        if ctx.workspace.documents.get(PULL_PEER) is .Some(peer) {
+                            s.saved_peer = .Some(peer.to_owned())
+                        }
+                        return heme.Answer.Value(heme.DocumentDiagnosticReport {
+                            report: .Full { items: [], result_id: .Some("saved-peer") }
+                        })
+                    },
+                    "stale-peer" => {
+                        let .Some(old_peer) = s.saved_peer else {
+                            return heme.Answer.Error { code: heme.REQUEST_FAILED, message: "Missing peer" }
+                        }
+                        return heme.Answer.Value(heme.DocumentDiagnosticReport {
+                            report: .Full { items: [], result_id: .Some("p") }
+                            related_documents: [old_peer.diagnostics(move .Full { items: [], result_id: .Some("old") })]
+                        })
+                    },
+                    "unv-peer" => return heme.Answer.Value(heme.DocumentDiagnosticReport {
+                        report: .Full { items: [], result_id: .Some("p") }
+                        related_documents: [heme.DocumentDiagnostics.unversioned(PULL_PEER.clone(), move .Full {
+                            items: [], result_id: .Some("u")
+                        })]
+                    }),
+                    "empty-id" => {
+                        let rep: heme.DiagnosticReport = if params.previous_result_id == .Some("") {
+                            .Unchanged("")
+                        } else { .Full { items: [], result_id: .Some("") } }
+                        return heme.Answer.Value(heme.DocumentDiagnosticReport { report: move rep })
+                    },
+                    _ => heme.Answer.Empty,
+                }
+            })
+            workspace: .Some({ mut _s, _ws, params, mut _client =>
+                match params.request.identifier ?? "" {
+                    // Application returns Unchanged with a distinct ID whenever the URI is present
+                    // in previousResultIds, including for an unversioned closed document.
+                    "app-unchanged" => heme.Answer.Value(heme.WorkspaceDiagnosticReport {
+                        items: [heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move .Unchanged("ws-app-owned"))]
+                    }),
+                    "empty-id" => {
+                        let rep: heme.DiagnosticReport = if params.previous_result_ids.get_view(PULL_EXT) == .Some("") {
+                            .Unchanged("")
+                        } else { .Full { items: [], result_id: .Some("") } }
+                        heme.Answer.Value(heme.WorkspaceDiagnosticReport {
+                            items: [heme.DocumentDiagnostics.unversioned(PULL_EXT.clone(), move rep)]
+                        })
+                    },
+                    _ => heme.Answer.Empty,
+                }
+            })
+        }
+    }
+    let server = heme.Server.new(move PullEdgeService {}, move handlers)
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":$PULL_MODEL_CAPS}}"
+    assert server.handle(init)?.len() == 1
+    assert server.handle(payload(.Initialized))?.is_empty()
+    assert server.handle(pull_open_msg(PULL_MAIN, 1, PULL_TEXT_BASE))?.is_empty()
+    assert server.handle(pull_open_msg(PULL_PEER, 1, PULL_PEER_BASE))?.is_empty()
+
+    // 1. Application-owned Unchanged is forwarded verbatim whenever previousResultId is supplied,
+    // even when the client sent a different/stale value.
+    let app_doc = server.handle(pull_doc_req(PULL_MAIN, .Some("stale-other"), .Some("app-unchanged"), false))?
+    assert app_doc.len() == 2
+    let app_doc_res = std.json.Cursor.new(app_doc[1]).field("result")?
+    assert app_doc_res.field("kind")?.as_str()? == "unchanged"
+    assert app_doc_res.field("resultId")?.as_str()? == "app-owned-id"
+    assert app_doc_res.get_field("items")?.is_none()
+
+    // Same for workspace/diagnostic on an unversioned closed document when URI is in previousResultIds.
+    let app_ws = server.handle(pull_ws_req(.Some((PULL_EXT, "different-id")), .Some("app-unchanged"), .None))?
+    assert app_ws.len() == 1
+    let ws_item = std.json.Cursor.new(app_ws[0]).field("result")?.field("items")?.index(0)?
+    assert ws_item.field("uri")?.as_str()? == PULL_EXT
+    ws_item.field("version")?.as_null()?
+    assert ws_item.field("kind")?.as_str()? == "unchanged"
+    assert ws_item.field("resultId")?.as_str()? == "ws-app-owned"
+    assert ws_item.get_field("items")?.is_none()
+
+    // 2. Empty-string resultId round-trips for both primary and workspace pulls.
+    let empty_doc = server.handle(pull_doc_req(PULL_MAIN, .Some(""), .Some("empty-id"), false))?
+    assert empty_doc.len() == 2
+    let empty_doc_res = std.json.Cursor.new(empty_doc[1]).field("result")?
+    assert empty_doc_res.field("kind")?.as_str()? == "unchanged" && empty_doc_res.field("resultId")?.as_str()?.is_empty()
+    let empty_ws = server.handle(pull_ws_req(.Some((PULL_EXT, "")), .Some("empty-id"), .None))?
+    assert empty_ws.len() == 1
+    let empty_ws_item = std.json.Cursor.new(empty_ws[0]).field("result")?.field("items")?.index(0)?
+    assert empty_ws_item.field("kind")?.as_str()? == "unchanged" && empty_ws_item.field("resultId")?.as_str()?.is_empty()
+
+    // 3. Related document duplicating primary URI fails with -32603.
+    let dup_rel = server.handle(pull_doc_req(PULL_MAIN, .None, .Some("dup-primary"), false))?
+    assert dup_rel.len() == 2 && pull_check_error(dup_rel[1], true)? == .Some(-32603)
+
+    // 4. Related document with stale snapshot (after edit or reopen) or unversioned open/invalidated peer fails with -32801.
+    assert server.handle(pull_doc_req(PULL_MAIN, .None, .Some("save-peer"), false))?.len() == 2
+    let unv_open_rel = server.handle(pull_doc_req(PULL_MAIN, .None, .Some("unv-peer"), false))?
+    assert unv_open_rel.len() == 2 && pull_check_error(unv_open_rel[1], true)? == .Some(heme.CONTENT_MODIFIED.to_i64())
+    assert server.handle(pull_close_msg(PULL_PEER))?.is_empty()
+    let unv_closed_rel = server.handle(pull_doc_req(PULL_MAIN, .None, .Some("unv-peer"), false))?
+    assert unv_closed_rel.len() == 2
+    assert std.json.Cursor.new(unv_closed_rel[1]).field("result")?.field("relatedDocuments")?.field(PULL_PEER)?.field("resultId")?.as_str()? == "u"
+    assert server.handle(pull_open_msg(PULL_PEER, 1, PULL_PEER_BASE))?.is_empty()
+    let stale_reopen_rel = server.handle(pull_doc_req(PULL_MAIN, .None, .Some("stale-peer"), false))?
+    assert stale_reopen_rel.len() == 2 && pull_check_error(stale_reopen_rel[1], true)? == .Some(heme.CONTENT_MODIFIED.to_i64())
+    // Invalidated peer also rejects unversioned related entry.
+    let bad_peer = pull_change_msg(PULL_PEER, 2, r#"[{"range":{"start":{"line":5,"character":0},"end":{"line":5,"character":0}},"text":"!"}]"#)
+    assert pull_check_warning(server.handle(bad_peer)?)?
+    let unv_inv_rel = server.handle(pull_doc_req(PULL_MAIN, .None, .Some("unv-peer"), false))?
+    assert unv_inv_rel.len() == 2 && pull_check_error(unv_inv_rel[1], true)? == .Some(heme.CONTENT_MODIFIED.to_i64())
+
+    // 5. Duplicate URIs in workspace previousResultIds fail with -32602 before provider execution.
+    let dup_prev = r#"{"jsonrpc":"2.0","id":42,"method":"workspace/diagnostic","params":{"previousResultIds":[{"uri":"untitled:ext","value":"a"},{"uri":"untitled:ext","value":"b"}]}}"#
+    let dup_prev_out = server.handle(dup_prev)?
+    assert dup_prev_out.len() == 1 && pull_check_error(dup_prev_out[0], false)? == .Some(heme.INVALID_PARAMS.to_i64())
+
+    // 6. Language-filtered document yields an empty full report without calling the provider,
+    // even when previousResultId is provided.
+    let foreign_open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:foreign","languageId":"plain","version":1,"text":"hi"}}}"#
+    assert server.handle(foreign_open)?.is_empty()
+    let filtered = server.handle(pull_doc_req("untitled:foreign", .Some("old"), .Some("app-unchanged"), false))?
+    assert filtered.len() == 1
+    let filt_res = std.json.Cursor.new(filtered[0]).field("result")?
+    let filt_items = filt_res.field("items")?
+    assert filt_res.field("kind")?.as_str()? == "full" && filt_res.get_field("resultId")?.is_none()
+    assert filt_res.get_field("relatedDocuments")?.is_none() && filt_items.next_elem()?.is_none()
+
+    // 7. When relatedDocumentSupport is false, Heme strips relatedDocuments completely
+    // (even when the provider populates related_documents).
+    let no_rel_handlers = heme.Handlers<PullModelService> {
+        language_ids: ["test"]
+        pull: heme.PullHandlers { document: .Some(pull_model_doc) }
+    }
+    let no_rel = heme.Server.new(move PullModelService {}, move no_rel_handlers)
+    assert no_rel.handle(payload(.Initialize))?.len() == 1
+    assert no_rel.handle(payload(.Initialized))?.is_empty()
+    assert no_rel.handle(pull_open_msg(PULL_MAIN, 1, PULL_TEXT_BASE))?.is_empty()
+    assert no_rel.handle(pull_open_msg(PULL_PEER, 1, PULL_PEER_BASE))?.is_empty()
+    let no_rel_out = no_rel.handle(pull_doc_req(PULL_MAIN, .None, .None, false))?
+    assert no_rel_out.len() == 2
+    let no_rel_res = std.json.Cursor.new(no_rel_out[1]).field("result")?
+    assert no_rel_res.field("kind")?.as_str()? == "full" && no_rel_res.get_field("relatedDocuments")?.is_none()
+}
