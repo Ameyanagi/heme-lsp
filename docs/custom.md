@@ -109,6 +109,9 @@ opt-in LSP feature:
   notifications are ignored silently.
 - **Exited**: all messages produce no output.
 
+[Request hooks](request-hooks.md) also surround registered custom requests, but never
+custom notifications.
+
 JSON-RPC envelope checks remain unchanged: `"params": null` is rejected with
 `-32600` on custom requests and ignored on custom notifications, duplicate
 decoded object keys fail with `-32602`, lone UTF-16 surrogates in parameters

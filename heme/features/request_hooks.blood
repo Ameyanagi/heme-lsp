@@ -1,0 +1,111 @@
+namespace heme
+
+/// The registered request that a hook is looking at.
+@derive(Copy)
+pub struct RequestInfo {
+    /// The exact wire method, such as "textDocument/hover".
+    pub method: view str
+}
+
+/// Decline a request with one JSON-RPC error. Its provider does not run.
+@derive(Eq, Show)
+pub struct RequestDecline {
+    pub message: str
+    pub code: i32 = REQUEST_FAILED
+    pub data: Option<JsonValue> = .None
+}
+
+/// How dispatch ended. This describes the response Heme built, not whether the
+/// editor received it. A later cancellation can still replace that response.
+@derive(Copy, Eq, Show)
+pub enum RequestOutcome {
+    /// A successful result, including null.
+    Answered
+    /// An error from the provider, or from Heme's checks of the parameters,
+    /// the document or the provider's result.
+    Failed { code: i32 }
+    /// The before hook declined the request with this error.
+    Declined { code: i32 }
+    /// A worker now owns the request. Its result is not reported here, and may
+    /// already have been sent.
+    HandedOff
+    /// A read was cancelled or given up after the before hook allowed it and
+    /// before a worker could own it. The editor already has its error.
+    Cancelled
+}
+
+/// Optional callbacks around every registered request in a ready session. They
+/// run on the service thread, strictly in pairs, with only the provider in
+/// between. Neither has a Client. See docs/request-hooks.md.
+@derive(Copy)
+pub struct RequestHooks<S> {
+    /// Allow or decline a request before its parameters are parsed.
+    pub before: Option<fn(mut S, Workspace, RequestInfo) -> Result<(), RequestDecline>> = .None
+    /// Observe the outcome of each request that reached before. It also runs
+    /// for declined requests, and works without a before hook.
+    pub after: Option<fn(mut S, Workspace, RequestInfo, RequestOutcome) -> ()> = .None
+}
+
+pub fn RequestHooks.new<S: ?Discard>() -> RequestHooks<S> { RequestHooks {} }
+
+pub fn RequestHooks.enabled<S: ?Discard>(hooks: RequestHooks<S>) -> bool {
+    hooks.before.is_some() || hooks.after.is_some()
+}
+
+// Ask the same resolvers as dispatch_provider. Add a new provider family to
+// both. Only a server with hooks pays for this second lookup.
+priv fn request_registered<S: std.Storable>(server: Server<S>, client: Client, method: str) -> bool {
+    let handlers = server.handlers
+    let prefs = server.presentation
+    read_method(server.reads, method).is_some() || resolve_query(handlers, method, prefs).is_some() ||
+        semantic_query(handlers.semantic, method).is_some() || pull_query(handlers.pull, method).is_some() ||
+        resolution_query(prefs.resolution, method).is_some() ||
+        (method == "textDocument/inlineCompletion" && handlers.inline_completion.is_some()) ||
+        (method == "textDocument/rangesFormatting" && offers_ranges(handlers, prefs)) ||
+        assist_query(handlers.assists, method).is_some() ||
+        project_query(handlers.project, client.workspace_symbols, method).is_some() ||
+        structure_query(handlers.structure, method).is_some() ||
+        hierarchy_query(handlers.structure, method).is_some() || handlers.custom.has_request(method)
+}
+
+// True after writing the hook's error.
+priv fn declined<S: std.Storable>(mut service: S, hooks: RequestHooks<S>, workspace: Workspace, info: RequestInfo,
+    id: jsonrpc.Id, mut out: std.bytes.Bytes) -> bool {
+    let .Some(before) = hooks.before else { return false }
+    let .Err(refusal) = before(mut service, workspace, info) else { return false }
+    reject_answer(id, refusal.code, refusal.message, refusal.data, mut out)
+    true
+}
+
+// Stop at the key of the result, so its size does not matter.
+priv fn response_error(out: std.bytes.Bytes) -> Option<i32> fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(out)
+    while fields.next_field()? is .Some(field) {
+        if std.bytes.of_str("result") == field.key_raw { return .None }
+        if std.bytes.of_str("error") == field.key_raw { return .Some(field.value.field("code")?.decode<i32>()?) }
+    }
+    .None
+}
+
+priv fn response_outcome(out: std.bytes.Bytes, refused: bool) -> RequestOutcome {
+    let .Some(code) = response_error(out) ?? .Some(jsonrpc.ERR_INTERNAL_ERROR) else { return .Answered }
+    if refused { .Declined(code) } else { .Failed(code) }
+}
+
+// The phase, envelope and id have been checked. Always writes one response.
+priv fn hooked_request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request,
+    runtime: Option<view CallbackRuntime>, mut out: std.bytes.Bytes, mut client: Client) {
+    if !request_registered(server, client, req.method) {
+        reject(req.id, jsonrpc.ERR_METHOD_NOT_FOUND, "Method not found", mut out)
+        return
+    }
+    let hooks = server.handlers.requests
+    let info = RequestInfo { method: req.method }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+    let refused = declined(mut server.service, hooks, workspace, info, req.id, mut out)
+    if !refused { answer_request(mut server, req, runtime, mut out, mut client) }
+    if hooks.after is .Some(after) {
+        let current = workspace_view(server.documents, server.settings, server.encoding, runtime)
+        after(mut server.service, current, info, response_outcome(out, refused))
+    }
+}

@@ -62,6 +62,8 @@ Pass the same named function `reads` to both calls. Blood does not let stored fu
 
 `register_reads` does not check options. A batch size or progress entry that depends on a read is ignored. Prefer `checked_with_reads` for a new server.
 
+[Request hooks](request-hooks.md#parallel-reads) report when a worker takes a read. The worker’s eventual result stays outside the hook.
+
 Reads and handlers can serve different methods of one server. Heme advertises both in the same way, and validates requests and results with the same code.
 
 ## Test without threads

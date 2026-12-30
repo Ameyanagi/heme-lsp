@@ -1,0 +1,361 @@
+namespace heme
+
+// One log for both hooks and every provider shows what ran, and in what order.
+priv struct Gated { log: Vec<str> = [], ready: bool = true, reads: u64 = 0 }
+
+priv fn retry_steps() -> Vec<u64> { [1, 2] }
+
+priv fn gate(mut s: Gated, _w: Workspace, info: RequestInfo) -> Result<(), RequestDecline> {
+    s.log.push("before ${info.method}")
+    if s.ready { return .Ok(()) }
+    .Err(RequestDecline { message: "Index is loading", code: SERVER_CANCELLED, data: .Some(JsonValue.new(retry_steps())) })
+}
+
+priv fn meter(mut s: Gated, _w: Workspace, info: RequestInfo, outcome: RequestOutcome) {
+    s.log.push("after ${info.method} ${outcome_name(outcome)}")
+}
+
+priv fn outcome_name(outcome: RequestOutcome) -> str {
+    match outcome {
+        .Answered => "ok",
+        .Failed(code) => "failed $code",
+        .Declined(code) => "declined $code",
+        .HandedOff => "handed off",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn both_hooks() -> RequestHooks<Gated> { RequestHooks { before: .Some(gate), after: .Some(meter) } }
+
+priv fn gated_hover(mut s: Gated, ctx: Context, at: Position, mut client: Client) -> Answer<Hover> {
+    s.log.push("hover")
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress_begin(token, WorkDoneProgressBegin { title: "Hovering" })
+    }
+    if at.character == 1 { return .Error { code: -32050, message: "\"result\": no" } }
+    .Value(Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn gated_ping(mut s: Gated, _w: Workspace, params: CustomParams, mut _c: Client) -> CustomReply {
+    params.reply_empty { =>
+        s.log.push("ping")
+        CustomReply.null()
+    }
+}
+
+priv fn gated_server(hooks: RequestHooks<Gated>, ready: bool = true) -> Server<Gated> fails { CustomRouteError } {
+    let handlers = Handlers<Gated> { hover: .Some(gated_hover), requests: hooks }
+    handlers.custom_request("acme/ping", gated_ping)?
+    handlers.custom_notification("acme/note", { mut s, _w, _p, mut _c => s.log.push("note") })?
+    Server.new(move Gated { ready }, move handlers)
+}
+
+priv fn started(move server: Server<Gated>) -> Server<Gated> fails { ProtocolError } {
+    for body in [INIT, READY, OPEN] { let _ = server.handle(body)? }
+    server.service.log.clear()
+    move server
+}
+
+priv fn texts(replies: Vec<std.bytes.Bytes>) -> Vec<str> { [reply.to_str() ?? "" for reply in replies] }
+
+test "hooks surround the provider of a standard, a custom and an inline read request" {
+    let s = started(move gated_server(both_hooks())?)?
+    assert s.handle(HOVER)?[0].to_str()?.contains("hello")
+    assert s.handle(r#"{"jsonrpc":"2.0","id":"p","method":"acme/ping"}"#)?.len() == 1
+    assert s.service.log == ["before textDocument/hover", "hover", "after textDocument/hover ok",
+        "before acme/ping", "ping", "after acme/ping ok"]
+
+    let r = Server.new(move Gated {}, move Handlers<Gated> { requests: both_hooks() })
+    r.register_reads(line_reads)?
+    let reads = started(move r)?
+    assert reads.handle(HOVER)?[0].to_str()?.contains("hello")
+    assert reads.service.log == ["before textDocument/hover", "after textDocument/hover ok"]
+    reads.service.ready = false
+    assert error_code(reads.handle(HOVER)?)? == -32802
+    assert reads.service.log[3] == "after textDocument/hover declined -32802"
+}
+
+test "a declined request gets the hook's error once under its own id and never reaches the provider" {
+    let s = started(move gated_server(both_hooks(), false)?)?
+    for id in ["3", "\"3\"", "\"error\""] {
+        s.service.log.clear()
+        let replies = texts(s.handle(HOVER.replace("\"id\":3", "\"id\":$id"))?)
+        assert replies == [r#"{"jsonrpc":"2.0","error":{"code":-32802,"message":"Index is loading","data":[1,2]},"id":ID}"#.replace("ID", id)]
+        assert s.service.log == ["before textDocument/hover", "after textDocument/hover declined -32802"]
+    }
+    // Declining precedes any look at the parameters.
+    assert error_code(s.handle(r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover"}"#)?)? == -32802
+    s.service.ready = true
+    assert s.handle(HOVER)?[0].to_str()?.contains("hello")
+}
+
+test "either hook works alone" {
+    let only_after = started(move gated_server(RequestHooks { after: .Some(meter) })?)?
+    let _ = only_after.handle(HOVER)?
+    assert only_after.service.log == ["hover", "after textDocument/hover ok"]
+    let only_before = started(move gated_server(RequestHooks { before: .Some(gate) }, false)?)?
+    assert error_code(only_before.handle(HOVER)?)? == -32802
+    assert only_before.service.log == ["before textDocument/hover"]
+}
+
+test "rejected parameters and provider errors reach the after hook with the code on the wire" {
+    let s = started(move gated_server(both_hooks())?)?
+    let cases: Vec<(str, str, bool)> = [
+        (r#"{"jsonrpc":"2.0","id":"result","method":"textDocument/hover"}"#, "failed -32602", false),
+        (HOVER.replace("\"line\":0", "\"line\":-1"), "failed -32602", false),
+        (HOVER.replace("\"line\":0", "\"line\":7"), "failed -32602", false),
+        (HOVER.replace("\"character\":0", "\"character\":1").replace("\"id\":3", "\"id\":\"error\""), "failed -32050", true),
+        // A successful null, since no such document is open.
+        (HOVER.replace("file:///a", "file:///other"), "ok", false),
+        (r#"{"jsonrpc":"2.0","id":5,"method":"acme/ping","params":{"x":1}}"#, "failed -32602", false),
+    ]
+    for item in cases {
+        s.service.log.clear()
+        assert s.handle(item.0)?.len() == 1
+        assert s.service.log.len() == (if item.2 { 3u64 } else { 2u64 })
+        assert s.service.log[0].starts_with("before ")
+        assert s.service.log[s.service.log.len() - 1].ends_with(" ${item.1}")
+    }
+}
+
+test "hooks never see lifecycle, notifications, responses, unknown methods or unreadable input" {
+    // The gate would decline everything, so any interception changes a reply.
+    let s = gated_server(both_hooks(), false)?
+    assert error_code(s.handle(HOVER)?)? == -32002
+    assert s.handle(INIT)?[0].to_str()?.contains("hoverProvider")
+    assert error_code(s.handle(HOVER)?)? == -32002
+    assert s.handle(READY)?.is_empty() && s.handle(OPEN)?.is_empty()
+    assert s.handle(r#"{"jsonrpc":"2.0","method":"acme/note"}"#)?.is_empty()
+    assert s.service.log == ["note"]
+    let cases: Vec<(str, i64)> = [
+        (HOVER.replace("textDocument/hover", "textDocument/definition"), -32601),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/completion"}"#, -32601),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"acme/note"}"#, -32601),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"acme/missing"}"#, -32601),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/didOpen"}"#, -32601),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"$/cancelRequest","params":{"id":1}}"#, -32601),
+        (INIT, -32600),
+        (HOVER.replace("\"id\":3", "\"id\":2147483648"), -32600),
+        (HOVER.replace("\"id\":3", "\"id\":1.5"), -32600),
+        (r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":null}"#, -32600),
+        (HOVER.replace("file:///a", "\\ud800"), -32602),
+        ("{", -32700),
+    ]
+    for item in cases { assert error_code(s.handle(item.0)?)? == item.1 }
+    assert s.handle(r#"{"jsonrpc":"2.0","id":7,"result":null}"#)?.is_empty()
+    assert s.handle(STOP)?[0].to_str()?.contains(r#""result":null"#)
+    assert error_code(s.handle(HOVER)?)? == -32600
+    assert s.handle(EXIT)?.is_empty() && s.exit_code() == .Some(0)
+    assert s.service.log == ["note"]
+}
+
+@tag("native")
+test "a request beyond the message limit is rejected without its hooks" {
+    let s = started(move gated_server(both_hooks())?)?
+    let body = HOVER.replace("file:///a", "a".repeat(MAX_MESSAGE_BYTES))
+    let replies = s.handle(body)?
+    assert replies.len() == 1 && std.json.Cursor.new(replies[0]).get_field("error")?.is_some()
+    assert s.service.log.is_empty()
+}
+
+test "declining releases a progress token and an allowed request still ends its stream" {
+    let s = started(move gated_server(both_hooks(), false)?)?
+    let body = HOVER.replace("\"params\":{", "\"params\":{\"workDoneToken\":\"t\",\"partialResultToken\":\"p\",")
+    assert s.handle(body)?.len() == 1 && s.client.work.is_empty() && s.client.request_token.is_none()
+    assert s.client.partial_token.is_none()
+    s.service.ready = true
+    let replies = texts(s.handle(body)?)
+    assert replies.len() == 3 && replies[0].contains("\"begin\"") && replies[1].contains("\"end\"")
+    assert replies[2].contains("hello") && s.client.work.is_empty()
+}
+
+@tag("native")
+test "a cancelled request still pairs its hooks and gets one cancellation reply" {
+    for ready in [true, false] {
+        let hooks = RequestHooks<Gated> {
+            before: .Some({ mut s, w, info => {
+                s.log.push("${w.is_cancelled()}")
+                gate(mut s, w, info)
+            } })
+            after: .Some(meter)
+        }
+        let s = started(move gated_server(hooks, ready)?)?
+        let flag = Cancellation.new()
+        flag.cancel()
+        let replies = s.handle_cancellable(HOVER, flag)?
+        assert replies.len() == 1 && error_code(replies)? == -32800
+        assert s.service.log[0] == "true" && s.service.log[1] == "before textDocument/hover"
+        let last = s.service.log[s.service.log.len() - 1]
+        assert last == (if ready { "after textDocument/hover ok" } else { "after textDocument/hover declined -32802" })
+    }
+}
+
+// Every request a server can offer, so the gate and dispatch cannot disagree.
+priv const EVERY_REQUEST: [str; 44] = [
+    "textDocument/hover", "textDocument/definition", "textDocument/references", "textDocument/documentSymbol",
+    "textDocument/codeAction", "textDocument/completion", "textDocument/prepareRename", "textDocument/rename",
+    "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting",
+    "textDocument/rangesFormatting", "textDocument/inlineCompletion", "completionItem/resolve", "codeAction/resolve",
+    "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta", "textDocument/semanticTokens/range",
+    "textDocument/inlineValue", "textDocument/inlayHint", "inlayHint/resolve",
+    "textDocument/diagnostic", "workspace/diagnostic",
+    "textDocument/documentLink", "documentLink/resolve", "textDocument/codeLens", "codeLens/resolve",
+    "textDocument/signatureHelp", "textDocument/documentColor", "textDocument/colorPresentation",
+    "textDocument/willSaveWaitUntil", "workspace/symbol", "workspaceSymbol/resolve", "workspace/willCreateFiles",
+    "workspace/willRenameFiles", "workspace/willDeleteFiles", "workspace/executeCommand", "workspace/textDocumentContent",
+    "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation",
+    "textDocument/documentHighlight", "textDocument/foldingRange", "textDocument/selectionRange",
+]
+priv const MORE_REQUESTS: [str; 9] = [
+    "textDocument/moniker", "textDocument/linkedEditingRange", "textDocument/prepareCallHierarchy",
+    "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls", "textDocument/prepareTypeHierarchy",
+    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "acme/ping",
+]
+
+priv fn every_method() -> Vec<str> {
+    let all: Vec<str> = []
+    for method in EVERY_REQUEST { all.push(method.clone()) }
+    for method in MORE_REQUESTS { all.push(method.clone()) }
+    all
+}
+
+priv fn every_handler() -> Handlers<Gated> fails { CustomRouteError } {
+    let files: Vec<FileOperationFilter> = [FileOperationFilter.files("**/*")]
+    let handlers = Handlers<Gated> {
+        hover: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+        definition: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+        references: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+        document_symbols: .Some({ mut _s, _x, mut _c => Answer.Empty })
+        code_actions: .Some({ mut _s, _x, _r, _a, mut _c => Answer.Empty })
+        completion: .Some({ mut _s, _x, _p, _t, mut _c => Answer.Empty })
+        inline_completion: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+        prepare_rename: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+        rename: .Some({ mut _s, _x, _p, _n, mut _c => Answer.Empty })
+        formatting: .Some({ mut _s, _x, _o, mut _c => Answer.Empty })
+        range_formatting: .Some({ mut _s, _x, _r, _o, mut _c => Answer.Empty })
+        ranges_formatting: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+        on_type_formatting: .Some({ mut _s, _x, _p, _t, _o, mut _c => Answer.Empty })
+        formatting_triggers: [";"]
+        resolve_completion: .Some({ mut _s, _x, _i, mut _c => Answer.Empty })
+        resolve_code_action: .Some({ mut _s, _x, _a, mut _c => Answer.Empty })
+        semantic: .{
+            legend: SemanticTokensLegend { token_types: ["keyword"] }
+            semantic_tokens_full: .Some({ mut _s, _x, mut _c => Answer.Empty })
+            semantic_tokens_full_delta: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            semantic_tokens_range: .Some({ mut _s, _x, _r, mut _c => Answer.Empty })
+            inline_value: .Some({ mut _s, _x, _r, _v, mut _c => Answer.Empty })
+            inlay_hint: .Some({ mut _s, _x, _r, mut _c => Answer.Empty })
+            inlay_hint_resolve: .Some({ mut _s, _w, _h, mut _c => Answer.Empty })
+        }
+        pull: .{
+            document: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            workspace: .Some({ mut _s, _w, _p, mut _c => Answer.Empty })
+        }
+        assists: .{
+            document_links: .Some({ mut _s, _x, mut _c => Answer.Empty })
+            resolve_document_link: .Some({ mut _s, _w, _l, mut _c => Answer.Empty })
+            code_lenses: .Some({ mut _s, _x, mut _c => Answer.Empty })
+            resolve_code_lens: .Some({ mut _s, _w, _l, mut _c => Answer.Empty })
+            signature_help: .Some({ mut _s, _x, _p, _h, mut _c => Answer.Empty })
+            document_colors: .Some({ mut _s, _x, mut _c => Answer.Empty })
+            color_presentations: .Some({ mut _s, _x, _r, _v, mut _c => Answer.Empty })
+        }
+        project: .{
+            will_save_wait_until: .Some({ mut _s, _x, _r, mut _c => Answer.Empty })
+            workspace_symbols: .Some({ mut _s, _w, _p, mut _c => Answer.Empty })
+            resolve_workspace_symbol: .Some({ mut _s, _w, _y, mut _c => Answer.Empty })
+            will_create_files: .Some(FileRequest { filters: files.clone(), run: { mut _s, _w, _p, mut _c => Answer.Empty } })
+            will_rename_files: .Some(FileRequest { filters: files.clone(), run: { mut _s, _w, _p, mut _c => Answer.Empty } })
+            will_delete_files: .Some(FileRequest { filters: files.clone(), run: { mut _s, _w, _p, mut _c => Answer.Empty } })
+            commands: ["acme.run"]
+            execute_command: .Some({ mut _s, _w, _p, mut _c => Answer.Empty })
+            text_document_content: .Some(TextDocumentContentProvider {
+                schemes: ["acme"], run: { mut _s, _w, _p, mut _c => Answer.Empty }
+            })
+        }
+        structure: .{
+            declaration: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            type_definition: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            implementation: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            document_highlight: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            folding_range: .Some({ mut _s, _x, _o, mut _c => Answer.Empty })
+            selection_range: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            linked_editing_range: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            moniker: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            prepare_call_hierarchy: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            incoming_calls: .Some({ mut _s, _w, _i, mut _c => Answer.Empty })
+            outgoing_calls: .Some({ mut _s, _w, _i, mut _c => Answer.Empty })
+            prepare_type_hierarchy: .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+            supertypes: .Some({ mut _s, _w, _i, mut _c => Answer.Empty })
+            subtypes: .Some({ mut _s, _w, _i, mut _c => Answer.Empty })
+        }
+    }
+    handlers.custom_request("acme/ping", gated_ping)?
+    handlers
+}
+
+// Removing a parent or partner must disable the methods that depend on it.
+priv fn drop_parents(mut h: Handlers<Gated>) {
+    h.completion = .None
+    h.code_actions = .None
+    h.rename = .None
+    h.range_formatting = .None
+    h.semantic.semantic_tokens_full = .None
+    h.semantic.inlay_hint = .None
+    h.pull.document = .None
+    h.assists.document_links = .None
+    h.assists.code_lenses = .None
+    h.assists.color_presentations = .None
+    h.project.workspace_symbols = .None
+    h.structure.incoming_calls = .None
+    h.structure.subtypes = .None
+}
+
+@derive(Copy, std.Json)
+priv struct NoParams {}
+
+// The reply's error code, or zero for a result.
+priv fn reply_code(mut c: TestClient<Gated>, method: str) -> i32 fails { TestError } {
+    match try c.request(method, NoParams {}) {
+        .Ok(_) => 0,
+        .Err(.Rejected { code, .. }) => code,
+        .Err(other) => fail other,
+    }
+}
+
+test "the gate recognizes exactly the methods that dispatch would answer" {
+    let methods = every_method()
+    for setup in ["all", "orphans", "none"] {
+        for profile in [TestProfile.Minimal, TestProfile.Standard, TestProfile.Modern] {
+            let clients: Vec<TestClient<Gated>> = []
+            for hooked in [false, true] {
+                let handlers = if setup == "none" { Handlers<Gated> {} } else { every_handler()? }
+                if setup == "orphans" { drop_parents(mut handlers) }
+                if hooked { handlers.requests = both_hooks() }
+                clients.push(TestClient.with_options(Server.new(move Gated {}, move handlers), move TestOptions { profile })?)
+            }
+            let known: u64 = 0
+            for method in methods {
+                let want = reply_code(mut clients[0], method)?
+                clients[1].server.service.log.clear()
+                clients[1].server.service.ready = true
+                assert reply_code(mut clients[1], method)? == want
+                let log = clients[1].state().log
+                if want == jsonrpc.ERR_METHOD_NOT_FOUND {
+                    assert log.is_empty()
+                } else {
+                    known += 1
+                    assert log[0] == "before $method" && log.len() == (if method == "acme/ping" { 3u64 } else { 2u64 })
+                    assert log[log.len() - 1] == "after $method ${if want == 0 { "ok" } else { "failed $want" }}"
+                }
+                // Declining replaces every reply except MethodNotFound.
+                clients[1].server.service.ready = false
+                let refused = reply_code(mut clients[1], method)?
+                assert refused == (if want == jsonrpc.ERR_METHOD_NOT_FOUND { want } else { SERVER_CANCELLED })
+            }
+            if setup == "none" { assert known == 0 }
+            if setup == "all" && profile is .Modern { assert known == methods.len() }
+            if setup == "orphans" { assert known > 0 && known < methods.len() - 10 }
+        }
+    }
+}

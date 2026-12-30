@@ -52,23 +52,50 @@ priv fn project_save_edits(id: jsonrpc.Id, doc: Document, mut answer: Answer<Vec
     }
 }
 
+@derive(Copy)
+priv enum ProjectQuery<S> {
+    SaveEdits { run: fn(mut S, Context, TextDocumentSaveReason, mut Client) -> Answer<Vec<TextEdit>> }
+    Symbols { run: fn(mut S, Workspace, WorkspaceSymbolParams, mut Client) -> Answer<Vec<WorkspaceSymbol>> }
+    ResolveSymbol
+    Create { run: fn(mut S, Workspace, CreateFilesParams, mut Client) -> Answer<WorkspaceEdit> }
+    Rename { run: fn(mut S, Workspace, RenameFilesParams, mut Client) -> Answer<WorkspaceEdit> }
+    Delete { run: fn(mut S, Workspace, DeleteFilesParams, mut Client) -> Answer<WorkspaceEdit> }
+    Command { run: fn(mut S, Workspace, ExecuteCommandParams, mut Client) -> Answer<JsonValue> }
+    Content
+}
+
+// The negotiated symbol support already implies a registered resolver.
+priv fn project_query<S>(h: ProjectHandlers<S>, symbols: ProjectSymbolSupport, method: str) -> Option<ProjectQuery<S>> {
+    let content = h.text_document_content.is_some()
+    match method {
+        "textDocument/willSaveWaitUntil" => .Some(.SaveEdits(h.will_save_wait_until?)),
+        "workspace/symbol" => .Some(.Symbols(h.workspace_symbols?)),
+        "workspaceSymbol/resolve" if symbols.resolve => .Some(.ResolveSymbol),
+        "workspace/willCreateFiles" => if h.will_create_files is .Some(p) { .Some(.Create(p.run)) } else { .None },
+        "workspace/willRenameFiles" => if h.will_rename_files is .Some(p) { .Some(.Rename(p.run)) } else { .None },
+        "workspace/willDeleteFiles" => if h.will_delete_files is .Some(p) { .Some(.Delete(p.run)) } else { .None },
+        "workspace/executeCommand" => .Some(.Command(h.execute_command?)),
+        "workspace/textDocumentContent" if content => .Some(.Content),
+        _ => .None,
+    }
+}
+
 // Return false only for unavailable methods. A rejected request still owns
 // its response, including a missing or invalidated save target.
 priv fn project_request<S: std.Storable>(mut service: S, handlers: ProjectHandlers<S>, workspace: Workspace,
     req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let .Some(query) = project_query(handlers, client.workspace_symbols, req.method) else { return false }
     let raw = req.params ?? ""
     let params = std.json.Cursor.new(raw)
-    match req.method {
-        "textDocument/willSaveWaitUntil" => {
-            let .Some(run) = handlers.will_save_wait_until else { return false }
+    match query {
+        .SaveEdits(run) => {
             let uri = project_save_uri(params, workspace.documents)?
             let reason = required_member(params, "reason")?.decode<TextDocumentSaveReason>()?
             let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
             let answer = run(mut service, Context { document: doc, workspace }, reason, mut client)
             project_save_edits(req.id, doc, mut answer, mut out)
         },
-        "workspace/symbol" => {
-            let .Some(run) = handlers.workspace_symbols else { return false }
+        .Symbols(run) => {
             let query = WorkspaceSymbolParams {
                 query: required_member(params, "query")?.as_str()?
                 work_done_token: project_optional<ProgressToken>(params, "workDoneToken")?
@@ -80,8 +107,7 @@ priv fn project_request<S: std.Storable>(mut service: S, handlers: ProjectHandle
             let support = client.workspace_symbols
             project_symbols(mut service, handlers, workspace, req.id, move symbols, support, mut out, mut client)
         },
-        "workspaceSymbol/resolve" => {
-            if !client.workspace_symbols.resolve { return false }
+        .ResolveSymbol => {
             let symbol = params.decode<WorkspaceSymbol>()?
             if !project_valid_symbol(symbol, workspace.documents) ||
                 (symbol.container.is_none() && unique_member(params, "containerName")?.is_some()) ||
@@ -95,29 +121,22 @@ priv fn project_request<S: std.Storable>(mut service: S, handlers: ProjectHandle
             project_adapt_symbol(mut symbol, client.workspace_symbols)
             jsonrpc.encode_result_into(req.id, symbol, mut out)
         },
-        "workspace/willCreateFiles" => {
-            let .Some(provider) = handlers.will_create_files else { return false }
+        .Create(run) => {
             let files = project_creates(params)?
-            let run = provider.run
             let answer = run(mut service, workspace, files, mut client)
             project_file_edits(req.id, workspace, mut answer, true, pending_creates(files), mut out)
         },
-        "workspace/willRenameFiles" => {
-            let .Some(provider) = handlers.will_rename_files else { return false }
+        .Rename(run) => {
             let files = project_renames(params)?
-            let run = provider.run
             let answer = run(mut service, workspace, files, mut client)
             project_file_edits(req.id, workspace, mut answer, false, pending_renames(files), mut out)
         },
-        "workspace/willDeleteFiles" => {
-            let .Some(provider) = handlers.will_delete_files else { return false }
+        .Delete(run) => {
             let files = project_deletes(params)?
-            let run = provider.run
             let answer = run(mut service, workspace, files, mut client)
             project_file_edits(req.id, workspace, mut answer, false, pending_deletes(files), mut out)
         },
-        "workspace/executeCommand" => {
-            let .Some(run) = handlers.execute_command else { return false }
+        .Command(run) => {
             let name = required_member(params, "command")?.as_str()?
             if !handlers.commands.contains(name) {
                 reject(req.id, INVALID_PARAMS, "Unknown command", mut out)
@@ -131,9 +150,8 @@ priv fn project_request<S: std.Storable>(mut service: S, handlers: ProjectHandle
             let answer = run(mut service, workspace, command, mut client)
             encode_answer(req.id, answer, mut out)
         },
-        "workspace/textDocumentContent" =>
+        .Content =>
             return project_text_document_content(mut service, handlers, workspace, req, mut out, mut client)?,
-        _ => return false,
     }
     true
 }

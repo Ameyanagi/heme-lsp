@@ -182,14 +182,14 @@ priv fn snapshot_size(doc: Document) -> u64 {
     doc.text.len() + doc.uri.len() + doc.language_id.len() + 8 * doc.starts.len()
 }
 
-@derive(Copy)
-priv enum ReadRoute { Ordinary, Handled, Full }
+priv enum ReadRoute { Ordinary, Handled, Full, Declined { reply: std.bytes.Bytes } }
 
 priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>> } }
 
 // Pass a request from the service thread to the workers. The copy happens
 // outside the lock. Only this thread adds reads, so the room cannot shrink.
-priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job: Job) -> ReadRoute {
+// Request hooks run between the two, so a parked read meets them only once.
+priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>, job: Job) -> ReadRoute {
     if execution.read_flags.is_empty() || !(server.phase is .Ready) { return .Ordinary }
     let .Message(.Request(req)) = job.work else { return .Ordinary }
     if !valid_id(req.id) { return .Ordinary }
@@ -199,6 +199,9 @@ priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job
     let .Ok(.Some(plan)) = try plan_read(server.documents, method, req, mut unused) else { return .Ordinary }
     let doc = plan.document
     let bytes = snapshot_size(doc)
+    let hooks = server.handlers.requests
+    let hooked = hooks.enabled()
+    let now = if hooked { std.perf.now_ns() } else { 0u64 }
     let room: ReadRoom = execution.traffic.with { mut t => {
         // A cancellation or an abort already settled the request.
         if t.closed || t.running.is_none() {
@@ -210,6 +213,7 @@ priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job
             t.parked = true
             return ReadRoom.Full
         }
+        if hooked { resume_parked(mut t, execution, now) }
         let i = t.reads.find(doc.revision)
         ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
     } }
@@ -217,6 +221,19 @@ priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job
         .Gone => .Handled,
         .Full => .Full,
         .Ready(shared) => {
+            let runtime = callback_runtime(execution.current, .Some(execution))
+            let info = RequestInfo { method: req.method }
+            if hooked {
+                let reply = std.bytes.Bytes.new()
+                let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
+                if declined(mut server.service, hooks, workspace, info, req.id, mut reply) {
+                    if move shared is .Some(held) { Shared.release(move held) }
+                    if hooks.after is .Some(after) {
+                        after(mut server.service, workspace, info, response_outcome(reply, true))
+                    }
+                    return .Declined(move reply)
+                }
+            }
             let document: Shared<Document> = match move shared {
                 .Some(held) => move held,
                 .None => Shared.new(doc.to_owned()),
@@ -225,7 +242,13 @@ priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job
                 id: req.id.clone(), call: plan.call, revision: doc.revision
                 markdown: server.markdown, prefs: server.presentation
             }
-            submit_read(execution, move next, move document, bytes)
+            let owned = submit_read(execution, move next, move document, bytes)
+            if hooks.after is .Some(after) {
+                let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
+                begin_after(execution, std.perf.now_ns())
+                after(mut server.service, workspace, info, if owned { .HandedOff } else { .Cancelled })
+                execution.traffic.with { mut t => leave_service(mut t) }
+            }
             .Handled
         },
     }
@@ -238,13 +261,41 @@ priv fn leave_service(mut t: Traffic) {
     t.parked = false
 }
 
-// Ownership of the reply moves from running to the pool in one step.
-priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shared<Document>, bytes: u64) {
+// A parked read had no callback, and a timer may have used the flag meanwhile.
+// Restore what next_job sets, so a cancellation or a stall can reach the hook.
+priv fn resume_parked(mut t: Traffic, execution: Execution, now: u64) {
+    if !t.parked { return }
+    t.parked = false
+    t.callback = .Some(now)
+    t.cancellable = true
+    reset_flag(execution.current, t.expired)
+}
+
+// The request has left this thread, so only a stall or a stop can interrupt
+// the after hook. The worker may already have answered.
+priv fn begin_after(execution: Execution, now: u64) {
     execution.traffic.with { mut t => {
+        if t.closed { return }
+        t.busy = true
+        t.callback = .Some(now)
+        t.cancellable = false
+    } }
+}
+
+// The hook's error competes with a cancellation like any other answer.
+priv fn send_declined(execution: Execution, move reply: std.bytes.Bytes) -> bool {
+    if !complete_at(execution, true, false, false, std.perf.now_ns()) { return true }
+    send_output(execution, move reply)
+}
+
+// Ownership of the reply moves from running to the pool in one step. False if
+// a cancellation or an abort took it first.
+priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shared<Document>, bytes: u64) -> bool {
+    let submitted: bool = execution.traffic.with { mut t => {
         let owned = !t.closed && t.running.is_some()
         leave_service(mut t)
         t.running = .None
-        if !owned { return }
+        if !owned { return false }
         let i = t.reads.find(job.revision)
         if i < t.reads.snapshots.len() {
             t.reads.snapshots[i].readers += 1
@@ -252,9 +303,11 @@ priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shar
             t.reads.snapshots.push(Snapshot { revision: job.revision, bytes, readers: 1, document: document.share() })
         }
         t.reads.waiting.push(move job)
+        true
     } }
     Shared.release(move document)
     wake(execution.reads)
+    submitted
 }
 
 priv enum ReadStep { Run { slot: u64, job: ReadJob, document: Shared<Document> }, Idle, Done }

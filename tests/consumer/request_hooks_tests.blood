@@ -1,0 +1,60 @@
+namespace downstream
+
+// One readiness check and one set of counters for every provider.
+priv struct IndexedService {
+    indexed: bool = false
+    accepted: u64 = 0
+    failed: u64 = 0
+    cancelled: u64 = 0
+    last: str = ""
+}
+
+priv fn wait_for_index(mut s: IndexedService, _workspace: heme.Workspace, _request: heme.RequestInfo)
+    -> Result<(), heme.RequestDecline> {
+    if s.indexed { return .Ok(()) }
+    .Err(heme.RequestDecline { message: "The index is still loading" })
+}
+
+priv fn count_requests(mut s: IndexedService, _workspace: heme.Workspace, request: heme.RequestInfo,
+    outcome: heme.RequestOutcome) {
+    s.last = request.method.to_owned()
+    match outcome {
+        .Answered | .HandedOff => s.accepted += 1,
+        .Failed(_) | .Declined(_) => s.failed += 1,
+        .Cancelled => s.cancelled += 1,
+    }
+}
+
+priv fn indexed_hover(mut _s: IndexedService, ctx: heme.Context, _at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn finish_index(mut s: IndexedService, _workspace: heme.Workspace, _params: heme.CustomParams, mut _client: heme.Client) {
+    s.indexed = true
+}
+
+test "a downstream package gates and counts every request in one place" {
+    let handlers = heme.Handlers<IndexedService> {
+        hover: .Some(indexed_hover)
+        requests: .{ before: .Some(wait_for_index), after: .Some(count_requests) }
+    }
+    handlers.custom_notification("downstream/indexed", finish_index)?
+    let client = heme.TestClient.new(move heme.Server.checked(move IndexedService {}, move handlers)?)?
+    let uri = "untitled:indexed"
+    let start = heme.Position { line: 0, character: 0 }
+    client.open(uri, "sample", "ready")?
+
+    let .Err(.Rejected { code, message, .. }) = try client.hover(uri, start) else { assert false; return }
+    assert code == heme.REQUEST_FAILED && message == "The index is still loading"
+    // A method without a provider stays unknown and is not counted.
+    let .Err(.Rejected { code: missing, .. }) = try client.definition(uri, start) else { assert false; return }
+    assert missing == -32601
+    assert client.state().failed == 1 && client.state().accepted == 0
+
+    client.notify("downstream/indexed", heme.Position { line: 0, character: 0 })?
+    assert client.hover(uri, start)?.get()?.contents.value == "ready"
+    assert client.state().accepted == 1 && client.state().last == "textDocument/hover"
+    client.shutdown()?
+    assert client.state().accepted == 1 && client.state().failed == 1 && client.state().cancelled == 0
+}

@@ -1,0 +1,203 @@
+namespace heme
+
+// Hooks on the path that hands reads to workers. The log records what a hook
+// could observe. Offering a message from inside a hook would deadlock if
+// Heme held its lock there.
+priv struct Watched { log: Vec<str> = [], refuse: bool = false, cancel: str = "", stall: bool = false }
+
+priv fn hook_execution(w: Workspace) -> Option<view Execution> from { w } {
+    let .Some(host) = w.runtime else { return .None }
+    host.execution
+}
+
+priv fn watch_before(mut s: Watched, w: Workspace, _info: RequestInfo) -> Result<(), RequestDecline> {
+    let .Some(x) = hook_execution(w) else { s.log.push("no execution"); return .Ok(()) }
+    let (timed, parked): (bool, bool) = x.traffic.with { mut t => (t.callback.is_some() && t.busy, t.parked) }
+    s.log.push("before${if timed && !parked { "" } else { " untimed" }}${if w.is_cancelled() { " stopped" } else { "" }}")
+    if !s.cancel.is_empty() {
+        let _ = offer_at(x, incoming(cancel_body(s.cancel)), 0)
+        s.log.push(if w.is_cancelled() { "told" } else { "untold" })
+    }
+    if s.stall {
+        // The input thread finds a full queue and gives up this callback.
+        let now = std.perf.now_ns() + 10
+        let gave_up: bool = x.traffic.with { mut t => give_up_one(mut t, x, now, 1) }
+        s.log.push(if gave_up && w.is_cancelled() { "told" } else { "untold" })
+    }
+    if s.refuse { .Err(RequestDecline { message: "Not now" }) } else { .Ok(()) }
+}
+
+priv fn watch_after(mut s: Watched, w: Workspace, _info: RequestInfo, outcome: RequestOutcome) {
+    let .Some(x) = hook_execution(w) else { return }
+    let timed: bool = x.traffic.with { mut t => t.callback.is_some() && t.busy }
+    s.log.push("${outcome_name(outcome)} ${x.read_load().waiting}${if timed { "" } else { " untimed" }}")
+}
+
+priv fn watched_server(refuse: bool = false) -> Server<Watched> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Watched {}, move Handlers<Watched> {
+        analyze: .Some({ mut s, ctx, mut _c => s.log.push("edit ${ctx.document.text()}") })
+        requests: .{ before: .Some(watch_before), after: .Some(watch_after) }
+    })
+    server.register_reads(text_reads)?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"one"}}}"#)?
+    server.service = Watched { refuse }
+    server
+}
+
+priv fn run_service(mut rig: Rig, mut server: Server<Watched>) -> u64 fails { ProtocolError } {
+    let turns: u64 = 0
+    while advance(rig.x, mut server, mut rig.held)? is .Ran { turns += 1 }
+    turns
+}
+
+priv fn idle_pool(rig: Rig) -> bool {
+    let load = rig.x.load()
+    rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 } &&
+        !load.running && load.queued == 0 && rig.x.traffic.with { mut t => t.callback.is_none() && !t.parked }
+}
+
+@tag("native")
+test "a read reports its handoff before a worker computes the answer" {
+    let server = watched_server()?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, change_body(2, "two")) && accepted(rig.x, hover_body("2"))
+    assert run_service(mut rig, mut server)? == 3
+    assert server.service.log == ["before", "handed off 1", "edit two", "before", "handed off 2"]
+    assert sent(rig.x)?.is_empty() && !rig.x.load().running
+    finish_all(mut rig)
+    // The worker's result never reaches a hook.
+    assert server.service.log.len() == 5
+    assert sent(rig.x)? == ["1 ok", "2 ok"] && idle_pool(rig)
+}
+
+@tag("native")
+test "a parked read meets its hooks once, when a place is free" {
+    let server = watched_server()?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2"] { assert accepted(rig.x, hover_body(id)) }
+    assert accepted(rig.x, change_body(2, "two"))
+    assert run_service(mut rig, mut server)? == 1 && rig.held.is_some()
+    // Retries without room change nothing.
+    for _ in 0..3 { assert run_service(mut rig, mut server)? == 0 }
+    assert server.service.log == ["before", "handed off 1"]
+    assert begin(mut rig) && run_service(mut rig, mut server)? == 2
+    assert server.service.log == ["before", "handed off 1", "before", "handed off 1", "edit two"]
+    finish(mut rig, 0)
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["1 ok", "2 ok"] && idle_pool(rig)
+}
+
+@tag("native")
+test "a read cancelled while parked never meets its hooks" {
+    let server = watched_server()?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2"] { assert accepted(rig.x, hover_body(id)) }
+    assert run_service(mut rig, mut server)? == 1 && accepted(rig.x, cancel_body("2"))
+    assert begin(mut rig) && run_service(mut rig, mut server)? == 1 && rig.held.is_none()
+    assert server.service.log == ["before", "handed off 1"]
+    finish(mut rig, 0)
+    assert sent(rig.x)? == ["2 -32800", "1 ok"] && idle_pool(rig)
+}
+
+@tag("native")
+test "a declined read answers once, copies nothing and lets later input through" {
+    let server = watched_server(true)?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("\"a\"")) && accepted(rig.x, change_body(2, "two"))
+    assert run_service(mut rig, mut server)? == 2
+    assert server.service.log == ["before", "declined -32803 0", "edit two"]
+    assert !begin(mut rig) && sent(rig.x)? == ["\"a\" -32803"] && idle_pool(rig)
+    // The id is free, and a late cancellation finds nothing.
+    assert accepted(rig.x, cancel_body("\"a\"")) && sent(rig.x)?.is_empty()
+
+    // Also when an earlier read of the same revision holds a snapshot.
+    server.service.refuse = false
+    assert accepted(rig.x, hover_body("1")) && run_service(mut rig, mut server)? == 1
+    server.service.refuse = true
+    assert accepted(rig.x, hover_body("2")) && run_service(mut rig, mut server)? == 1
+    assert rig.x.read_load().snapshots == 1 && rig.x.read_load().waiting == 1
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["2 -32803", "1 ok"] && idle_pool(rig)
+}
+
+@tag("native")
+test "a cancellation or a stall during the before hook wins over either decision" {
+    for parked in [false, true] {
+        for stalled in [false, true] {
+            for refuse in [false, true] {
+                let server = watched_server()?
+                let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+                defer close_rig(move rig)
+                if parked {
+                    for id in ["1", "2"] { assert accepted(rig.x, hover_body(id)) }
+                    assert run_service(mut rig, mut server)? == 1 && rig.held.is_some()
+                    // A timer callback beside the parked read leaves its own state behind.
+                    rig.x.traffic.with { mut t => { t.cancellable = false } }
+                    rig.x.current.cancel()
+                    assert begin(mut rig)
+                } else { assert accepted(rig.x, hover_body("2")) }
+                server.service = Watched { refuse, cancel: if stalled { "" } else { "2" }, stall: stalled }
+                assert run_service(mut rig, mut server)? == 1
+                assert server.service.log == ["before", "told", if refuse { "declined -32803 0" } else { "cancelled 0" }]
+                assert sent(rig.x)? == [if stalled { "2 -32803" } else { "2 -32800" }]
+                if parked { finish(mut rig, 0) }
+                assert sent(rig.x)?.len() == (if parked { 1u64 } else { 0u64 }) && idle_pool(rig)
+                // Nothing carries over into the next request.
+                server.service = Watched {}
+                assert accepted(rig.x, hover_body("2")) && run_service(mut rig, mut server)? == 1
+                assert server.service.log == ["before", "handed off 1"]
+                finish_all(mut rig)
+                assert sent(rig.x)? == ["2 ok"]
+            }
+        }
+    }
+}
+
+@tag("native")
+test "reads that need no worker keep one pair of hooks and unknown methods none" {
+    let server = watched_server()?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1").replace("\"line\":0", "\"line\":9"))
+    assert accepted(rig.x, hover_body("2").replace("untitled:a", "untitled:b"))
+    assert accepted(rig.x, hover_body("3").replace("/hover", "/definition"))
+    assert run_service(mut rig, mut server)? == 3
+    assert server.service.log == ["before", "failed -32602 0", "before", "ok 0"]
+    assert sent(rig.x)? == ["1 -32602", "2 ok", "3 -32601"] && idle_pool(rig)
+}
+
+@tag("native")
+test "an ordinary request declined after its cancellation gets only the cancellation" {
+    let server = watched_server(true)?
+    server.service.cancel = "1"
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("2"))
+    while advance(x, mut server, mut held)? is .Ran { }
+    assert server.service.log == ["before", "told", "declined -32803 0", "before", "untold", "declined -32803 0"]
+    assert sent(x)? == ["1 -32800", "2 -32803"]
+}
+
+@tag("native")
+test "an abort during the before hook leaves the pool empty" {
+    for refuse in [false, true] {
+        let server = watched_server(refuse)?
+        server.handlers.requests.before = .Some({ mut s, w, info => {
+            if hook_execution(w) is .Some(x) { x.abort() }
+            watch_before(mut s, w, info)
+        } })
+        let rig = new_rig(ReadLimits { workers: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, hover_body("1"))
+        let _ = run_service(mut rig, mut server)?
+        assert advance(rig.x, mut server, mut rig.held)? is .Done
+        assert server.service.log.len() == 2 && idle_pool(rig) && rig.x.load().output_messages == 0
+    }
+}

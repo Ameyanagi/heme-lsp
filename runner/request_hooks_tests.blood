@@ -1,0 +1,70 @@
+namespace heme_concurrent
+
+// Hooks share the service state with nothing, even while workers, edits and
+// cancellations race. Every allowed read is handed off or already answered.
+@derive(Copy)
+priv struct Tally { open: bool = false, pairs: u64 = 0, handed: u64 = 0, declined: u64 = 0, cancelled: u64 = 0, broken: u64 = 0 }
+
+priv fn tally_before(mut s: Tally, _w: heme.Workspace, _info: heme.RequestInfo) -> Result<(), heme.RequestDecline> {
+    if s.open { s.broken += 1 }
+    s.open = true
+    if s.pairs % 5 == 4 { .Err(heme.RequestDecline { message: "Every fifth" }) } else { .Ok(()) }
+}
+
+priv fn tally_after(mut s: Tally, _w: heme.Workspace, _info: heme.RequestInfo, outcome: heme.RequestOutcome) {
+    if !s.open { s.broken += 1 }
+    s.open = false
+    s.pairs += 1
+    match outcome {
+        .HandedOff => s.handed += 1,
+        .Declined(_) => s.declined += 1,
+        .Cancelled => s.cancelled += 1,
+        .Answered | .Failed(_) => s.broken += 1,
+    }
+}
+
+// The state stays inside the server, so shutdown reports it to the test.
+priv fn report_tally(mut s: Tally, _w: heme.Workspace, mut _c: heme.Client) -> Result<(), heme.ShutdownError> {
+    let sum = s.handed + s.declined + s.cancelled
+    let sound = s.broken == 0 && !s.open && s.pairs == sum && s.handed > 0 && s.declined > 0
+    .Err(heme.ShutdownError { message: if sound { "sound ${s.declined}" } else { "broken" } })
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "request hooks stay paired on the service thread while parallel reads race" {
+    let count: u64 = 1000
+    provide { std.tasks.PoolTasks } {
+        let limits = heme.ExecutionLimits { messages: 4, output_messages: 3 }
+        let reads = heme.ReadLimits { workers: 4, waiting: 3, snapshot_bytes: 200 }
+        let execution = heme.Execution.with_reads(limits, reads)
+        defer heme.Execution.close(move execution)
+        let hooks = heme.RequestHooks<Tally> { before: .Some(tally_before), after: .Some(tally_after) }
+        let server = heme.Server.new(move Tally {}, move heme.Handlers<Tally> { requests: hooks, shutdown: .Some(report_tally) })
+        server.register_reads(version_reads)?
+        let messages = scope {
+            let output = fork { collect(execution) }
+            let input = fork { feed_reads(execution, count) }
+            let code = run_with_readers(execution, mut server, 4, version_reads) ?? 9u8
+            assert code == 0
+            input.join_ok()
+            output.join_ok()
+        }
+        // One reply for each read, the initialization and the shutdown.
+        assert messages.len() == count + 2
+        let refused: u64 = 0
+        let answers = Vec.filled(count, 0u64)
+        for text in messages {
+            let message = std.json.Cursor.new(text)
+            let id = message.field("id")?.as_i64()?
+            if id < 0 { continue }
+            answers[id.to_u64()] += 1
+            if message.get_field("error")? is .Some(error) && error.field("code")?.as_i64()? == -32803 { refused += 1 }
+        }
+        for n in answers { assert n == 1 }
+        let last = std.json.Cursor.new(messages[count + 1]).field("error")?.field("message")?.as_str()?
+        assert last.starts_with("sound ")
+        // A cancellation may replace a declined reply, but nothing adds one.
+        assert refused > 0 && refused <= std.num.parse_u64(last["sound ".len()..])?
+    }
+}
