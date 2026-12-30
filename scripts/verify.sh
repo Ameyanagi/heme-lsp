@@ -94,6 +94,7 @@ verify_mutations() (
 verify_protocol() {
     blood build --frozen --release example.main -o notes-lsp
     blood build --frozen --release checks.main -o heme-checks
+    ./heme-checks mutation-sites
     ./heme-checks protocol ./notes-lsp
     ./heme-checks edits ./notes-lsp
     blood build --frozen --release cancellation_fixture.main -o cancellation-fixture

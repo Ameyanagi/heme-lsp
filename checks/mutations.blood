@@ -28,6 +28,49 @@ priv struct Counts {
     choices: Vec<Choice>
 }
 
+@derive(std.Json)
+priv struct ListedTest { name: str }
+
+@derive(std.Json)
+priv struct TestListing { ok: bool, listing: bool, listed: u64, choices: Vec<ListedTest> }
+
+// Test names are substring selectors in blood test -k. Check the compiler's
+// actual test inventory, including namespace prefixes and generated tests.
+priv fn stale_sites(dir: str, cases: [Mutation], tests: [ListedTest], shard: u64, count: u64)
+    -> Vec<str> from {} needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let problems: Vec<str> = []
+    for i in 0..cases.len() {
+        if i % count + 1 != shard { continue }
+        let m = cases[i]
+        let source = std.sys.Fs.read_text("$dir/${m.file}")?
+        let hits = source.count(m.original)
+        if hits != 1 { problems.push("${m.file}: ${m.name} ($hits source matches)") }
+        let selected: u64 = 0
+        for item in tests { if item.name.contains(m.test_name) { selected += 1 } }
+        if selected != 1 { problems.push("${m.file}: ${m.name} ($selected tests matching '${m.test_name}')") }
+    }
+    problems
+}
+
+priv fn check_sites(dir: str, cases: [Mutation], shard: u64, count: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = dir.clone()
+    cmd.args = ["test", "--frozen", "--list", "--json"]
+    cmd.timeout_ns = 120_000_000_000
+    let report = std.sys.Process.run_status(cmd)?
+    let .Ok(tests) = try std.json.Cursor.new(report.stdout).decode<TestListing>() else {
+        fail Failure { message: "Cannot list tests. ${report.stderr} ${report.stdout}" }
+    }
+    expect(report.status == .Code(0) && tests.ok && tests.listing && tests.choices.len() == tests.listed &&
+        tests.listed > 0, "Expected a complete Blood test inventory")?
+    let stale = stale_sites(dir, cases, tests.choices, shard, count)?
+    if !stale.is_empty() {
+        for site in stale { std.sys.Stdio.eprintln(site) }
+        fail Failure { message: "Review ${stale.len()} mutation catalog problems before running this shard" }
+    }
+}
+
 priv fn copy_sources(source: str, destination: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.create_dir(destination)?
     for entry in std.sys.Fs.list(source)? {
@@ -52,7 +95,7 @@ priv fn run_test(dir: str, m: Mutation, mutant: bool) -> Counts needs { std.sys.
     cmd.timeout_ns = 120_000_000_000
     let report = std.sys.Process.run_status(cmd)?
     let .Ok(counts) = try std.json.Cursor.new(report.stdout).decode<Counts>() else {
-        fail Failure { message: "No valid test report for ${m.name}. ${report.stderr}" }
+        fail Failure { message: "No valid test report for ${m.name}. ${report.stderr} ${report.stdout}" }
     }
     let status: u8 = if mutant { 1 } else { 0 }
     expect(report.status == .Code(status) && valid_trial(counts, m.test_name, mutant),
@@ -79,18 +122,7 @@ priv fn mutations(shard: u64, count: u64) needs { std.sys.Env, std.sys.Fs, std.s
     expect(shard > 0 && shard <= count && count <= cases.len(), "Expected 1 <= shard <= count <= ${cases.len()}")?
     // Find every stale replacement before starting any uncached test.
     // Only this process changes the sources in the scratch workspace.
-    let stale: Vec<str> = []
-    for i in 0..cases.len() {
-        if (i % count) + 1 != shard { continue }
-        let m = cases[i]
-        let source = std.sys.Fs.read_text("$dir/${m.file}")?
-        let hits = source.count(m.original)
-        if hits != 1 { stale.push("${m.file}: ${m.name} ($hits matches)") }
-    }
-    if !stale.is_empty() {
-        for site in stale { std.sys.Stdio.eprintln(site) }
-        fail Failure { message: "Review ${stale.len()} mutation sites before running this shard" }
-    }
+    check_sites(dir, cases, shard, count)?
     for i in 0..cases.len() {
         if (i % count) + 1 != shard { continue }
         let m = cases[i]
@@ -2160,8 +2192,8 @@ priv fn mutation_cases() -> Vec<Mutation> {
         },
         Mutation {
             name: "a completed item still requires resolution", file: "heme/features/navigation.blood"
-            original: "if field_bits(lazy_fields(declared_fields(items[i]), ctx.resolution)) == 0 { items[i].data_json = \"\" }"
-            replacement: ""
+            original: "items[i].data_json = \"\""
+            replacement: "pending = true"
             test_name: "each combination of support and promised"
         },
         Mutation {

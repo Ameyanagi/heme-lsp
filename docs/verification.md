@@ -320,6 +320,8 @@ The ordered generator builds the expected text independently from retained chunk
 
 ## Check that a test catches a regression
 
+After renaming a test or refactoring a function, run `blood run --frozen checks.main -- mutation-sites`. It compares every replacement with the current sources and every selector with `blood test --list`. Each must match exactly once. The protocol group runs this quick check too.
+
 A named goal shows that a test visited a path. To check that the assertions can catch a mistake on that path, change one decision in a temporary copy of the source.
 
 ```sh
