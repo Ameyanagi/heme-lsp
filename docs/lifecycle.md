@@ -60,6 +60,11 @@ of `retry`. It keeps none of the offered settings, encoding or client
 capabilities. Heme cannot undo the hook's own changes to your state, so
 validate first and assign last.
 
+When the editor retries on the same connection, `initialized` can still set
+[alarms](background-work.md). If you recover a rejected server with
+`TestInitializeFailure.into_server()`, the next host supplies the clock.
+Direct calls through `Server.handle` have no clock and `set_alarm` returns false.
+
 ### Editor preferences
 
 `workspace.settings.markdown_parser()` returns the advertised parser name, optional version and optional list of allowed HTML tags. An absent list and an explicitly empty list are distinct. The editor can still sanitize markup. Check each method's format preference separately with [client support](client.md#choose-a-method).
