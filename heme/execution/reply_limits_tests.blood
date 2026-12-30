@@ -1,0 +1,390 @@
+namespace heme
+
+priv const TICK: u64 = 1000000
+
+// Request 1 has a limit of two milliseconds. Request 2 waits indefinitely,
+// like a question to the user.
+@derive(Copy, Eq, Show)
+priv struct Finished { id: i64, code: i32, late: bool, retired: bool }
+
+priv struct Asker {
+    finished: Vec<Finished> = []
+    token: Option<ProgressToken> = .None
+}
+
+priv fn ask_limited(mut _a: Asker, _w: Workspace, mut client: Client) {
+    let id = client.send_request_no_params("test/limited") ?? 0
+    let _ = client.set_timeout(id, 2)
+    let _ = client.send_request_no_params("test/prompt") ?? 0
+}
+
+priv fn note_finish(mut asker: Asker, _w: Workspace, reply: ClientResponse, mut client: Client) {
+    let code: i32 = if reply.error is .Some(error) { error.code } else { 0 }
+    let free = if reply.progress_token is .Some(token) { !client.work.contains(token) } else { true }
+    asker.finished.push(Finished { id: reply.id, code, late: reply.timed_out(), retired: free && !client.is_pending(reply.id) })
+    client.log_message(.Info, "finished")
+}
+
+priv fn asker_server() -> Server<Asker> {
+    Server.new(move Asker {}, move Handlers<Asker> { initialized: .Some(ask_limited), response: .Some(note_finish) })
+}
+
+priv fn asked() -> Server<Asker> fails { ProtocolError } {
+    let server = asker_server()
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    server
+}
+
+priv fn result_body(id: i64) -> str { r#"{"jsonrpc":"2.0","id":ID,"result":null}"#.replace("ID", "$id") }
+
+// One turn of Execution.run with the clock supplied by the test.
+priv fn turn(x: Execution, mut server: Server<Asker>, now: u64) -> bool fails { ProtocolError } {
+    start_limits(mut server.client, now)
+    match next_job(x, next_limit(server.client), now) {
+        .Run(job) => perform_job(x, mut server, move job)?,
+        .Idle | .Done => false,
+    }
+}
+
+priv fn arrive(x: Execution, body: str, now: u64) -> bool { offer_at(x, incoming(body), now).is_none() }
+
+test "a synchronous server accepts a limit and never starts its clock" {
+    let server = asked()?
+    assert !server.client.set_timeout(3, 5) && server.client.set_timeout(1, 0)
+    let _ = server.handle(OPEN)?
+    assert next_limit(server.client).is_none()
+    let _ = server.handle(result_body(1))?
+    assert server.service.finished == [Finished { id: 1, code: 0, late: false, retired: true }]
+    assert !server.client.set_timeout(1, 5)
+}
+
+test "the earliest limit is next and setting it again restarts it" {
+    let server = asked()?
+    assert server.client.set_timeout(2, 1)
+    start_limits(mut server.client, 10)
+    assert next_limit(server.client) is .Some(first) && first.id == 2 && first.at == 10 + TICK
+    // Later turns do not postpone a running limit.
+    start_limits(mut server.client, 20)
+    assert next_limit(server.client) is .Some(same) && same.at == 10 + TICK
+    assert server.client.set_timeout(2, std.u64.MAX)
+    start_limits(mut server.client, 30)
+    assert next_limit(server.client) is .Some(other) && other.id == 1 && other.at == 10 + 2 * TICK
+    let _ = server.client.cancel_request(1)?
+    assert next_limit(server.client) is .Some(last) && last.id == 2 && last.at == std.u64.MAX
+    close_client(mut server.client)
+    assert next_limit(server.client).is_none()
+}
+
+@tag("native")
+test "a timely reply behind a slow callback wins and a late one is ignored" {
+    for (arrived, late) in [(2 * TICK - 1, false), (2 * TICK, true)] {
+        let server = asked()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        assert !turn(x, mut server, 0)?
+        // Both messages arrive while a callback runs until tick 50.
+        assert arrive(x, OPEN, TICK) && arrive(x, result_body(1), arrived)
+        while turn(x, mut server, 50 * TICK)? { }
+        let code: i32 = if late { REQUEST_FAILED } else { 0 }
+        assert server.service.finished == [Finished { id: 1, code, late, retired: true }]
+        let out = sent(x)?
+        assert out == (if late { ["$/cancelRequest", "window/logMessage"] } else { ["window/logMessage"] })
+        assert server.pending_client_requests() == 1
+    }
+}
+
+@tag("native")
+test "a remote error with the same code is not a timeout" {
+    let server = asked()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert !turn(x, mut server, 0)?
+    assert arrive(x, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32803,"message":"Editor did not reply in time"}}"#, TICK)
+    assert turn(x, mut server, 9 * TICK)?
+    assert server.service.finished == [Finished { id: 1, code: REQUEST_FAILED, late: false, retired: true }]
+}
+
+@tag("native")
+test "a timed out creation releases its progress token before the callback" {
+    let server = asked()?
+    server.client.support.work_done_progress = true
+    let token = ProgressToken.String("index")
+    let id = server.client.create_work_done_progress(token)?
+    let _ = drain_client(mut server.client)?
+    assert server.client.set_timeout(id, 1)
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert !turn(x, mut server, 0)? && turn(x, mut server, TICK)?
+    assert server.service.finished == [Finished { id, code: REQUEST_FAILED, late: true, retired: true }]
+    // The token is free. The old acknowledgement cannot authorize its reuse.
+    let again = server.client.create_work_done_progress(token)?
+    let _ = drain_client(mut server.client)?
+    assert arrive(x, result_body(id), TICK) && turn(x, mut server, TICK)?
+    assert server.client.work.lookup(token) is .Some(.Creating(owner)) && owner == again
+    assert server.service.finished.len() == 1
+}
+
+priv fn ask_early(mut _a: Asker, _w: Workspace, mut _reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    let id = client.show_message_request(.Info, "Continue?", []) ?? 0
+    let _ = client.set_timeout(id, 1)
+    .Ok(())
+}
+
+@tag("native")
+test "a timeout before initialized sends no cancellation" {
+    let handlers = Handlers<Asker> { initialize: .Some(ask_early), response: .Some(note_finish) }
+    let server = Server.new(move Asker {}, move handlers)
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert arrive(x, START, 0) && turn(x, mut server, 0)?
+    assert sent(x)? == ["window/showMessageRequest", "0 ok"]
+    assert !turn(x, mut server, TICK)? && turn(x, mut server, 2 * TICK)?
+    assert sent(x)? == ["window/logMessage"]
+    assert server.service.finished.len() == 1 && server.service.finished[0].late
+}
+
+@tag("native")
+test "shutdown, exit and a disconnect discard limits without a callback" {
+    for end in [STOP_NAMED, r#"{"jsonrpc":"2.0","method":"exit"}"#, ""] {
+        let server = asked()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        assert !turn(x, mut server, 0)?
+        if end.is_empty() { x.peer_departed() } else { assert arrive(x, end, TICK) }
+        while turn(x, mut server, 50 * TICK)? { }
+        assert server.service.finished.is_empty()
+        if end.is_empty() { x.end_input() }
+        if end == STOP_NAMED { x.end_input() }
+        let _ = x.run(mut server)?
+        assert server.pending_client_requests() == 0 && next_limit(server.client).is_none()
+        assert server.service.finished.is_empty()
+    }
+}
+
+priv fn flush_limited(mut asker: Asker, w: Workspace, mut client: Client) {
+    ask_limited(mut asker, w, mut client)
+    let before = next_limit(client).is_none()
+    w.flush(mut client)
+    // The clock is already running although this callback has not returned.
+    asker.token = .Some(.Integer(if before && next_limit(client).is_some() { 1 } else { 0 }))
+}
+
+@tag("native")
+test "an early flush starts the limit inside the callback" {
+    let server = Server.new(move Asker {}, move Handlers<Asker> { initialized: .Some(flush_limited) })
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert arrive(x, START, 0) && arrive(x, READY, 0)
+    while turn(x, mut server, 0)? { }
+    assert server.service.token == .Some(.Integer(1))
+}
+
+// The model below lets the clock, the editor and the service take steps in any
+// order. Request 1 is limited to two ticks and request 2 is not limited. The
+// editor may answer either one early, late, repeatedly or never.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Outcome { Waiting, Answered, TimedOut, Broken }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct Arrival { id: u8, at: u8 }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct RaceState {
+    now: u8 = 0
+    head: Option<Arrival> = .None
+    next: Option<Arrival> = .None
+    limited: Outcome = .Waiting
+    prompt: Outcome = .Waiting
+    // When the first reply to request 1 entered the queue.
+    replied: Option<u8> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum RaceEvent { Nothing, Tick, ReplyLimited, ReplyPrompt, Serve }
+
+@derive(Copy)
+priv struct RaceModel { ignore_arrival: bool = false }
+
+priv const RACE_LIMIT: u8 = 2
+priv const RACE_END: u8 = 3
+
+impl verify.Named<RaceEvent> for RaceModel {
+    fn action_name(_m: Self, event: RaceEvent) -> str { "$event" }
+}
+
+priv fn serve_race(m: RaceModel, s: RaceState) -> Option<RaceState> {
+    let after = s
+    let due = s.limited is .Waiting && s.now >= RACE_LIMIT
+    let first = if s.head is .Some(input) { !due || (!m.ignore_arrival && input.at < RACE_LIMIT) } else { false }
+    if first {
+        let .Some(input) = s.head else { return .None }
+        if input.id == 1 && s.limited is .Waiting { after.limited = .Answered }
+        if input.id == 2 { after.prompt = .Answered }
+        after.head = s.next
+        after.next = .None
+        return .Some(after)
+    }
+    if !due { return .None }
+    after.limited = .TimedOut
+    .Some(after)
+}
+
+impl verify.Model<RaceState, RaceEvent> for RaceModel {
+    fn init(_m: Self, mut out: Vec<RaceState>) { out.push(RaceState {}) }
+
+    fn actions(_m: Self, _s: RaceState, mut out: Vec<RaceEvent>) {
+        for event in [RaceEvent.Nothing, RaceEvent.Tick, RaceEvent.ReplyLimited, RaceEvent.ReplyPrompt, RaceEvent.Serve] { out.push(event) }
+    }
+
+    fn step(m: Self, s: RaceState, event: RaceEvent) -> Option<RaceState> {
+        let after = s
+        match event {
+            // Lets every party stay silent forever unless fairness forbids it.
+            .Nothing => .Some(s),
+            .Tick => {
+                if s.now == RACE_END { return .None }
+                after.now += 1
+                .Some(after)
+            },
+            .ReplyLimited | .ReplyPrompt => {
+                if s.next.is_some() { return .None }
+                let input = Arrival { id: if event is .ReplyLimited { 1 } else { 2 }, at: s.now }
+                if s.head.is_none() { after.head = .Some(input) } else { after.next = .Some(input) }
+                if input.id == 1 && s.replied.is_none() { after.replied = .Some(s.now) }
+                .Some(after)
+            },
+            .Serve => serve_race(m, s),
+        }
+    }
+
+    // State the promise in terms of arrival alone, without the queue rule.
+    fn check(_m: Self, s: RaceState, mut broken: Vec<verify.FailureId>) {
+        let timely = if s.replied is .Some(at) { at < RACE_LIMIT } else { false }
+        if s.limited is .TimedOut && (timely || s.now < RACE_LIMIT) {
+            broken.push(verify.FailureId.invariant("race", .Custom("timely reply lost")))
+        }
+        if s.limited is .Answered && !timely { broken.push(verify.FailureId.invariant("race", .Custom("late reply delivered"))) }
+    }
+}
+
+// Replays the same steps on the real queue, session and response handler.
+priv struct RaceHost {
+    x: view Execution
+    server: Server<Asker>
+    now: u8 = 0
+    replied: Option<u8> = .None
+    cancels: u64 = 0
+}
+
+priv fn race_outcome(host: RaceHost, id: i64) -> Outcome {
+    let calls: u64 = 0
+    let late = false
+    for item in host.server.service.finished {
+        if item.id == id { calls += 1; late = item.late }
+    }
+    if id == 1 && host.cancels != (if late { 1u64 } else { 0 }) { return .Broken }
+    if host.server.client.is_pending(id) { return if calls == 0 { .Waiting } else { .Broken } }
+    if calls != 1 { return .Broken }
+    if late { .TimedOut } else { .Answered }
+}
+
+impl verify.Sut<RaceState, RaceEvent> for RaceHost {
+    fn reset(mut host: Self) {
+        host.x.traffic.with { mut t => { t = Traffic { limits: ExecutionLimits { messages: 2 } } } }
+        host.server = asker_server()
+        let _ = try host.server.handle(START)
+        let _ = try host.server.handle(READY)
+        start_limits(mut host.server.client, 0)
+        host.now = 0
+        host.replied = .None
+        host.cancels = 0
+    }
+
+    fn apply(mut host: Self, event: RaceEvent) fails { verify.Refused } {
+        match event {
+            .Nothing => (),
+            .Tick => {
+                if host.now == RACE_END { fail verify.Refused {} }
+                host.now += 1
+            },
+            .ReplyLimited | .ReplyPrompt => {
+                let id: i64 = if event is .ReplyLimited { 1 } else { 2 }
+                if !arrive(host.x, result_body(id), host.now.to_u64() * TICK) { fail verify.Refused {} }
+                if id == 1 && host.replied.is_none() { host.replied = .Some(host.now) }
+            },
+            .Serve => {
+                let .Ok(true) = try turn(host.x, mut host.server, host.now.to_u64() * TICK) else { fail verify.Refused {} }
+                let .Ok(names) = try sent(host.x) else { fail verify.Refused {} }
+                for name in names { if name == "$/cancelRequest" { host.cancels += 1 } }
+            },
+        }
+    }
+
+    fn observe(host: Self) -> RaceState {
+        let arrivals: Vec<Arrival> = host.x.traffic.with { mut t => {
+            let found: Vec<Arrival> = []
+            for job in t.queue {
+                if job.work is .Message(.Response(reply)) && reply.id is .Int(id) {
+                    found.push(Arrival { id: if id == 1 { 1 } else { 2 }, at: (job.at / TICK).to_u8() })
+                }
+            }
+            found
+        } }
+        RaceState {
+            now: host.now, replied: host.replied
+            head: if arrivals.len() > 0 { .Some(arrivals[0]) } else { .None }
+            next: if arrivals.len() > 1 { .Some(arrivals[1]) } else { .None }
+            limited: race_outcome(host, 1), prompt: race_outcome(host, 2)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Settled { Limited, Prompt }
+
+@derive(Copy, Eq, Show)
+priv enum Mover { Clock, Service }
+
+impl verify.Temporal<RaceState, RaceEvent, Settled, Mover> for RaceModel {
+    fn holds(_m: Self, p: Settled, s: RaceState) -> bool {
+        !((if p is .Limited { s.limited } else { s.prompt }) is .Waiting)
+    }
+    fn law(_m: Self, event: RaceEvent) -> Option<Mover> {
+        match event { .Tick => .Some(.Clock), .Serve => .Some(.Service), _ => .None }
+    }
+    fn law_bit(_m: Self, law: Mover) -> u8 { if law is .Clock { 0 } else { 1 } }
+}
+
+@tag("native", "model")
+@timeout(ms: 60000)
+test "every race between a reply and its limit agrees with the model" {
+    let spec = verify.spec<RaceModel, RaceState, RaceEvent>(RaceModel {})
+    let found = spec.explore(.{ name: "reply limits" })
+    assert found.is_exhausted()
+    let x = Execution.new(ExecutionLimits { messages: 2 })
+    defer Execution.close(move x)
+    spec.conform(found, mut RaceHost { x, server: asker_server() }, .{ name: "reply limits" })
+
+    // Dropping the arrival rule loses a timely reply behind a slow callback.
+    let careless = verify.spec<RaceModel, RaceState, RaceEvent>(RaceModel { ignore_arrival: true })
+    let mutant = careless.try_explore(.{ name: "no arrival times" })
+    verify.breaks("no arrival times", mutant.verdict, .{}).assert_caught()
+}
+
+@tag("model")
+test "a limited request settles without any promise from the editor" {
+    let spec = verify.spec<RaceModel, RaceState, RaceEvent>(RaceModel {})
+    let space = spec.explore(.{ name: "reply limits" })
+    let clock = verify.Fairness<Mover>.Weak { law: .Clock }
+    let service = verify.Fairness<Mover>.Weak { law: .Service }
+    let limited: Vec<verify.Property<Settled>> = [.EventuallyAlways { pred: .Limited }]
+    let prompt: Vec<verify.Property<Settled>> = [.EventuallyAlways { pred: .Prompt }]
+    // Repeated input is allowed, so this also excludes starvation.
+    spec.try_liveness_of(space, limited, [clock, service], .{ name: "limited" }).assert_proved()
+    spec.try_liveness_of(space, limited, [clock], .{ name: "no service" }).assert_violated()
+    spec.try_liveness_of(space, limited, [service], .{ name: "no clock" }).assert_violated()
+    // The default still waits as long as the user does.
+    spec.try_liveness_of(space, prompt, [clock, service], .{ name: "prompt" }).assert_violated()
+}

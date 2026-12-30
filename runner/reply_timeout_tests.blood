@@ -1,0 +1,79 @@
+namespace heme_concurrent
+
+// Real threads and the real clock. Assertions use lower bounds and order,
+// never an upper bound that a busy host could miss.
+@derive(Copy)
+priv struct Waiter {
+    asked_at: u64 = 0
+    limited: i64 = 0
+}
+
+priv const LIMIT_MS: u64 = 40
+
+priv fn wait_for_editor(mut waiter: Waiter, _w: heme.Workspace, mut client: heme.Client) {
+    waiter.asked_at = std.perf.now_ns()
+    waiter.limited = client.send_request_no_params("test/limited") ?? 0
+    let _ = client.set_timeout(waiter.limited, LIMIT_MS)
+    let _ = client.send_request_no_params("test/prompt") ?? 0
+}
+
+priv fn settle_wait(mut waiter: Waiter, _w: heme.Workspace, reply: heme.ClientResponse, mut client: heme.Client) {
+    if reply.id != waiter.limited { return }
+    let full = std.perf.now_ns() - waiter.asked_at >= LIMIT_MS * MS
+    let facts: Vec<bool> = [reply.timed_out(), full]
+    let _ = try client.send_notification("test/settled", facts)
+}
+
+// Plays the editor. It reads until the timeout is announced, answers too
+// late and only then leaves. Without a wake the test would never finish.
+priv fn silent_editor(execution: heme.Execution, busy: bool) -> Vec<str> {
+    deliver(execution, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    let seen: Vec<str> = []
+    while !(seen.len() > 0 && seen[seen.len() - 1].contains("test/settled")) {
+        if busy {
+            // Each request is answered, which paces this loop.
+            deliver(execution, r#"{"jsonrpc":"2.0","id":7,"method":"test/unknown"}"#)
+        }
+        let .Some(batch) = execution.next_output() else { break }
+        for bytes in batch {
+            let text = bytes.to_str() ?? ""
+            if !text.contains("-32601") { seen.push(move text) }
+        }
+    }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":1,"result":null}"#)
+    execution.end_input()
+    for text in collect(execution) { if !text.contains("-32601") { seen.push(text.clone()) } }
+    seen
+}
+
+priv fn time_out_once(busy: bool) needs { std.test.Asserts, std.tasks.Tasks } {
+    let execution = heme.Execution.new(heme.ExecutionLimits { messages: 4, output_messages: 4 })
+    defer heme.Execution.close(move execution)
+    let server = heme.Server.new(move Waiter {}, move heme.Handlers<Waiter> {
+        initialized: .Some(wait_for_editor), response: .Some(settle_wait)
+    })
+    let seen = scope {
+        let editor = fork { silent_editor(execution, busy) }
+        let _ = execution.run(mut server) ?? 9u8
+        editor.join_ok()
+    }
+    // The prompt outlived the limited request and ended with the session.
+    assert seen.len() == 5
+    assert seen[1].contains("test/limited") && seen[2].contains("test/prompt")
+    assert seen[3] == r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}"#
+    assert seen[4] == r#"{"jsonrpc":"2.0","method":"test/settled","params":[true,true]}"#
+    assert server.pending_client_requests() == 0
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "an unanswered request wakes an idle service without other input" {
+    provide { std.tasks.PoolTasks } { time_out_once(false) }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "steady input does not postpone a reply limit" {
+    provide { std.tasks.PoolTasks } { time_out_once(true) }
+}

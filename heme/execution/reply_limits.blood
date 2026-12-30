@@ -1,0 +1,84 @@
+namespace heme
+
+// Time limits on editor replies. The thread that owns the service keeps the
+// deadlines with its pending calls, so they need no lock and no timer thread.
+// Only flush_pending and Execution.run read a clock. The rest takes a time.
+@derive(Copy)
+priv struct ReplyLimit { id: i64, at: u64 }
+
+// A wait this long is split up, which keeps an enormous limit off the edge of
+// the platform's timer range.
+priv const LONGEST_WAIT_NS: u64 = 3600000000000
+
+/// Stop waiting for the reply to a pending request after this many
+/// milliseconds. Handlers.response then runs once with reply.timed_out() and
+/// a late reply is ignored. Without a limit a request waits indefinitely,
+/// which suits a question to the user. The time starts when the request
+/// is handed to the writer, on a flush or when the callback returns. Setting
+/// a limit again replaces it and restarts the time. Zero counts as one.
+///
+/// Returns false if the ID is not pending. Limits only take effect under
+/// Execution.run, which heme_concurrent uses. The synchronous server has no clock.
+pub fn Client.set_timeout(mut client: Client, id: i64, ms: u64) -> bool {
+    let .Some(i) = client.pending.index_of_opt(id) else { return false }
+    let limit = std.num.max(ms, 1).saturating_mul(1000000)
+    client.pending.with_value_mut(i, { mut call =>
+        call.limit_ns = .Some(limit)
+        call.deadline = .None
+    })
+    true
+}
+
+// Call only when no message from this client is still buffered.
+priv fn start_limits(mut client: Client, now: u64) {
+    for i in 0..client.pending.len() {
+        client.pending.with_value_mut(i, { mut call =>
+            if call.limit_ns is .Some(limit) && call.deadline.is_none() {
+                call.deadline = .Some(now.saturating_add(limit))
+            }
+        })
+    }
+}
+
+priv fn next_limit(client: Client) -> Option<ReplyLimit> {
+    let first: Option<ReplyLimit> = .None
+    let ids = client.pending.keys_view()
+    let calls = client.pending.values_view()
+    for i in 0..calls.len() {
+        let .Some(at) = calls[i].deadline else { continue }
+        if first is .Some(best) && best.at <= at { continue }
+        first = .Some(ReplyLimit { id: ids[i], at })
+    }
+    first
+}
+
+// Take the queue and the limits in time order. A message that arrived before the
+// deadline goes first, so a reply stuck behind a slow callback still counts.
+// A later one waits, so steady input cannot postpone the timeout. No scan
+// for the reply itself is needed. A departed peer gets no more callbacks.
+priv fn overdue_call(t: Traffic, limit: Option<ReplyLimit>, now: u64) -> Option<i64> {
+    let .Some(next) = limit else { return .None }
+    if now < next.at || t.departed { return .None }
+    if !t.queue.is_empty() && t.queue[0].at < next.at { return .None }
+    .Some(next.id)
+}
+
+// False once the channel is closed. An idle queue with a limit already past
+// means the peer departed, and only end_input or abort can follow.
+priv fn wait_for_work(execution: Execution, limit: Option<ReplyLimit>, now: u64) -> bool {
+    if limit is .Some(next) && next.at > now {
+        let left = std.num.min(next.at - now, LONGEST_WAIT_NS)
+        return !(execution.work.recv_timeout(left) is .Err(.Closed))
+    }
+    (try execution.work.recv()).is_ok()
+}
+
+// The editor may receive a cancellation only after initialized. Before that
+// the call is retired without a message.
+priv fn time_out_call<S: std.Storable>(mut server: Server<S>, id: i64, mut client: Client,
+    runtime: Option<view CallbackRuntime>) {
+    if !client.is_pending(id) { return }
+    if client.phase is .Ready { emit_client(mut client, "$$/cancelRequest", CancelClientRequest { id }) }
+    let error = ClientResponseError { code: REQUEST_FAILED, message: "Editor did not reply in time", data: .None }
+    finish_client_response(mut server, id, move .Some(move error), "", mut client, runtime, true)
+}
