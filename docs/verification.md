@@ -20,7 +20,7 @@ blood test --frozen --tag model --skip-tag native --engine vm
 
 The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test prints the table. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
-The [reporter](../verification/coverage_tests.blood) uses [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
+The [reporter](../verification/coverage_tests.blood) and its [shared test helper](../heme/testing/replay_tests.blood) use [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
 
 - **States** counts the distinct states the implementation replay reached. A refinement row counts concrete snapshots.
 - **Transitions** counts the directed edges checked by `try_conform` or `try_refine`. In a conformance row this must agree with the exhausted model graph. Each refinement checks the expected number of concrete states and edges. Unknown, bounded and sampled verdicts fail this gate.
@@ -32,6 +32,10 @@ Totals sum separate configurations. They measure finite models, not source lines
 When extending a model, add an observable requirement to its goals, exercise it through the production API, and inspect any count changes. Keep the expected graph size next to the model. Register new configurations in the reporting test and update its expected configuration and goal counts after reviewing the differences. Use a negative control or a source mutation to demonstrate what regression the check detects. The [framing model](framing-verification.md) is a compact example.
 
 The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
+
+The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks the actual queue with a controlled clock. Two requests share a queue of two replies. The first expires at tick two and the second can wait indefinitely. A reply that enters before the deadline wins even if the service runs late. The graph has 608 states and 1,792 transitions. A separate liveness proof requires both the clock and service to keep advancing. Removing either assumption produces a counterexample.
+
+The [progress matrix](../verification/work_done_tests.blood) requires all 30 eligible providers to be advertised when requested, verifies both ways of attaching options and checks that editors restricted to a boolean keep their boolean. These 33 obligations and the diagnostic format matrix run with the model suite but remain separate from the graph totals.
 
 ## Testing a language service
 

@@ -1,6 +1,6 @@
 # Limiting the wait for an editor reply
 
-A request to the editor waits indefinitely by default. This suits `show_message_request`, where a person may take minutes to answer. For a request the editor answers by itself, such as `configuration`, you can set a limit:
+A request to the editor waits indefinitely by default. This suits `show_message_request`, where a person may take minutes to answer. Use `client.set_timeout` to limit the wait for an automatic reply such as `configuration`.
 
 ```blood
 priv fn load_format(mut service: Formatter, _workspace: heme.Workspace, mut client: heme.Client) {
@@ -46,6 +46,6 @@ After `shutdown`, `exit` or a disconnect, pending requests are discarded without
 
 ## Design
 
-The limit belongs to a request and not to `ExecutionLimits`, because a uniform limit would also dismiss questions to the user. The thread that runs callbacks keeps each deadline beside its pending call. While idle, it waits for input or for the earliest deadline, whichever comes first. This needs no timer thread, no polling and no new lock. A session has at most 64 pending requests, so finding the earliest deadline is a short scan.
+A separate limit per request lets a prompt stay open while an automatic request expires. The thread that runs callbacks keeps each deadline beside its pending call. While idle, it waits for input or for the earliest deadline, whichever comes first. This needs no timer thread, no polling and no new lock. A session has at most 64 pending requests, so finding the earliest deadline is a short scan.
 
 Input carries its arrival time, and the queue and the deadlines are taken in time order. The [tests](../heme/execution/reply_limits_tests.blood) supply that time themselves. A Blood model lets the clock, editor and service act in any order and replays every step on the real queue and session. It also proves that a limited request settles if the clock and the service keep running, with no assumption about the editor. The same model finds the infinite wait for a request without a limit. A [threaded test](../runner/reply_timeout_tests.blood) covers the wake from idle on the real clock.
