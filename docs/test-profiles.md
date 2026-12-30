@@ -49,3 +49,26 @@ Patches run at initialization time on top of the selected profile, `encoding`, a
 - `patch_capabilities`, `patch_capability_group`, and `set_capability_group` reject malformed JSON, unpaired UTF-16 surrogates, duplicate keys (including Unicode-escaped duplicates), excessive nesting, and non-object values for standard object groups (`General`, `Window`, `Workspace`, `TextDocument`, `NotebookDocument`). `Experimental` accepts any valid JSON value.
 - `options.set_capabilities(value)` remains a full explicit override and clears any prior patches.
 - Setting `options.capabilities_json = .Some(raw)` without patches still passes `raw` verbatim so protocol resilience tests can send deliberately malformed capabilities. Combining `capabilities_json` with patches requires `raw` to be a valid, duplicate-free JSON object.
+
+## Place the cursor by example
+
+Use a marker to describe what a user typed. `open_at` removes it before
+the service sees the text and returns a position in the negotiated encoding.
+
+```blood
+let at = client.open_at(uri, "text", "🔬 |water")?
+let result = client.hover(uri, at)?
+let span = client.find(uri, "water")?
+assert span.start == at
+```
+
+Use `marker: "◆"` as the final argument if the source uses `|` itself.
+The marker must occur exactly once. `find` looks up a unique literal in
+the latest readable server snapshot. For a repeated literal, choose a
+zero-based occurrence with `client.find_nth(uri, "water", 1)?`. Overlapping
+starts count. An empty search string or a boundary between CR and LF
+fails the test. The lookups leave earlier diagnostics and messages intact.
+
+When testing synchronization itself, compare the server text with an
+expected string as well. Deriving all positions from a mistaken snapshot
+can otherwise hide a missed change.

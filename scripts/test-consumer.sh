@@ -104,6 +104,23 @@ blood test --frozen
 blood test --frozen --engine vm
 blood build --frozen --release greeting.main -o greeting-lsp
 
+# Compile the rest of the walkthrough against the same locked Git package.
+# Keep the original declarations and replace main as the guide describes.
+for block in 3 4 5 6 7; do
+  extract_example "$readme" "$block" "$work/step-$block"
+done
+sed '/^pub fn main()/,$d' main.blood > "$work/common"
+cat "$work/common" "$work/step-3" "$work/step-4" "$work/step-6" > main.blood
+cat "$work/step-5" >> main_tests.blood
+blood check --frozen
+blood test --frozen
+blood test --frozen --engine vm
+
+# Only the last entry point needs the separate concurrent runner.
+sed -e 's/^namespace greeting$/namespace threaded/' -e '/^pub fn main()/,$d' main.blood > "$work/threaded/main.blood"
+cat "$work/step-7" >> "$work/threaded/main.blood"
+(cd "$work/threaded" && BLOOD_PKG_ALLOW_LOCAL=1 blood check --frozen)
+
 # Both sides of the updated navigation API in the migration guide must work
 # outside the workspace, including with the published archive.
 cd "$work"
