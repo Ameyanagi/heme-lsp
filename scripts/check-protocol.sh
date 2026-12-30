@@ -25,8 +25,9 @@ if (( $# == 0 )); then
 fi
 printf '%s  %s\n' "$digest" "$work/metaModel.json" | sha256sum --check
 blood build --frozen --release checks.main -o "$work/heme-checks"
-summary=$("$work/heme-checks" protocol-coverage "$work/metaModel.json" dist/protocol-coverage.json)
-printf '%s\n' "$summary"
+# The peer writes diagnostics and its success line to stderr. Keep both
+# visible, and append to the CI summary only after a successful comparison.
+"$work/heme-checks" protocol-coverage "$work/metaModel.json" dist/protocol-coverage.json 2>&1 | tee "$work/result"
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-    printf '\n%s\n' "$summary" >>"$GITHUB_STEP_SUMMARY"
+    { echo; cat "$work/result"; } >>"$GITHUB_STEP_SUMMARY"
 fi
