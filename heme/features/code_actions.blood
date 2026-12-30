@@ -14,6 +14,9 @@ pub struct CodeAction {
     pub disabled_reason: Option<str> = .None
     /// Set by CodeAction.deferred. Ignored if the action already has an edit.
     pub data_json: str = ""
+    /// What the resolver can return. An action that defers a command cannot
+    /// also carry an edit or a command now.
+    pub defers: DeferredParts = .Edit
 }
 
 /// Offer a quick fix carrying a versioned edit.
@@ -107,7 +110,7 @@ impl std.Json for CodeActionOptions {
 @derive(std.Json)
 pub struct DisabledAction { pub reason: str }
 
-/// A deferred action has data and an empty edit until it is resolved.
+/// A deferred action has data and lacks its deferred parts until it is resolved.
 /// A command-only action carries a command and an empty edit.
 pub struct CodeActionResult {
     pub title: str
@@ -120,9 +123,11 @@ pub struct CodeActionResult {
     pub data_json: str = ""
 }
 
-/// Whether the edit still has to be requested with codeAction/resolve.
+/// Whether an edit or command still has to be requested with codeAction/resolve.
 pub fn CodeActionResult.is_deferred(action: CodeActionResult) -> bool {
-    !action.data_json.is_empty() && action.disabled.is_none() && action.edit.is_empty()
+    if action.data_json.is_empty() || action.disabled.is_some() || !action.edit.is_empty() { return false }
+    // Resolved data stays in place. An attached command leaves the edit missing.
+    action.command.is_none() || sealed_parts(action.data_json) is .Edit
 }
 
 /// Whether this action currently carries a workspace edit.
@@ -161,7 +166,7 @@ impl std.Json for CodeActionResult {
             // Even an empty documentChanges array needs client support.
             // An empty WorkspaceEdit is a no-op on all literal clients.
             std.json.put(mut out, mut at, ",\"edit\":{}")
-        } else if !x.is_deferred() && (!x.edit.is_empty() || x.command.is_none()) {
+        } else if !x.edit.is_empty() || (x.command.is_none() && x.data_json.is_empty()) {
             std.json.put(mut out, mut at, ",\"edit\":")
             std.Json.to_json(x.edit, mut out, mut at)
         }
@@ -323,6 +328,9 @@ priv fn offer_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx
     }
     if action.command is .Some(command) { validate_action_command(command)? }
     let has_edit = !action.edit.steps.is_empty()
+    if defers_command(action.defers) && (has_edit || action.command.is_some()) {
+        fail ActionFailure { message: "An action that defers a command cannot carry an edit or a command" }
+    }
     if has_edit { action.data_json = "" }
     let deferred = !action.data_json.is_empty()
     if deferred && !valid_assist_data(action.data_json) {
@@ -337,22 +345,23 @@ priv fn offer_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx
         if !can_edit { return .None }
     } else if deferred {
         if handlers.resolve_code_action.is_none() {
-            fail ActionFailure { message: "Deferred edit has no resolver" }
+            fail ActionFailure { message: "Deferred action has no resolver" }
         }
         // Never downgrade a deferred edit (+ command) to a command-only action.
-        if !can_edit { return .None }
-        if ctx.resolution.action_edit {
-            let check = action_check(ctx.document, action.title, action.kind, action.command, action.data_json)
-            data_json = sealed_data(ctx.document, move check, action.data_json)
+        if defers_edit(action.defers) && !can_edit { return .None }
+        if resolves_parts(ctx.resolution, action.defers) {
+            data_json = sealed_action(ctx.document, action)
         } else {
-            if !settle_action(mut service, handlers, ctx, mut action, mut client)? { return .None }
-            edit = checked_action_edit(ctx.workspace, move action.edit)?
+            let .Some(ready) = settle_action(mut service, handlers, ctx, action, mut client)? else { return .None }
+            if move ready.edit is .Some(change) { edit = move change }
+            if move ready.command is .Some(command) { action.command = .Some(move command) }
         }
     } else if action.command.is_none() {
         edit = checked_action_edit(ctx.workspace, move action.edit)?
     }
-    // Command-backed actions are never marked preferred, preventing automatic execution.
-    let preferred = action.is_preferred && prefs.actions.preferred && action.command.is_none()
+    // Actions with a command, now or later, are never marked preferred. This prevents automatic execution.
+    let preferred = action.is_preferred && prefs.actions.preferred && action.command.is_none() &&
+        !defers_command(action.defers)
     let diagnostics = move action.diagnostics
     adapt_diagnostics(mut diagnostics, prefs.diagnostics)
     .Some(CodeActionResult {

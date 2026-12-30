@@ -20,6 +20,8 @@ Review the lock file diff and work through the table. Run `blood test` once the 
 | `client.definition(uri, point)` in a test yields a list | Use `client.definition(uri, point)?.get()?.locations()` for a list of jump targets |
 | `Diagnostic { code: .Some("E01"), ... }` | Use `.Some(.Text("E01"))` for a string or `.Some(.Integer(7))` for a number. Use `d.has_code("E01")` or `d.has_numeric_code(7)` on a diagnostic or a `ReportedDiagnostic`. |
 | A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` before computing edits. Editors that accept action literals can now receive commands even without versioned edits. |
+| `resolve_code_action` returns `Answer<WorkspaceEdit>` | Return `Answer<ActionResolution>` and wrap the edit in `.Edit`. See [below](#update-the-action-resolver) |
+| A `match` lists every `DeferredField` | Handle `.ActionCommand` or add a `_` case |
 | A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
 
 `analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.26 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.
@@ -61,6 +63,19 @@ priv fn index_server() -> heme.Server<Index> fails { heme.RegistrationError } {
     heme.Server.checked(move Index {}, definition: .Some(definition), references: .Some(references))?
 }
 ```
+
+### Update the action resolver
+
+The resolver can now supply a command too, so its result names what it returns.
+
+```text
+priv fn finish(mut state: Index, ctx: heme.Context, action: heme.DeferredAction, mut client: heme.Client)
+    -> heme.Answer<heme.WorkspaceEdit>        // now heme.Answer<heme.ActionResolution>
+
+.Value(ctx.document.edit(range, "x"))         // now .Value(.Edit(ctx.document.edit(range, "x")))
+```
+
+Offers made with `CodeAction.deferred` and `deferred_for` need no change. They still promise an edit. [Deferred commands](resolution.md#defer-an-actions-edit-or-command) are optional.
 
 Update the calls in your tests too.
 

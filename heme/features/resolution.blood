@@ -2,7 +2,7 @@ namespace heme
 
 /// Properties a provider can leave out of its first answer.
 @derive(Copy, Eq, Show)
-pub enum DeferredField { Detail, Documentation, AdditionalEdits, ActionEdit, Command }
+pub enum DeferredField { Detail, Documentation, AdditionalEdits, ActionEdit, Command, ActionCommand }
 
 /// Lazy completion properties. Omitted values keep what the editor has.
 /// Label, filter, order and primary edit cannot change during resolution.
@@ -15,12 +15,33 @@ pub struct CompletionResolution {
     pub command: Option<Command> = .None
 }
 
-/// A choice whose edit is now needed. The data went through the editor, so
-/// check it against the current document like any other request parameter.
+/// What a deferred action's resolver can return. Heme uses this to decide
+/// whether an editor can receive the action and resolve it later.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DeferredParts {
+    @std.Json(rename: "edit") Edit
+    @std.Json(rename: "command") Command
+    /// An edit, a command, or both. The resolver chooses.
+    @std.Json(rename: "editOrCommand") EditOrCommand
+}
+
+/// The rest of a deferred action. The editor applies the edit before it runs
+/// the command. Heme never runs either.
+pub enum ActionResolution {
+    Edit { edit: WorkspaceEdit }
+    Command { command: Command }
+    EditAndCommand { edit: WorkspaceEdit, command: Command }
+}
+
+/// A choice whose edit or command is now needed. The data went through the
+/// editor, so check it against the current document like any other parameter.
 pub struct DeferredAction {
     pub title: str
     pub kind: str
     pub data_json: str
+    /// The parts this action promised. Returning any other part is an error.
+    pub defers: DeferredParts = .Edit
+    /// A command attached to the offer. It follows the resolved edit.
     pub command: Option<Command> = .None
 }
 
@@ -49,8 +70,29 @@ pub fn CodeAction.deferred_for<T: std.Json>(move kind: str, move title: str, dat
     CodeAction { title, kind, edit: WorkspaceEdit.new(), data_json: std.json.encode(data) }
 }
 
+/// Offer a quick fix and compute its command in Handlers.resolve_code_action.
+/// This needs no edit support. For an editor without lazy commands, Heme
+/// calls the resolver immediately.
+pub fn CodeAction.deferred_command<T: std.Json>(move title: str, data: T) -> CodeAction from {} {
+    CodeAction.deferred_command_for("quickfix", move title, data)
+}
+
+pub fn CodeAction.deferred_command_for<T: std.Json>(move kind: str, move title: str, data: T) -> CodeAction from {} {
+    CodeAction.deferred_for(move kind, move title, data).deferring(.Command)
+}
+
+/// Choose what the resolver of a deferred action can return.
+pub fn CodeAction.deferring(move action: CodeAction, parts: DeferredParts) -> CodeAction {
+    action.defers = parts
+    action
+}
+
+priv fn defers_edit(parts: DeferredParts) -> bool { !(parts is .Command) }
+
+priv fn defers_command(parts: DeferredParts) -> bool { !(parts is .Edit) }
+
 /// Whether this connection can supply the property later. Compute it now
-/// when this returns false. Deferred action edits have an automatic fallback.
+/// when this returns false. Deferred actions have an automatic fallback.
 pub fn Context.can_defer(ctx: Context, field: DeferredField) -> bool {
     match field {
         .Detail => ctx.resolution.detail,
@@ -58,6 +100,7 @@ pub fn Context.can_defer(ctx: Context, field: DeferredField) -> bool {
         .AdditionalEdits => ctx.resolution.additional_edits,
         .ActionEdit => ctx.resolution.action_edit,
         .Command => ctx.resolution.command,
+        .ActionCommand => ctx.resolution.action_command,
     }
 }
 
@@ -72,12 +115,21 @@ priv struct ResolutionSupport {
     documentation: bool = false
     additional_edits: bool = false
     action_edit: bool = false
+    action_command: bool = false
     command: bool = false
     markdown: bool = false
 }
 
 priv fn resolves_items(support: ResolutionSupport) -> bool {
     support.detail || support.documentation || support.additional_edits || support.command
+}
+
+priv fn resolves_actions(support: ResolutionSupport) -> bool { support.action_edit || support.action_command }
+
+// Every deferred part must be lazy. Otherwise the whole action is computed
+// now, because an editor would never ask for the missing part.
+priv fn resolves_parts(support: ResolutionSupport, parts: DeferredParts) -> bool {
+    (support.action_edit || !defers_edit(parts)) && (support.action_command || !defers_command(parts))
 }
 
 priv fn resolve_properties(options: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
@@ -102,11 +154,13 @@ priv fn item_support(text: std.json.Cursor) -> ResolutionSupport fails { std.jso
     }
 }
 
-priv fn lazy_action_support(caps: std.json.Cursor, text: std.json.Cursor) -> bool fails { std.json.Bad } {
+// Return the lazy edit and command flags. Only the edit needs documentChanges.
+priv fn lazy_action_support(caps: std.json.Cursor, text: std.json.Cursor) -> (bool, bool) fails { std.json.Bad } {
     let options = required_member(text, "codeAction")?
-    if !supports_document_changes(caps)? || !(action_literal_support(options, true).mode is .Literals) { return false }
+    if !(action_literal_support(options, true).mode is .Literals) { return (false, false) }
     let names = resolve_properties(options)? ?? []
-    required_member(options, "dataSupport")?.as_bool()? && names.contains("edit")
+    if !required_member(options, "dataSupport")?.as_bool()? { return (false, false) }
+    (names.contains("edit") && (supports_document_changes(caps) ?? false), names.contains("command"))
 }
 
 // An unusable optional capability turns off just the feature it describes.
@@ -115,7 +169,9 @@ priv fn client_resolution(caps: std.json.Cursor) -> ResolutionSupport {
     let .Ok(declared) = try optional_member(caps, "textDocument") else { return ResolutionSupport {} }
     let .Some(text) = declared else { return legacy_support(false) }
     let support = item_support(text) ?? ResolutionSupport {}
-    support.action_edit = lazy_action_support(caps, text) ?? false
+    let (edit, command) = lazy_action_support(caps, text) ?? (false, false)
+    support.action_edit = edit
+    support.action_command = command
     support
 }
 
@@ -126,6 +182,7 @@ priv fn enabled_resolution<S>(handlers: Handlers<S>, client: ResolutionSupport) 
     ResolutionSupport {
         detail: items && client.detail, documentation: items && client.documentation
         additional_edits: items && client.additional_edits, action_edit: actions && client.action_edit
+        action_command: actions && client.action_command
         command: items && client.command, markdown: client.markdown
     }
 }
@@ -139,6 +196,8 @@ priv struct SealedData {
     version: i32
     check: str
     value: str
+    // Only for actions. An absent value means a deferred edit.
+    @std.Json(omit_empty: true) defers: Option<DeferredParts> = .None
 }
 
 priv fn seal_text(mut buffer: std.bytes.Bytes, text: str) {
@@ -323,8 +382,10 @@ priv fn seal_command(mut buffer: std.bytes.Bytes, command: Option<Command>) {
     }
 }
 
-priv fn action_check(doc: Document, title: str, kind: str, command: Option<Command>, value: str) -> str from {} {
+priv fn action_check(doc: Document, title: str, kind: str, parts: DeferredParts, command: Option<Command>, value: str)
+    -> str from {} {
     let buffer = begin_check("action", doc, value)
+    buffer.push_byte(match parts { .Edit => 0, .Command => 1, .EditOrCommand => 2 })
     seal_text(mut buffer, title)
     seal_text(mut buffer, kind)
     seal_command(mut buffer, command)
@@ -333,6 +394,20 @@ priv fn action_check(doc: Document, title: str, kind: str, command: Option<Comma
 
 priv fn sealed_data(doc: Document, move check: str, value: str) -> str from {} {
     std.json.encode(SealedData { revision: doc.revision, version: doc.version, check, value: value.clone() })
+}
+
+priv fn sealed_action(doc: Document, action: CodeAction) -> str from {} {
+    std.json.encode(SealedData {
+        revision: doc.revision, version: doc.version, value: action.data_json.clone()
+        check: action_check(doc, action.title, action.kind, action.defers, action.command, action.data_json)
+        defers: if action.defers is .Edit { .None } else { .Some(action.defers) }
+    })
+}
+
+// The parts that an offered action promised, for typed test clients.
+priv fn sealed_parts(data_json: str) -> DeferredParts {
+    let .Ok(sealed) = try std.json.Cursor.new(data_json).decode<SealedData>() else { return .Edit }
+    sealed.defers ?? .Edit
 }
 
 priv fn sealed_document(documents: Documents, sealed: SealedData, id: jsonrpc.Id, mut out: std.bytes.Bytes)
@@ -358,10 +433,9 @@ priv fn check_additional_edits(doc: Document, primary: Option<Range>, edits: Vec
     }
 }
 
-// Replace only the members in the patch. Copy every other member exactly,
-// including sealed data and properties added by a newer protocol version.
-priv fn merge_members(original: str, patch: str) -> str from {} fails { std.json.Bad } {
-    let replaced: Vec<str> = []
+// Replace the members in the patch and the named ones. Copy every other member
+// exactly, including sealed data and properties added by a newer protocol.
+priv fn merge_members(original: str, patch: str, move replaced: Vec<str>) -> str from {} fails { std.json.Bad } {
     let updates = std.json.Cursor.new(patch)
     while updates.next_field()? is .Some(member) { replaced.push(member.key_str()?) }
     let out = std.bytes.Bytes.with_capacity(original.len() + patch.len())
@@ -377,7 +451,7 @@ priv fn merge_members(original: str, patch: str) -> str from {} fails { std.json
         out.push_str("\":")
         out.push_bytes(member.value.raw()?)
     }
-    if !replaced.is_empty() {
+    if patch.len() > 2 {
         if !first { out.push_byte(',') }
         out.push_str(patch[1..patch.len() - 1])
     }
@@ -498,7 +572,7 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
                     patch.additional_edits = move resolved.additional_edits
                 }
             }
-            encode_resolved(req.id, merge_members(raw, std.json.encode(patch))?, mut out)
+            encode_resolved(req.id, merge_members(raw, std.json.encode(patch), [])?, mut out)
         },
     }
     true
@@ -506,7 +580,7 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
 
 @derive(std.Json)
 priv struct ActionPatch {
-    edit: PreparedEdit
+    @std.Json(omit_empty: true) edit: Option<PreparedEdit> = .None
     @std.Json(omit_empty: true) command: Option<Command> = .None
 }
 
@@ -515,7 +589,31 @@ priv fn optional_action_command(params: std.json.Cursor) -> Option<Command> fail
     .Some(value.decode<Command>()?)
 }
 
-priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport,
+// Both the immediate and the lazy path use these checks. Return only what
+// the action promised, and reject the whole result if any part is unusable.
+priv fn checked_resolution(workspace: Workspace, parts: DeferredParts, move resolution: ActionResolution)
+    -> ActionPatch from {} fails { ActionFailure } {
+    let (edit, command): (Option<WorkspaceEdit>, Option<Command>) = match move resolution {
+        .Edit(edit) => (.Some(move edit), .None),
+        .Command(command) => (.None, .Some(move command)),
+        .EditAndCommand { edit, command } => (.Some(move edit), .Some(move command)),
+    }
+    if edit.is_some() && !defers_edit(parts) {
+        fail ActionFailure { message: "The resolver returned an edit for an action that defers only a command" }
+    }
+    let patch = ActionPatch {}
+    if move command is .Some(cmd) {
+        if !defers_command(parts) {
+            fail ActionFailure { message: "The resolver returned a command for an action that defers only an edit" }
+        }
+        validate_action_command(cmd)?
+        patch.command = .Some(move cmd)
+    }
+    if move edit is .Some(change) { patch.edit = .Some(checked_action_edit(workspace, move change)?) }
+    patch
+}
+
+priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport, client_actions: ActionSupport,
     workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool
     fails { std.json.Bad } {
     let .Some(run) = handlers.resolve_code_action else { return false }
@@ -544,28 +642,41 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     }
     let sealed = data.decode<SealedData>()?
     if disabled {
-        reject(req.id, INVALID_PARAMS, "A disabled action has no edit to resolve", mut out)
+        reject(req.id, INVALID_PARAMS, "A disabled action has nothing to resolve", mut out)
         return true
     }
     let .Some(doc) = sealed_document(workspace.documents, sealed, req.id, mut out) else { return true }
-    if sealed.check != action_check(doc, title, kind, command, sealed.value) {
+    let parts = sealed.defers ?? .Edit
+    if sealed.check != action_check(doc, title, kind, parts, command, sealed.value) {
         reject(req.id, INVALID_PARAMS, "Action fields do not match the offered action", mut out)
         return true
     }
-    let action = DeferredAction { title, kind, data_json: move sealed.value, command: command.clone() }
-    let ctx = Context { document: doc, workspace, resolution: support, action_literals: true, action_edits: true }
+    // The checksum has no secret, so check again what Heme never offers.
+    if !resolves_parts(support, parts) || (defers_command(parts) && (preferred || command.is_some())) {
+        reject(req.id, INVALID_PARAMS, "This editor was not offered such an action", mut out)
+        return true
+    }
+    // A resolved edit is replaced on every request. An edit next to a deferred
+    // command was not offered, and the editor would apply it first.
+    if defers_command(parts) && optional_member(params, "edit")?.is_some() {
+        reject(req.id, INVALID_PARAMS, "The offered action had no edit", mut out)
+        return true
+    }
+    let action = DeferredAction { title, kind, data_json: move sealed.value, defers: parts, command: command.clone() }
+    let ctx = Context { document: doc, workspace, resolution: support, actions: action_reach(client_actions) }
     let answer = run(mut service, ctx, action, mut client)
     match std.mem.replace(mut answer, .Empty) {
-        // An editor treats an action without an edit as a silent success.
+        // An editor treats an action without its parts as a silent success.
         .Empty => reject(req.id, REQUEST_FAILED, "This action is no longer available", mut out),
         .Error { code, message, data } => reject_answer(req.id, code, message, data, mut out),
-        .Value(edit) => {
-            let result = try checked_action_edit(workspace, move edit)
+        .Value(resolution) => {
+            let result = try checked_resolution(workspace, parts, move resolution)
             match move result {
                 .Err(problem) => reject(req.id, problem.code, problem.message, mut out),
-                .Ok(prepared) => {
-                    let patch = std.json.encode(ActionPatch { edit: prepared, command })
-                    encode_resolved(req.id, merge_members(raw, patch)?, mut out)
+                .Ok(patch) => {
+                    if patch.command.is_none() { patch.command = move command }
+                    let merged = merge_members(raw, std.json.encode(patch), ["edit", "command"])?
+                    encode_resolved(req.id, merged, mut out)
                 },
             }
         },
@@ -573,35 +684,34 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     true
 }
 
-// Resolve a deferred action's edit immediately for an editor without lazy
-// resolution. Return false if the resolver finds the choice is unavailable.
+// Resolve a deferred action immediately for an editor without lazy resolution
+// of its parts. Return None if the resolver finds the choice is unavailable.
 priv fn settle_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context,
-    mut action: CodeAction, mut client: Client) -> bool fails { ActionFailure } {
+    action: CodeAction, mut client: Client) -> Option<ActionPatch> from {} fails { ActionFailure } {
     let .Some(run) = handlers.resolve_code_action else {
-        fail ActionFailure { message: "Deferred edit has no resolver" }
+        fail ActionFailure { message: "Deferred action has no resolver" }
     }
     let deferred = DeferredAction {
         title: action.title.clone(), kind: action.kind.clone()
-        data_json: std.mem.take(mut action.data_json), command: action.command.clone()
+        data_json: action.data_json.clone(), defers: action.defers, command: action.command.clone()
     }
     let answer = run(mut service, ctx, deferred, mut client)
     match std.mem.replace(mut answer, .Empty) {
-        .Value(edit) => { action.edit = move edit },
-        .Empty => return false,
+        .Value(resolution) => .Some(checked_resolution(ctx.workspace, action.defers, move resolution)?),
+        .Empty => .None,
         .Error { code, message, data } => fail ActionFailure { code, message, data },
     }
-    true
 }
 
 /// Handle a registered resolution request. False means the method is unknown
 /// or was not advertised. Parameter failures leave the output untouched.
 priv fn resolution_request<S: std.Storable>(mut service: S, handlers: Handlers<S>, workspace: Workspace,
-    support: ResolutionSupport,
+    support: ResolutionSupport, client_actions: ActionSupport,
     req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
     if req.method == "completionItem/resolve" {
         if !resolves_items(support) { return false }
         return resolve_item(mut service, handlers, support, workspace, req, mut out, mut client)?
     }
-    if !support.action_edit { return false }
-    resolve_action(mut service, handlers, support, workspace, req, mut out, mut client)?
+    if !resolves_actions(support) { return false }
+    resolve_action(mut service, handlers, support, client_actions, workspace, req, mut out, mut client)?
 }

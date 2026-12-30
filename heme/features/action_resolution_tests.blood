@@ -1,0 +1,363 @@
+namespace heme
+
+priv struct Picker {
+    parts: DeferredParts = .Edit
+    // Empty means every part that the action defers.
+    reply: str = ""
+    offer: str = ""
+    resolved: u64 = 0
+    executed: u64 = 0
+    can_edit: bool = false
+    lazy_edit: bool = false
+    lazy_command: bool = false
+}
+
+priv fn picked_command() -> Command from {} {
+    let command = Command { title: "Run it", command: "pick.run", tooltip: .Some("Once") }
+    command.add_argument(18446744073709551615u64)
+    command
+}
+
+priv fn offer_pick(mut s: Picker, ctx: Context, range: Range, _why: CodeActionContext, mut _client: Client)
+    -> Answer<Vec<CodeAction>> {
+    s.lazy_edit = ctx.can_defer(.ActionEdit)
+    s.lazy_command = ctx.can_defer(.ActionCommand)
+    let action = CodeAction.deferred("Pick", range).deferring(s.parts)
+    action.is_preferred = true
+    match s.offer {
+        "with command" => action.set_command(picked_command()),
+        "with edit" => { action.edit = ctx.document.edit(range, "N") },
+        "disabled" => { action.disabled_reason = .Some("Read-only") },
+        "source" => { action.kind = "source.pick" },
+        _ => (),
+    }
+    .Value([move action])
+}
+
+priv fn finish_pick(mut s: Picker, ctx: Context, action: DeferredAction, mut _client: Client) -> Answer<ActionResolution> {
+    s.resolved += 1
+    s.can_edit = ctx.supports_action_edits()
+    if action.defers != s.parts { return .Error { code: INVALID_PARAMS, message: "Wrong parts" } }
+    let .Ok(.Some(range)) = try action.data<Range>() else { return .Error { code: INVALID_PARAMS, message: "Bad range" } }
+    let edit = ctx.document.edit(range, "P")
+    let reply = if !s.reply.is_empty() { s.reply.clone() } else {
+        match s.parts { .Edit => "edit", .Command => "command", .EditOrCommand => "both" }
+    }
+    match reply {
+        "edit" => .Value(.Edit(move edit)),
+        "command" => .Value(.Command(picked_command())),
+        "both" => .Value(.EditAndCommand { edit, command: picked_command() }),
+        "empty edit" => .Value(.EditAndCommand { edit: WorkspaceEdit.new(), command: picked_command() }),
+        "bad command" => .Value(.EditAndCommand { edit, command: Command { title: "Run", command: " " } }),
+        "only bad command" => .Value(.Command(Command { title: "Run\nit", command: "pick.run" })),
+        "stale" => {
+            let old = Document.new(ctx.document.uri().to_owned(), "text", 0, "old", ctx.document.encoding())
+            .Value(.EditAndCommand { edit: old.edit(range, "x"), command: picked_command() })
+        },
+        "error" => .Error { code: REQUEST_FAILED, message: "Index busy" },
+        _ => .Empty,
+    }
+}
+
+priv fn run_pick(mut s: Picker, _w: Workspace, params: ExecuteCommandParams, mut _client: Client) -> Answer<JsonValue> {
+    s.executed += 1
+    .Value(JsonValue.new(params.command.clone()))
+}
+
+priv fn pick_server(parts: DeferredParts, legacy: bool) -> Server<Picker> {
+    Server.new(move Picker { parts }, move Handlers<Picker> {
+        code_actions: .Some(offer_pick), resolve_code_action: .Some(finish_pick), legacy_code_actions: legacy
+        code_action_kinds: ["quickfix", "source"]
+        project: ProjectHandlers { commands: ["pick.run"], execute_command: .Some(run_pick) }
+    })
+}
+
+priv fn pick_caps(properties: str, data: bool, changes: bool) -> str {
+    r#"{"workspace":{"workspaceEdit":{"documentChanges":CHANGES}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true,"disabledSupport":true,"dataSupport":DATA,"resolveSupport":{"properties":PROPS}}}}"#
+        .replace("CHANGES", "$changes").replace("DATA", "$data").replace("PROPS", properties)
+}
+
+// Return whether resolveProvider was advertised.
+priv fn start_pick(mut s: Server<Picker>, caps: str) -> bool fails { ProtocolError, std.json.Bad } {
+    let hello = s.handle(INIT.replace("{}", caps))?
+    let options = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.field("codeActionProvider")?
+    let on = options.kind()? is .Object && options.bool_or("resolveProvider", false)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    on
+}
+
+priv fn started_pick(parts: DeferredParts, caps: str) -> Server<Picker> fails { ProtocolError, std.json.Bad } {
+    let s = pick_server(parts, false)
+    let _ = start_pick(mut s, caps)?
+    s
+}
+
+priv fn offered_pick(mut s: Server<Picker>) -> Vec<str> from {} fails { ProtocolError, std.json.Bad } {
+    let actions: Vec<str> = []
+    let list = std.json.Cursor.new(s.handle(ACTION_REQUEST)?[0]).field("result")?
+    while list.next_elem()? is .Some(action) { actions.push(action.raw()?.to_str() ?? "") }
+    actions
+}
+
+priv const PICK_COMMAND: str = r#"{"title":"Run it","command":"pick.run","tooltip":"Once","arguments":[18446744073709551615]}"#
+priv const ALL_PARTS: [DeferredParts; 3] = [.Edit, .Command, .EditOrCommand]
+
+// Check the parts of a finished action on the wire, independent of its codec.
+priv fn has_parts(action: str, edit: bool, command: bool) -> bool fails { std.json.Bad } {
+    let node = std.json.Cursor.new(action)
+    if node.get_field("edit")?.is_some() != edit || node.get_field("command")?.is_some() != command { return false }
+    if command && (node.field("command")?.raw()?.to_str() ?? "") != PICK_COMMAND { return false }
+    if !edit { return true }
+    let change = node.field("edit")?.field("documentChanges")?.index(0)?
+    change.field("textDocument")?.field("version")?.as_i64()? == 1 &&
+        change.field("edits")?.index(0)?.field("newText")?.as_str()? == "P"
+}
+
+test "every client receives a deferred action lazily, completely or not at all" {
+    let reach = verify.ReachTracker.new()
+    for parts in ["edit", "command", "editOrCommand"] {
+        for path in ["lazy", "immediate"] { reach.expect(.Reachable, "$parts $path") }
+    }
+    for name in ["lazy command without documentChanges", "edit withheld without documentChanges",
+        "either part withheld without documentChanges", "one lazy part is not enough", "no data support"] {
+        reach.expect(.Reachable, name)
+    }
+    for parts in ALL_PARTS {
+        let wants_edit = parts != .Command
+        let wants_command = parts != .Edit
+        let label = match parts { .Edit => "edit", .Command => "command", .EditOrCommand => "editOrCommand" }
+        for (properties, lazy_edit, lazy_command) in [
+            ("[]", false, false), (r#"["edit"]"#, true, false), (r#"["command"]"#, false, true)
+            (r#"["command","edit"]"#, true, true), (r#"["title","Edit","COMMAND"]"#, false, false)
+        ] {
+            for data in [false, true] {
+                for changes in [false, true] {
+                    let s = pick_server(parts, false)
+                    let edit_later = data && changes && lazy_edit
+                    let command_later = data && lazy_command
+                    let resolves = start_pick(mut s, pick_caps(properties, data, changes))?
+                    assert resolves == (edit_later || command_later)
+                    let actions = offered_pick(mut s)?
+                    assert s.service.lazy_edit == edit_later && s.service.lazy_command == command_later
+                    if !resolves {
+                        assert error_code(s.handle(resolve_call("codeAction", "{}"))?)? == -32601
+                    }
+                    if wants_edit && !changes {
+                        assert actions.is_empty() && s.service.resolved == 0
+                        reach.reachable(if wants_command { "either part withheld without documentChanges" }
+                            else { "edit withheld without documentChanges" })
+                        continue
+                    }
+                    assert actions.len() == 1
+                    let first = std.json.Cursor.new(actions[0])
+                    let lazy = (edit_later || !wants_edit) && (command_later || !wants_command)
+                    assert first.get_field("data")?.is_some() == lazy
+                    // Only an edit may be applied automatically.
+                    assert first.get_field("isPreferred")?.is_some() == !wants_command
+                    let ready = actions[0].clone()
+                    if lazy {
+                        assert s.service.resolved == 0 && has_parts(ready, false, false)?
+                        let reply = s.handle(resolve_call("codeAction", ready))?
+                        assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+                        ready = result_text(reply)?
+                        for name in ["title", "kind", "data"] {
+                            assert std.json.Cursor.new(ready).field(name)?.raw()? == first.field(name)?.raw()?
+                        }
+                        reach.reachable("$label lazy")
+                        if !changes { reach.reachable("lazy command without documentChanges") }
+                    } else {
+                        reach.reachable("$label immediate")
+                        if !data { reach.reachable("no data support") }
+                        if resolves && parts == .EditOrCommand { reach.reachable("one lazy part is not enough") }
+                    }
+                    assert has_parts(ready, wants_edit, wants_command)?
+                    assert s.service.resolved == 1 && s.service.can_edit == changes && s.service.executed == 0
+                }
+            }
+        }
+    }
+    reach.assert_all()
+}
+
+test "an opted in Command list computes a deferred command and withholds edits" {
+    for caps in ["{}", r#"{"textDocument":{"codeAction":{"dataSupport":true,"resolveSupport":{"properties":["edit","command"]}}}}"#] {
+        for parts in ALL_PARTS {
+            let s = pick_server(parts, true)
+            assert !start_pick(mut s, caps)?
+            let actions = offered_pick(mut s)?
+            if parts == .Command {
+                assert actions == [PICK_COMMAND.clone()] && s.service.resolved == 1
+            } else { assert actions.is_empty() && s.service.resolved == 0 }
+            assert s.service.executed == 0
+            assert error_code(s.handle(resolve_call("codeAction", "{}"))?)? == -32601
+        }
+    }
+}
+
+test "the resolver chooses between an edit, a command and both" {
+    let full = pick_caps(r#"["edit","command"]"#, true, true)
+    for caps in [full.clone(), pick_caps("[]", true, true)] {
+        for (reply, edit, command) in [("edit", true, false), ("command", false, true), ("both", true, true)] {
+            let s = started_pick(.EditOrCommand, caps)?
+            s.service.reply = reply.clone()
+            let action = offered_pick(mut s)?[0].clone()
+            if caps == full {
+                // An editor can write the missing parts as null. The reply omits them.
+                let nulls = action.replace(r#"{"title""#, r#"{"command":null,"edit":null,"future":[1.0],"title""#)
+                action = result_text(s.handle(resolve_call("codeAction", nulls))?)?
+                assert action.contains(r#""future":[1.0]"#)
+            }
+            assert has_parts(action, edit, command)?
+            assert !std.json.Cursor.new(action).decode<CodeActionResult>()?.is_deferred()
+        }
+    }
+}
+
+test "a resolver mistake never yields part of a deferred action" {
+    let cases = [
+        (DeferredParts.Edit, "command", -32603i64), (.Edit, "both", -32603), (.Command, "edit", -32603), (.Command, "both", -32603)
+        (.Command, "only bad command", -32603), (.EditOrCommand, "bad command", -32603), (.EditOrCommand, "empty edit", -32603)
+        (.EditOrCommand, "stale", -32801), (.EditOrCommand, "error", -32803), (.Command, "error", -32803)
+    ]
+    for (parts, reply, code) in cases {
+        let lazy = started_pick(parts, pick_caps(r#"["edit","command"]"#, true, true))?
+        lazy.service.reply = reply.clone()
+        let action = offered_pick(mut lazy)?[0].clone()
+        let failed = lazy.handle(resolve_call("codeAction", action))?
+        assert failed.len() == 1 && error_code(failed)? == code
+        assert !failed[0].to_str()?.contains("pick.run")
+        let eager = started_pick(parts, pick_caps("[]", false, true))?
+        eager.service.reply = reply.clone()
+        assert error_code(eager.handle(ACTION_REQUEST)?)? == code
+    }
+    // An unavailable choice disappears early, and is an error once selected.
+    for parts in ALL_PARTS {
+        let lazy = started_pick(parts, pick_caps(r#"["edit","command"]"#, true, true))?
+        lazy.service.reply = "empty"
+        let action = offered_pick(mut lazy)?[0].clone()
+        assert error_code(lazy.handle(resolve_call("codeAction", action))?)? == -32803
+        let eager = started_pick(parts, pick_caps("[]", true, true))?
+        eager.service.reply = "empty"
+        assert offered_pick(mut eager)?.is_empty() && eager.service.resolved == 1
+    }
+}
+
+test "an action that defers a command cannot carry an edit or command already" {
+    for properties in ["[]", r#"["edit","command"]"#] {
+        for parts in [DeferredParts.Command, .EditOrCommand] {
+            for offer in ["with command", "with edit"] {
+                let s = started_pick(parts, pick_caps(properties, true, true))?
+                s.service.offer = offer.clone()
+                assert error_code(s.handle(ACTION_REQUEST)?)? == -32603 && s.service.resolved == 0
+            }
+        }
+    }
+}
+
+test "disabled and filtered actions never reach a command resolver" {
+    for properties in ["[]", r#"["command"]"#] {
+        let s = started_pick(.Command, pick_caps(properties, true, false))?
+        s.service.offer = "disabled"
+        let off = offered_pick(mut s)?
+        let node = std.json.Cursor.new(off[0])
+        assert off.len() == 1 && node.field("disabled")?.field("reason")?.as_str()? == "Read-only"
+        for name in ["data", "command", "isPreferred"] { assert node.get_field(name)?.is_none() }
+        s.service.offer = "source"
+        assert offered_pick(mut s)?.is_empty()
+        assert s.service.resolved == 0 && s.service.executed == 0
+    }
+}
+
+// Rebuild the seal as a hostile client could. The checksum has no secret.
+priv fn forged_seal(s: Server<Picker>, action: str, parts: DeferredParts, command: Option<Command>)
+    -> str from {} fails { std.json.Bad } {
+    let data = std.json.Cursor.new(action).field("data")?
+    let sealed = data.decode<SealedData>()?
+    let .Some(doc) = s.documents.get("file:///a") else { return "" }
+    sealed.check = action_check(doc, "Pick", "quickfix", parts, command, sealed.value)
+    sealed.defers = .Some(parts)
+    action.replace(data.raw()?.to_str() ?? "", std.json.encode(sealed))
+}
+
+test "forged, altered and stale command offers are refused before the resolver runs" {
+    let all = pick_caps(r#"["edit","command"]"#, true, true)
+    let open = r#"{"title""#
+    for parts in [DeferredParts.Command, .EditOrCommand] {
+        let s = started_pick(parts, all)?
+        let action = offered_pick(mut s)?[0].clone()
+        let name = if parts == .Command { "command" } else { "editOrCommand" }
+        let mode = "\"defers\":\"$name\""
+        assert action.contains(mode)
+        let injected = "{\"command\":$PICK_COMMAND,\"title\""
+        let edit = r#"{"edit":{"documentChanges":[]},"title""#
+        let bad = [
+            action.replace(open, injected), action.replace(open, edit)
+            action.replace(open, r#"{"edit":{"changes":{}},"title""#), action.replace(open, r#"{"edit":7,"title""#)
+            action.replace(open, r#"{"isPreferred":true,"title""#), action.replace(open, r#"{"disabled":{"reason":"x"},"title""#)
+            action.replace(open, r#"{"command":{"title":"x","command":""},"title""#), action.replace(open, r#"{"command":[],"title""#)
+            action.replace("\"Pick\"", "\"Pack\""), action.replace("quickfix", "source")
+            // Every other mode, including the default one, breaks the seal.
+            action.replace(",$mode", ""), action.replace(mode, r#""defers":"edit""#), action.replace(mode, r#""defers":null"#)
+            action.replace(mode, if parts == .Command { r#""defers":"editOrCommand""# } else { r#""defers":"command""# })
+            action.replace(mode, r#""defers":"both""#), action.replace(mode, r#""defers":1"#)
+            action.replace(mode, "$mode,$mode")
+            // A recomputed checksum does not permit what Heme never offers.
+            forged_seal(s, action, parts, .Some(picked_command()))?.replace(open, injected)
+            forged_seal(s, action, parts, .None)?.replace(open, r#"{"isPreferred":true,"title""#)
+        ]
+        for i in 0..bad.len() {
+            assert bad[i] != action
+            let reply = s.handle(resolve_call("codeAction", bad[i]))?
+            assert reply.len() == 1 && error_code(reply)? == -32602
+            assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+        }
+        assert s.service.resolved == 0 && s.service.executed == 0
+        // A notification stays silent. The untouched offer still works.
+        let call = resolve_call("codeAction", action)
+        assert s.handle(call.replace(r#""id":"r-7","#, ""))?.is_empty() && s.service.resolved == 0
+        let ready = result_text(s.handle(call)?)?
+        assert has_parts(ready, parts != .Command, true)?
+        // A finished action has a command that the offer did not.
+        assert error_code(s.handle(resolve_call("codeAction", ready))?)? == -32602 && s.service.resolved == 1
+        let _ = s.handle(CHANGE)?
+        assert error_code(s.handle(call)?)? == CONTENT_MODIFIED.to_i64() && s.service.resolved == 1
+    }
+    // A well-sealed mode is still refused if this editor could not get it.
+    for (parts, properties) in [(DeferredParts.Command, r#"["command"]"#), (.Edit, r#"["edit"]"#)] {
+        let s = started_pick(parts, pick_caps(properties, true, true))?
+        let action = offered_pick(mut s)?[0].clone()
+        for other in ALL_PARTS {
+            s.service.parts = other
+            let reply = s.handle(resolve_call("codeAction", forged_seal(s, action, other, .None)?.replace(r#""isPreferred":true,"#, "")))?
+            let failed = std.json.Cursor.new(reply[0]).get_field("error")?.is_some()
+            assert failed == (other != parts)
+            if failed { assert error_code(reply)? == -32602 }
+        }
+        assert s.service.resolved == 1
+    }
+}
+
+test "the typed client resolves a command, applies its edit and runs it only on request" {
+    for parts in [DeferredParts.Command, .EditOrCommand] {
+        for profile in [TestProfile.Standard, .Modern] {
+            let c = TestClient.with_options(pick_server(parts, false), move TestOptions { profile })?
+            let uri = "untitled:pick"
+            c.open(uri, "text", "abc")?
+            let offered = c.code_actions(uri, Range { start: pos(0, 0), end: pos(0, 1) })?.get()?
+            assert offered[0].is_deferred() && offered[0].command.is_none()
+            assert (try c.apply_action(offered[0])) is .Err(.Unexpected)
+            assert (try c.execute_action_command(offered[0])) is .Err(.Unexpected)
+            let ready = c.resolve_action(offered[0])?
+            assert !ready.is_deferred() && std.json.encode(ready.command) == PICK_COMMAND
+            assert ready.has_edit() == (parts == .EditOrCommand)
+            if ready.has_edit() {
+                c.apply_action(ready)?
+                assert c.workspace().documents.get(uri).get()?.text() == "Pbc"
+            } else { assert (try c.apply_action(ready)) is .Err(.Unexpected) }
+            assert c.state().executed == 0
+            assert c.execute_action_command(ready)?.decode<str>()? == "pick.run" && c.state().executed == 1
+            c.shutdown()?
+        }
+    }
+}

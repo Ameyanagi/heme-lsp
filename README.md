@@ -198,7 +198,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Answer requests for diagnostics | `pull` | [Pull diagnostics](docs/pull.md) |
 | Offer Quick Fixes | `code_actions` | [Quick Fixes](docs/actions.md) and [actions that run commands](docs/command-actions.md) |
 | Complete text | `completion` | [Completion items and snippets](docs/completion.md) |
-| Compute details or edits on demand | `resolve_completion`, `resolve_code_action` | [Lazy resolution](docs/resolution.md) |
+| Compute details, edits or commands on demand | `resolve_completion`, `resolve_code_action` | [Lazy resolution](docs/resolution.md) |
 | Show inline suggestions | `inline_completion` | [Inline completion](docs/inline-and-ranges.md) |
 | Rename and format | `rename`, `formatting` and related fields | [Editing](docs/editing.md) and [multi-range formatting](docs/inline-and-ranges.md#multi-range-formatting) |
 | Create, rename or delete files in an edit | `WorkspaceEdit` | [File operations](docs/resource-edits.md) |
