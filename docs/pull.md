@@ -91,7 +91,9 @@ empty full report for each workspace URI whose old findings should clear.
   `textDocument.publishDiagnostics` when omitted in `textDocument.diagnostic`
   (covering LSP 3.17 editors), while explicit values in
   `textDocument.diagnostic` (including LSP 3.18 opt-outs such as `false` or an
-  empty `tagSupport.valueSet`) override the inherited flag.
+  empty `tagSupport.valueSet`) override the inherited flag. A repeated
+  item flag disables that field even when push enabled it. A repeated
+  `diagnostic` group contributes no overrides or permissions.
   `params.request.related_documents` comes only from
   `textDocument.diagnostic.relatedDocumentSupport`. Push diagnostics
   (`Client.diagnostic_support`) continue to read only

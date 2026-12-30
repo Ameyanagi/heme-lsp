@@ -45,6 +45,11 @@ The hook runs after Heme has checked the request and chosen an encoding.
 `workspace.settings` and `workspace.encoding` hold the offered values and
 `workspace.documents` is empty.
 
+Heme picks the first supported entry in `general.positionEncodings`.
+An absent or repeated preference, including a repeated `general` group,
+leaves the session on UTF-16. A single malformed list or a non-object
+`general` value other than `null` fails initialization with `-32602`.
+
 `checked_options<T>()` returns `None` for omitted or null options. A mismatch
 becomes a `-32602` rejection naming the field. `InitializeError` otherwise
 defaults to `-32803`. Its optional `retry` is sent as the LSP error data

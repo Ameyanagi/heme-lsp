@@ -128,6 +128,8 @@ priv fn signature(mut _state: Lookup, _ctx: heme.Context, _at: heme.Position,
 
 Use `.Index(i)` for a zero-based parameter, `.Default` to omit the field and `.Inactive` for an explicit lack of selection. Heme sends null only to clients supporting it. When the client lacks per-signature selection, Heme copies the selected overload's choice to the top level. Editors without label-offset support get the corresponding substring. Use `.Markdown(text)` for formatted documentation. Clients preferring plain text get the source as a string.
 
+Heme reads these preferences once at initialization. A repeated `signatureInformation` group disables all four options. A repeated leaf such as `activeParameterSupport` disables only that option.
+
 ## Offer colors and replacements
 
 Register both color handlers. They share the LSP `colorProvider` capability. Use `Color.rgb(r, g, b)` for opaque normalized components, `Color.rgba8(r, g, b, a)` for byte channels, or a `Color` record with all four components in `[0, 1]`. The color passed to the presentation provider may be a new value chosen by the user.

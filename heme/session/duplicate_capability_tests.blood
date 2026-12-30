@@ -1,0 +1,148 @@
+namespace heme
+
+test "a repeated encoding preference cannot change the UTF-16 default" {
+    for caps in [
+        r#"{"general":{"positionEncodings":["utf-8"],"staleRequestSupport":{"cancel":true}},"gen\u0065ral":{"positionEncodings":["utf-32"]}}"#,
+        r#"{"general":{"positionEncodings":["utf-8"],"position\u0045ncodings":["utf-32"]}}"#,
+    ] {
+        let server = echo_server()
+        let reply = server.handle(INIT.replace("{}", caps))?
+        assert reply.len() == 1
+        let wire = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+        assert wire.field("positionEncoding")?.as_str()? == "utf-16"
+        assert server.workspace().encoding == .Utf16 && !server.client.stale_request_support("textDocument/hover").cancel
+        assert server.handle(READY)?.is_empty()
+    }
+    // A single offer with the wrong type is still invalid.
+    for broken in ["false", "[]", r#"{"general":3}"#, r#"{"general":{"positionEncodings":"utf-8"}}"#] {
+        let server = echo_server()
+        let reply = server.handle(INIT.replace("{}", broken))?
+        assert std.json.Cursor.new(reply[0]).field("error")?.field("code")?.as_i64()? == -32602
+    }
+}
+
+test "a repeated diagnostic capability cannot attach a related document" {
+    for field in [
+        r#""diagnostic":{"dynamicRegistration":true,"markupMessageSupport":true,"relatedDocumentSupport":true},"diag\u006eostic":{}"#,
+        r#""diagnostic":{"relatedDocumentSupport":true,"relatedDocum\u0065ntSupport":true}"#,
+    ] {
+        let server = Server.new(move PullFixture {}, move pull_fixture())
+        let response = server.handle(INIT.replace("{}", r#"{"textDocument":{FIELD}}"#.replace("FIELD", field)))?
+        assert std.json.Cursor.new(response[0]).field("result")?.field("capabilities")?.get_field("diagnosticProvider")?.is_some()
+        assert !server.client.supports_registration("textDocument/diagnostic")
+        assert !server.client.diagnostic_support().markdown
+        assert server.handle(READY)?.is_empty()
+        assert server.handle(OPEN)?.is_empty()
+        assert server.handle(OPEN.replace("file:///a", "file:///b"))?.is_empty()
+        let replies = server.handle(PULL_DOC)?
+        assert replies.len() == 1 && server.service.calls == 1
+        let reply = std.json.Cursor.new(replies[0])
+        assert reply.field("id")?.as_str()? == "d.1"
+        assert reply.field("result")?.get_field("relatedDocuments")?.is_none()
+    }
+}
+
+test "a repeated publishDiagnostics group cannot grant extra fields on the wire" {
+    let handlers = pull_fixture()
+    handlers.analyze = .Some({ mut _s, ctx, mut client =>
+        client.publish_diagnostics(ctx.document, move [pull_finding(ctx.document)])
+    })
+    let caps = r#"{"textDocument":{"publishDiagnostics":{"versionSupport":true,"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[1,2]}},"publish\u0044iagnostics":{},"documentLink":{"tooltipSupport":true}}}"#
+    let server = Server.new(move PullFixture {}, move handlers)
+    let _ = server.handle(INIT.replace("{}", caps))?
+    assert !server.client.support().diagnostic_versions && server.client.support().document_link_tooltips
+    assert server.client.diagnostic_support() == DiagnosticSupport {}
+    assert server.handle(READY)?.is_empty()
+    let pushed = server.handle(OPEN)?
+    assert pushed.len() == 1
+    let finding = std.json.Cursor.new(pushed[0]).field("params")?.field("diagnostics")?.index(0)?
+    assert finding.field("message")?.as_str()? == "hello"
+    for key in ["data", "relatedInformation", "codeDescription", "tags"] {
+        assert finding.get_field(key)?.is_none()
+    }
+}
+
+test "duplicate diagnostic flags override inheritance only for that field" {
+    let common = r#"{"dataSupport":true,"relatedInformation":true,"codeDescriptionSupport":true,"tagSupport":{"valueSet":[1,2]}}"#
+    for key in ["dataSupport", "relatedInformation", "codeDescriptionSupport", "tagSupport"] {
+        let value = if key == "tagSupport" { r#"{"valueSet":[1,2]}"# } else { "true" }
+        let one = r#""KEY":VALUE"#.replace("KEY", key).replace("VALUE", value)
+        let pair = "$one,$one"
+        let repeated = "{$pair}"
+        let both = common.replace(one, pair)
+        for push in [false, true] {
+            let options: view str = if push { both } else { common }
+            let support = diagnostic_support(std.json.Cursor.new(options))
+            let effective = if push { support } else {
+                let pull = pull_support(support, .Some(std.json.Cursor.new(repeated)))
+                pull_params(pull, std.json.Cursor.new("{}"))?.support
+            }
+            assert effective.data == (key != "dataSupport")
+            assert effective.related == (key != "relatedInformation")
+            assert effective.links == (key != "codeDescriptionSupport")
+            assert effective.unnecessary == (key != "tagSupport") && effective.deprecated == effective.unnecessary
+        }
+    }
+}
+
+test "repeated signature help promises cannot select unsupported parameter shapes" {
+    for fields in [
+        r#""signatureHelp":{"dynamicRegistration":true,"signatureInformation":{INFO}},"signature\u0048elp":{}"#,
+        r#""signatureHelp":{"signatureInformation":{INFO},"signature\u0049nformation":{}}"#,
+        r#""signatureHelp":{"signatureInformation":{INFO,"activePar\u0061meterSupport":true,"parameter\u0049nformation":{"labelOffsetSupport":true},"documentation\u0046ormat":["markdown"]}}"#,
+    ] {
+        let info = r#""activeParameterSupport":true,"parameterInformation":{"labelOffsetSupport":true},"documentationFormat":["markdown"]"#
+        let raw = r#"{"textDocument":{FIELDS}}"#.replace("FIELDS", fields.replace("INFO", info))
+        let server = assist_fixture(move assist_signatures_handler(), INIT.replace("{}", raw))?
+        assert !server.client.supports_registration("textDocument/signatureHelp")
+        let response = server.handle(assist_wire("textDocument/signatureHelp", ASSIST_POINT))?
+        let sig = assist_reply(response)?.field("result")?.field("signatures")?.index(1)?
+        assert sig.get_field("activeParameter")?.is_none()
+        let params = sig.field("parameters")?
+        assert params.index(0)?.field("label")?.as_str()? == "🔬"
+        assert params.index(1)?.field("documentation")?.as_str()? == "**Water**"
+    }
+}
+
+test "text synchronization grants distinguish all eight combinations of save options" {
+    for mask in 0u64..8 {
+        let flags = r#"{"dynamicRegistration":true,"didSave":DID,"willSave":WILL,"willSaveWaitUntil":WAIT}"#
+            .replace("DID", if mask & 1 != 0 { "true" } else { "false" })
+            .replace("WILL", if mask & 2 != 0 { "true" } else { "false" })
+            .replace("WAIT", if mask & 4 != 0 { "true" } else { "false" })
+        let caps = r#"{"textDocument":{"synchronization":SYNC}}"#.replace("SYNC", flags)
+        let server = echo_server()
+        let _ = server.handle(INIT.replace("{}", caps))?
+        let allowed: view Client = server.client
+        assert allowed.supports_registration("textDocument/didOpen")
+        assert allowed.supports_registration("textDocument/didSave") == (mask & 1 != 0)
+        assert allowed.supports_registration("textDocument/willSave") == (mask & 2 != 0)
+        assert allowed.supports_registration("textDocument/willSaveWaitUntil") == (mask & 4 != 0)
+    }
+}
+
+test "an invalid text registration cursor leaves earlier permissions unpublished" {
+    let methods = Set.new<str>()
+    let broken = r#"{"publishDiagnostics":{"versionSupport":true},"hover":{"dynamicRegistration":true},"broken":}"#
+    let support = ClientFeatures {}
+    text_support(std.json.Cursor.new(broken), true, mut support, mut methods)
+    assert methods.is_empty() && !support.diagnostic_versions
+}
+
+test "text editor options are independent of dynamic permission and reject repeated groups" {
+    for dynamic in [false, true] {
+        let flag = if dynamic { r#","dynamicRegistration":true"# } else { "" }
+        let options = r#"{"publishDiagnostics":{"versionSupport":true},"filters":{"relativePatternSupport":true},"documentLink":{"tooltipSupport":trueDYNAMIC}EXTRA}"#.replace("DYNAMIC", flag)
+        for extra in ["", r#","fil\u0074ers":{"relativePatternSupport":true}"#,
+            r#","docu\u006dentLink":{"tooltipSupport":true}"#, r#","publishDiagn\u006fstics":{"versionSupport":true}"#] {
+            let raw = options.replace("EXTRA", extra)
+            let support = ClientFeatures {}
+            let methods = Set.new<str>()
+            text_support(std.json.Cursor.new(raw), dynamic, mut support, mut methods)
+            assert support.diagnostic_versions == !extra.contains("versionSupport")
+            assert support.text_filter_relative_pattern == !extra.contains("relativePatternSupport")
+            assert support.document_link_tooltips == !extra.contains("tooltipSupport")
+            assert methods.contains("textDocument/documentLink") == (dynamic && support.document_link_tooltips)
+        }
+    }
+}
