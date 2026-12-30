@@ -54,7 +54,7 @@ edit.rename_file("file:///notes", "file:///Notes")
 edit.create_file("file:///notes", if_exists: .Overwrite)
 ```
 
-After a rename with `.Ignore` the file can be in either place, so both stay protected.
+A rename with `.Ignore` or a required confirmation can leave the file in either place. Both stay protected. If a user can decline a deletion, later steps cannot assume the path is free. For example, Heme refuses an edit that asks to move an open file and then overwrites its original path. Send a separate edit after the editor confirms what moved.
 
 A before callback has one more rule. Its edit runs before the operation the user asked for, so it cannot create, rename or delete the affected files or a parent folder. It also cannot put anything at or below a pending target. Such a proposal fails with `-32603`.
 
@@ -81,6 +81,6 @@ assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "fil
 - Heme never knows whether the disk ignores letter case. It refuses a step that would lose text on either kind, so with `Notes` open it does not create `notes` on Linux either.
 - A chain of `.Ignore` renames can protect a place the file never reached. An edit that multiplies the possible places without end fails with `TooLarge`.
 - An open path containing `..` may name another directory through a link. Heme protects its lexical path, and any exact target with the same ending. It does not refuse to replace a folder that might contain it.
-- If the user declines one annotated operation, later steps still run. Heme checks the plan as if every step is accepted.
+- Heme accounts for a skipped operation with `needs_confirmation`. An editor can also let a user exclude arbitrary operations in a preview. Heme cannot predict those choices.
 - An editor may leave the inserted `contents` unsaved.
 - To describe an operation or ask for approval, use a [change annotation](change-annotations.md).

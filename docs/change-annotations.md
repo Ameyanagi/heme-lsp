@@ -90,5 +90,5 @@ For an edit that includes [closed files](closed-files.md), pass their contents a
 - The editor controls the prompt. Treat its reply as a client report. For instance, [Neovim 0.13.0](https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/handlers.lua) can report `applied: true` when execution finishes without an error, even if the user declined. Never use the reply as proof of consent.
 - An action's [command](command-actions.md) follows its edit. LSP does not say whether it still runs after the user declines. Do not attach a command that depends on a confirmed change.
 - LSP has no promise to honor confirmations for file operations and `workspace/applyEdit`. Heme checks `changeAnnotationSupport` and the known client exception above. A missing or misleading client identity can prevent recognition.
-- An editor may let the user decline some edits and apply the rest. Make each group useful on its own.
+- An editor may let the user decline some edits and apply the rest. Make each group useful on its own. A later operation cannot assume that a [move or deletion requiring confirmation](resource-edits.md#which-files-are-protected) freed its original path.
 - Snippet text edits, completion edits and formatting edits have no annotations.
