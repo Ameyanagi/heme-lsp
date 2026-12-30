@@ -1,0 +1,88 @@
+namespace demochecks
+
+// One message expected at a time. A following request is the barrier for
+// notifications that must stay silent, including a foreign document close.
+priv struct Peer {
+    child: std.sys.IoChild
+    sequence: u64 = 0
+    step: str = ""
+}
+
+priv fn send(mut peer: Peer, body: str) fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str("Content-Length: ")
+    frame.push_u64(body.len())
+    frame.push_str("\r\n\r\n")
+    frame.push_str(body)
+    peer.child.write_all(frame)?
+}
+
+priv fn length(header: str) -> u64 fails { Failure } {
+    let prefix = "Content-Length: "
+    expect(header.starts_with(prefix), "Invalid frame header")?
+    let size = std.text.parse_u64(header[prefix.len()..]) ?? 0
+    expect(size > 0 && size <= 16_777_216, "Invalid Content-Length")?
+    size
+}
+
+priv fn receive(mut peer: Peer, step: str) -> str
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    peer.step = step.clone()
+    let bytes = std.bytes.Bytes.new()
+    let start = 0u64
+    let size = 0u64
+    loop {
+        if peer.child.read_stdout_within(mut bytes, 5_000_000_000)? == 0 {
+            fail Failure { message: "$step ended before its reply" }
+        }
+        if start == 0 {
+            let split = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n")
+            if split == bytes.len() {
+                expect(bytes.len() < 4096, "$step returned no frame header")?
+                continue
+            }
+            size = length(bytes.to_str_range(0, split)?)?
+            start = split + 4
+        }
+        if bytes.len() >= start + size { break }
+    }
+    expect(bytes.len() == start + size, "$step caused unexpected extra output")?
+    let body = bytes.to_str_range(start, start + size)?
+    let root = std.json.Cursor.new(body)
+    expect(root.field("jsonrpc")?.as_str()? == "2.0", "$step needs jsonrpc 2.0")?
+    root.skip_value()?
+    expect(root.at_end(), "$step returned trailing JSON")?
+    body
+}
+
+priv fn check_id(body: str, id: str, method: str) fails { Failure, std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    expect(root.get_field("method")?.is_none(), "$method received a notification instead of a reply: $body")?
+    expect(root.field("id")?.raw()? == std.bytes.of_str(id), "$method expected id $id, received $body")?
+}
+
+priv fn request(mut peer: Peer, method: str, params: str, id: str) -> str
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    send(mut peer, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}")?
+    let body = receive(mut peer, "$method id $id")?
+    check_id(body, id, method)?
+    body
+}
+
+priv fn notify(mut peer: Peer, method: str, params: str) fails { std.sys.IoError } {
+    send(mut peer, "{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}")?
+}
+
+priv fn result(body: str) -> std.json.Cursor fails { std.json.Bad, Failure } {
+    let root = std.json.Cursor.new(body)
+    expect(root.get_field("error")?.is_none(), "Unexpected request error: $body")?
+    root.field("result")?
+}
+
+priv fn query(mut peer: Peer, method: str, uri: str, extra: str = "") -> str
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let params = "{\"textDocument\":{\"uri\":${std.json.encode(uri)}}$extra}"
+    peer.sequence += 1
+    let id = std.json.encode(peer.sequence)
+    request(mut peer, "textDocument/$method", params, id)?
+}

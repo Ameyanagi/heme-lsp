@@ -7,6 +7,27 @@ trap 'rm -rf -- "$temp" 2>/dev/null || rm -rf -- "$temp"' EXIT
 unzip -q "${1:-dist/heme-vscode-linux-x64.zip}" -d "$temp"
 demo="$temp/heme-vscode-linux-x64"
 (cd "$demo" && sha256sum -c --strict SHA256SUMS)
+# Extract only the executable at the expected VSIX path. The test peer
+# exercises the shipped servers independently of the VS Code selectors.
+bin="$temp/bin"
+mkdir -p "$bin"
+for service in us-law jp-law us-patent jp-patent blood python; do
+  archive="$demo/extensions/heme-$service-linux-x64.vsix"
+  name="heme-$service-lsp"
+  path="extension/bin/$name"
+  if [[ "$service" == python ]]; then path="extension/bin/linux-x64/$name"; fi
+  unzip -p "$archive" "$path" >"$bin/$name"
+  chmod 755 "$bin/$name"
+done
+(
+  cd demos/vscode/checks
+  blood check --frozen
+  blood lint --frozen
+  blood test --frozen --engine vm
+  blood test --frozen --engine native
+  blood build --frozen --release demochecks.main -o "$bin/demochecks"
+  "$bin/demochecks" "$bin" "$demo/examples"
+)
 mkdir -p "$temp/install/User" "$temp/driver" "$temp/extensions"
 cp "$demo/settings.json" "$temp/install/User/"
 echo '{"name":"heme-demo-driver","publisher":"heme-local","version":"0.0.0","engines":{"vscode":"^1.91.0"}}' >"$temp/driver/package.json"
@@ -44,4 +65,17 @@ for start in files commands; do
   fi
   grep -F "Heme demo passed" "$data/results.log"
   cmp "$data/User/settings.json" "$demo/settings.json"
+done
+
+# Exercise the actual launcher for each single-server choice. The adapter
+# passes installation through and adds a test driver to the new window.
+export HEME_DEMO_CLI="$cli" HEME_DEMO_EDITOR="$editor" HEME_DEMO_DRIVER="$temp/driver"
+export VSCODE_BIN="$PWD/demos/vscode/launch-test.sh"
+for app in us-patent jp-patent us-law jp-law blood python; do
+  if ! HEME_DEMO_APP="$app" timeout 100s "${display[@]}" bash "$demo/start.sh" "$app" \
+      >"$temp/$app.log" 2>&1; then
+    tail -50 "$temp/$app.log" >&2
+    exit 1
+  fi
+  grep -F "Heme launcher passed $app" "$temp/$app.log"
 done

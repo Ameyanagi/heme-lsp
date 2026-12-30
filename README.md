@@ -6,7 +6,7 @@ Build a Language Server Protocol server in Blood. Write a handler against a docu
 
 **Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
 
-**Try the four [VS Code examples](docs/demo.md).** Open US and Japanese patent claims and law drafts, or navigate a small Blood or Python program. The [workflow study](docs/workflows.md) records what happened in real editor sessions and where the framework can help.
+**Try the [six VS Code examples](docs/demo.md).** Run one server or all six together. US law, Japanese law, US patent claims and Japanese patent claims each have their own repository, executable and editor extension. Blood and Python examples demonstrate programming workflows. The [workflow study](docs/workflows.md) records what happened in real editor sessions.
 
 ## Build your first server
 

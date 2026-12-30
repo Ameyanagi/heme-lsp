@@ -1,0 +1,132 @@
+namespace demochecks
+
+priv struct Failure { message: str }
+
+priv fn expect(ok: bool, message: str) fails { Failure } {
+    if !ok { fail Failure { message: message.clone() } }
+}
+
+priv struct Service {
+    slug: str
+    sample: str
+    language: str
+    trigger: str = ""
+    second: str = ""
+    foreign: str = ""
+    patent: bool = false
+}
+
+priv fn services() -> Vec<Service> {
+    [
+        Service { slug: "us-law", sample: "US-Law/observatory.uslaw", second: "US-Law/station.uslaw",
+                  language: "uslaw", foreign: "jplaw", trigger: "§" },
+        Service { slug: "jp-law", sample: "JP-Law/chart.jplaw", second: "JP-Law/lantern.jplaw",
+                  language: "jplaw", foreign: "uslaw", trigger: "第" },
+        Service { slug: "us-patent", sample: "US-Patent/dew.uspat", language: "heme-patent-us",
+                  foreign: "heme-patent-jp", patent: true },
+        Service { slug: "jp-patent", sample: "JP-Patent/dew.jppat", language: "heme-patent-jp",
+                  foreign: "heme-patent-us", trigger: "項", patent: true },
+        Service { slug: "blood", sample: "Blood/order.blood", second: "Blood/receipt.blood",
+                  language: "blood", trigger: "." },
+        Service { slug: "python", sample: "Python/greeter.py", language: "python", trigger: "." },
+    ]
+}
+
+priv fn initialize(mut peer: Peer, service: Service)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let params = r#"{
+        "processId":null,"rootUri":null,"capabilities":{
+            "general":{"positionEncodings":["utf-16"]},
+            "workspace":{"workspaceEdit":{"documentChanges":true}},
+            "textDocument":{
+                "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
+                "publishDiagnostics":{"versionSupport":true,"relatedInformation":true},
+                "codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true}
+            }
+        }
+    }"#
+    let body = request(mut peer, "initialize", params, "\"init\"")?
+    let init = result(body)?
+    let folder = service.sample.split("/")[0]
+    let name = "Heme ${folder.replace("-", " ")}"
+    expect(init.field("serverInfo")?.field("name")?.as_str()? == name, "Expected $name")?
+    let caps = init.field("capabilities")?
+    let sync = caps.field("textDocumentSync")?
+    expect(sync.field("openClose")?.as_bool()? && sync.field("change")?.as_u64()? == 2,
+           "Expected incremental sync with open/close")?
+    expect(caps.field("positionEncoding")?.as_str()? == "utf-16", "Expected UTF-16")?
+    for key in ["hoverProvider", "definitionProvider", "referencesProvider", "documentSymbolProvider"] {
+        expect(caps.field(key)?.as_bool()?, "Missing capability $key")?
+    }
+    let completion = caps.field("completionProvider")?
+    expect(completion.kind()? is .Object, "Expected completion options")?
+    if !service.trigger.is_empty() {
+        let triggers = completion.field("triggerCharacters")?.decode<Vec<str>>()?
+        expect(triggers == [service.trigger.clone()], "Incorrect completion triggers")?
+    }
+    if service.patent {
+        let kinds = caps.field("codeActionProvider")?.field("codeActionKinds")?.decode<Vec<str>>()?
+        expect(kinds == ["quickfix"], "Expected quickfix actions")?
+    }
+    notify(mut peer, "initialized", "{}")?
+}
+
+priv fn run(binary: str, examples: str, service: Service, saved: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(binary)
+    cmd.timeout_ns = 30_000_000_000
+    let peer = Peer { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+    try {
+        initialize(mut peer, service)?
+        scenario(mut peer, examples, service, saved)?
+        let body = request(mut peer, "shutdown", "null", "\"stop\"")?
+        result(body)?.as_null()?
+        notify(mut peer, "exit", "null")?
+        peer.child.close_stdin()
+        expect(peer.child.wait_within(5_000_000_000)?.is_some(), "Server did not exit")?
+    } catch {
+        std.json.Bad { at, field, expected, found } => {
+            let key = field ?? "(value)"
+            let message = "${peer.step} at byte $at expected $expected for $key, found $found"
+            peer.child.abort()
+            fail Failure { message }
+        },
+        err => {
+            peer.child.abort()
+            fail err
+        }
+    }
+    let out = peer.child.close()?
+    expect(!out.timed_out && out.status == .Code(0), "Unexpected exit ${out.status}")?
+    expect(out.stderr.is_empty() && out.stdout.is_empty(), "Unexpected output ${out.stdout} ${out.stderr}")?
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("Usage: demochecks BIN_DIR EXAMPLES_DIR")
+        return 2
+    }
+    let status = 0u8
+    for service in services() {
+        let binary = "${args[0]}/heme-${service.slug}-lsp"
+        for saved in [true, false] {
+            let scheme = if saved { "file" } else { "untitled" }
+            let error = try {
+                run(binary, args[1], service, saved)?
+                ""
+            } catch {
+                Failure { message } => message,
+                std.sys.IoError { kind, path } => "I/O error $kind on $path",
+                std.Malformed { .. } => "Malformed text",
+            }
+            if error.is_empty() {
+                std.sys.Stdio.eprintln("PASS ${service.slug} $scheme")
+            } else {
+                std.sys.Stdio.eprintln("FAIL ${service.slug} $scheme: $error")
+                status = 1
+            }
+        }
+    }
+    status
+}

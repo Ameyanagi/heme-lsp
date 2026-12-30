@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Optional integration build using four independently pinned public projects.
+# Optional integration build using six independently pinned public projects.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -12,10 +12,12 @@ mkdir -p "$stage/extensions" "$stage/examples"
 cp demos/vscode/{start.sh,settings.json,README.md} "$stage/"
 while read -r app rev; do
   case "$app" in
-    blood) samples=examples; folder=Blood ;;
-    law) samples=samples; folder=Law ;;
-    patent) samples=examples; folder=Patents ;;
-    python) samples=examples; folder=Python ;;
+    blood) folder=Blood ;;
+    us-law) folder=US-Law ;;
+    jp-law) folder=JP-Law ;;
+    us-patent) folder=US-Patent ;;
+    jp-patent) folder=JP-Patent ;;
+    python) folder=Python ;;
     *) echo "Unknown demo $app" >&2; exit 1 ;;
   esac
   [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
@@ -32,17 +34,26 @@ while read -r app rev; do
   git -C "$source" archive "$rev" | tar -xf - -C "$build"
   (
     cd "$build"
-    if [[ "$app" == law ]]; then scripts/package-vsix.sh; else scripts/package.sh; fi
+    scripts/package.sh
     archives=(dist/*.vsix)
-    [[ ${#archives[@]} -eq 1 ]]
+    [[ ${#archives[@]} -eq 1 && -f "${archives[0]}" ]]
+    unzip -p "${archives[0]}" extension/package.json | node -e '
+      const pkg = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+      const publisher = process.argv[1] === "python" ? "heme-local" : "ameyanagi"
+      if (pkg.name !== "heme-" + process.argv[1] || pkg.publisher !== publisher) {
+        throw Error("Unexpected extension " + pkg.publisher + "." + pkg.name)
+      }
+    ' "$app"
     unzip -p "${archives[0]}" extension/LICENSE.txt | grep -F 'MIT OR Apache-2.0' >/dev/null
-    cp "${archives[0]}" "$stage/extensions/"
-    cp -R "$samples" "$stage/examples/$folder"
+    cp "${archives[0]}" "$stage/extensions/heme-$app-linux-x64.vsix"
+    cp -R examples "$stage/examples/$folder"
   )
 done <demos/vscode/servers.lock
 (
   cd "$stage"
-  sha256sum extensions/*.vsix settings.json >SHA256SUMS
+  extensions=(extensions/*.vsix)
+  [[ ${#extensions[@]} -eq 6 && $(sort -u SOURCES.txt | wc -l) -eq 6 ]]
+  sha256sum "${extensions[@]}" settings.json SOURCES.txt >SHA256SUMS
   sha256sum --check --strict SHA256SUMS
 )
 (

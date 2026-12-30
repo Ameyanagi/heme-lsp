@@ -1,0 +1,166 @@
+namespace demochecks
+
+@derive(Copy, Eq, std.Json)
+priv struct Point { line: u64, character: u64 }
+
+@derive(Copy, Eq, std.Json)
+priv struct Span { start: Point, end: Point }
+
+@derive(Eq, std.Json)
+priv struct Location { uri: str, range: Span }
+
+@derive(Eq, std.Json)
+priv struct Warning { source: str, code: str, severity: u64, range: Span, message: str }
+
+priv struct Document { uri: str, text: str }
+
+priv fn load(examples: str, path: str, saved: bool, number: u64) -> Document
+    needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let uri = if saved { "file:///samples/$path" } else { "untitled:Untitled-$number" }
+    Document { uri, text: std.sys.Fs.read_text("$examples/$path")? }
+}
+
+// Compute LSP positions from the original fixture, independently of the server.
+priv fn point(prefix: str) -> Point {
+    let line = 0u64
+    let column = 0u64
+    let cr = false
+    for c in prefix.chars() {
+        if c == 13 || c == 10 {
+            if c != 10 || !cr { line += 1 }
+            column = 0
+        } else {
+            column += if c > 65535 { 2u64 } else { 1u64 }
+        }
+        cr = c == 13
+    }
+    Point { line, character: column }
+}
+
+priv fn token(doc: Document, phrase: str, word: str) -> Span fails { Failure } {
+    let offset = std.text.find_sub_in(doc.text, 0, doc.text.len(), phrase)
+        ?? fail Failure { message: "Missing '$phrase' in ${doc.uri}" }
+    let inside = std.text.find_sub_in(phrase, 0, phrase.len(), word)
+        ?? fail Failure { message: "Missing '$word' in '$phrase'" }
+    let start = offset + inside
+    Span { start: point(doc.text[..start]), end: point(doc.text[..start + word.len()]) }
+}
+
+priv fn open_doc(mut peer: Peer, doc: Document, language: str, version: u64) fails { std.sys.IoError } {
+    let uri = std.json.encode(doc.uri)
+    let text = std.json.encode(doc.text)
+    notify(mut peer, "textDocument/didOpen",
+           "{\"textDocument\":{\"uri\":$uri,\"languageId\":\"$language\",\"version\":$version,\"text\":$text}}")?
+}
+
+priv fn change(mut peer: Peer, uri: str, version: u64, range: Span, replacement: str) fails { std.sys.IoError } {
+    let target = "{\"uri\":${std.json.encode(uri)},\"version\":$version}"
+    let edit = "{\"range\":${std.json.encode(range)},\"text\":${std.json.encode(replacement)}}"
+    notify(mut peer, "textDocument/didChange", "{\"textDocument\":$target,\"contentChanges\":[$edit]}")?
+}
+
+priv fn diagnostics(mut peer: Peer, uri: str, version: u64) -> Vec<Warning>
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let body = receive(mut peer, "diagnostics for $uri v$version")?
+    let report = std.json.Cursor.new(body)
+    expect(report.get_field("id")?.is_none() &&
+           report.field("method")?.as_str()? == "textDocument/publishDiagnostics", "Expected diagnostics: $body")?
+    let params = report.field("params")?
+    expect(params.field("uri")?.as_str()? == uri && params.field("version")?.as_u64()? == version,
+           "Expected diagnostics for $uri v$version: $body")?
+    params.field("diagnostics")?.decode<Vec<Warning>>()?
+}
+
+priv fn position(p: Point) -> str { ",\"position\":${std.json.encode(p)}" }
+
+priv fn jump(mut peer: Peer, uri: str, from: Point, target: str, range: Span)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let body = query(mut peer, "definition", uri, position(from))?
+    let actual = result(body)?.decode<Vec<Location>>()?
+    let expected: Vec<Location> = [Location { uri: target.clone(), range }]
+    expect(actual == expected, "Expected definition ${std.json.encode(expected)}, got $body")?
+}
+
+priv fn check_request_error(mut peer: Peer, uri: str)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    // Missing required position must produce InvalidParams for this exact ID.
+    let body = query(mut peer, "definition", uri)?
+    let reply = std.json.Cursor.new(body)
+    let error = reply.field("error")?
+    expect(reply.get_field("result")?.is_none() && error.field("code")?.as_i64()? == -32602 &&
+           !error.field("message")?.as_str()?.is_empty(), "Missing position should be rejected: $body")?
+}
+
+priv fn close_doc(mut peer: Peer, uri: str, version: Option<u64>)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    notify(mut peer, "textDocument/didClose", "{\"textDocument\":{\"uri\":${std.json.encode(uri)}}}")?
+    if version is .Some(v) {
+        expect(diagnostics(mut peer, uri, v)?.is_empty(), "Close must clear diagnostics for $uri")?
+    }
+    let closed = query(mut peer, "documentSymbol", uri)?
+    result(closed)?.as_null()?
+}
+
+priv fn check_foreign(mut peer: Peer, doc: Document, service: Service, probe: Span, replacement: str)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    for language in [service.foreign.clone(), "plaintext"] {
+        // Reuse the native URI and real sample so suffix and content heuristics
+        // cannot accidentally pass an explicit language selection check.
+        open_doc(mut peer, doc, language, 1)?
+        let opened = query(mut peer, "documentSymbol", doc.uri)?
+        result(opened)?.as_null()?
+        change(mut peer, doc.uri, 2, probe, replacement)?
+        for method in ["hover", "definition", "completion", "references"] {
+            let extra = position(probe.start)
+            if method == "references" { extra.push(",\"context\":{\"includeDeclaration\":true}") }
+            let body = query(mut peer, method, doc.uri, extra)?
+            result(body)?.as_null()?
+        }
+        if service.patent {
+            let body = query(mut peer, "codeAction", doc.uri, action_args(probe, []))?
+            result(body)?.as_null()?
+        }
+        close_doc(mut peer, doc.uri, .None)?
+    }
+}
+
+priv fn check_clean(mut peer: Peer, doc: Document, service: Service)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    open_doc(mut peer, doc, service.language, 7)?
+    expect(diagnostics(mut peer, doc.uri, 7)?.is_empty(), "Unexpected diagnostics in ${doc.uri}")?
+    let body = query(mut peer, "documentSymbol", doc.uri)?
+    let outline = result(body)?
+    expect(outline.next_elem()?.is_some(), "Empty outline for ${doc.uri}")?
+}
+
+priv fn scenario(mut peer: Peer, examples: str, service: Service, saved: bool)
+    needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let doc = load(examples, service.sample, saved, 1)?
+    if service.patent {
+        repair(mut peer, doc, service)?
+        return
+    }
+    let target = if service.second.is_empty() { doc.clone() } else { load(examples, service.second, saved, 2)? }
+    if !service.second.is_empty() { check_clean(mut peer, target, service)? }
+    check_clean(mut peer, doc, service)?
+    check_request_error(mut peer, doc.uri)?
+    let (from, to) = match service.slug {
+        "us-law" => (token(doc, "98 U.S.C. § 101.", "101")?, token(target, "§ 101", "§ 101")?),
+        "jp-law" => (token(doc, "「星灯法」第二条", "第二条")?, token(target, "第二条", "第二条")?),
+        "blood" => (token(doc, "subtotal(item)", "subtotal")?, token(target, "fn subtotal", "subtotal")?),
+        "python" => (token(doc, "greet(\"Ada\")", "greet")?, token(target, "def greet", "greet")?),
+        _ => fail Failure { message: "Unknown sample ${service.slug}" },
+    }
+    jump(mut peer, doc.uri, from.start, target.uri, to)?
+    if !service.foreign.is_empty() {
+        let jp = service.slug == "jp-law"
+        let probe = if jp { token(doc, "第１２条の２", "第１２条の２")? } else { token(doc, "102a-2(a)", "102a-2")? }
+        let heading = if jp { "第十二条の二" } else { "§ 102a–2" }
+        jump(mut peer, doc.uri, probe.start, doc.uri, token(doc, heading, heading)?)?
+        close_doc(mut peer, doc.uri, .Some(7))?
+        check_foreign(mut peer, doc, service, probe, if jp { "第一条" } else { "101" })?
+    } else {
+        close_doc(mut peer, doc.uri, .Some(7))?
+    }
+    if !service.second.is_empty() { close_doc(mut peer, target.uri, .Some(7))? }
+}

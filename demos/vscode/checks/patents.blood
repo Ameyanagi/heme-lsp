@@ -1,0 +1,131 @@
+namespace demochecks
+
+// A fix must be just one versioned text edit. Reject other operations,
+// unversioned changes, commands and disabled actions during decoding.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Target { uri: str, version: u64 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Edit { range: Span, @std.Json(rename: "newText") text: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Group {
+    @std.Json(rename: "textDocument") document: Target
+    edits: Vec<Edit>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Patch { @std.Json(rename: "documentChanges") changes: Vec<Group> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Action {
+    title: str
+    kind: str
+    @std.Json(rename: "isPreferred") preferred: bool = false
+    diagnostics: Vec<Warning>
+    edit: Patch
+}
+
+@derive(std.Json)
+priv struct Heading {
+    name: str
+    @std.Json(rename: "selectionRange") selection: Span
+}
+
+priv fn action_args(range: Span, warnings: Vec<Warning>) -> str {
+    ",\"range\":${std.json.encode(range)},\"context\":{\"diagnostics\":${std.json.encode(warnings)},\"only\":[\"quickfix\"]}"
+}
+
+priv fn label(jp: bool, digit: str) -> str {
+    if jp { "請求項$digit" } else { "Claim $digit" }
+}
+
+priv fn validate_fix(action: Action, jp: bool, digit: str, uri: str, version: u64, warnings: Vec<Warning>)
+    fails { Failure } {
+    let name = label(jp, digit)
+    let prefix = if jp { "引用を${name}に変更 — " } else { "Change reference to $name — " }
+    expect(action.title.starts_with(prefix) && action.title.len() > prefix.len(), "Missing $name title and excerpt")?
+    expect(action.kind == "quickfix" && !action.preferred, "$name must be an explicit Quick Fix")?
+    expect(warnings.len() == 1 && action.diagnostics == warnings, "$name must match the published diagnostic")?
+    expect(action.edit.changes.len() == 1, "$name must target a single document")?
+    let group = action.edit.changes[0]
+    expect(group.document.uri == uri && group.document.version == version, "$name must target $uri v$version")?
+    expect(group.edits.len() == 1 && group.edits[0].range == warnings[0].range && group.edits[0].text == digit,
+           "$name must replace exactly the missing claim number with $digit")?
+}
+
+priv fn choose(mut peer: Peer, uri: str, version: u64, warnings: Vec<Warning>, jp: bool) -> Group
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let body = query(mut peer, "codeAction", uri, action_args(warnings[0].range, warnings))?
+    let actions = result(body)?.decode<Vec<Action>>()?
+    expect(actions.len() == 3, "Expected three Quick Fixes, got $body")?
+    let digits = if jp { ["１", "２", "３"] } else { ["1", "2", "3"] }
+    for i in 0..3 { validate_fix(actions[i], jp, digits[i], uri, version, warnings)? }
+    actions[1].edit.changes[0].clone()
+}
+
+priv fn references(mut peer: Peer, uri: str, heading: Span, interval: Span, added: Option<Span>)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let extra = "${position(heading.start)},\"context\":{\"includeDeclaration\":false}"
+    let body = query(mut peer, "references", uri, extra)?
+    let expected: Vec<Location> = [Location { uri: uri.clone(), range: interval }]
+    if added is .Some(range) { expected.push(Location { uri: uri.clone(), range }) }
+    expect(result(body)?.decode<Vec<Location>>()? == expected,
+           "Expected references ${std.json.encode(expected)}, got $body")?
+}
+
+priv fn repair(mut peer: Peer, doc: Document, service: Service)
+    fails { Failure, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let jp = service.slug == "jp-patent"
+    let digit = if jp { "９" } else { "9" }
+    let missing = token(doc, digit, digit)?
+    let interval = if jp { token(doc, "１～３", "１～３")? } else { token(doc, "1–3", "1–3")? }
+    let first = if jp { token(doc, "１に記載", "１")? } else { token(doc, "of claim 1,", "1")? }
+    open_doc(mut peer, doc, service.language, 7)?
+    let warnings = diagnostics(mut peer, doc.uri, 7)?
+    expect(warnings.len() == 1, "Expected a single missing claim")?
+    let warning = warnings[0]
+    expect(warning.code == "missing-claim" && warning.severity == 2 && warning.source == "heme-${service.slug}" &&
+           warning.range == missing && !warning.message.is_empty(), "Wrong diagnostic ${std.json.encode(warnings)}")?
+    check_request_error(mut peer, doc.uri)?
+    let body = query(mut peer, "documentSymbol", doc.uri)?
+    let outline = result(body)?.decode<Vec<Heading>>()?
+    let digits = if jp { ["１", "２", "３", "４", "５"] } else { ["1", "2", "3", "4", "5"] }
+    expect(outline.len() == 5, "Expected five claims")?
+    for i in 0..5 {
+        let name = label(jp, digits[i])
+        let phrase = if jp { "【$name】" } else { "\n${digits[i]}. " }
+        let selection = token(doc, phrase, digits[i])?
+        expect(outline[i].name == name && outline[i].selection == selection, "Wrong outline entry for $name")?
+    }
+    let heading = outline[1].selection
+    jump(mut peer, doc.uri, first.start, doc.uri, outline[0].selection)?
+    references(mut peer, doc.uri, heading, interval, .None)?
+    let before = query(mut peer, "hover", doc.uri, position(missing.start))?
+    result(before)?.as_null()?
+
+    let chosen = choose(mut peer, doc.uri, 7, warnings, jp)?
+    let edit = chosen.edits[0]
+    change(mut peer, chosen.document.uri, chosen.document.version + 1, edit.range, edit.text)?
+    expect(diagnostics(mut peer, doc.uri, 8)?.is_empty(), "Repair did not clear diagnostics")?
+    jump(mut peer, doc.uri, missing.end, doc.uri, heading)?
+    references(mut peer, doc.uri, heading, interval, .Some(missing))?
+    let hover = query(mut peer, "hover", doc.uri, position(missing.start))?
+    let value = result(hover)?.field("contents")?.field("value")?.as_str()?
+    let count = if jp { "引用2件" } else { "2 references" }
+    expect(value.contains(outline[1].name) && value.contains(count), "Stale hover after repair: $value")?
+    let clean = query(mut peer, "codeAction", doc.uri, action_args(missing, []))?
+    expect(result(clean)?.decode<Vec<Action>>()?.is_empty(), "Stale fixes after repair")?
+
+    change(mut peer, doc.uri, 9, missing, digit)?
+    expect(diagnostics(mut peer, doc.uri, 9)? == warnings, "Undo did not restore the missing claim")?
+    references(mut peer, doc.uri, heading, interval, .None)?
+    let _ = choose(mut peer, doc.uri, 9, warnings, jp)?
+    close_doc(mut peer, doc.uri, .Some(9))?
+    check_foreign(mut peer, doc, service, missing, if jp { "８" } else { "8" })?
+}
