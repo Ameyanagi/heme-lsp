@@ -293,6 +293,8 @@ The consumer script also builds the [socket entry point](transports.md#serve-a-s
 
 ## Benchmarks
 
+The [diagnostic benchmarks](../heme/features/diagnostic_performance_tests.blood) measure direct publication and a retained `DiagnosticSet`. The large cases publish 2,048 findings from 16 analyzers to editors with and without rich fields. Publication includes draining the client buffer. The other cases measure replacing a single source, constructing new findings or pruning 256 current documents. [Wire comparisons](../heme/features/diagnostic_publication_tests.blood) use a derived encoder for the expected bytes. [State comparisons](../heme/features/diagnostic_traces_tests.blood) replay edits, reopenings, limits and cleanup against an independent store. Both use Blood's `verify.check_compare` with 512 trials and six deliberately incorrect alternatives each.
+
 The [index benchmarks](../heme/execution/snapshot_execution_tests.blood) run a cross-file hover on an unchanged index with 1,024 definitions. `bench_snapshot_index_rebuild` allows one oversized read at a time and discards its index on return. `bench_snapshot_index_cached` retains the index. Both step the input, service, worker and output queues in sequence to measure allocation and encoding costs without transport I/O or thread scheduling. A separate [threaded test](../runner/snapshot_reads_tests.blood) races edits, reads and cancellation on two connections.
 
 The [Notes typing burst](../example/burst_tests.blood) queues 20 single-character insertions in a document with 4,096 lines of review text. `bench_snapshot_burst_every` scans after every edit. `bench_snapshot_burst_latest` consults `ctx.has_pending_change()` before scanning. Both include a copy of the starting server, queue admission, dispatch, editing and encoding diagnostics. Input is prebuilt and there is no pipe I/O. A separate test compares the final notifications byte for byte and checks the version and marker range.
@@ -329,6 +331,7 @@ blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-
 blood bench --frozen --json -k bench_dispatch_open --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_completion_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_diagnostic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_reply_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --frozen --release --show-output -k 'latency of a megabyte reply'

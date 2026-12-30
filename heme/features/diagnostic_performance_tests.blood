@@ -1,0 +1,292 @@
+namespace heme
+
+priv fn perf_plain_diagnostic(line: u64, source: str) -> Diagnostic from {} {
+    let start = Position { line, character: 2 }
+    let end = Position { line, character: 14 }
+    Diagnostic {
+        range: Range { start, end }
+        message: "Identifier shadow in scope at line $line"
+        severity: .Warning
+        source: .Some(source.clone())
+        code: .Some(.Text("W012"))
+    }
+}
+
+priv fn perf_rich_diagnostic(uri: str, line: u64, source: str) -> Diagnostic from {} {
+    let start = Position { line, character: 2 }
+    let end = Position { line, character: 18 }
+    let span = Range { start, end }
+    let prev = Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 8 } }
+    let item = Diagnostic {
+        range: span
+        message: "Deprecated binding \"term_$line\" in $source"
+        markdown: .Some("Deprecated binding `term_$line` from **$source** — use `preferred_$line`.")
+        severity: .Warning
+        source: .Some(source.clone())
+        code: .Some(.Text("DEP-042"))
+        code_description: .Some(CodeDescription { href: "https://example.invalid/rules/DEP-042" })
+        related_information: [RelatedInformation {
+            location: Location { uri: uri.clone(), range: prev }
+            message: "First introduced here"
+        }]
+        tags: [.Deprecated, .Unnecessary]
+    }
+    item.set_data(Options { mode: "fix" })
+    item
+}
+
+priv fn perf_full_support() -> DiagnosticSupport {
+    DiagnosticSupport {
+        related: true
+        links: true
+        unnecessary: true
+        deprecated: true
+        data: true
+        markdown: true
+    }
+}
+
+priv struct DiagPerfFixture {
+    documents: Documents
+    settings: Settings
+    snapshot: SnapshotId
+    set: DiagnosticSet
+    client: Client
+}
+
+priv fn build_diag_perf_fixture(sources: u64, per_source: u64, rich: bool, support: DiagnosticSupport)
+    -> Option<DiagPerfFixture> from {} {
+    let uri = "file:///workspace/packages/core/src/diagnostics_subject.blood"
+    let documents = Documents.new()
+    let doc = Document.new(uri.clone(), "blood", 7, "let x = 1\n", .Utf16)
+    let _ = overlay_commit(mut documents, move doc)
+    let live = documents.get(uri)?
+    let snapshot = live.snapshot_id()
+    let settings = Settings {}
+    let workspace = workspace_view(documents, settings, .Utf16)
+    let set = DiagnosticSet.new()
+    for s in 0..sources {
+        let name = if s < 10 { "analyzer-0$s" } else { "analyzer-$s" }
+        let items = Vec.with_capacity<Diagnostic>(per_source)
+        for i in 0..per_source {
+            if rich {
+                items.push(perf_rich_diagnostic(uri, s * per_source + i, name))
+            } else {
+                items.push(perf_plain_diagnostic(s * per_source + i, name))
+            }
+        }
+        if (try set.update(workspace, snapshot, name, move items)).is_err() { return .None }
+    }
+    let client = Client { phase: .Ready, diagnostics: support }
+    .Some(DiagPerfFixture { documents, settings, snapshot, set, client })
+}
+
+priv fn bench_publish_set(mut b: std.perf.Bencher, sources: u64, per_source: u64, rich: bool,
+    support: DiagnosticSupport) -> u64 {
+    let .Some(fix) = build_diag_perf_fixture(sources, per_source, rich, support) else { return 0 }
+    let workspace = workspace_view(fix.documents, fix.settings, .Utf16)
+    let total = 0u64
+    while b.step() {
+        let _ = fix.set.publish(workspace, fix.snapshot, mut fix.client)
+        let .Ok(out) = try drain_client(mut fix.client) else { return 0 }
+        total += out[0].len()
+    }
+    total
+}
+
+pub fn bench_diagnostic_set_publish_empty(mut b: std.perf.Bencher) -> u64 {
+    bench_publish_set(mut b, 0, 0, false, perf_full_support())
+}
+
+pub fn bench_diagnostic_set_publish_small(mut b: std.perf.Bencher) -> u64 {
+    bench_publish_set(mut b, 1, 5, false, perf_full_support())
+}
+
+pub fn bench_diagnostic_set_publish_many_plain(mut b: std.perf.Bencher) -> u64 {
+    bench_publish_set(mut b, 16, 128, false, perf_full_support())
+}
+
+pub fn bench_diagnostic_set_publish_many_rich_modern(mut b: std.perf.Bencher) -> u64 {
+    bench_publish_set(mut b, 16, 128, true, perf_full_support())
+}
+
+pub fn bench_diagnostic_set_publish_many_rich_minimal(mut b: std.perf.Bencher) -> u64 {
+    bench_publish_set(mut b, 16, 128, true, DiagnosticSupport {})
+}
+
+pub fn bench_diagnostic_set_update_and_publish_one_of_32(mut b: std.perf.Bencher) -> u64 {
+    let .Some(fix) = build_diag_perf_fixture(32, 64, true, perf_full_support()) else { return 0 }
+    let workspace = workspace_view(fix.documents, fix.settings, .Utf16)
+    let uri = "file:///workspace/packages/core/src/diagnostics_subject.blood"
+    let total = 0u64
+    while b.step() {
+        let fresh = Vec.with_capacity<Diagnostic>(4)
+        for i in 0u64..4 { fresh.push(perf_rich_diagnostic(uri, i, "analyzer-15")) }
+        if (try fix.set.update_and_publish(workspace, fix.snapshot, "analyzer-15", move fresh, mut fix.client)).is_err() {
+            return 0
+        }
+        let .Ok(out) = try drain_client(mut fix.client) else { return 0 }
+        total += out[0].len()
+    }
+    total
+}
+
+pub fn bench_diagnostic_set_update_replace_one_of_32(mut b: std.perf.Bencher) -> u64 {
+    let .Some(fix) = build_diag_perf_fixture(32, 64, false, perf_full_support()) else { return 0 }
+    let workspace = workspace_view(fix.documents, fix.settings, .Utf16)
+    let total = 0u64
+    while b.step() {
+        let fresh = Vec.with_capacity<Diagnostic>(1)
+        fresh.push(perf_plain_diagnostic(0, "analyzer-15"))
+        if (try fix.set.update(workspace, fix.snapshot, "analyzer-15", move fresh)).is_err() { return 0 }
+        total += fix.set.diagnostic_count(fix.snapshot.uri())
+    }
+    total
+}
+
+pub fn bench_diagnostic_set_prune_live_256(mut b: std.perf.Bencher) -> u64 {
+    let documents = Documents.new()
+    let settings = Settings {}
+    let set = DiagnosticSet.new()
+    for i in 0u64..256 {
+        let uri = "file:///workspace/src/mod_$i.blood"
+        let doc = Document.new(uri.clone(), "blood", 1, "x", .Utf16)
+        let _ = overlay_commit(mut documents, move doc)
+        let .Some(live) = documents.get(uri) else { return 0 }
+        let snap = live.snapshot_id()
+        let workspace = workspace_view(documents, settings, .Utf16)
+        if (try set.update(workspace, snap, "syntax", move [perf_plain_diagnostic(0, "syntax")])).is_err() {
+            return 0
+        }
+    }
+    let workspace = workspace_view(documents, settings, .Utf16)
+    let total = 0u64
+    while b.step() {
+        total += set.prune(workspace) + set.document_count()
+    }
+    total
+}
+
+pub fn bench_diagnostic_publish_direct_small(mut b: std.perf.Bencher) -> u64 {
+    let doc = Document.new("file:///workspace/src/a.blood", "blood", 3, "let x = 1", .Utf16)
+    let client = Client { phase: .Ready, diagnostics: perf_full_support() }
+    let total = 0u64
+    while b.step() {
+        let items = Vec.with_capacity<Diagnostic>(5)
+        for i in 0u64..5 { items.push(perf_plain_diagnostic(i, "syntax")) }
+        client.publish_diagnostics(doc, move items)
+        let .Ok(out) = try drain_client(mut client) else { return 0 }
+        total += out[0].len()
+    }
+    total
+}
+
+pub fn bench_diagnostic_publish_direct_rich_256(mut b: std.perf.Bencher) -> u64 {
+    let uri = "file:///workspace/src/a.blood"
+    let doc = Document.new(uri.clone(), "blood", 3, "let x = 1", .Utf16)
+    let client = Client { phase: .Ready, diagnostics: perf_full_support() }
+    let total = 0u64
+    while b.step() {
+        let items = Vec.with_capacity<Diagnostic>(256)
+        for i in 0u64..256 { items.push(perf_rich_diagnostic(uri, i, "syntax")) }
+        client.publish_diagnostics(doc, move items)
+        let .Ok(out) = try drain_client(mut client) else { return 0 }
+        total += out[0].len()
+    }
+    total
+}
+
+@tag("native")
+test "DiagnosticSet publish streams many rich findings without cloning diagnostics or copying buffers" {
+    for support in [perf_full_support(), DiagnosticSupport {}] {
+        let .Some(fix) = build_diag_perf_fixture(16, 128, true, support) else { assert false; return }
+        let ws = workspace_view(fix.documents, fix.settings, .Utf16)
+
+        // Warm up once, then measure an exact publication turn.
+        assert fix.set.publish(ws, fix.snapshot, mut fix.client)
+        let _ = drain_client(mut fix.client)?
+
+        let allocs_before = std.perf.heap_allocs()
+        let bytes_before = std.perf.heap_bytes()
+        let copies_before = std.perf.buffer_copies()
+        assert fix.set.publish(ws, fix.snapshot, mut fix.client)
+        let allocs = std.perf.heap_allocs() - allocs_before
+        let bytes = std.perf.heap_bytes() - bytes_before
+        let copies = std.perf.buffer_copies() - copies_before
+
+        let out = drain_client(mut fix.client)?
+        assert out.len() == 1
+        let wire_len = out[0].len()
+        // Only the final notification buffer and client.messages slot — zero per-diagnostic clones.
+        assert allocs <= 4
+        assert copies == 0
+        assert bytes <= wire_len + wire_len / 4 + 4096
+
+        // Byte-for-byte agreement with the reference encoder on the full 2,048-finding publication.
+        let cloned = fix.set.diagnostics(ws, fix.snapshot).get()?
+        assert cloned.len() == 2048
+        let doc = fix.documents.get(fix.snapshot.uri()).get()?
+        let expected = reference_encode_notification(doc.uri, .Some(doc.version), move cloned, support, .None)
+        assert out[0].to_str()? == expected
+    }
+}
+
+@tag("native")
+test "DiagnosticSet in-place update and prune avoid redundant allocations" {
+    let .Some(fix) = build_diag_perf_fixture(32, 64, false, perf_full_support()) else { assert false; return }
+    let ws = workspace_view(fix.documents, fix.settings, .Utf16)
+    let replacement: Vec<Diagnostic> = [perf_plain_diagnostic(99, "analyzer-15")]
+
+    let allocs_before = std.perf.heap_allocs()
+    fix.set.update(ws, fix.snapshot, "analyzer-15", move replacement)?
+    let update_allocs = std.perf.heap_allocs() - allocs_before
+    assert update_allocs == 0
+    assert fix.set.diagnostic_count(fix.snapshot.uri()) == 31 * 64 + 1
+
+    // Prune with 256 live documents allocates nothing; pruning 128 stale documents avoids cloning each URI.
+    let documents = Documents.new()
+    let settings = Settings {}
+    let set = DiagnosticSet.new()
+    for i in 0u64..256 {
+        let uri = "file:///workspace/packages/core/src/prune_subject_$i.blood"
+        let _ = overlay_commit(mut documents, Document.new(uri.clone(), "blood", 1, "x", .Utf16))
+        let snap = documents.get(uri).get()?.snapshot_id()
+        set.update(workspace_view(documents, settings, .Utf16), snap, "syntax",
+            move [perf_plain_diagnostic(0, "syntax")])?
+    }
+    let live_ws = workspace_view(documents, settings, .Utf16)
+    let live_before = std.perf.heap_allocs()
+    assert set.prune(live_ws) == 0
+    assert std.perf.heap_allocs() - live_before == 0
+
+    for i in 0u64..128 {
+        let _ = documents.open.remove("file:///workspace/packages/core/src/prune_subject_$i.blood")
+    }
+    let stale_before = std.perf.heap_allocs()
+    assert set.prune(workspace_view(documents, settings, .Utf16)) == 128
+    assert std.perf.heap_allocs() - stale_before <= 2
+    assert set.document_count() == 128
+}
+
+@tag("native")
+test "Client publish_diagnostics streams large non-inline data payloads without per-item clones" {
+    let uri = "file:///workspace/packages/core/src/direct_data_subject.blood"
+    let doc = Document.new(uri.clone(), "blood", 5, "let x = 1", .Utf16)
+    let client = Client { phase: .Ready, diagnostics: perf_full_support() }
+    let items = Vec.with_capacity<Diagnostic>(256)
+    for i in 0u64..256 {
+        let d = perf_rich_diagnostic(uri, i, "syntax")
+        d.data_json = r#"{"rule":"DEP-042","replacement":"preferred_identifier_name_long","line":LINE}"#.replace("LINE", "$i")
+        items.push(move d)
+    }
+    let allocs_before = std.perf.heap_allocs()
+    let copies_before = std.perf.buffer_copies()
+    client.publish_diagnostics(doc, move items)
+    let allocs = std.perf.heap_allocs() - allocs_before
+    let copies = std.perf.buffer_copies() - copies_before
+    let out = drain_client(mut client)?
+    assert out.len() == 1 && allocs <= 4 && copies == 0
+    let decoded = std.json.Cursor.new(out[0]).field("params")?.decode<PublishedDiagnostics>()?
+    assert decoded.version == .Some(5) && decoded.diagnostics.len() == 256
+    assert decoded.diagnostics[255].data_json.contains("preferred_identifier_name_long")
+}

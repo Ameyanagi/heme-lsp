@@ -1,0 +1,440 @@
+namespace heme
+
+// Compare observable updates, publications and pruning with an independent
+// store keyed by synthetic revision. Each step checks all three documents.
+priv const MODEL_URIS: [str; 3] = ["file:///d0", "file:///d1", "file:///d2"]
+priv const MODEL_SOURCES: [str; 4] = ["", "alpha", "beta", "gamma"]
+
+@derive(Copy, Eq, Show)
+priv enum SetOp {
+    Open { doc: u64 }
+    Edit { doc: u64 }
+    Close { doc: u64 }
+    Update { doc: u64, use_saved: bool, source: u64, count: u64, publish: bool }
+    Publish { doc: u64, use_saved: bool }
+    Drop { doc: u64 }
+    Prune
+    Clear
+    ToggleReady
+}
+
+@derive(Show)
+priv struct SetTraceTrial {
+    ops: Vec<SetOp>
+}
+
+@derive(Eq, Show)
+priv struct SetStepObs {
+    tag: str
+    ok: bool
+    err: Option<DiagnosticSetError> = .None
+    count: u64 = 0
+    docs: u64 = 0
+    empty: bool = true
+    published: str = ""
+    stored: str = ""
+}
+
+@derive(Eq, Show)
+priv struct SetTraceOutcome {
+    steps: Vec<SetStepObs>
+}
+
+@derive(Copy, Eq, Show)
+priv enum SetModelFault {
+    None
+    AllowStaleRevision
+    LeakOldRevisionOnPublish
+    KeepEmptyDocumentEntry
+    SkipPruneAtDocLimit
+    InsertionOrderSources
+    MutateOnDiagnosticsOverflow
+}
+
+priv fn draw_set_trace(mut t: std.Tape) -> SetTraceTrial from {} {
+    let n = 12 + t.pick(16)
+    let ops: Vec<SetOp> = []
+    // Open docs 0 and 1 early so traces rapidly explore multi-doc limits, edits and publishes.
+    ops.push(SetOp.Open { doc: 0 })
+    ops.push(SetOp.Open { doc: 1 })
+    for _ in 0..n {
+        let doc = t.pick(MODEL_URIS.len())
+        let op = match t.pick(18) {
+            0 | 1 => SetOp.Open { doc },
+            2 | 3 => SetOp.Edit { doc },
+            4 | 5 => SetOp.Close { doc },
+            6 | 7 | 8 => SetOp.Update {
+                doc, use_saved: t.pick(5) == 0, source: t.pick(MODEL_SOURCES.len()),
+                count: t.pick(5), publish: false
+            },
+            9 | 10 | 11 => SetOp.Update {
+                doc, use_saved: t.pick(5) == 0, source: t.pick(MODEL_SOURCES.len()),
+                count: t.pick(5), publish: true
+            },
+            12 | 13 => SetOp.Publish { doc, use_saved: t.pick(4) == 0 },
+            14 => SetOp.Drop { doc },
+            15 => SetOp.Prune,
+            16 => SetOp.ToggleReady,
+            _ => SetOp.Clear,
+        }
+        ops.push(op)
+    }
+    SetTraceTrial { ops }
+}
+
+priv fn model_diag(seq: u64, source: str) -> Diagnostic from {} {
+    Diagnostic {
+        range: Range { start: Position { line: seq, character: 0 }, end: Position { line: seq, character: 1 } }
+        message: "$source:$seq"
+        severity: .Warning
+        source: .Some(source.clone())
+    }
+}
+
+priv fn run_subject_trace(trial: SetTraceTrial) -> SetTraceOutcome from {} {
+    let documents = Documents.new()
+    let settings = Settings {}
+    let limits = DiagnosticLimits {
+        max_documents: 2
+        max_sources_per_document: 2
+        max_diagnostics_per_document: 3
+    }
+    let set = DiagnosticSet.with_limits(limits)
+    let client = Client { phase: .Ready, diagnostics: perf_full_support() }
+    let versions: Vec<i32> = [0i32, 0, 0]
+    let saved: Vec<Option<SnapshotId>> = [.None, .None, .None]
+    let steps: Vec<SetStepObs> = []
+    let seq = 0u64
+
+    for op in trial.ops {
+        let ws = workspace_view(documents, settings, .Utf16)
+        match op {
+            .Open { doc } => {
+                let uri = MODEL_URIS[doc]
+                versions[doc] += 1
+                let _ = overlay_commit(mut documents, Document.new(uri.clone(), "text", versions[doc], "v", .Utf16))
+                if saved[doc].is_none() && documents.get(uri) is .Some(d) {
+                    saved[doc] = .Some(d.snapshot_id())
+                }
+            },
+            .Edit { doc } => {
+                let uri = MODEL_URIS[doc]
+                if documents.get(uri) is .Some(prev) {
+                    saved[doc] = .Some(prev.snapshot_id())
+                    versions[doc] += 1
+                    let _ = overlay_commit(mut documents, Document.new(uri.clone(), "text", versions[doc], "v2", .Utf16))
+                }
+            },
+            .Close { doc } => {
+                let uri = MODEL_URIS[doc]
+                if documents.get(uri) is .Some(prev) { saved[doc] = .Some(prev.snapshot_id()) }
+                let _ = documents.open.remove(uri)
+            },
+            .Update { doc, use_saved, source, count, publish } => {
+                let uri = MODEL_URIS[doc]
+                let key = if use_saved && saved[doc] is .Some(old) {
+                    old.clone()
+                } else if documents.get(uri) is .Some(live) {
+                    live.snapshot_id()
+                } else {
+                    Document.new(uri.clone(), "text", 1, "detached", .Utf16).snapshot_id()
+                }
+                let src_name = MODEL_SOURCES[source]
+                let items: Vec<Diagnostic> = []
+                for _ in 0..count {
+                    seq += 1
+                    items.push(model_diag(seq, src_name))
+                }
+                let res = if publish {
+                    try set.update_and_publish(ws, key, src_name, move items, mut client)
+                } else {
+                    try set.update(ws, key, src_name, move items)
+                }
+                let published = match try drain_client(mut client) {
+                    .Ok(msgs) => if msgs.is_empty() { "" } else if msgs.len() == 1 { msgs[0].to_str() ?? "BAD" } else { "MULTI" },
+                    .Err(_) => "ERR",
+                }
+                let stored = match set.diagnostics(ws, key) {
+                    .Some(list) => std.json.encode(list),
+                    .None => "NONE",
+                }
+                steps.push(SetStepObs {
+                    tag: if publish { "upub" } else { "upd" }
+                    ok: res.is_ok()
+                    err: res.err()
+                    count: set.diagnostic_count(uri)
+                    docs: set.document_count()
+                    empty: set.is_empty()
+                    published
+                    stored
+                })
+            },
+            .Publish { doc, use_saved } => {
+                let uri = MODEL_URIS[doc]
+                let key = if use_saved && saved[doc] is .Some(old) {
+                    old.clone()
+                } else if documents.get(uri) is .Some(live) {
+                    live.snapshot_id()
+                } else {
+                    Document.new(uri.clone(), "text", 1, "detached", .Utf16).snapshot_id()
+                }
+                let ok = set.publish(ws, key, mut client)
+                let published = match try drain_client(mut client) {
+                    .Ok(msgs) => if msgs.is_empty() { "" } else if msgs.len() == 1 { msgs[0].to_str() ?? "BAD" } else { "MULTI" },
+                    .Err(_) => "ERR",
+                }
+                steps.push(SetStepObs {
+                    tag: "pub", ok, count: set.source_count(uri), docs: set.document_count(),
+                    empty: set.is_empty(), published
+                })
+            },
+            .Drop { doc } => {
+                let ok = set.drop(MODEL_URIS[doc])
+                steps.push(SetStepObs { tag: "drop", ok, docs: set.document_count(), empty: set.is_empty() })
+            },
+            .Prune => {
+                let dropped = set.prune(ws)
+                steps.push(SetStepObs { tag: "prune", ok: true, count: dropped, docs: set.document_count(), empty: set.is_empty() })
+            },
+            .Clear => {
+                set.clear()
+                steps.push(SetStepObs { tag: "clear", ok: true, docs: set.document_count(), empty: set.is_empty() })
+            },
+            .ToggleReady => {
+                client.phase = if client.phase is .Ready { .Closed } else { .Ready }
+            },
+        }
+    }
+    SetTraceOutcome { steps }
+}
+
+priv struct RefDocEntry {
+    rev: u64
+    // Pairs of (source, items).
+    buckets: Vec<(str, Vec<Diagnostic>)>
+}
+
+priv fn ref_merge_sorted(entry: RefDocEntry, insertion_order: bool) -> Vec<Diagnostic> from {} {
+    let order: Vec<u64> = [i for i in 0..entry.buckets.len()]
+    if !insertion_order {
+        order.sort_by(|a, b| {
+            let sa = entry.buckets[a].0
+            let sb = entry.buckets[b].0
+            if sa < sb { .Less } else if sa > sb { .Greater } else { .Equal }
+        })
+    }
+    let out: Vec<Diagnostic> = []
+    for idx in order {
+        for item in entry.buckets[idx].1 { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn ref_doc_total(entry: RefDocEntry) -> u64 {
+    let sum = 0u64
+    for b in entry.buckets { sum += b.1.len() }
+    sum
+}
+
+priv fn run_reference_trace(trial: SetTraceTrial, fault: SetModelFault) -> SetTraceOutcome from {} {
+    // Independent workspace: doc index -> Option<(rev, version)>.
+    let live: Vec<Option<(u64, i32)>> = [.None, .None, .None]
+    let saved: Vec<Option<u64>> = [.None, .None, .None]
+    let versions: Vec<i32> = [0i32, 0, 0]
+    let next_rev = 0u64
+    let ready = true
+    let store = Map.new<str, RefDocEntry>()
+    let steps: Vec<SetStepObs> = []
+    let seq = 0u64
+    let support = perf_full_support()
+    let insertion_order = fault is .InsertionOrderSources
+
+    for op in trial.ops {
+        match op {
+            .Open { doc } => {
+                versions[doc] += 1
+                next_rev += 1
+                live[doc] = .Some((next_rev, versions[doc]))
+                if saved[doc].is_none() { saved[doc] = .Some(next_rev) }
+            },
+            .Edit { doc } => {
+                if live[doc] is .Some((old_rev, _)) {
+                    saved[doc] = .Some(old_rev)
+                    versions[doc] += 1
+                    next_rev += 1
+                    live[doc] = .Some((next_rev, versions[doc]))
+                }
+            },
+            .Close { doc } => {
+                if live[doc] is .Some((old_rev, _)) { saved[doc] = .Some(old_rev) }
+                live[doc] = .None
+            },
+            .Update { doc, use_saved, source, count, publish } => {
+                let uri = MODEL_URIS[doc]
+                let key_rev = if use_saved && saved[doc] is .Some(r) {
+                    r
+                } else if live[doc] is .Some((r, _)) {
+                    r
+                } else { 0u64 }
+                let src_name = MODEL_SOURCES[source]
+                let items: Vec<Diagnostic> = []
+                for _ in 0..count {
+                    seq += 1
+                    items.push(model_diag(seq, src_name))
+                }
+                let is_live = match live[doc] {
+                    .Some((cur_rev, _)) => if fault is .AllowStaleRevision { true } else { key_rev != 0 && key_rev == cur_rev },
+                    .None => false,
+                }
+                let err: Option<DiagnosticSetError> = .None
+                if src_name.is_empty() {
+                    err = .Some(.InvalidSource)
+                } else if !is_live {
+                    err = .Some(.StaleSnapshot)
+                } else if store.remove(uri) is .Some(existing) {
+                    if existing.rev == key_rev {
+                        let found_at: Option<u64> = .None
+                        for i in 0..existing.buckets.len() {
+                            if existing.buckets[i].0 == src_name { found_at = .Some(i); break }
+                        }
+                        if count == 0 {
+                            if found_at is .Some(at) { let _ = try existing.buckets.remove(at) }
+                            if !existing.buckets.is_empty() || fault is .KeepEmptyDocumentEntry {
+                                store.insert(uri.clone(), move existing)
+                            }
+                        } else if found_at is .Some(at) {
+                            let old_len = existing.buckets[at].1.len()
+                            let other = ref_doc_total(existing) - old_len
+                            if other + count > 3 {
+                                if fault is .MutateOnDiagnosticsOverflow {
+                                    existing.buckets[at].1 = move items
+                                }
+                                err = .Some(.TooManyDiagnostics)
+                            } else {
+                                existing.buckets[at].1 = move items
+                            }
+                            store.insert(uri.clone(), move existing)
+                        } else if existing.buckets.len() >= 2 {
+                            err = .Some(.TooManySources)
+                            store.insert(uri.clone(), move existing)
+                        } else if ref_doc_total(existing) + count > 3 {
+                            err = .Some(.TooManyDiagnostics)
+                            store.insert(uri.clone(), move existing)
+                        } else {
+                            existing.buckets.push((src_name.clone(), move items))
+                            store.insert(uri.clone(), move existing)
+                        }
+                    } else if count == 0 {
+                        // Drop stale entry.
+                    } else if count > 3 {
+                        err = .Some(.TooManyDiagnostics)
+                        store.insert(uri.clone(), move existing)
+                    } else {
+                        store.insert(uri.clone(), RefDocEntry { rev: key_rev, buckets: [(src_name.clone(), move items)] })
+                    }
+                } else if count == 0 {
+                    // Empty on absent doc does not allocate.
+                } else if count > 3 {
+                    err = .Some(.TooManyDiagnostics)
+                } else {
+                    if store.len() >= 2 && !(fault is .SkipPruneAtDocLimit) {
+                        for i in 0..MODEL_URIS.len() {
+                            let u = MODEL_URIS[i]
+                            if store.get_view(u) is .Some(e) {
+                                let cur = if live[i] is .Some((r, _)) { r == e.rev } else { false }
+                                if !cur { let _ = store.remove(u) }
+                            }
+                        }
+                    }
+                    if store.len() >= 2 {
+                        err = .Some(.TooManyDocuments)
+                    } else {
+                        store.insert(uri.clone(), RefDocEntry { rev: key_rev, buckets: [(src_name.clone(), move items)] })
+                    }
+                }
+
+                let published = if publish && err.is_none() && ready && live[doc] is .Some((cur_rev, ver)) {
+                    let out_items: Vec<Diagnostic> = if store.get_view(uri) is .Some(e) &&
+                        (e.rev == cur_rev || fault is .LeakOldRevisionOnPublish) {
+                        ref_merge_sorted(e, insertion_order)
+                    } else { [] }
+                    reference_encode_notification(uri, .Some(ver), move out_items, support, .None)
+                } else { "" }
+
+                let stored_live = if live[doc] is .Some((cur_rev, _)) { key_rev != 0 && key_rev == cur_rev } else { false }
+                let stored = if !stored_live {
+                    "NONE"
+                } else if store.get_view(uri) is .Some(e) && e.rev == key_rev {
+                    std.json.encode(ref_merge_sorted(e, insertion_order))
+                } else { "[]" }
+
+                let cur_count = if store.get_view(uri) is .Some(e) { ref_doc_total(e) } else { 0u64 }
+                steps.push(SetStepObs {
+                    tag: if publish { "upub" } else { "upd" }
+                    ok: err.is_none(), err, count: cur_count, docs: store.len(), empty: store.is_empty()
+                    published, stored
+                })
+            },
+            .Publish { doc, use_saved } => {
+                let uri = MODEL_URIS[doc]
+                let key_rev = if use_saved && saved[doc] is .Some(r) {
+                    r
+                } else if live[doc] is .Some((r, _)) {
+                    r
+                } else { 0u64 }
+                let is_live = live[doc] is .Some((cur_rev, _)) && key_rev != 0 && key_rev == cur_rev
+                let published = if is_live && ready && live[doc] is .Some((cur_rev, ver)) {
+                    let out_items: Vec<Diagnostic> = if store.get_view(uri) is .Some(e) &&
+                        (e.rev == cur_rev || fault is .LeakOldRevisionOnPublish) {
+                        ref_merge_sorted(e, insertion_order)
+                    } else { [] }
+                    reference_encode_notification(uri, .Some(ver), move out_items, support, .None)
+                } else { "" }
+                let srcs = if store.get_view(uri) is .Some(e) { e.buckets.len() } else { 0u64 }
+                steps.push(SetStepObs {
+                    tag: "pub", ok: is_live, count: srcs, docs: store.len(), empty: store.is_empty(), published
+                })
+            },
+            .Drop { doc } => {
+                let ok = store.remove(MODEL_URIS[doc]).is_some()
+                steps.push(SetStepObs { tag: "drop", ok, docs: store.len(), empty: store.is_empty() })
+            },
+            .Prune => {
+                let dropped = 0u64
+                for i in 0..MODEL_URIS.len() {
+                    let u = MODEL_URIS[i]
+                    if store.get_view(u) is .Some(e) {
+                        let cur = if live[i] is .Some((r, _)) { r == e.rev } else { false }
+                        if !cur && store.remove(u).is_some() { dropped += 1 }
+                    }
+                }
+                steps.push(SetStepObs { tag: "prune", ok: true, count: dropped, docs: store.len(), empty: store.is_empty() })
+            },
+            .Clear => {
+                store.clear()
+                steps.push(SetStepObs { tag: "clear", ok: true, docs: store.len(), empty: store.is_empty() })
+            },
+            .ToggleReady => { ready = !ready },
+        }
+    }
+    SetTraceOutcome { steps }
+}
+
+test "DiagnosticSet operations agree with an independent reference model across randomized traces" {
+    let options = verify.TrialOptions { name: "diagnostic-set-model", seed: 917, trials: 512 }
+    let checked = verify.check_compare<SetTraceTrial, SetTraceOutcome>(options, draw_set_trace, run_subject_trace,
+        { trial: SetTraceTrial => run_reference_trace(trial, .None) })
+    checked.assert_ok()
+    assert checked is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [
+        SetModelFault.AllowStaleRevision, .LeakOldRevisionOnPublish, .KeepEmptyDocumentEntry,
+        .SkipPruneAtDocLimit, .InsertionOrderSources, .MutateOnDiagnosticsOverflow,
+    ] {
+        let wrong = verify.check_compare<SetTraceTrial, SetTraceOutcome>(options, draw_set_trace, run_subject_trace,
+            { trial: SetTraceTrial => run_reference_trace(trial, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}

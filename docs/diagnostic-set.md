@@ -70,10 +70,14 @@ match try s.diagnostics.update_and_publish(workspace, key, "nlp", move findings,
 - **Stable ordering.** Merged diagnostics are emitted in ascending lexicographic
   order of analyzer source name, preserving each analyzer's internal item order
   within its bucket regardless of arrival order or removals.
-- **Client adaptation.** `publish` delegates to `Client.publish_diagnostics`, so
-  negotiated `DiagnosticSupport` adaptation (`tags`, `relatedInformation`,
-  `codeDescription`, `data`) runs automatically without mutating the stored
-  diagnostics.
+- **Client adaptation.** `publish` and `Client.publish_diagnostics` share the
+  same writer. It selects Markdown or the plain message and includes only
+  supported tags, related locations, code links and data. A link also needs
+  a code. All the original fields stay available to the next publication.
+- **Ownership.** `publish` borrows each analyzer's list while writing the
+  notification. Call `diagnostics` when you need an owned copy of the merged
+  results. Replacing a source updates its list in place. Pruning an entirely
+  current workspace allocates no memory.
 - **Explicit cleanup.** Call `drop(uri)` in `Handlers.removed`, `prune(workspace)`
   to evict any stale entries against the live overlay, or `clear()` to reset all
   retained diagnostics. (Heme clears editor markers on close and invalidation
