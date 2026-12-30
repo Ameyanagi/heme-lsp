@@ -66,5 +66,5 @@ the two middle observations. The other percentiles use nearest rank.
 
 For comparisons, alternate runs on the same host with identical compiler and
 provider revisions. Keep each report. Scheduling, allocator state and analyzer
-cost can dominate individual timings. Use the [snapshot benchmarks](verification.md#external-checks)
+cost can dominate individual timings. Use the [snapshot benchmarks](verification.md#benchmarks)
 to isolate copying, line indexing and change detection.

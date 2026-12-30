@@ -25,7 +25,7 @@ The second command uses Microsoft's [3.18.0 meta model](https://github.com/micro
 It verifies the downloaded file's SHA-256 digest and runs the Blood checker.
 To use the same snapshot offline, pass its path as the only argument to
 `scripts/check-protocol.sh`. Only this comparison needs the upstream file.
-CI runs it before publishing the reports.
+CI compares the paths before uploading the reports and shows the result in the **Blood models** job summary.
 
 The checker expands `both` into two directions and matches each observed method,
 direction and message kind. It compares incoming paths with `serverCapability`

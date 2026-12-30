@@ -25,4 +25,8 @@ if (( $# == 0 )); then
 fi
 printf '%s  %s\n' "$digest" "$work/metaModel.json" | sha256sum --check
 blood build --frozen --release checks.main -o "$work/heme-checks"
-"$work/heme-checks" protocol-coverage "$work/metaModel.json" dist/protocol-coverage.json
+summary=$("$work/heme-checks" protocol-coverage "$work/metaModel.json" dist/protocol-coverage.json)
+printf '%s\n' "$summary"
+if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    printf '\n%s\n' "$summary" >>"$GITHUB_STEP_SUMMARY"
+fi
