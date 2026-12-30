@@ -559,3 +559,144 @@ test "workspace partial results do not follow a cancelled response" {
     assert sent(x)? == ["-2147483648 -32800"]
     assert server.handle(request)?.len() > 1
 }
+
+// Fill the queue, then offer a stop that does not fit.
+priv fn refused(x: Execution, body: str) -> Option<Incoming> { offer_at(x, incoming(body), 0) }
+
+@tag("native")
+test "a refused offer has no effect until the reader announces that it holds a stop" {
+    for limits in [ExecutionLimits { messages: 2 }, ExecutionLimits { bytes: 300 }] {
+        for body in [STOP_NAMED, EXIT] {
+            let server = probe_server()?
+            let x = Execution.new(limits)
+            defer Execution.close(move x)
+            assert accepted(x, hover_body("1"))
+            let .Run(job) = next_job(x) else { assert false; return }
+            assert accepted(x, hover_body("2")) && accepted(x, hover_body("3"))
+            let .Some(held) = refused(x, body) else { assert false; return }
+            // The caller may still drop the message, so nothing has started.
+            assert expire_at(x, std.u64.MAX, 10).is_none() && !x.current.is_cancelled()
+            let before = x.load()
+            announce_at(x, held, 100)
+            // Trying again does not extend the limit.
+            announce_at(x, held, 108)
+            assert x.load() == before && x.accepts_input()
+            assert expire_at(x, 109, 10) == .Some(1) && !x.current.is_cancelled()
+            let .Some(again) = offer_at(x, move held, 109) else { assert false; return }
+            assert expire_at(x, 110, 10).is_none() && x.current.is_cancelled()
+            assert sent(x)? == ["1 -32800", "2 -32800", "3 -32800"]
+            assert offer_at(x, move again, 110).is_none()
+            // The late result of the running call stays silent.
+            assert perform_job(x, mut server, move job)? && sent(x)?.is_empty()
+            let _ = step(x, mut server)?
+            if body == EXIT {
+                assert sent(x)?.is_empty() && server.exit_code() == .Some(1)
+            } else {
+                assert sent(x)? == ["\"stop\" ok"]
+                assert accepted(x, EXIT) && step(x, mut server)? && server.exit_code() == .Some(0)
+            }
+        }
+    }
+}
+
+@tag("native")
+test "only a valid stop starts a time limit while it waits outside the queue" {
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1"))
+    for body in [
+        hover_body("2"), change_body(2, "two"), "{", READY
+        r#"{"jsonrpc":"2.0","method":"shutdown"}"#
+        r#"{"jsonrpc":"2.0","id":null,"method":"shutdown"}"#
+        r#"{"jsonrpc":"2.0","id":3,"method":"exit"}"#
+    ] {
+        let .Some(held) = refused(x, body) else { assert false; return }
+        announce_at(x, held, 100)
+        assert expire_at(x, std.u64.MAX, 10).is_none()
+        assert x.load().queued == 1 && !x.current.is_cancelled()
+    }
+}
+
+@tag("native")
+test "completed work postpones the time limit of a stop outside the queue" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits { messages: 2 })
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1")) && accepted(x, hover_body("2"))
+    let .Some(held) = refused(x, STOP_NAMED) else { assert false; return }
+    announce_at(x, held, 0)
+    let before = std.perf.now_ns()
+    assert step(x, mut server)?
+    announce_at(x, held, 0)
+    assert expire_at(x, before, 10) is .Some(left) && left >= 10
+    assert offer_at(x, move held, 0).is_none()
+    while step(x, mut server)? { }
+    assert sent(x)? == ["1 ok", "2 ok", "\"stop\" ok"]
+}
+
+@tag("native")
+test "a stop outside the queue regains the limit that a refused shutdown cleared" {
+    let x = Execution.new(ExecutionLimits { messages: 2 })
+    defer Execution.close(move x)
+    let server = Server.new(move Probe {}, move Handlers<Probe> {})
+    assert accepted(x, STOP_NAMED) && accepted(x, START)
+    let .Some(held) = refused(x, STOP_NAMED.replace("stop", "again")) else { assert false; return }
+    announce_at(x, held, 0)
+    assert expire_at(x, 20, 20).is_none() && x.current.is_cancelled()
+    // Shutdown before initialize is an error, and the connection goes on.
+    assert step(x, mut server)? && sent(x)? == ["\"stop\" -32002"]
+    assert expire_at(x, std.u64.MAX, 20).is_none()
+    announce_at(x, held, 100)
+    assert expire_at(x, 105, 20) == .Some(15)
+    assert offer_at(x, move held, 105).is_none()
+    assert step(x, mut server)? && !x.current.is_cancelled()
+    assert step(x, mut server)? && sent(x)? == ["0 ok", "\"again\" ok"]
+}
+
+@tag("native")
+test "refusing an announced shutdown withdraws its time limit" {
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    let server = Server.new(move Probe {}, move Handlers<Probe> { hover: .Some(probe_hover) })
+    assert accepted(x, READY)
+    let .Some(held) = refused(x, STOP_NAMED) else { assert false; return }
+    announce_at(x, held, 0)
+    assert expire_at(x, 20, 20).is_none() && x.current.is_cancelled()
+    assert step(x, mut server)? && offer_at(x, move held, 20).is_none() && step(x, mut server)?
+    assert sent(x)? == ["\"stop\" -32002"]
+    assert expire_at(x, std.u64.MAX, 20).is_none()
+    assert accepted(x, START) && step(x, mut server)? && !x.current.is_cancelled()
+    assert sent(x)? == ["0 ok"]
+}
+
+@tag("native")
+test "an exit outside the queue skips stale edits, a shutdown runs them" {
+    for body in [STOP_NAMED, EXIT] {
+        let server = probe_server()?
+        let x = Execution.new(ExecutionLimits { messages: 2 })
+        defer Execution.close(move x)
+        assert accepted(x, hover_body("1"))
+        let .Run(job) = next_job(x) else { assert false; return }
+        assert accepted(x, change_body(2, "two")) && accepted(x, change_body(3, "three"))
+        let .Some(held) = refused(x, body) else { assert false; return }
+        announce_at(x, held, 0)
+        assert expire_at(x, 10, 10).is_none() && sent(x)? == ["1 -32800"]
+        // Edits hold the queue until the running callback returns.
+        let .Some(again) = offer_at(x, move held, 10) else { assert false; return }
+        assert perform_job(x, mut server, move job)?
+        while step(x, mut server)? { }
+        assert offer_at(x, move again, 10).is_none() && step(x, mut server)?
+        assert server.service.analyzed.len() == (if body == EXIT { 0u64 } else { 2u64 })
+        assert server.exit_code() == (if body == EXIT { Option<u8>.Some(1) } else { Option<u8>.None })
+    }
+}
+
+@tag("native")
+test "announcing a stop on a finished connection changes nothing" {
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    let late = incoming(EXIT)
+    x.abort()
+    announce_at(x, late, 0)
+    assert expire_at(x, std.u64.MAX, 1).is_none() && next_job(x) is .Done
+}

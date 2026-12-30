@@ -125,3 +125,61 @@ test "four reads overlap and one deadline stops them all" {
         }
     }
 }
+
+// Offer in order as the reader does, on the same wait but without stdin.
+priv fn deliver_waiting(execution: heme.Execution, text: str, grace_ns: u64) -> bool {
+    let pending = execution.offer(heme.Incoming.new(payload(text)))
+    let refused = pending.is_some()
+    let started = std.perf.now_ns()
+    while move pending is .Some(incoming) {
+        // Let a broken reader fail the assertions instead of hanging.
+        if std.perf.now_ns() - started > 4000 * MS { execution.abort(); return refused }
+        await_room(execution, incoming, grace_ns)
+        pending = execution.offer(move incoming)
+    }
+    refused
+}
+
+priv fn stop_while_full(execution: heme.Execution, body: str) -> bool {
+    let grace_ns = 100 * MS
+    deliver_start(execution)
+    // One running, one waiting, one held by the service thread, two queued.
+    for id in 1..6 { let _ = deliver_waiting(execution, hover_request("$id"), grace_ns) }
+    let started = std.perf.now_ns()
+    while std.perf.now_ns() - started < 2000 * MS {
+        let load = execution.read_load()
+        if load.running == 1 && load.waiting == 1 && execution.load().queued == 2 { break }
+    }
+    let refused = deliver_waiting(execution, body, grace_ns)
+    // The peer stays connected and sends exit only after a shutdown.
+    if body.contains("shutdown") { deliver(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#) }
+    refused
+}
+
+priv fn serve_stop(body: str) -> (u8, bool, Vec<str>) needs { std.tasks.Tasks } fails { heme.ReadsError } {
+    let reads = heme.ReadLimits { workers: 1, waiting: 1 }
+    let execution = heme.Execution.with_reads(heme.ExecutionLimits { messages: 2 }, reads)
+    defer heme.Execution.close(move execution)
+    let server = heme.Server.new(move Counter {}, move heme.Handlers<Counter> {})
+    server.register_reads(meeting_reads)?
+    scope {
+        let output = fork { collect(execution) }
+        let input = fork { stop_while_full(execution, body) }
+        let code = run_with_readers(execution, mut server, 1, meeting_reads) ?? 9u8
+        (code, input.join_ok(), output.join_ok())
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 30000)
+test "a stop behind a full queue of reads ends them on a connection that stays open" {
+    provide { std.tasks.PoolTasks } {
+        let (code, refused, messages) = serve_stop(r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)?
+        assert code == 0 && refused && messages.len() == 7
+        for i in 1..6 { assert std.json.Cursor.new(messages[i]).field("error")?.field("code")?.as_i64()? == -32800 }
+        assert std.json.Cursor.new(messages[6]).field("id")?.as_i64()? == -2
+        let (status, held, replies) = serve_stop(r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+        assert status == 1 && held && replies.len() == 6
+        for i in 1..6 { assert std.json.Cursor.new(replies[i]).field("error")?.field("code")?.as_i64()? == -32800 }
+    }
+}

@@ -219,6 +219,54 @@ priv fn rearm_deadline(binary: str) needs { std.sys.Process } fails { Failure, s
     finish_session(move s)
 }
 
+// Hovers that only a cancellation ends occupy every place the server has, so
+// the reader is left holding the shutdown or exit that follows. Standard input
+// stays open and silent. The server alone has to start the grace period.
+priv fn stop_on_full_queue(binary: str, hovers: u64) needs { std.sys.Process }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    for mode in ["full-count", "full-bytes"] {
+        for exits in [false, true] {
+            let s = Session { child: spawn(binary, .Some(mode.clone()))? }
+            try { stop_while_full(mut s, hovers, exits)? } catch {
+                Failure { message } => {
+                    finish_session(move s)
+                    fail Failure { message: "Stop on $mode (exit = $exits): $message" }
+                },
+                err => { finish_session(move s); fail err },
+            }
+            finish_session(move s)
+        }
+    }
+}
+
+priv fn stop_while_full(mut s: Session, hovers: u64, exits: bool) fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    open_document(mut wire, "untitled:wait", "wait")
+    s.child.write_all(wire)?
+    let _ = expect_reply(mut s, "\"init\"", 0)?
+    // The serial fixture publishes diagnostics here, the parallel one nothing.
+    let _ = receive(mut s, 50 * MS)?
+    for id in 1..hovers + 1 { request(mut s, "$id", "wait")? }
+    expect(receive(mut s, 50 * MS)?.is_none(), "A waiting callback returned early")?
+    let start = std.perf.now_ns()
+    send(mut s, if exits { r#"{"jsonrpc":"2.0","method":"exit"}"# } else { r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"# })?
+    let settled = Vec.filled(hovers, false)
+    for _ in 0..hovers {
+        let .Some(body) = receive(mut s, 2000 * MS)? else { fail Failure { message: "The stop was never noticed" } }
+        let id = std.json.Cursor.new(body).field("id")?.as_u64()?
+        expect(code(body)? == -32800 && !settled[id - 1], "Unexpected $body")?
+        settled[id - 1] = true
+    }
+    expect(std.perf.now_ns() - start >= 100 * MS, "The grace period was skipped")?
+    if !exits {
+        let _ = expect_reply(mut s, "\"stop\"", 0)?
+        send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    }
+    expect_exit(mut s, if exits { 1u8 } else { 0u8 }, 2000 * MS)?
+    expect(receive(mut s, 20 * MS)?.is_none(), "Unexpected output after the last reply")?
+}
+
 priv fn finish_session(move s: Session) needs { std.sys.Process } {
     let Session { child, .. } = move s
     child.abort()
@@ -268,5 +316,7 @@ priv fn cancellation(binary: str) needs { std.sys.Process } fails { Failure, std
         finish_session(move s)
     }
     rearm_deadline(binary)?
+    // One running and two queued.
+    stop_on_full_queue(binary, 3)?
     stalled_output(binary)?
 }

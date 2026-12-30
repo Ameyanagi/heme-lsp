@@ -68,8 +68,8 @@ priv const RECHECK_NS: u64 = 50000000
 priv enum Step { Run { job: Job }, Idle, Done }
 
 /// Runs one connection with cancellation, independent of any transport. Use
-/// one thread for each role. An input thread calls offer, wait_room, expire
-/// and end_input. The thread that owns the service calls run. An output
+/// one thread for each role. An input thread calls offer, announce, wait_room,
+/// expire and end_input. The thread that owns the service calls run. An output
 /// thread calls next_output. With read limits, more threads call run_reads.
 /// The heme_concurrent package does this for stdio.
 pub struct Execution {
@@ -210,11 +210,16 @@ priv fn starts_shutdown(work: Work) -> bool {
     if work is .Message(.Request(request)) { request.method == "shutdown" && valid_id(request.id) } else { false }
 }
 
+priv fn is_exit(work: Work) -> bool {
+    if work is .Message(.Notification(note)) { note.method == "exit" } else { false }
+}
+
 /// Queue a message without waiting. Returns it if the queue is full, or if a
 /// cancellation has no room for its reply. Then use wait_room and try again.
 /// A request cancellation needs no queue space and takes effect before this returns.
 /// It answers every outstanding request with that id. Messages offered after
-/// exit are ignored.
+/// exit are ignored. A returned message has had no effect. Call announce if you
+/// keep it to try again.
 pub fn Execution.offer(execution: Execution, move incoming: Incoming) -> Option<Incoming> {
     offer_at(execution, move incoming, std.perf.now_ns())
 }
@@ -246,7 +251,7 @@ priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now
     let crowded = t.queue.len() >= t.limits.messages ||
         (!t.queue.is_empty() && t.bytes + incoming.size > t.limits.bytes)
     if crowded { return .Some(move incoming) }
-    let exits = if incoming.work is .Message(.Notification(note)) { note.method == "exit" } else { false }
+    let exits = is_exit(incoming.work)
     if exits {
         t.ended = true
         t.departed = true
@@ -265,6 +270,28 @@ priv fn begin_stop(mut t: Traffic, now: u64) { if t.stopping.is_none() { t.stopp
 // Finished work restarts the grace period, but never undoes its expiry.
 priv fn renew_grace(mut t: Traffic, now: u64) {
     if t.stopping.is_some() && !t.expired { t.stopping = .Some(now) }
+}
+
+/// Say that offer returned this message and that the input thread will offer it
+/// again before any other. A shutdown or exit then starts the time limit
+/// applied by expire, though it still waits for its turn outside the queue.
+/// Without this, callbacks that only a stop can end would keep the queue full.
+/// Any other message has no effect. Call this before every expire and
+/// wait_room while holding the message. Repeating it never extends the limit,
+/// and restores one that the refusal of an earlier shutdown has cleared.
+pub fn Execution.announce(execution: Execution, incoming: Incoming) {
+    announce_at(execution, incoming, std.perf.now_ns())
+}
+
+priv fn announce_at(execution: Execution, incoming: Incoming, now: u64) {
+    let exits = is_exit(incoming.work)
+    if !exits && !starts_shutdown(incoming.work) { return }
+    execution.traffic.with { mut t => {
+        // Nothing can take back an exit. A server can still refuse a shutdown,
+        // and complete then withdraws the limit as for any queued one.
+        if exits { t.departed = true }
+        begin_stop(mut t, now)
+    } }
 }
 
 /// Block the input thread until space may be available or the time is up.
