@@ -88,6 +88,8 @@ The negative control counts the emoji as one UTF-16 unit when replacing a line b
 
 ## Queue ordering under cancellation
 
+The [parallel read models](read-verification.md) exercise two workers, an intervening edit, cancellation and reuse of a request ID. A second run restricts the pool to one retained snapshot. It checks that an old provider holds its place until it returns and that readers can share a revision. Separate stress tests exercise scheduling and deadlines.
+
 The [three cancellation models](queue-verification.md) use small queues to make full input, full output and cancellation reachable. They check that string and integer IDs remain distinct, a cancelled request produces one reply and a later request can reuse an ID. They also check handling of already-cancelled work during document edits and shutdown.
 
 The [linearizability tests](linear-verification.md) run real readers, callbacks, load observations and writes. Blood checks each recorded history against a reference queue, respecting both client order and non-overlapping calls. This explores all four-message scripts at two capacities. Thread schedules are sampled. A history that exceeds the search budget fails the test. History counts are separate from graph edge counts.

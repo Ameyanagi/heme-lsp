@@ -30,9 +30,9 @@ The model does not use the pool's data structures. It records one stage for each
 | Configuration | Snapshot budget | States | Transitions | Depth | Goals |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `read_pool_coverage()` | Room for both texts | 1,215 | 4,990 | 16 | 10 |
-| Tight budget | One snapshot at a time | 1,127 | 4,585 | 16 | 3 |
+| `tight_read_pool_coverage()` | One snapshot at a time | 1,127 | 4,585 | 16 | 3 |
 
-Both graphs are exhausted and every edge is replayed. The goals include:
+Run `scripts/verify.sh models` to replay every edge of both graphs. Look for **Read pool** and **Read pool with tight budget** in `dist/model-coverage.json`. The required behaviors include
 
 - An old snapshot answers after the edit, and two revisions run at once.
 - The last reader releases a snapshot. A cancelled provider still counts as a reader until it returns.
