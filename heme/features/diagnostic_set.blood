@@ -1,0 +1,271 @@
+namespace heme
+
+/// Default maximum number of documents retained in a `DiagnosticSet`.
+pub const DEFAULT_DIAGNOSTIC_DOCUMENTS: u64 = 1024
+/// Default maximum number of named analyzer sources retained per document.
+pub const DEFAULT_DIAGNOSTIC_SOURCES: u64 = 64
+/// Default maximum total diagnostics retained across all analyzers for one document.
+pub const DEFAULT_DIAGNOSTICS_PER_DOCUMENT: u64 = 4096
+/// Maximum UTF-8 byte length of an analyzer source name.
+pub const MAX_DIAGNOSTIC_SOURCE_BYTES: u64 = 256
+
+/// Ownership limits for a `DiagnosticSet`. Zero fields fall back to defaults.
+@derive(Copy, Eq, Show)
+pub struct DiagnosticLimits {
+    pub max_documents: u64 = DEFAULT_DIAGNOSTIC_DOCUMENTS
+    pub max_sources_per_document: u64 = DEFAULT_DIAGNOSTIC_SOURCES
+    pub max_diagnostics_per_document: u64 = DEFAULT_DIAGNOSTICS_PER_DOCUMENT
+}
+
+/// Reason a `DiagnosticSet` update was rejected.
+@derive(Copy, Eq, Show)
+pub enum DiagnosticSetError {
+    /// The analyzer source name is empty or exceeds `MAX_DIAGNOSTIC_SOURCE_BYTES`.
+    InvalidSource
+    /// The snapshot is no longer current in the workspace (edited, closed,
+    /// invalidated, reopened at the same URI/version, or detached).
+    StaleSnapshot
+    /// Storing diagnostics for another live document would exceed `max_documents`.
+    TooManyDocuments
+    /// Storing diagnostics for another analyzer on this document would exceed `max_sources_per_document`.
+    TooManySources
+    /// Storing these diagnostics would exceed `max_diagnostics_per_document`.
+    TooManyDiagnostics
+}
+
+priv struct DiagnosticBucket {
+    source: str
+    items: Vec<Diagnostic>
+}
+
+priv struct DocumentDiagnosticsEntry {
+    snapshot: SnapshotId
+    // Kept sorted by `source` ascending so merged publication order is stable
+    // regardless of analyzer arrival order or removals.
+    buckets: Vec<DiagnosticBucket>
+    total: u64
+}
+
+/// Opt-in, per-service collection for combining push diagnostics from multiple
+/// independent analyzers on the same open document without erasing peers or
+/// publishing stale revisions. Store explicitly in your service state `S`.
+pub struct DiagnosticSet {
+    priv entries: Map<str, DocumentDiagnosticsEntry> = Map.new<str, DocumentDiagnosticsEntry>()
+    priv limits: DiagnosticLimits = DiagnosticLimits {}
+}
+
+priv fn normalize_diagnostic_limits(limits: DiagnosticLimits) -> DiagnosticLimits {
+    DiagnosticLimits {
+        max_documents: if limits.max_documents == 0 {
+            DEFAULT_DIAGNOSTIC_DOCUMENTS
+        } else { limits.max_documents }
+        max_sources_per_document: if limits.max_sources_per_document == 0 {
+            DEFAULT_DIAGNOSTIC_SOURCES
+        } else { limits.max_sources_per_document }
+        max_diagnostics_per_document: if limits.max_diagnostics_per_document == 0 {
+            DEFAULT_DIAGNOSTICS_PER_DOCUMENT
+        } else { limits.max_diagnostics_per_document }
+    }
+}
+
+pub fn DiagnosticSet.new() -> DiagnosticSet {
+    DiagnosticSet {}
+}
+
+/// Create a `DiagnosticSet` with explicit ownership bounds. Zero fields use defaults.
+pub fn DiagnosticSet.with_limits(limits: DiagnosticLimits) -> DiagnosticSet {
+    DiagnosticSet { limits: normalize_diagnostic_limits(limits) }
+}
+
+pub fn DiagnosticSet.limits(set: DiagnosticSet) -> DiagnosticLimits {
+    set.limits
+}
+
+pub fn DiagnosticSet.is_empty(set: DiagnosticSet) -> bool {
+    set.entries.is_empty()
+}
+
+pub fn DiagnosticSet.document_count(set: DiagnosticSet) -> u64 {
+    set.entries.len()
+}
+
+pub fn DiagnosticSet.source_count(set: DiagnosticSet, uri: str) -> u64 {
+    if set.entries.get_view(uri) is .Some(entry) { return entry.buckets.len() }
+    0
+}
+
+pub fn DiagnosticSet.diagnostic_count(set: DiagnosticSet, uri: str) -> u64 {
+    if set.entries.get_view(uri) is .Some(entry) { return entry.total }
+    0
+}
+
+priv fn find_bucket(buckets: [DiagnosticBucket], source: str) -> (bool, u64) {
+    let at = std.slice.partition_point(buckets, |bucket| { bucket.source < source })
+    let found = at < buckets.len() && buckets[at].source == source
+    (found, at)
+}
+
+priv fn validate_diagnostic_source(source: str) fails { DiagnosticSetError } {
+    if source.is_empty() || source.len() > MAX_DIAGNOSTIC_SOURCE_BYTES {
+        fail DiagnosticSetError.InvalidSource
+    }
+}
+
+priv fn new_document_entry(snapshot: SnapshotId, source: str, move diagnostics: Vec<Diagnostic>)
+    -> DocumentDiagnosticsEntry from {} {
+    let total = diagnostics.len()
+    let bucket = DiagnosticBucket { source: source.clone(), items: move diagnostics }
+    DocumentDiagnosticsEntry { snapshot: snapshot.clone(), buckets: [move bucket], total }
+}
+
+/// Replace diagnostics for one named analyzer on a specific document snapshot.
+/// Rejects stale snapshots, invalid source names and updates exceeding limits
+/// without mutating stored live entries. Passing an empty list clears only that
+/// analyzer's findings for the snapshot.
+pub fn DiagnosticSet.update(
+    mut set: DiagnosticSet,
+    workspace: Workspace,
+    snapshot: SnapshotId,
+    source: str,
+    move diagnostics: Vec<Diagnostic>,
+) fails { DiagnosticSetError } {
+    validate_diagnostic_source(source)?
+    if workspace.documents.lookup(snapshot).is_none() {
+        fail DiagnosticSetError.StaleSnapshot
+    }
+    let uri = snapshot.uri()
+    let new_len = diagnostics.len()
+    if set.entries.get_view(uri) is .Some(existing) {
+        if existing.snapshot == snapshot {
+            let (found, at) = find_bucket(existing.buckets, source)
+            if new_len == 0 {
+                if !found { return }
+                let .Some(entry) = set.entries.remove(uri) else { return }
+                if (try entry.buckets.remove(at)) is .Ok(old) {
+                    entry.total -= old.items.len()
+                }
+                if !entry.buckets.is_empty() {
+                    set.entries.insert(uri.to_owned(), move entry)
+                }
+                return
+            }
+            if found {
+                let old_len = existing.buckets[at].items.len()
+                let remaining = set.limits.max_diagnostics_per_document - (existing.total - old_len)
+                if new_len > remaining { fail DiagnosticSetError.TooManyDiagnostics }
+                let .Some(entry) = set.entries.remove(uri) else { return }
+                entry.total = entry.total - old_len + new_len
+                entry.buckets[at].items = move diagnostics
+                set.entries.insert(uri.to_owned(), move entry)
+                return
+            }
+            if existing.buckets.len() >= set.limits.max_sources_per_document {
+                fail DiagnosticSetError.TooManySources
+            }
+            let remaining = set.limits.max_diagnostics_per_document - existing.total
+            if new_len > remaining { fail DiagnosticSetError.TooManyDiagnostics }
+            let .Some(entry) = set.entries.remove(uri) else { return }
+            let bucket = DiagnosticBucket { source: source.clone(), items: move diagnostics }
+            if (try entry.buckets.insert(at, move bucket)).is_ok() {
+                entry.total += new_len
+            }
+            set.entries.insert(uri.to_owned(), move entry)
+            return
+        }
+        // Existing bucket belongs to an earlier revision or open lifetime.
+        if new_len == 0 {
+            let _ = set.entries.remove(uri)
+            return
+        }
+        if new_len > set.limits.max_diagnostics_per_document {
+            fail DiagnosticSetError.TooManyDiagnostics
+        }
+        let fresh = new_document_entry(snapshot, source, move diagnostics)
+        set.entries.insert(uri.to_owned(), move fresh)
+        return
+    }
+    if new_len == 0 { return }
+    if new_len > set.limits.max_diagnostics_per_document {
+        fail DiagnosticSetError.TooManyDiagnostics
+    }
+    if set.entries.len() >= set.limits.max_documents {
+        let _ = set.prune(workspace)
+        if set.entries.len() >= set.limits.max_documents {
+            fail DiagnosticSetError.TooManyDocuments
+        }
+    }
+    let fresh = new_document_entry(snapshot, source, move diagnostics)
+    set.entries.insert(uri.to_owned(), move fresh)
+}
+
+priv fn collect_diagnostics(set: DiagnosticSet, snapshot: SnapshotId) -> Vec<Diagnostic> from {} {
+    let .Some(entry) = set.entries.get_view(snapshot.uri()) else { return [] }
+    if entry.snapshot != snapshot { return [] }
+    let out = Vec.with_capacity<Diagnostic>(entry.total)
+    for bucket in entry.buckets {
+        for item in bucket.items {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// Return a cloned, stably ordered copy of merged diagnostics for a current
+/// snapshot, or `None` if the snapshot is stale.
+pub fn DiagnosticSet.diagnostics(set: DiagnosticSet, workspace: Workspace, snapshot: SnapshotId)
+    -> Option<Vec<Diagnostic>> from {} {
+    if workspace.documents.lookup(snapshot).is_none() { return .None }
+    .Some(collect_diagnostics(set, snapshot))
+}
+
+/// Publish the merged diagnostics for `snapshot` through `Client.publish_diagnostics`,
+/// reusing negotiated `DiagnosticSupport` adaptation. Returns `false` without
+/// emitting anything if `snapshot` is no longer current.
+pub fn DiagnosticSet.publish(set: DiagnosticSet, workspace: Workspace, snapshot: SnapshotId, mut client: Client)
+    -> bool {
+    let .Some(doc) = workspace.documents.lookup(snapshot) else { return false }
+    let merged = collect_diagnostics(set, snapshot)
+    client.publish_diagnostics(doc, move merged)
+    true
+}
+
+/// Replace one analyzer's diagnostics for `snapshot` and immediately publish the
+/// merged set if the update succeeds. Emits nothing on error.
+pub fn DiagnosticSet.update_and_publish(
+    mut set: DiagnosticSet,
+    workspace: Workspace,
+    snapshot: SnapshotId,
+    source: str,
+    move diagnostics: Vec<Diagnostic>,
+    mut client: Client,
+) fails { DiagnosticSetError } {
+    set.update(workspace, snapshot, source, move diagnostics)?
+    let _ = set.publish(workspace, snapshot, mut client)
+}
+
+/// Drop all stored diagnostics for `uri`. Call from `Handlers.removed` when a
+/// document closes or is invalidated.
+pub fn DiagnosticSet.drop(mut set: DiagnosticSet, uri: str) -> bool {
+    set.entries.remove(uri).is_some()
+}
+
+/// Drop every stored document whose snapshot is no longer current in `workspace`.
+/// Returns the number of dropped document entries.
+pub fn DiagnosticSet.prune(mut set: DiagnosticSet, workspace: Workspace) -> u64 {
+    let stale: Vec<str> = []
+    for uri in set.entries.keys_view() {
+        if set.entries.get_view(uri) is .Some(entry) && workspace.documents.lookup(entry.snapshot).is_none() {
+            stale.push(uri.clone())
+        }
+    }
+    let dropped: u64 = 0
+    for uri in stale {
+        if set.entries.remove(uri).is_some() { dropped += 1 }
+    }
+    dropped
+}
+
+/// Drop all stored diagnostics for every document.
+pub fn DiagnosticSet.clear(mut set: DiagnosticSet) {
+    set.entries.clear()
+}

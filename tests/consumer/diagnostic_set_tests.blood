@@ -1,0 +1,169 @@
+namespace downstream
+
+@derive(std.Json)
+priv struct AnalyzerReport {
+    source: str
+    messages: Vec<str>
+    use_stale: bool = false
+    rich: bool = false
+}
+
+priv struct MultiService {
+    diagnostics: heme.DiagnosticSet = heme.DiagnosticSet.new()
+    current: Option<heme.SnapshotId> = .None
+    previous: Option<heme.SnapshotId> = .None
+    stale_rejections: u64 = 0
+}
+
+priv fn make_finding(line: u64, message: str, source: str) -> heme.Diagnostic {
+    let start = heme.Position { line, character: 0 }
+    let end = heme.Position { line, character: 1 }
+    heme.Diagnostic {
+        range: heme.Range { start, end }
+        message: message.clone()
+        severity: .Warning
+        source: .Some(source.clone())
+    }
+}
+
+priv fn analyze_fast(mut state: MultiService, ctx: heme.Context, mut client: heme.Client) {
+    state.previous = move state.current
+    let key = ctx.document.snapshot_id()
+    state.current = .Some(key.clone())
+    let items: Vec<heme.Diagnostic> = []
+    if ctx.document.text().contains("TODO") {
+        items.push(make_finding(0, "fast:TODO", "fast"))
+    }
+    if (try state.diagnostics.update_and_publish(ctx.workspace, key, "fast", move items, mut client)).is_err() {
+        client.log_message(.Warning, "Could not publish fast diagnostics")
+    }
+}
+
+priv fn on_analyzer_report(mut state: MultiService, ws: heme.Workspace, params: heme.CustomParams,
+    mut client: heme.Client) {
+    params.handle<AnalyzerReport> { report =>
+        let target = if report.use_stale { state.previous.clone() } else { state.current.clone() }
+        let .Some(key) = target else { return }
+        let items: Vec<heme.Diagnostic> = []
+        let line: u64 = 0
+        for msg in report.messages {
+            let item = make_finding(line, msg.clone(), report.source.clone())
+            if report.rich {
+                item.tags = [.Deprecated]
+                item.set_data(7u64)
+            }
+            items.push(move item)
+            line += 1
+        }
+        match try state.diagnostics.update_and_publish(ws, key, report.source, move items, mut client) {
+            .Ok(_) => (),
+            .Err(.StaleSnapshot) => { state.stale_rejections += 1 },
+            .Err(_) => client.log_message(.Warning, "Diagnostic limit exceeded"),
+        }
+    }
+}
+
+priv fn on_doc_removed(mut state: MultiService, _ws: heme.Workspace, uri: str, _reason: heme.Removal,
+    mut _client: heme.Client) {
+    let _ = state.diagnostics.drop(uri)
+}
+
+priv fn multi_analyzer_server() -> heme.Server<MultiService> fails { heme.CustomRouteError } {
+    let handlers = heme.Handlers<MultiService> {
+        analyze: .Some(analyze_fast)
+        removed: .Some(on_doc_removed)
+    }
+    handlers.custom_notification("example/analyzerReport", on_analyzer_report)?
+    heme.Server.new(move MultiService {}, move handlers)
+}
+
+test "downstream service combines multiple analyzers safely on the wire and blocks stale results" {
+    let editor = heme.TestClient.new(move multi_analyzer_server()?)?
+    let uri = "untitled:draft.md"
+
+    // Open triggers fast analyzer.
+    editor.open(uri, "markdown", "TODO review section 1")?
+    let pub1 = editor.diagnostics(uri).get()?
+    assert pub1.version == .Some(1) && pub1.diagnostics.len() == 1
+    assert pub1.diagnostics[0].message == "fast:TODO"
+
+    // Second analyzer ("nlp") publishes without erasing "fast"; order is stable by source name.
+    editor.notify("example/analyzerReport", AnalyzerReport {
+        source: "nlp"
+        messages: ["nlp:passive", "nlp:wordy"]
+    })?
+    let pub2 = editor.diagnostics(uri).get()?
+    assert pub2.version == .Some(1) && pub2.diagnostics.len() == 3
+    assert pub2.diagnostics[0].message == "fast:TODO"
+    assert pub2.diagnostics[1].message == "nlp:passive"
+    assert pub2.diagnostics[2].message == "nlp:wordy"
+
+    // Replacing "nlp" with empty findings preserves "fast".
+    editor.notify("example/analyzerReport", AnalyzerReport { source: "nlp", messages: [] })?
+    let pub3 = editor.diagnostics(uri).get()?
+    assert pub3.diagnostics.len() == 1 && pub3.diagnostics[0].message == "fast:TODO"
+
+    // Edit to version 2 without "TODO": fast analyzer clears to [] and drops version 1 state.
+    editor.replace(uri, "Clean section 1")?
+    let pub4 = editor.diagnostics(uri).get()?
+    assert pub4.version == .Some(2) && pub4.diagnostics.is_empty()
+
+    // Late report targeting version 1 snapshot is rejected and emits nothing on the wire.
+    editor.notify("example/analyzerReport", AnalyzerReport {
+        source: "nlp"
+        messages: ["stale-v1"]
+        use_stale: true
+    })?
+    assert editor.state().stale_rejections == 1
+    assert editor.messages().is_empty()
+
+    // Close drops stored entries; reopen with identical URI and version 1 still rejects prior snapshot.
+    editor.notify("example/analyzerReport", AnalyzerReport { source: "nlp", messages: ["v2-note"] })?
+    assert editor.state().diagnostics.document_count() == 1
+    editor.close(uri)?
+    assert editor.state().diagnostics.is_empty()
+
+    editor.open(uri, "markdown", "Clean section 1")?
+    editor.notify("example/analyzerReport", AnalyzerReport {
+        source: "nlp"
+        messages: ["ghost"]
+        use_stale: true
+    })?
+    assert editor.state().stale_rejections == 2
+    assert editor.messages().is_empty()
+    editor.shutdown()?
+}
+
+test "downstream DiagnosticSet reuses negotiated Client diagnostic adaptation and limits" {
+    let minimal = heme.TestClient.with_options(move multi_analyzer_server()?, profile: .Minimal)?
+    let modern = heme.TestClient.with_options(move multi_analyzer_server()?, profile: .Modern)?
+    let uri = "untitled:adapt.md"
+    minimal.open(uri, "markdown", "clean")?
+    modern.open(uri, "markdown", "clean")?
+
+    let report = AnalyzerReport { source: "nlp", messages: ["dated term"], rich: true }
+    minimal.notify("example/analyzerReport", report.clone())?
+    modern.notify("example/analyzerReport", report)?
+
+    let min_item = minimal.diagnostics(uri).get()?.diagnostics[0]
+    assert min_item.tags.is_empty() && min_item.data_json.is_empty()
+    let mod_item = modern.diagnostics(uri).get()?.diagnostics[0]
+    assert mod_item.tags == [.Deprecated] && mod_item.data<u64>()? == .Some(7)
+
+    let bounded = heme.DiagnosticSet.with_limits(heme.DiagnosticLimits {
+        max_documents: 1
+        max_sources_per_document: 1
+        max_diagnostics_per_document: 1
+    })
+    let snap = minimal.workspace().documents.get(uri).get()?.snapshot_id()
+    bounded.update(minimal.workspace(), snap, "s1", move [make_finding(0, "one", "s1")])?
+    assert (try bounded.update(minimal.workspace(), snap, "s2", move [make_finding(0, "two", "s2")]))
+        == .Err(.TooManySources)
+    assert bounded.diagnostics(minimal.workspace(), snap).get()?.len() == 1
+    assert bounded.prune(minimal.workspace()) == 0
+    bounded.clear()
+    assert bounded.is_empty()
+
+    minimal.shutdown()?
+    modern.shutdown()?
+}

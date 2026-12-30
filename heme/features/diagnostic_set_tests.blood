@@ -1,0 +1,442 @@
+namespace heme
+
+priv fn diag_item(line: u64, message: str, severity: Severity = .Error, source: Option<str> = .None) -> Diagnostic {
+    let start = Position { line, character: 0 }
+    let end = Position { line, character: 1 }
+    Diagnostic { range: Range { start, end }, message: message.clone(), severity, source: source.clone() }
+}
+
+priv fn rich_diag(uri: str, message: str) -> Diagnostic {
+    let start = Position { line: 0, character: 0 }
+    let end = Position { line: 0, character: 1 }
+    let span = Range { start, end }
+    let item = Diagnostic {
+        range: span
+        message: message.clone()
+        severity: .Warning
+        source: .Some("nlp")
+        code: .Some("W001")
+        code_description: .Some(CodeDescription { href: "https://example.invalid/w001" })
+        related_information: [RelatedInformation {
+            location: Location { uri: uri.clone(), range: span }
+            message: "Original term"
+        }]
+        tags: [.Unnecessary, .Deprecated]
+    }
+    item.set_data(42u64)
+    item
+}
+
+@derive(std.Json)
+priv struct StagedPass {
+    job: str
+    source: str
+    messages: Vec<str>
+    rich: bool = false
+}
+
+@derive(std.Json)
+priv struct PublishJob {
+    job: str
+}
+
+priv struct MultiAnalyzerService {
+    diagnostics: DiagnosticSet = DiagnosticSet.new()
+    jobs: Map<str, SnapshotId> = Map.new<str, SnapshotId>()
+    next_job: u64 = 1
+    last_error: Option<DiagnosticSetError> = .None
+    last_published: Option<bool> = .None
+    drop_on_removed: bool = true
+    run_fast_on_analyze: bool = true
+    removed_events: u64 = 0
+}
+
+priv fn multi_analyze(mut s: MultiAnalyzerService, ctx: Context, mut client: Client) {
+    let key = ctx.document.snapshot_id()
+    let id = "job-${s.next_job}"
+    s.next_job += 1
+    s.jobs.insert(id, key.clone())
+    if !s.run_fast_on_analyze { return }
+    let findings: Vec<Diagnostic> = []
+    if ctx.document.text().contains("BAD") {
+        findings.push(diag_item(0, "syntax:BAD", .Error, .Some("syntax")))
+    }
+    match try s.diagnostics.update_and_publish(ctx.workspace, key, "syntax", move findings, mut client) {
+        .Ok(_) => { s.last_error = .None },
+        .Err(err) => { s.last_error = .Some(err) },
+    }
+}
+
+priv fn multi_removed(mut s: MultiAnalyzerService, _workspace: Workspace, uri: str, _reason: Removal, mut _client: Client) {
+    s.removed_events += 1
+    if s.drop_on_removed {
+        let _ = s.diagnostics.drop(uri)
+    }
+}
+
+priv fn multi_apply_pass(mut s: MultiAnalyzerService, workspace: Workspace, params: CustomParams, mut client: Client) {
+    params.handle<StagedPass> { pass =>
+        let .Some(key) = s.jobs.get_cloned(pass.job) else { return }
+        let items: Vec<Diagnostic> = []
+        let line: u64 = 0
+        for msg in pass.messages {
+            if pass.rich {
+                items.push(rich_diag(key.uri().to_owned(), msg))
+            } else {
+                items.push(diag_item(line, msg, .Warning, .Some(pass.source.clone())))
+            }
+            line += 1
+        }
+        match try s.diagnostics.update_and_publish(workspace, key, pass.source, move items, mut client) {
+            .Ok(_) => { s.last_error = .None },
+            .Err(err) => { s.last_error = .Some(err) },
+        }
+    }
+}
+
+priv fn multi_publish_job(mut s: MultiAnalyzerService, workspace: Workspace, params: CustomParams, mut client: Client) {
+    params.handle<PublishJob> { req =>
+        let .Some(key) = s.jobs.get_cloned(req.job) else { return }
+        s.last_published = .Some(s.diagnostics.publish(workspace, key, mut client))
+    }
+}
+
+priv fn multi_server(move state: MultiAnalyzerService) -> Server<MultiAnalyzerService> fails { CustomRouteError } {
+    let handlers = Handlers<MultiAnalyzerService> {
+        analyze: .Some(multi_analyze)
+        removed: .Some(multi_removed)
+    }
+    handlers.custom_notification("test/pass", multi_apply_pass)?
+    handlers.custom_notification("test/publish", multi_publish_job)?
+    Server.new(move state, move handlers)
+}
+
+test "multiple analyzers merge without erasing peers and keep stable ordering" {
+    let server = multi_server(move MultiAnalyzerService {})?
+    let editor = TestClient.new(move server)?
+    let uri = "file:///doc.txt"
+    editor.open(uri, "text", "BAD draft")?
+    let first = editor.diagnostics(uri).get()?
+    assert first.version == .Some(1)
+    assert first.diagnostics.len() == 1 && first.diagnostics[0].message == "syntax:BAD"
+
+    // Second analyzer ("style") does not erase "syntax". Sources sort ascending:
+    // "style" precedes "syntax", preserving each analyzer's own internal order.
+    editor.notify("test/pass", StagedPass {
+        job: "job-1"
+        source: "style"
+        messages: ["style:first", "style:second"]
+    })?
+    let merged = editor.diagnostics(uri).get()?
+    assert merged.version == .Some(1) && merged.diagnostics.len() == 3
+    assert merged.diagnostics[0].message == "style:first"
+    assert merged.diagnostics[1].message == "style:second"
+    assert merged.diagnostics[2].message == "syntax:BAD"
+
+    // A third analyzer ("citations") inserts in sorted source order ahead of "style".
+    editor.notify("test/pass", StagedPass {
+        job: "job-1"
+        source: "citations"
+        messages: ["cite:missing"]
+    })?
+    let three = editor.diagnostics(uri).get()?
+    assert three.diagnostics.len() == 4
+    assert three.diagnostics[0].message == "cite:missing"
+    assert three.diagnostics[1].message == "style:first"
+    assert three.diagnostics[2].message == "style:second"
+    assert three.diagnostics[3].message == "syntax:BAD"
+
+    // Replacing only "style" keeps "citations" and "syntax" untouched.
+    editor.notify("test/pass", StagedPass {
+        job: "job-1"
+        source: "style"
+        messages: ["style:updated"]
+    })?
+    let replaced = editor.diagnostics(uri).get()?
+    assert replaced.diagnostics.len() == 3
+    assert replaced.diagnostics[0].message == "cite:missing"
+    assert replaced.diagnostics[1].message == "style:updated"
+    assert replaced.diagnostics[2].message == "syntax:BAD"
+
+    // Clearing "style" to empty preserves peers; clearing all publishes [].
+    editor.notify("test/pass", StagedPass { job: "job-1", source: "style", messages: [] })?
+    let after_clear_one = editor.diagnostics(uri).get()?
+    assert after_clear_one.diagnostics.len() == 2
+    assert after_clear_one.diagnostics[0].message == "cite:missing"
+    assert after_clear_one.diagnostics[1].message == "syntax:BAD"
+    assert editor.state().diagnostics.source_count(uri) == 2
+
+    editor.notify("test/pass", StagedPass { job: "job-1", source: "citations", messages: [] })?
+    editor.notify("test/pass", StagedPass { job: "job-1", source: "syntax", messages: [] })?
+    let cleared = editor.diagnostics(uri).get()?
+    assert cleared.version == .Some(1) && cleared.diagnostics.is_empty()
+    assert editor.state().diagnostics.is_empty()
+    editor.shutdown()?
+}
+
+test "merged order is independent of analyzer arrival order" {
+    let a = TestClient.new(move multi_server(move MultiAnalyzerService { run_fast_on_analyze: false })?)?
+    let b = TestClient.new(move multi_server(move MultiAnalyzerService { run_fast_on_analyze: false })?)?
+    let uri = "file:///order.txt"
+    a.open(uri, "text", "hello")?
+    b.open(uri, "text", "hello")?
+
+    a.notify("test/pass", StagedPass { job: "job-1", source: "alpha", messages: ["a1", "a2"] })?
+    a.notify("test/pass", StagedPass { job: "job-1", source: "zeta", messages: ["z1"] })?
+
+    b.notify("test/pass", StagedPass { job: "job-1", source: "zeta", messages: ["z1"] })?
+    b.notify("test/pass", StagedPass { job: "job-1", source: "alpha", messages: ["a1", "a2"] })?
+
+    let da = a.diagnostics(uri).get()?.diagnostics
+    let db = b.diagnostics(uri).get()?.diagnostics
+    assert da.len() == 3 && db.len() == 3
+    assert da[0].message == db[0].message && da[0].message == "a1"
+    assert da[1].message == db[1].message && da[1].message == "a2"
+    assert da[2].message == db[2].message && da[2].message == "z1"
+    a.shutdown()?
+    b.shutdown()?
+}
+
+test "stale results cannot publish after edits, close, or reopen with identical URI and version" {
+    let state = MultiAnalyzerService { drop_on_removed: false, run_fast_on_analyze: false }
+    let editor = TestClient.new(move multi_server(move state)?)?
+    let uri = "file:///reopen.txt"
+
+    // First lifetime: version 1 -> job-1.
+    editor.open(uri, "text", "BAD")?
+    editor.notify("test/pass", StagedPass { job: "job-1", source: "nlp", messages: ["old-nlp"] })?
+    assert editor.diagnostics(uri).get()?.diagnostics.len() == 1
+
+    // Edit to version 2 -> job-2. Old job-1 must be rejected and emit nothing.
+    editor.replace(uri, "BAD v2")?
+    editor.notify("test/pass", StagedPass { job: "job-1", source: "syntax", messages: ["stale"] })?
+    assert editor.state().last_error == .Some(.StaleSnapshot)
+    assert editor.messages().is_empty()
+    editor.notify("test/publish", PublishJob { job: "job-1" })?
+    assert editor.state().last_published == .Some(false)
+    assert editor.messages().is_empty()
+
+    // Publishing on job-2 without setting anything does not leak job-1's "old-nlp".
+    editor.notify("test/publish", PublishJob { job: "job-2" })?
+    assert editor.state().last_published == .Some(true)
+    let v2_empty = editor.diagnostics(uri).get()?
+    assert v2_empty.version == .Some(2) && v2_empty.diagnostics.is_empty()
+
+    // Updating one analyzer on job-2 replaces the stale job-1 bucket cleanly.
+    editor.notify("test/pass", StagedPass { job: "job-2", source: "syntax", messages: ["v2-syntax"] })?
+    let v2_syntax = editor.diagnostics(uri).get()?
+    assert v2_syntax.version == .Some(2) && v2_syntax.diagnostics.len() == 1
+    assert v2_syntax.diagnostics[0].message == "v2-syntax"
+
+    // Close and reopen the SAME URI at the SAME version 1 and text (even without drop on removed!).
+    editor.close(uri)?
+    editor.open(uri, "text", "BAD")?
+    // Old job-1 (also URI file:///reopen.txt, version 1!) and job-2 are both stale.
+    editor.notify("test/pass", StagedPass { job: "job-1", source: "nlp", messages: ["ghost-v1"] })?
+    assert editor.state().last_error == .Some(.StaleSnapshot)
+    assert editor.messages().is_empty()
+    editor.notify("test/publish", PublishJob { job: "job-1" })?
+    assert editor.state().last_published == .Some(false) && editor.messages().is_empty()
+
+    // Publishing job-3 (new open lifetime, version 1) leaks nothing from earlier lifetimes.
+    editor.notify("test/publish", PublishJob { job: "job-3" })?
+    assert editor.state().last_published == .Some(true)
+    let reopened = editor.diagnostics(uri).get()?
+    assert reopened.version == .Some(1) && reopened.diagnostics.is_empty()
+
+    // Updating job-3 with empty findings clears the stale bucket without allocating.
+    editor.notify("test/pass", StagedPass { job: "job-3", source: "syntax", messages: [] })?
+    assert editor.state().last_error.is_none()
+    assert editor.state().diagnostics.is_empty()
+    editor.shutdown()?
+}
+
+test "version-only changes, invalidation and detached documents reject stale snapshots" {
+    let s = Server.new(move MultiAnalyzerService {}, move Handlers<MultiAnalyzerService> {})
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let uri = "file:///a"
+    let snap1 = s.documents().get(uri).get()?.snapshot_id()
+    let set = DiagnosticSet.new()
+    set.update(s.workspace(), snap1, "syntax", move [diag_item(0, "ok")])?
+    assert set.diagnostics(s.workspace(), snap1).get()?.len() == 1
+
+    // Detached document has revision 0 and is always stale.
+    let detached = Document.new(uri.clone(), "test", 1, "hello", .Utf16)
+    assert (try set.update(s.workspace(), detached.snapshot_id(), "syntax", move [diag_item(0, "x")]))
+        == .Err(.StaleSnapshot)
+    assert set.diagnostics(s.workspace(), detached.snapshot_id()).is_none()
+
+    // Accepted version-only didChange invalidates snap1.
+    let bump = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[]}}"#
+    assert s.handle(bump)?.is_empty()
+    assert (try set.update(s.workspace(), snap1, "syntax", move [diag_item(0, "late")]))
+        == .Err(.StaleSnapshot)
+    assert set.diagnostics(s.workspace(), snap1).is_none()
+
+    let snap2 = s.documents().get(uri).get()?.snapshot_id()
+    set.update(s.workspace(), snap2, "syntax", move [diag_item(0, "v2")])?
+    assert set.diagnostics(s.workspace(), snap2).get()?.len() == 1
+
+    // Invalid didChange drops the open snapshot and invalidates snap2.
+    let bad = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":3},"contentChanges":false}}"#
+    let _ = s.handle(bad)?
+    assert (try set.update(s.workspace(), snap2, "syntax", move [diag_item(0, "after-loss")]))
+        == .Err(.StaleSnapshot)
+    assert set.diagnostics(s.workspace(), snap2).is_none()
+    assert set.prune(s.workspace()) == 1 && set.is_empty()
+}
+
+test "publish reuses Client diagnostic adaptation without mutating stored diagnostics" {
+    let minimal = TestClient.with_options(
+        move multi_server(move MultiAnalyzerService { run_fast_on_analyze: false })?,
+        profile: .Minimal,
+    )?
+    let modern = TestClient.with_options(
+        move multi_server(move MultiAnalyzerService { run_fast_on_analyze: false })?,
+        profile: .Modern,
+    )?
+    let uri = "file:///rich.txt"
+    minimal.open(uri, "text", "term")?
+    modern.open(uri, "text", "term")?
+
+    let pass = StagedPass { job: "job-1", source: "nlp", messages: ["check"], rich: true }
+    minimal.notify("test/pass", pass.clone())?
+    modern.notify("test/pass", pass)?
+
+    let min_pub = minimal.diagnostics(uri).get()?
+    assert min_pub.diagnostics.len() == 1
+    let min_item = min_pub.diagnostics[0]
+    assert min_item.tags.is_empty()
+    assert min_item.related_information.is_empty()
+    assert min_item.code_description.is_none()
+    assert min_item.data_json.is_empty()
+
+    // Stored diagnostic in minimal's DiagnosticSet still retains its original rich fields.
+    let snap = minimal.workspace().documents.get(uri).get()?.snapshot_id()
+    let stored = minimal.state().diagnostics.diagnostics(minimal.workspace(), snap).get()?
+    assert stored.len() == 1 && stored[0].tags.len() == 2 && stored[0].related_information.len() == 1
+    assert stored[0].code_description.is_some() && !stored[0].data_json.is_empty()
+
+    // Modern editor receives the full rich diagnostic on the wire.
+    let mod_pub = modern.diagnostics(uri).get()?
+    assert mod_pub.diagnostics.len() == 1
+    let mod_item = mod_pub.diagnostics[0]
+    assert mod_item.tags == [.Unnecessary, .Deprecated]
+    assert mod_item.related_information.len() == 1
+    assert mod_item.code_description.is_some()
+    assert mod_item.data<u64>()? == .Some(42)
+
+    minimal.shutdown()?
+    modern.shutdown()?
+}
+
+test "drop on removed, prune, clear and ownership limits bound retained diagnostics" {
+    let editor = TestClient.new(move multi_server(move MultiAnalyzerService {})?)?
+    editor.open("file:///a", "text", "BAD")?
+    editor.open("file:///b", "text", "BAD")?
+    assert editor.state().diagnostics.document_count() == 2
+    editor.close("file:///a")?
+    assert editor.state().removed_events == 1
+    assert editor.state().diagnostics.document_count() == 1
+    assert editor.state().diagnostics.source_count("file:///a") == 0
+    assert editor.state().diagnostics.source_count("file:///b") == 1
+    editor.shutdown()?
+
+    // Direct limit and lifecycle verification against live workspace snapshots.
+    let host = TestClient.new(move Server.new(move MultiAnalyzerService {}, move Handlers<MultiAnalyzerService> {}))?
+    host.open("file:///1", "text", "one")?
+    host.open("file:///2", "text", "two")?
+    host.open("file:///3", "text", "three")?
+    let k1 = host.workspace().documents.get("file:///1").get()?.snapshot_id()
+    let k2 = host.workspace().documents.get("file:///2").get()?.snapshot_id()
+    let k3 = host.workspace().documents.get("file:///3").get()?.snapshot_id()
+
+    // Zero limits fall back to defaults.
+    let defaults = DiagnosticSet.with_limits(DiagnosticLimits {
+        max_documents: 0
+        max_sources_per_document: 0
+        max_diagnostics_per_document: 0
+    })
+    assert defaults.limits().max_documents == DEFAULT_DIAGNOSTIC_DOCUMENTS
+    assert defaults.limits().max_sources_per_document == DEFAULT_DIAGNOSTIC_SOURCES
+    assert defaults.limits().max_diagnostics_per_document == DEFAULT_DIAGNOSTICS_PER_DOCUMENT
+
+    let set = DiagnosticSet.with_limits(DiagnosticLimits {
+        max_documents: 2
+        max_sources_per_document: 2
+        max_diagnostics_per_document: 3
+    })
+
+    // Source validation: empty and > 256 bytes fail; Unicode/NLP names succeed.
+    assert (try set.update(host.workspace(), k1, "", move [diag_item(0, "x")])) == .Err(.InvalidSource)
+    let too_long = std.bytes.Bytes.new()
+    for _ in 0..257 { too_long.push_byte('a') }
+    assert (try set.update(host.workspace(), k1, too_long.to_str()?, move [diag_item(0, "x")]))
+        == .Err(.InvalidSource)
+    set.update(host.workspace(), k1, "日本語文法", move [diag_item(0, "a"), diag_item(1, "b")])?
+    set.update(host.workspace(), k1, "style checker", move [diag_item(2, "c")])?
+    assert set.source_count("file:///1") == 2 && set.diagnostic_count("file:///1") == 3
+
+    // Third non-empty source exceeds max_sources_per_document; empty does not allocate.
+    assert (try set.update(host.workspace(), k1, "extra", move [diag_item(0, "d")])) == .Err(.TooManySources)
+    set.update(host.workspace(), k1, "extra", move [])?
+    assert set.source_count("file:///1") == 2 && set.diagnostic_count("file:///1") == 3
+
+    // Replacing existing source within max_diagnostics_per_document succeeds; exceeding fails atomically.
+    set.update(host.workspace(), k1, "日本語文法", move [diag_item(0, "a2"), diag_item(1, "b2")])?
+    assert set.diagnostic_count("file:///1") == 3
+    assert (try set.update(host.workspace(), k1, "日本語文法",
+        move [diag_item(0, "x"), diag_item(1, "y"), diag_item(2, "z")])) == .Err(.TooManyDiagnostics)
+    assert set.diagnostic_count("file:///1") == 3
+    assert set.diagnostics(host.workspace(), k1).get()?[1].message == "a2"
+
+    // Document bound: 2 live docs allowed; 3rd fails until one becomes stale or is dropped.
+    set.update(host.workspace(), k2, "syntax", move [diag_item(0, "k2")])?
+    assert set.document_count() == 2
+    assert (try set.update(host.workspace(), k3, "syntax", move [diag_item(0, "k3")])) == .Err(.TooManyDocuments)
+    // Empty update for a 3rd document does not allocate and succeeds.
+    set.update(host.workspace(), k3, "syntax", move [])?
+    assert set.document_count() == 2
+
+    // Closing file:///2 without explicit drop allows auto-pruning when file:///3 updates.
+    host.close("file:///2")?
+    set.update(host.workspace(), k3, "syntax", move [diag_item(0, "k3")])?
+    assert set.document_count() == 2
+    assert set.source_count("file:///2") == 0 && set.source_count("file:///3") == 1
+
+    // Explicit drop and clear.
+    assert set.drop("file:///3") && !set.drop("file:///3")
+    assert set.document_count() == 1
+    set.clear()
+    assert set.is_empty() && set.document_count() == 0
+    host.shutdown()?
+}
+
+test "synchronous analyzers batch multiple updates into one wire publication" {
+    let server = Server.new(move MultiAnalyzerService {},
+        analyze: .Some({ mut s, ctx, mut client =>
+            let key = ctx.document.snapshot_id()
+            if (try s.diagnostics.update(ctx.workspace, key, "syntax", move [diag_item(0, "syntax:1")])).is_err() {
+                return
+            }
+            if (try s.diagnostics.update(ctx.workspace, key, "lint", move [diag_item(1, "lint:1")])).is_err() {
+                return
+            }
+            let _ = s.diagnostics.publish(ctx.workspace, key, mut client)
+        }),
+        removed: .Some(multi_removed),
+    )
+    let editor = TestClient.new(move server)?
+    let uri = "file:///batch.txt"
+    editor.open(uri, "text", "a\nb")?
+    assert editor.messages().len() == 1
+    let published = editor.diagnostics(uri).get()?
+    assert published.version == .Some(1) && published.diagnostics.len() == 2
+    assert published.diagnostics[0].message == "lint:1"
+    assert published.diagnostics[1].message == "syntax:1"
+    editor.close(uri)?
+    assert editor.state().diagnostics.is_empty()
+    editor.shutdown()?
+}
