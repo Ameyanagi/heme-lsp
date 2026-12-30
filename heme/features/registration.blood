@@ -1,0 +1,303 @@
+namespace heme
+
+/// A static handler registration mistake that would silently disable a
+/// capability or drop configured options before client negotiation.
+@derive(Eq, Show)
+pub struct RegistrationError {
+    pub field: str
+    pub message: str
+}
+
+/// Check handler registrations for static mistakes before creating a server.
+pub fn Handlers.validate<S>(handlers: Handlers<S>) fails { RegistrationError } {
+    validate_server_info(handlers.server_info)?
+    validate_language_ids(handlers.language_ids)?
+    validate_notebooks(handlers.notebooks)?
+    validate_code_actions(handlers)?
+    validate_triggers("completion_triggers", "completion", handlers.completion.is_some(), false, handlers.completion_triggers)?
+    require_parent("resolve_completion", "completion", handlers.resolve_completion.is_some(), handlers.completion.is_some())?
+    require_parent("prepare_rename", "rename", handlers.prepare_rename.is_some(), handlers.rename.is_some())?
+    require_parent("ranges_formatting", "range_formatting", handlers.ranges_formatting.is_some(), handlers.range_formatting.is_some())?
+    validate_triggers("formatting_triggers", "on_type_formatting", handlers.on_type_formatting.is_some(), true, handlers.formatting_triggers)?
+    validate_semantic(handlers.semantic)?
+    validate_pull(handlers.pull)?
+    validate_assists(handlers.assists)?
+    validate_project(handlers.project)?
+    validate_structure(handlers.structure)?
+}
+
+/// Validate handler registrations, then create an incremental server.
+pub fn Server.checked<S: std.Storable>(move service: S, move handlers: Handlers<S>) -> Server<S>
+    fails { RegistrationError } {
+    handlers.validate()?
+    Server.new(move service, move handlers)
+}
+
+priv fn reg_err(move field: str, move message: str) -> RegistrationError {
+    RegistrationError { field, message }
+}
+
+priv fn require_parent(field: str, parent: str, has_child: bool, has_parent: bool) fails { RegistrationError } {
+    if has_child && !has_parent {
+        fail reg_err(field.clone(), "$field requires $parent to be registered. Register $parent or clear $field")
+    }
+}
+
+priv fn require_flag_parent(field: str, parent: str, enabled: bool, has_parent: bool) fails { RegistrationError } {
+    if enabled && !has_parent {
+        fail reg_err(field.clone(), "$field requires $parent to be registered. Register $parent or set $field to false")
+    }
+}
+
+priv fn validate_server_info(info: Option<ServerInfo>) fails { RegistrationError } {
+    let .Some(identity) = info else { return }
+    if !action_label(identity.name) {
+        fail reg_err("server_info.name", "server_info.name must be a non-blank single-line string")
+    }
+    if identity.version is .Some(version) && !action_label(version) {
+        fail reg_err("server_info.version", "server_info.version must be a non-blank single-line string or .None")
+    }
+}
+
+priv fn validate_identifier(field: str, label: str, value: str) fails { RegistrationError } {
+    if !action_label(value) || value.trim() != value {
+        fail reg_err(field.clone(), "$label must be a non-blank single-line string without leading or trailing whitespace")
+    }
+}
+
+priv fn validate_unique_identifiers(field: str, label: str, items: Vec<str>) fails { RegistrationError } {
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items[i]
+        let path = "$field[$i]"
+        validate_identifier(path, label, item)?
+        if !seen.insert(item.clone()) {
+            fail reg_err(move path, "duplicate $label '$item' in $field. Remove the duplicate entry")
+        }
+    }
+}
+
+priv fn validate_language_ids(ids: Vec<str>) fails { RegistrationError } {
+    for i in 0..ids.len() {
+        if ids[i] == "*" {
+            fail reg_err("language_ids[$i]",
+                "language_ids matches exact IDs and does not support \"*\". Leave language_ids empty to accept all languages")
+        }
+    }
+    validate_unique_identifiers("language_ids", "language ID", ids)?
+}
+
+priv fn validate_notebooks<S>(hooks: NotebookHandlers<S>) fails { RegistrationError } {
+    let types = hooks.notebook_types
+    validate_unique_identifiers("notebooks.notebook_types", "notebook type", types)?
+    if types.len() > 1 && types.contains("*") {
+        fail reg_err("notebooks.notebook_types",
+            "notebooks.notebook_types cannot combine \"*\" with specific notebook types. Use [\"*\"] alone to match all types or list only specific types")
+    }
+}
+
+priv fn validate_code_actions<S>(handlers: Handlers<S>) fails { RegistrationError } {
+    let has_actions = handlers.code_actions.is_some()
+    if !handlers.code_action_kinds.is_empty() && !has_actions {
+        fail reg_err("code_action_kinds", "code_action_kinds requires code_actions to be registered. Register code_actions or leave code_action_kinds empty")
+    }
+    require_flag_parent("legacy_code_actions", "code_actions", handlers.legacy_code_actions, has_actions)?
+    require_parent("resolve_code_action", "code_actions", handlers.resolve_code_action.is_some(), has_actions)?
+    let seen = Set.new<str>()
+    for i in 0..handlers.code_action_kinds.len() {
+        let kind = handlers.code_action_kinds[i]
+        if !valid_action_kind(kind) {
+            fail reg_err("code_action_kinds[$i]", "invalid code action kind '$kind'. Use a non-empty dot-separated name without empty segments, whitespace or control characters")
+        }
+        if !seen.insert(kind.clone()) {
+            fail reg_err("code_action_kinds[$i]", "duplicate code action kind '$kind' in code_action_kinds. Remove the duplicate entry")
+        }
+    }
+}
+
+priv fn validate_triggers(field: str, parent: str, has_parent: bool, required: bool, triggers: Vec<str>)
+    fails { RegistrationError } {
+    if !has_parent {
+        if !triggers.is_empty() {
+            fail reg_err(field.clone(), "$field requires $parent to be registered. Register $parent or leave $field empty")
+        }
+        return
+    }
+    if required && triggers.is_empty() {
+        fail reg_err(field.clone(), "$parent requires at least one single-character entry in $field. Add triggers or clear $parent")
+    }
+    let seen = Set.new<str>()
+    for i in 0..triggers.len() {
+        let ch = triggers[i]
+        if ch.char_count() != 1 {
+            fail reg_err("$field[$i]", "trigger '$ch' in $field must be a single Unicode scalar")
+        }
+        if !seen.insert(ch.clone()) {
+            fail reg_err("$field[$i]", "duplicate trigger '$ch' in $field. Remove the duplicate entry")
+        }
+    }
+}
+
+priv fn validate_semantic_names(field: str, label: str, names: Vec<str>) fails { RegistrationError } {
+    if semantic_names(names) { return }
+    let seen = Set.new<str>()
+    for i in 0..names.len() {
+        let name = names[i]
+        if name.trim().is_empty() {
+            fail reg_err("$field[$i]", "$label in $field must be non-blank")
+        }
+        if !seen.insert(name.clone()) {
+            fail reg_err("$field[$i]", "duplicate $label '$name' in $field. Remove the duplicate entry")
+        }
+    }
+}
+
+priv fn validate_semantic<S>(semantic: SemanticHandlers<S>) fails { RegistrationError } {
+    require_parent("semantic.semantic_tokens_full_delta", "semantic.semantic_tokens_full",
+        semantic.semantic_tokens_full_delta.is_some(), semantic.semantic_tokens_full.is_some())?
+    let has_tokens = semantic.semantic_tokens_full.is_some() || semantic.semantic_tokens_range.is_some()
+    let legend = semantic.legend
+    if has_tokens {
+        if !legend.valid() {
+            if legend.token_types.is_empty() {
+                fail reg_err("semantic.legend.token_types",
+                    "semantic tokens require at least one entry in semantic.legend.token_types")
+            }
+            if legend.token_types.len() > 65536 {
+                fail reg_err("semantic.legend.token_types",
+                    "semantic.legend.token_types supports at most 65536 entries (got ${legend.token_types.len()})")
+            }
+            validate_semantic_names("semantic.legend.token_types", "token type", legend.token_types)?
+            if legend.token_modifiers.len() > 31 {
+                fail reg_err("semantic.legend.token_modifiers",
+                    "semantic.legend.token_modifiers supports at most 31 entries (got ${legend.token_modifiers.len()})")
+            }
+            validate_semantic_names("semantic.legend.token_modifiers", "token modifier", legend.token_modifiers)?
+        }
+    } else {
+        if !legend.token_types.is_empty() || !legend.token_modifiers.is_empty() {
+            fail reg_err("semantic.legend",
+                "semantic.legend requires semantic.semantic_tokens_full or semantic.semantic_tokens_range to be registered. Register a semantic tokens handler or leave semantic.legend empty")
+        }
+        if semantic.partial_batch_size > 0 {
+            fail reg_err("semantic.partial_batch_size",
+                "semantic.partial_batch_size requires semantic.semantic_tokens_full or semantic.semantic_tokens_range to be registered. Register a semantic tokens handler or set semantic.partial_batch_size to 0")
+        }
+    }
+    require_parent("semantic.inlay_hint_resolve", "semantic.inlay_hint",
+        semantic.inlay_hint_resolve.is_some(), semantic.inlay_hint.is_some())?
+}
+
+priv fn validate_pull<S>(pull: PullHandlers<S>) fails { RegistrationError } {
+    let has_document = pull.document.is_some()
+    require_parent("pull.workspace", "pull.document", pull.workspace.is_some(), has_document)?
+    if pull.identifier is .Some(id) {
+        if !has_document {
+            fail reg_err("pull.identifier", "pull.identifier requires pull.document to be registered. Register pull.document or clear pull.identifier")
+        }
+        validate_identifier("pull.identifier", "diagnostic provider identifier", id)?
+    }
+    require_flag_parent("pull.inter_file_dependencies", "pull.document", pull.inter_file_dependencies, has_document)?
+    if pull.partial_batch_size > 0 && !has_document {
+        fail reg_err("pull.partial_batch_size",
+            "pull.partial_batch_size requires pull.document to be registered. Register pull.document or set pull.partial_batch_size to 0")
+    }
+}
+
+priv fn validate_assists<S>(assists: AssistHandlers<S>) fails { RegistrationError } {
+    require_parent("assists.resolve_document_link", "assists.document_links",
+        assists.resolve_document_link.is_some(), assists.document_links.is_some())?
+    require_parent("assists.resolve_code_lens", "assists.code_lenses",
+        assists.resolve_code_lens.is_some(), assists.code_lenses.is_some())?
+    validate_triggers("assists.signature_triggers", "assists.signature_help",
+        assists.signature_help.is_some(), false, assists.signature_triggers)?
+    validate_triggers("assists.signature_retriggers", "assists.signature_help",
+        assists.signature_help.is_some(), false, assists.signature_retriggers)?
+    let has_colors = assists.document_colors.is_some()
+    let has_presentations = assists.color_presentations.is_some()
+    if has_colors && !has_presentations {
+        fail reg_err("assists.color_presentations",
+            "assists.document_colors requires assists.color_presentations to be registered. Register both color providers or clear assists.document_colors")
+    }
+    if has_presentations && !has_colors {
+        fail reg_err("assists.document_colors",
+            "assists.color_presentations requires assists.document_colors to be registered. Register both color providers or clear assists.color_presentations")
+    }
+}
+
+priv fn validate_file_filters(field: str, filters: Vec<FileOperationFilter>) fails { RegistrationError } {
+    if project_valid_filters(filters) { return }
+    if filters.is_empty() {
+        fail reg_err("$field.filters", "$field requires at least one filter in $field.filters. Add a filter or clear $field")
+    }
+    for i in 0..filters.len() {
+        let filter = filters[i]
+        if filter.scheme is .Some(scheme) && !project_scheme(scheme) {
+            fail reg_err("$field.filters[$i].scheme",
+                "invalid URI scheme '$scheme'. Start with an ASCII letter and use only ASCII letters, digits, '+', '-' or '.'")
+        }
+        if !action_label(filter.pattern.glob) {
+            fail reg_err("$field.filters[$i].pattern.glob", "file operation glob must be a non-blank single-line pattern")
+        }
+    }
+}
+
+priv fn validate_content_schemes(schemes: Vec<str>) fails { RegistrationError } {
+    let field = "project.text_document_content.schemes"
+    if schemes.is_empty() { fail reg_err(field, "Register at least one URI scheme") }
+    let seen = Set.new<str>()
+    for i in 0..schemes.len() {
+        let scheme = schemes[i]
+        if scheme.len() > MAX_CLIENT_NAME_BYTES {
+            fail reg_err("$field[$i]", "URI scheme exceeds $MAX_CLIENT_NAME_BYTES bytes")
+        }
+        if !project_scheme(scheme) { fail reg_err("$field[$i]", "invalid URI scheme '$scheme'") }
+        if !seen.insert(scheme.clone()) { fail reg_err("$field[$i]", "duplicate URI scheme '$scheme'") }
+    }
+}
+
+priv fn validate_project<S>(project: ProjectHandlers<S>) fails { RegistrationError } {
+    if project.text_document_content is .Some(provider) { validate_content_schemes(provider.schemes)? }
+    require_flag_parent("project.save_include_text", "project.did_save", project.save_include_text, project.did_save.is_some())?
+    require_parent("project.resolve_workspace_symbol", "project.workspace_symbols",
+        project.resolve_workspace_symbol.is_some(), project.workspace_symbols.is_some())?
+    if project.will_create_files is .Some(p) { validate_file_filters("project.will_create_files", p.filters)? }
+    if project.did_create_files is .Some(p) { validate_file_filters("project.did_create_files", p.filters)? }
+    if project.will_rename_files is .Some(p) { validate_file_filters("project.will_rename_files", p.filters)? }
+    if project.did_rename_files is .Some(p) { validate_file_filters("project.did_rename_files", p.filters)? }
+    if project.will_delete_files is .Some(p) { validate_file_filters("project.will_delete_files", p.filters)? }
+    if project.did_delete_files is .Some(p) { validate_file_filters("project.did_delete_files", p.filters)? }
+    let has_exec = project.execute_command.is_some()
+    if has_exec && project.commands.is_empty() {
+        fail reg_err("project.commands",
+            "project.execute_command requires at least one command identifier in project.commands. List commands or clear project.execute_command")
+    }
+    if !has_exec && !project.commands.is_empty() {
+        fail reg_err("project.commands",
+            "project.commands requires project.execute_command to be registered. Register project.execute_command or leave project.commands empty")
+    }
+    validate_unique_identifiers("project.commands", "command identifier", project.commands)?
+}
+
+priv fn validate_hierarchy(family: str, complete: bool, first_field: str, first: bool,
+    second_field: str, second: bool, third_field: str, third: bool) fails { RegistrationError } {
+    if complete || (!first && !second && !third) { return }
+    let missing: Vec<str> = []
+    if !first { missing.push(first_field.clone()) }
+    if !second { missing.push(second_field.clone()) }
+    if !third { missing.push(third_field.clone()) }
+    let joined = if missing.len() == 1 { missing[0].clone() } else { "${missing[0]}, ${missing[1]}" }
+    fail reg_err(missing[0].clone(),
+        "$family requires $first_field, $second_field and $third_field together. Missing $joined")
+}
+
+priv fn validate_structure<S>(structure: StructureHandlers<S>) fails { RegistrationError } {
+    validate_hierarchy("call hierarchy", hierarchy_calls_enabled(structure),
+        "structure.prepare_call_hierarchy", structure.prepare_call_hierarchy.is_some(),
+        "structure.incoming_calls", structure.incoming_calls.is_some(),
+        "structure.outgoing_calls", structure.outgoing_calls.is_some())?
+    validate_hierarchy("type hierarchy", hierarchy_types_enabled(structure),
+        "structure.prepare_type_hierarchy", structure.prepare_type_hierarchy.is_some(),
+        "structure.supertypes", structure.supertypes.is_some(),
+        "structure.subtypes", structure.subtypes.is_some())?
+}
