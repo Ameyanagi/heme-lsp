@@ -5,6 +5,7 @@ priv enum Phase { New, Initializing, Ready, Shutdown, Exited { code: u8 } }
 
 pub struct Server<S> {
     priv service: S
+    priv client: Client = Client {}
     priv handlers: Handlers<S>
     priv phase: Phase = .New
     priv documents: Documents = Documents.new()
@@ -65,11 +66,14 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         server.settings = settings
         server.markdown = supports_markdown(raw) ?? false
         server.presentation = presentation(raw) ?? Presentation {}
+        client.diagnostics = server.presentation.diagnostics
+        configure_client(mut client, server.settings)
         server.encoding = encoding
         let result = initialization(server.handlers, encoding, server.presentation)
         jsonrpc.encode_result_into(req.id, result, mut out)
         server.phase = .Initializing
     } else if req.method == "shutdown" {
+        close_client(mut client)
         server.phase = .Shutdown
         jsonrpc.encode_result_null_into(req.id, mut out)
     } else if resolve_query(server.handlers, req.method, server.presentation) is .Some(query) {
@@ -86,15 +90,18 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
 priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
     if note.method == "exit" {
         let code: u8 = if server.phase is .Shutdown { 0 } else { 1 }
+        close_client(mut client)
         server.phase = .Exited(code)
     } else if note.method == "initialized" && server.phase is .Initializing {
         server.phase = .Ready
+        client.ready = true
         if server.handlers.initialized is .Some(callback) {
             let workspace = workspace_view(server.documents, server.settings, server.encoding)
             callback(mut server.service, workspace, mut client)
         }
     } else if server.phase is .Ready {
         match note.method {
+            "window/workDoneProgress/cancel" => cancel_progress(mut server, note, mut client),
             "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didClose" => {
                 // Invalid notifications have no reply. Parse before mutating the document.
                 try { sync_document(mut server, note, mut client)? } catch {
@@ -112,9 +119,10 @@ priv fn reject_parse_error<S: std.Storable>(mut server: Server<S>) -> Vec<std.by
     fails { ProtocolError } {
     let out = std.bytes.Bytes.new()
     reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error", mut out)
-    let client = Client { messages: [move out], diagnostics: server.presentation.diagnostics }
+    let client = take_client(mut server)
+    client.messages.push(move out)
     invalidate_all(mut server, mut client)
-    finish_client(move client)?
+    flush_client(mut server, move client)?
 }
 
 // A malformed envelope can often still identify the affected document
@@ -124,9 +132,9 @@ priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], ki
     if kind is .ParseError && !(complete_json(body) ?? false) { return reject_parse_error(mut server)? }
     let invalid = classify_invalid(body, omitted_method) ?? InvalidInput.Request(.Null)
     if invalid is .Notification(change) {
-        let client = Client { diagnostics: server.presentation.diagnostics }
+        let client = take_client(mut server)
         rejected_notification(mut server, body, change, mut client)
-        return finish_client(move client)?
+        return flush_client(mut server, move client)?
     }
     let .Request(id) = invalid else { return [] }
     let out = std.bytes.Bytes.new()
@@ -149,24 +157,22 @@ pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<
         summarize(mut summary, body)
         return skipped_message(mut server, summary)?
     }
-    let out = std.bytes.Bytes.new()
     let message = try {
         parse_input(body, true)?
     } catch {
         jsonrpc.Error { kind, .. } => return reject_unreadable(mut server, body, kind, false)?,
     }
-    match message {
+    let client = take_client(mut server)
+    match move message {
         .Request(req) => {
-            let client = Client { diagnostics: server.presentation.diagnostics }
+            let out = std.bytes.Bytes.new()
+            request_progress(req, mut client)
             server.request(req, mut out, mut client)
+            finish_request_progress(mut client)
             client.messages.push(move out)
-            finish_client(move client)?
         },
-        .Notification(note) => {
-            let client = Client { diagnostics: server.presentation.diagnostics }
-            server.notify(note, mut client)
-            finish_client(move client)?
-        },
-        .Response(_) => [],
+        .Notification(note) => server.notify(note, mut client),
+        .Response(response) => client_response(mut server, move response, mut client),
     }
+    flush_client(mut server, move client)?
 }

@@ -1,0 +1,316 @@
+namespace heme
+
+@derive(Copy, std.Json)
+priv struct ClientProbe { n: i32 }
+
+priv struct ClientLog {
+    ids: Vec<i64> = []
+    replies: Vec<str> = []
+}
+
+priv fn ask_client(mut log: ClientLog, _workspace: Workspace, mut client: Client) {
+    for n in [1i32, 2i32] {
+        if (try client.send_request("example/ask", ClientProbe { n })) is .Ok(id) { log.ids.push(id) }
+    }
+}
+
+priv fn receive_client(mut log: ClientLog, workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    if reply.error is .Some(error) {
+        let data = error.data<ClientProbe>() ?? .None
+        let n = if data is .Some(detail) { detail.n } else { 0i32 }
+        log.replies.push("${reply.method} ${reply.id} ${error.code} ${error.message} $n")
+        return
+    }
+    let .Ok(value) = try reply.decode<ClientProbe>() else { log.replies.push("malformed"); return }
+    log.replies.push("${reply.method} ${reply.id} ${value.n}")
+    if value.n == 2 && workspace.documents.get("file:///a").is_some() {
+        if (try client.send_request_no_params("example/more")) is .Ok(id) { log.ids.push(id) }
+    }
+}
+
+priv fn rpc_server() -> Server<ClientLog> {
+    Server.new(move ClientLog {}, move Handlers<ClientLog> { initialized: .Some(ask_client), response: .Some(receive_client) })
+}
+
+test "client RPC correlates across documents and out of order, with callback follow-up" {
+    let server = rpc_server()
+    let _ = server.handle(INIT)?
+    let calls = server.handle(READY)?
+    assert calls.len() == 2 && server.pending_client_requests() == 2
+    for i in 0..2u64 {
+        let root = std.json.Cursor.new(calls[i])
+        assert root.field("jsonrpc")?.as_str()? == "2.0"
+        assert root.field("method")?.as_str()? == "example/ask"
+        assert root.field("id")?.as_i64()? == server.service.ids[i]
+        assert root.field("params")?.field("n")?.as_u64()? == i + 1
+    }
+    assert server.service.ids == [1i64, 2i64]
+    assert server.handle(OPEN)?.is_empty()
+    let follow = server.handle(r#"{"jsonrpc":"2.0","id":2,"result":{"n":2}}"#)?
+    assert follow.len() == 1
+    let next = std.json.Cursor.new(follow[0])
+    assert next.field("method")?.as_str()? == "example/more"
+    assert next.field("id")?.as_i64()? == 3 && next.get_field("params")?.is_none()
+    let rejected = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32800,"message":"Stopped","data":{"n":42}}}"#
+    assert server.handle(rejected)?.is_empty()
+    assert server.handle(rejected)?.is_empty()
+    assert server.handle(r#"{"jsonrpc":"2.0","id":3,"result":{"n":3}}"#)?.is_empty()
+    assert server.pending_client_requests() == 0
+    assert server.service.replies == ["example/ask 2 2", "example/ask 1 -32800 Stopped 42", "example/more 3 3"]
+}
+
+test "client RPC never treats a malformed or unknown response as a pending answer" {
+    let server = rpc_server()
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    for bad in [
+        r#"{"jsonrpc":"2.0","id":"1","result":{"n":2}}"#,
+        r#"{"jsonrpc":"2.0","id":1.0,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":null,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":2147483648,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":-1,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"\u0069d":2,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":0,"error":null}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":false}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":2147483648,"message":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"code":2,"message":"bad"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":"\ud800"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"result":42,"params":[]}"#,
+        r#"{"jsonrpc":"1.0","id":1,"result":42}"#,
+        r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}"#,
+    ] {
+        assert server.handle(bad)?.is_empty()
+        assert server.pending_client_requests() == 2 && server.service.replies.is_empty()
+    }
+    let incoming = r#"{"jsonrpc":"2.0","id":1,"method":"example/ask"}"#
+    assert error_code(server.handle(incoming)?)? == -32601
+    assert server.pending_client_requests() == 2
+    assert server.handle(r#"{"jsonrpc":"2.0","id":1,"result":false}"#)?.is_empty()
+    assert server.service.replies == ["malformed"] && server.pending_client_requests() == 1
+}
+
+test "client RPC test peer can deliver results, null, and typed or ordinary errors" {
+    let c = TestClient.new(move rpc_server())?
+    assert c.messages().len() == 2
+    let id = c.messages()[0].id.get()?
+    assert c.messages()[0].params<ClientProbe>()?.n == 1
+    c.respond(id, ClientProbe { n: 5 })?
+    assert c.messages().is_empty()
+    c.respond_error_with_data(2, -10, "No", ClientProbe { n: 6 })?
+    assert c.state().replies == ["example/ask 1 5", "example/ask 2 -10 No 6"]
+    let d = TestClient.new(move rpc_server())?
+    d.respond_null(1)?
+    d.respond_error(2, -20, "No data")?
+    assert d.state().replies == ["malformed", "example/ask 2 -20 No data 0"]
+}
+
+test "client RPC consumes responses without a handler and discards outstanding calls at shutdown and exit" {
+    let server = Server.new(move ClientLog {}, move Handlers<ClientLog> { initialized: .Some(ask_client) })
+    let reply = r#"{"jsonrpc":"2.0","id":1,"result":{"n":1}}"#
+    assert server.handle(reply)?.is_empty()
+    let _ = server.handle(INIT)?
+    assert server.handle(reply)?.is_empty()
+    let _ = server.handle(READY)?
+    assert server.handle(reply)?.is_empty() && server.pending_client_requests() == 1
+    for first in [STOP, EXIT] {
+        let s = rpc_server()
+        let _ = s.handle(INIT)?
+        let _ = s.handle(READY)?
+        assert s.pending_client_requests() == 2
+        let _ = s.handle(first)?
+        assert s.pending_client_requests() == 0
+        assert s.handle(reply)?.is_empty() && s.service.replies.is_empty()
+    }
+}
+
+test "client RPC cancellation sends the exact ID once, even when an inbound request uses that ID" {
+    let s = rpc_server()
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let incoming = r#"{"jsonrpc":"2.0","id":1,"method":"example/unknown"}"#
+    assert error_code(s.handle(incoming)?)? == -32601
+    assert !s.client.cancel_request(0)?
+    assert s.client.cancel_request(1)?
+    assert !s.client.cancel_request(1)?
+    assert !s.client.is_pending(1) && s.client.is_pending(2)
+    assert s.client.send_request<Vec<i32>>("example/new", [1i32])? == 3
+    let out = drain_client(mut s.client)?
+    assert out.len() == 2 && s.pending_client_requests() == 2
+    let cancel = std.json.Cursor.new(out[0])
+    assert cancel.field("method")?.as_str()? == "$$/cancelRequest"
+    assert cancel.field("params")?.field("id")?.as_i64()? == 1
+    assert cancel.get_field("id")?.is_none()
+    assert std.json.Cursor.new(out[1]).field("params")?.decode<Vec<i32>>()? == [1i32]
+    assert s.handle(r#"{"jsonrpc":"2.0","id":1,"result":{"n":99}}"#)?.is_empty()
+    assert s.service.replies.is_empty()
+    assert s.handle(r#"{"jsonrpc":"2.0","id":3,"result":{"n":4}}"#)?.is_empty()
+    assert s.service.replies == ["example/new 3 4"]
+}
+
+test "client RPC limits outstanding requests and frees a slot before callback dispatch" {
+    let s = rpc_server()
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    for i in 2..MAX_CLIENT_REQUESTS {
+        assert s.client.send_request_no_params("test/next")? == (i + 1).to_i64()
+    }
+    assert (try s.client.send_request("test/full", ClientProbe { n: 1 })) is .Err(.QueueFull)
+    assert drain_client(mut s.client)?.len() == MAX_CLIENT_REQUESTS - 2
+    assert s.pending_client_requests() == MAX_CLIENT_REQUESTS
+    let next = s.handle(r#"{"jsonrpc":"2.0","id":2,"result":{"n":2}}"#)?
+    assert next.len() == 1 && s.pending_client_requests() == MAX_CLIENT_REQUESTS
+    assert std.json.Cursor.new(next[0]).field("id")?.as_u64()? == MAX_CLIENT_REQUESTS + 1
+    assert s.client.cancel_request(1)?
+    assert s.client.send_request_no_params("test/free")? == (MAX_CLIENT_REQUESTS + 2).to_i64()
+}
+
+test "client RPC queue admission is atomic on count, byte and parameter errors" {
+    let client = Client {}
+    assert (try client.send_notification_no_params("test/a")) is .Err(.NotReady)
+    assert (try client.next_request_id()) is .Err(.NotReady)
+    assert (try client.send_request<Vec<i32>>("test/a", [1i32])) is .Err(.NotReady)
+    client.ready = true
+    assert (try client.send_request("test/a", true)) is .Err(.InvalidParams)
+    assert (try client.send_notification("test/a", "scalar")) is .Err(.InvalidParams)
+    assert (try client.send_request_no_params("")) is .Err(.InvalidParams)
+    assert client.messages.is_empty() && client.pending_count() == 0
+    assert client.send_request_no_params("test/a")? == 1
+    for _ in 1..MAX_CLIENT_MESSAGES { client.send_notification_no_params("test/note")? }
+    assert (try client.cancel_request(1)) is .Err(.QueueFull)
+    assert client.is_pending(1)
+    assert (try client.send_notification<Vec<i32>>("test/note", [2i32])) is .Err(.QueueFull)
+    assert (try client.send_request_no_params("test/full")) is .Err(.QueueFull)
+    let out = drain_client(mut client)?
+    assert out.len() == MAX_CLIENT_MESSAGES
+    let note = std.json.Cursor.new(out[1])
+    assert note.get_field("params")?.is_none() && note.get_field("id")?.is_none()
+    client.queued_bytes = MAX_MESSAGE_BYTES - 1
+    assert (try client.send_request_no_params("test/full")) is .Err(.QueueFull)
+    assert (try client.cancel_request(1)) is .Err(.QueueFull)
+    assert drain_client(mut client)?.is_empty()
+    assert client.cancel_request(1)?
+    assert client.send_request<Vec<i32>>("test/free", [3i32])? == 2
+}
+
+test "client RPC IDs stay unique after completion and reservation up to the signed limit" {
+    let c = Client { ready: true, next_id: 2147483646 }
+    assert c.next_request_id()? == 2147483646 && c.pending_count() == 0
+    assert c.send_request_no_params("test/last")? == 2147483647
+    assert c.cancel_request(2147483647)?
+    assert (try c.next_request_id()) is .Err(.IdExhausted)
+    assert (try c.send_request<Vec<i32>>("test/extra", [0i32])) is .Err(.IdExhausted)
+    assert c.pending_count() == 0 && c.messages.len() == 2
+    c.send_notification("test/done", ClientProbe { n: 0 })?
+    assert c.messages.len() == 3
+}
+
+priv fn removed_call(mut log: ClientLog, _workspace: Workspace, _uri: str, _reason: Removal, mut client: Client) {
+    if (try client.send_request_no_params("example/removed")) is .Ok(id) { log.ids.push(id) }
+}
+
+test "client RPC keeps its pending map and next ID on every invalidation and skipped response path" {
+    let s = rpc_server()
+    s.handlers.removed = .Some(removed_call)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let bad_close = r#"{"method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///a"}}}"#
+    let removed = s.handle(bad_close)?
+    assert removed.len() == 1 && std.json.Cursor.new(removed[0]).field("id")?.as_i64()? == 3
+    let _ = s.handle(OPEN)?
+    let broken = s.handle("{")?
+    assert error_code(broken)? == -32700
+    assert std.json.Cursor.new(broken[1]).field("id")?.as_i64()? == 4
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(OPEN)?
+    let skipped = skipped_message(mut s, summary_of(CLOSE))?
+    assert skipped.len() == 1 && std.json.Cursor.new(skipped[0]).field("id")?.as_i64()? == 6
+    let response = client_result(1, r#"{"n":1}"#)
+    assert skipped_message(mut s, summary_of(response))?.is_empty()
+    assert s.service.ids == [1i64, 2i64, 3i64, 4i64, 5i64, 6i64] && s.pending_client_requests() == 6
+    assert s.handle(response)?.is_empty() && s.pending_client_requests() == 5
+    assert s.service.replies == ["example/ask 1 1"]
+}
+
+@tag("native")
+test "client RPC stdio routes both ID directions without blocking on earlier calls" {
+    provide { std.sys.Stdio.Capture } {
+        let incoming = r#"{"jsonrpc":"2.0","id":1,"method":"test/unsupported"}"#
+        let wrong = r#"{"jsonrpc":"2.0","id":"1","result":{"n":99}}"#
+        let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"No"}}"#
+        for body in [INIT, READY, OPEN, incoming, wrong, client_result(2, r#"{"n":2}"#), error, STOP, EXIT] {
+            std.sys.Stdio.Capture.feed(frame(body))
+        }
+        let server = rpc_server()
+        assert server.serve_stdio()? == 0 && server.pending_client_requests() == 0
+        assert server.service.replies == ["example/ask 2 2", "example/ask 1 -1 No 0"]
+        let decoder = Decoder.new()
+        decoder.push(std.sys.Stdio.Capture.stdout_bytes())
+        let init = decoder.next()?.get()?
+        assert std.json.Cursor.new(init).field("id")?.as_str()? == "1"
+        for id in [1i64, 2i64] {
+            let call = decoder.next()?.get()?
+            let req = std.json.Cursor.new(call)
+            assert req.field("method")?.as_str()? == "example/ask" && req.field("id")?.as_i64()? == id
+        }
+        let rejected = decoder.next()?.get()?
+        assert std.json.Cursor.new(rejected).field("id")?.as_i64()? == 1
+        assert std.json.Cursor.new(rejected).field("error")?.field("code")?.as_i64()? == -32601
+        let next = decoder.next()?.get()?
+        assert std.json.Cursor.new(next).field("method")?.as_str()? == "example/more"
+        assert std.json.Cursor.new(next).field("id")?.as_i64()? == 3
+        let stop = decoder.next()?.get()?
+        assert std.json.Cursor.new(stop).field("id")?.as_i64()? == 2
+        std.json.Cursor.new(stop).field("result")?.as_null()?
+        assert decoder.next()?.is_none()
+        decoder.finish()?
+    }
+}
+
+@tag("native")
+test "client RPC drops pending calls on transport EOF and framing failure" {
+    for broken in [false, true] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed(frame(INIT))
+            std.sys.Stdio.Capture.feed(frame(READY))
+            if broken { std.sys.Stdio.Capture.feed("Content-Length: 500\r\n\r\n{") }
+            let server = rpc_server()
+            let code: Option<u8> = try server.serve_stdio()
+            if broken { assert code.is_none() } else { assert code == .Some(1) }
+            assert server.service.ids == [1i64, 2i64]
+            assert server.pending_client_requests() == 0
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ClientPayload { text: str }
+
+@tag("native")
+test "client RPC counts escaped payload and envelope bytes, and a refused send leaves no ghost call" {
+    let c = Client { ready: true }
+    let too_big = ClientPayload { text: "\n".repeat(MAX_MESSAGE_BYTES / 2) }
+    assert (try c.send_request("payload/large", too_big)) is .Err(.TooLarge)
+    assert c.messages.is_empty() && c.pending_count() == 0
+    let envelope = r#"{"jsonrpc":"2.0","method":"payload/limit","params":{"text":""},"id":1}"#
+    let exact = ClientPayload { text: "x".repeat(MAX_MESSAGE_BYTES - envelope.len()) }
+    assert c.send_request("payload/limit", exact)? == 1
+    assert c.messages[0].len() == MAX_MESSAGE_BYTES
+    assert (try c.send_request_no_params("payload/extra")) is .Err(.QueueFull)
+    assert c.pending_count() == 1 && drain_client(mut c)?.len() == 1
+    let above = ClientPayload { text: "x".repeat(MAX_MESSAGE_BYTES - envelope.len() + 1) }
+    assert (try c.send_request("payload/limit", above)) is .Err(.TooLarge)
+    assert c.send_request_no_params("payload/next")? == 2
+}
+
+test "client RPC bounds names and progress metadata independently of parameter size" {
+    let c = Client { ready: true, support: ClientFeatures { work_done_progress: true } }
+    let large = "x".repeat(MAX_CLIENT_NAME_BYTES + 1)
+    assert (try c.send_request_no_params(large)) is .Err(.TooLarge)
+    assert (try c.send_notification_no_params(large)) is .Err(.TooLarge)
+    assert (try c.create_work_done_progress(.Text(large.clone()))) is .Err(.TooLarge)
+    assert c.messages.is_empty() && c.work.is_empty() && c.pending_count() == 0
+    assert c.send_request_no_params("ok")? == 1
+}

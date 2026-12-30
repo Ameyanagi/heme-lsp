@@ -1,0 +1,179 @@
+namespace heme
+
+/// Numeric and string tokens occupy different namespaces, including 1 and "1".
+@derive(Eq, std.Hash, Show)
+pub enum ProgressToken { Integer { value: i32 }, Text { value: str } }
+
+impl std.Json for ProgressToken {
+    fn to_json(token: Self, mut out: [u8], mut at: u64) {
+        match token {
+            .Integer(n) => std.Json.to_json(n, mut out, mut at),
+            .Text(text) => std.Json.to_json(text, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ProgressToken fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ProgressToken fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            let text: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Text(move text)
+        }
+        let n: i32 = std.Json.from_json_at(bytes, mut at, depth)?
+        .Integer(n)
+    }
+
+    fn absent() -> ProgressToken fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ProgressToken", found: .Missing }
+    }
+}
+
+pub struct WorkDoneProgressBegin {
+    pub title: str
+    pub message: Option<str> = .None
+    pub percentage: Option<u32> = .None
+    pub cancellable: bool = false
+}
+
+pub struct WorkDoneProgressReport {
+    pub message: Option<str> = .None
+    pub percentage: Option<u32> = .None
+    pub cancellable: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct WorkDoneParams { token: ProgressToken }
+
+@derive(std.Json)
+priv struct WorkDoneValue {
+    kind: str
+    @std.Json(omit_empty: true) title: Option<str> = .None
+    @std.Json(omit_empty: true) message: Option<str> = .None
+    @std.Json(omit_empty: true) percentage: Option<u32> = .None
+    @std.Json(omit_empty: true) cancellable: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct WorkDoneNotification { token: ProgressToken, value: WorkDoneValue }
+
+@derive(Copy)
+priv enum WorkState {
+    Creating { id: i64 }
+    Ready
+    Active { percentage: Option<u32>, button: bool }
+}
+
+pub const MAX_CLIENT_PROGRESS: u64 = 64
+
+/// Wait for a successful null response before beginning a server-initiated
+/// stream. The callback also receives this token as reply.progress_token.
+pub fn Client.create_work_done_progress(mut client: Client, token: ProgressToken) -> i64 fails { ClientError } {
+    require_client_support(client, client.support.work_done_progress)?
+    if token is .Text(text) && text.len() > MAX_CLIENT_NAME_BYTES { fail .TooLarge }
+    if client.work.contains(token) || (client.request_token is .Some(current) && current == token) { fail .InvalidProgress }
+    if client.work.len() >= MAX_CLIENT_PROGRESS { fail .QueueFull }
+    let params = WorkDoneParams { token: token.clone() }
+    let id = issue_client_request(mut client, "window/workDoneProgress/create", .Some(std.json.encode(params)),
+        move .Some(token.clone()))?
+    client.work.insert(token.clone(), .Creating(id))
+    id
+}
+
+priv fn created_progress(mut client: Client, reply: ClientResponse) {
+    let .Some(token) = reply.progress_token else { return }
+    if reply.is_null() {
+        client.work.insert(token.clone(), .Ready)
+    } else {
+        // A rejected or malformed creation never authorizes notifications.
+        let _ = client.work.remove(token)
+    }
+}
+
+/// A token supplied by the editor for the request currently being handled.
+pub fn Client.work_done_token(client: Client) -> Option<ProgressToken> { client.request_token.clone() }
+
+priv fn request_progress(req: jsonrpc.Request, mut client: Client) {
+    if !client.ready || client.work.len() >= MAX_CLIENT_PROGRESS { return }
+    let .Some(params) = req.params else { return }
+    if !params.contains("workDoneToken") && !params.contains("\\u") { return }
+    let .Some(value) = optional_member(std.json.Cursor.new(params), "workDoneToken") ?? .None else { return }
+    let .Ok(token) = try value.decode<ProgressToken>() else { return }
+    if token is .Text(text) && text.len() > MAX_CLIENT_NAME_BYTES { return }
+    if client.work.contains(token) { return }
+    client.work.insert(token.clone(), .Ready)
+    client.request_token = .Some(move token)
+}
+
+priv fn finish_request_progress(mut client: Client) {
+    let current = std.mem.replace(mut client.request_token, move .None)
+    let .Some(token) = move current else { return }
+    if client.work.remove(token) is .Some(.Active { .. }) { end_stream(mut client, token) }
+}
+
+// A terminal notification belongs to protocol cleanup, like a diagnostic
+// clear. The service cannot suppress it by filling its application queue.
+priv fn end_stream(mut client: Client, token: ProgressToken) {
+    let params = WorkDoneNotification { token: token.clone(), value: WorkDoneValue { kind: "end" } }
+    emit_client(mut client, "$$/progress", params)
+}
+
+priv fn work_done(mut client: Client, token: ProgressToken, move value: WorkDoneValue) fails { ClientError } {
+    client.send_notification("$$/progress", WorkDoneNotification { token: token.clone(), value })?
+}
+
+/// Begin a simple unbounded operation. Use progress_begin for more options.
+pub fn Client.progress(mut client: Client, token: ProgressToken, title: str) fails { ClientError } {
+    client.progress_begin(token, WorkDoneProgressBegin { title: title.clone() })?
+}
+
+pub fn Client.progress_begin(mut client: Client, token: ProgressToken, begin: WorkDoneProgressBegin) fails { ClientError } {
+    if !(client.work.lookup(token) is .Some(.Ready)) { fail .InvalidProgress }
+    if begin.percentage is .Some(n) && n > 100 { fail .InvalidParams }
+    let value = WorkDoneValue {
+        kind: "begin", title: .Some(begin.title.clone()), message: begin.message.clone()
+        percentage: begin.percentage, cancellable: .Some(begin.cancellable)
+    }
+    work_done(mut client, token, move value)?
+    client.work.insert(token.clone(), .Active { percentage: begin.percentage, button: begin.cancellable })
+}
+
+pub fn Client.progress_report(mut client: Client, token: ProgressToken, report: WorkDoneProgressReport)
+    fails { ClientError } {
+    let .Some(.Active { percentage: previous, button }) = client.work.lookup(token) else { fail .InvalidProgress }
+    if report.cancellable.is_some() && !button { fail .InvalidParams }
+    if report.percentage is .Some(n) {
+        if n > 100 || previous.is_none() || n < (previous ?? 0) { fail .InvalidParams }
+    }
+    let value = WorkDoneValue {
+        kind: "report", message: report.message.clone(), percentage: report.percentage, cancellable: report.cancellable
+    }
+    work_done(mut client, token, move value)?
+    if report.percentage.is_some() { client.work.insert(token.clone(), .Active { percentage: report.percentage, button }) }
+}
+
+pub fn Client.progress_end(mut client: Client, token: ProgressToken, message: Option<str>) fails { ClientError } {
+    if !(client.work.lookup(token) is .Some(.Active { .. })) { fail .InvalidProgress }
+    work_done(mut client, token, move WorkDoneValue { kind: "end", message: message.clone() })?
+    let _ = client.work.remove(token)
+}
+
+// The client may cancel even when there was no cancel button. Retire the
+// stream before the callback, including a create still awaiting its reply.
+priv fn cancel_progress<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
+    let .Some(raw) = note.params else { return }
+    let .Ok(params) = try std.json.Cursor.new(raw).decode<WorkDoneParams>() else { return }
+    let token = params.token
+    let .Some(state) = client.work.remove(token) else { return }
+    match state {
+        .Creating(id) => { let _ = client.pending.remove(id) },
+        .Active { .. } => end_stream(mut client, token),
+        .Ready => (),
+    }
+    if server.handlers.work_done_progress_cancel is .Some(callback) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        callback(mut server.service, workspace, token, mut client)
+    }
+}

@@ -43,7 +43,15 @@ impl std.Json for MessageType {
 /// Outbound payloads are flushed in order after a callback. No user callback
 /// receives a file descriptor or writes to the protocol stream directly.
 pub struct Client {
+    priv ready: bool = false
+    priv support: ClientFeatures = ClientFeatures {}
+    priv dynamic: Set<str> = Set.new<str>()
+    priv next_id: i64 = 1
+    priv pending: Map<i64, ClientCall> = Map.new<i64, ClientCall>()
+    priv work: Map<ProgressToken, WorkState> = Map.new<ProgressToken, WorkState>()
+    priv request_token: Option<ProgressToken> = .None
     priv messages: Vec<std.bytes.Bytes> = []
+    priv queued_bytes: u64 = 0
     priv error: Option<ProtocolError> = .None
     priv diagnostics: DiagnosticSupport = DiagnosticSupport {}
 }
@@ -51,7 +59,7 @@ pub struct Client {
 /// Check before constructing expensive optional parts of diagnostics.
 pub fn Client.diagnostic_support(client: Client) -> DiagnosticSupport { client.diagnostics }
 
-priv fn Client.emit<P: std.Json>(mut client: Client, method: str, params: P) {
+priv fn emit_client<P: std.Json>(mut client: Client, method: str, params: P) {
     if client.error.is_some() { return }
     let bytes = std.bytes.Bytes.new()
     let result = try jsonrpc.encode_notification_typed_into(method, params, mut bytes)
@@ -59,18 +67,44 @@ priv fn Client.emit<P: std.Json>(mut client: Client, method: str, params: P) {
         client.error = .Some(.InvalidOutput)
         return
     }
+    client.queued_bytes += bytes.len()
     client.messages.push(move bytes)
 }
 
-priv fn finish_client(move client: Client) -> Vec<std.bytes.Bytes> fails { ProtocolError } {
-    if client.error is .Some(error) { fail error }
-    client.messages
+// Dispatch needs exclusive access to both the service and its client. Move
+// the connection's client out for one event and return it before draining.
+priv fn take_client<S: std.Storable>(mut server: Server<S>) -> Client from {} {
+    std.mem.replace(mut server.client, move Client {})
+}
+
+priv fn flush_client<S: std.Storable>(mut server: Server<S>, move client: Client)
+    -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    server.client = move client
+    drain_client(mut server.client)?
+}
+
+priv fn drain_client(mut client: Client) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    client.queued_bytes = 0
+    let messages = std.mem.replace(mut client.messages, move [])
+    if client.error is .Some(error) {
+        client.error = .None
+        close_client(mut client)
+        fail error
+    }
+    messages
+}
+
+priv fn close_client(mut client: Client) {
+    client.ready = false
+    client.pending.clear()
+    client.work.clear()
+    client.request_token = .None
 }
 
 pub fn Client.publish_diagnostics(mut client: Client, doc: Document, move diagnostics: Vec<Diagnostic>) {
     adapt_diagnostics(mut diagnostics, client.diagnostics)
     let params = PublishedDiagnostics { uri: doc.uri.clone(), version: .Some(doc.version), diagnostics }
-    client.emit("textDocument/publishDiagnostics", params)
+    emit_client(mut client, "textDocument/publishDiagnostics", params)
 }
 
 /// Publish or clear findings for a document managed by the application
@@ -78,7 +112,7 @@ pub fn Client.publish_diagnostics(mut client: Client, doc: Document, move diagno
 pub fn Client.publish_unversioned(mut client: Client, uri: str, move diagnostics: Vec<Diagnostic>) {
     adapt_diagnostics(mut diagnostics, client.diagnostics)
     let params = PublishedDiagnostics { uri: uri.clone(), diagnostics }
-    client.emit("textDocument/publishDiagnostics", params)
+    emit_client(mut client, "textDocument/publishDiagnostics", params)
 }
 
 priv fn message_params(level: MessageType, message: str) -> WindowMessage {
@@ -86,16 +120,16 @@ priv fn message_params(level: MessageType, message: str) -> WindowMessage {
 }
 
 pub fn Client.log_message(mut client: Client, level: MessageType, message: str) {
-    client.emit("window/logMessage", message_params(level, message))
+    emit_client(mut client, "window/logMessage", message_params(level, message))
 }
 
 pub fn Client.show_message(mut client: Client, level: MessageType, message: str) {
-    client.emit("window/showMessage", message_params(level, message))
+    emit_client(mut client, "window/showMessage", message_params(level, message))
 }
 
 priv fn report_invalidation(mut client: Client, uri: str, version: Option<i32>, clear: bool) {
     if clear {
         let params = PublishedDiagnostics { uri: uri.clone(), version, diagnostics: [] }
-        client.emit("textDocument/publishDiagnostics", params)
+        emit_client(mut client, "textDocument/publishDiagnostics", params)
     }
 }

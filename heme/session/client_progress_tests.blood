@@ -1,0 +1,212 @@
+namespace heme
+
+priv struct ProgressLog {
+    completed: Vec<ProgressToken> = []
+    cancelled: Vec<ProgressToken> = []
+    failed: Vec<i64> = []
+    started: u64 = 0
+}
+
+priv fn create_streams(mut _log: ProgressLog, _workspace: Workspace, mut client: Client) {
+    let _ = client.create_work_done_progress(.Integer(7)) ?? 0
+    let _ = client.create_work_done_progress(.Text("7")) ?? 0
+}
+
+priv fn begin_stream(mut log: ProgressLog, _workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    let .Some(token) = reply.progress_token else { return }
+    if reply.is_null() {
+        let begin = WorkDoneProgressBegin { title: "Index", percentage: .Some(0), message: .Some("Starting"), cancellable: true }
+        if (try client.progress_begin(token, begin)).is_ok() { log.started += 1 }
+        log.completed.push(token.clone())
+    } else {
+        if (try client.progress(token, "Unexpected")).is_err() { log.failed.push(reply.id) }
+    }
+}
+
+priv fn cancel_stream(mut log: ProgressLog, _workspace: Workspace, token: ProgressToken, mut _client: Client) {
+    log.cancelled.push(token.clone())
+}
+
+priv fn progress_server() -> Server<ProgressLog> fails { ProtocolError } {
+    let handlers = Handlers<ProgressLog> {
+        initialized: .Some(create_streams), response: .Some(begin_stream), work_done_progress_cancel: .Some(cancel_stream)
+    }
+    let s = Server.new(move ProgressLog {}, move handlers)
+    let _ = s.handle(INIT.replace("{}", CLIENT_CAPS))?
+    s
+}
+
+priv fn cancel_work(token: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":TOKEN}}"#.replace("TOKEN", token)
+}
+
+test "client progress creation waits for acknowledgement and the callback can begin, report and end exactly once" {
+    let s = progress_server()?
+    let requests = s.handle(READY)?
+    assert requests.len() == 2 && s.pending_client_requests() == 2
+    let number = ProgressToken.Integer(7)
+    let text = ProgressToken.Text("7")
+    for i in 0..requests.len() {
+        let req = std.json.Cursor.new(requests[i])
+        assert req.field("id")?.as_u64()? == i + 1
+        assert req.field("method")?.as_str()? == "window/workDoneProgress/create"
+        let token = req.field("params")?.field("token")?.decode<ProgressToken>()?
+        if i == 0 { assert token == number } else { assert token == text }
+        assert (try s.client.progress(token, "Early")) is .Err(.InvalidProgress)
+        assert (try s.client.create_work_done_progress(token)) is .Err(.InvalidProgress)
+    }
+    let started = s.handle(client_result(2, "null"))?
+    assert started.len() == 1 && s.service.started == 1 && s.service.completed == [text.clone()]
+    assert s.pending_client_requests() == 1
+    let begin = std.json.Cursor.new(started[0])
+    assert begin.field("method")?.as_str()? == "$$/progress" && begin.get_field("id")?.is_none()
+    assert begin.field("params")?.field("token")?.as_str()? == "7"
+    let value = begin.field("params")?.field("value")?
+    assert value.field("kind")?.as_str()? == "begin" && value.field("title")?.as_str()? == "Index"
+    assert value.field("message")?.as_str()? == "Starting"
+    assert value.field("percentage")?.as_u64()? == 0 && value.field("cancellable")?.as_bool()?
+    assert (try s.client.progress(text, "Twice")) is .Err(.InvalidProgress)
+    assert (try s.client.progress_end(number, .None)) is .Err(.InvalidProgress)
+    assert (try s.client.progress_report(text, WorkDoneProgressReport { percentage: .Some(101) })) is .Err(.InvalidParams)
+    let update = WorkDoneProgressReport { message: .Some("Half"), percentage: .Some(50), cancellable: .Some(false) }
+    s.client.progress_report(text, update)?
+    assert (try s.client.progress_report(text, WorkDoneProgressReport { percentage: .Some(49) })) is .Err(.InvalidParams)
+    s.client.progress_end(text, .Some("Ready"))?
+    assert (try s.client.progress_end(text, .None)) is .Err(.InvalidProgress)
+    assert (try s.client.progress_report(text, update)) is .Err(.InvalidProgress)
+    let out = drain_client(mut s.client)?
+    assert out.len() == 2
+    let report = std.json.Cursor.new(out[0]).field("params")?.field("value")?
+    assert report.field("kind")?.as_str()? == "report" && report.field("message")?.as_str()? == "Half"
+    assert report.field("percentage")?.as_u64()? == 50 && !report.field("cancellable")?.as_bool()?
+    assert report.get_field("title")?.is_none()
+    let end = std.json.Cursor.new(out[1]).field("params")?.field("value")?
+    assert end.field("kind")?.as_str()? == "end" && end.field("message")?.as_str()? == "Ready"
+    assert end.get_field("cancellable")?.is_none() && end.get_field("percentage")?.is_none()
+    assert s.handle(cancel_work(r#""7""#))?.is_empty() && s.service.cancelled.is_empty()
+    assert s.handle(client_result(2, "null"))?.is_empty()
+    assert s.handle(client_result(1, "null"))?.len() == 1
+    assert s.service.completed == [text.clone(), number.clone()]
+}
+
+test "client progress cancellation is scoped, exact, and tolerant of malformed or repeated notifications" {
+    let s = progress_server()?
+    let _ = s.handle(READY)?
+    let _ = s.handle(client_result(1, "null"))?
+    let _ = s.handle(client_result(2, "null"))?
+    for invalid in ["null", "7.0", "true", "2147483648", "8", r#"7,"to\u006ben":"7""#, r#""\ud800""#] {
+        assert s.handle(cancel_work(invalid))?.is_empty()
+        assert s.service.cancelled.is_empty()
+    }
+    let out = s.handle(cancel_work("7"))?
+    assert out.len() == 1 && s.service.cancelled == [ProgressToken.Integer(7)]
+    let end = std.json.Cursor.new(out[0])
+    assert end.field("method")?.as_str()? == "$$/progress" && end.get_field("id")?.is_none()
+    assert end.field("params")?.field("token")?.as_i64()? == 7
+    assert end.field("params")?.field("value")?.field("kind")?.as_str()? == "end"
+    assert (try s.client.progress_end(.Integer(7), .None)) is .Err(.InvalidProgress)
+    assert s.handle(cancel_work("7"))?.is_empty()
+    assert s.handle(cancel_work(r#""7""#))?.len() == 1
+    assert s.service.cancelled == [ProgressToken.Integer(7), ProgressToken.Text("7")]
+    assert s.client.work.is_empty()
+    let request = r#"{"jsonrpc":"2.0","id":10,"method":"window/workDoneProgress/cancel","params":{"token":7}}"#
+    assert error_code(s.handle(request)?)? == -32601
+}
+
+test "client progress rejects unacknowledged, failed, cancelled and malformed creation results" {
+    let s = progress_server()?
+    let _ = s.handle(READY)?
+    let err = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-1,"message":"Unavailable"}}"#
+    assert s.handle(err)?.is_empty()
+    assert s.handle(client_result(2, "true"))?.is_empty()
+    assert s.service.failed == [1i64, 2i64] && s.service.started == 0
+    assert s.client.work.is_empty() && s.pending_client_requests() == 0
+    assert s.handle(client_result(1, "null"))?.is_empty()
+    let other = progress_server()?
+    let _ = other.handle(READY)?
+    assert other.handle(cancel_work("7"))?.is_empty()
+    assert other.service.cancelled == [ProgressToken.Integer(7)] && other.pending_client_requests() == 1
+    assert other.client.cancel_request(2)?
+    let sent = drain_client(mut other.client)?
+    assert sent.len() == 1 && std.json.Cursor.new(sent[0]).field("method")?.as_str()? == "$$/cancelRequest"
+    for id in [1i64, 2i64] { assert other.handle(client_result(id, "null"))?.is_empty() }
+    assert other.service.started == 0 && other.client.work.is_empty()
+    let unsupported = editor_server("{}")?
+    assert (try unsupported.client.create_work_done_progress(.Integer(0))) is .Err(.Unsupported)
+    assert unsupported.client.work.is_empty() && unsupported.pending_client_requests() == 0
+}
+
+test "client progress queue limits and retry preserve token state and cleanup releases unfinished work" {
+    let s = editor_server(CLIENT_CAPS)?
+    for n in 0..MAX_CLIENT_PROGRESS {
+        assert s.client.create_work_done_progress(.Integer(n.to_i32()))? == (n + 1).to_i64()
+    }
+    let out = drain_client(mut s.client)?
+    assert out.len() == MAX_CLIENT_PROGRESS
+    for n in 0..MAX_CLIENT_PROGRESS {
+        assert s.handle(client_result((n + 1).to_i64(), "null"))?.is_empty()
+    }
+    assert s.pending_client_requests() == 0
+    assert (try s.client.create_work_done_progress(.Text("full"))) is .Err(.QueueFull)
+    let token = ProgressToken.Integer(0)
+    let invalid = WorkDoneProgressBegin { title: "Index", percentage: .Some(105) }
+    assert (try s.client.progress_begin(token, invalid)) is .Err(.InvalidParams)
+    s.client.queued_bytes = MAX_MESSAGE_BYTES
+    assert (try s.client.progress(token, "Try")) is .Err(.QueueFull)
+    assert drain_client(mut s.client)?.is_empty()
+    s.client.progress(token, "Retry")?
+    let update = WorkDoneProgressReport { message: .Some("Waiting") }
+    assert (try s.client.progress_report(token, WorkDoneProgressReport { percentage: .Some(1) })) is .Err(.InvalidParams)
+    assert (try s.client.progress_report(token, WorkDoneProgressReport { cancellable: .Some(true) })) is .Err(.InvalidParams)
+    s.client.progress_report(token, update)?
+    s.client.queued_bytes = MAX_MESSAGE_BYTES
+    assert (try s.client.progress_end(token, .None)) is .Err(.QueueFull)
+    assert drain_client(mut s.client)?.len() == 2
+    s.client.progress_end(token, .None)?
+    assert s.client.create_work_done_progress(.Text("space"))? == (MAX_CLIENT_PROGRESS + 1).to_i64()
+    assert drain_client(mut s.client)?.len() == 2
+    assert s.handle(STOP)?.len() == 1 && s.client.work.is_empty() && s.pending_client_requests() == 0
+    assert s.handle(cancel_work("1"))?.is_empty()
+    assert s.handle(client_result((MAX_CLIENT_PROGRESS + 1).to_i64(), "null"))?.is_empty()
+    assert s.service.replies.len() == MAX_CLIENT_PROGRESS
+}
+
+test "client progress accepts a request token only until its response and ends it even with a full queue" {
+    let s = editor_server("{}")?
+    assert s.client.work_done_token().is_none()
+    let raw = r#"{"jsonrpc":"2.0","id":"1","method":"test/probe","params":{"workDone\u0054oken":"task"}}"#
+    let .Request(call) = jsonrpc.parse_message_bytes(raw)? else { fail std.NotFound {} }
+    request_progress(call, mut s.client)
+    let token = s.client.work_done_token().get()?
+    assert token == ProgressToken.Text("task")
+    s.client.progress(token, "Rebuild")?
+    for _ in 1..MAX_CLIENT_MESSAGES { s.client.send_notification_no_params("test/fill")? }
+    assert (try s.client.progress_end(token, .None)) is .Err(.QueueFull)
+    finish_request_progress(mut s.client)
+    let out = drain_client(mut s.client)?
+    assert out.len() == MAX_CLIENT_MESSAGES + 1
+    let last = std.json.Cursor.new(out[MAX_CLIENT_MESSAGES])
+    assert last.field("method")?.as_str()? == "$$/progress"
+    assert last.field("params")?.field("value")?.field("kind")?.as_str()? == "end"
+    assert s.client.work_done_token().is_none() && s.client.work.is_empty()
+    assert (try s.client.progress(token, "Late")) is .Err(.InvalidProgress)
+    for value in ["2147483648", "1.5", "null", "true", r#"1,"workDoneToken":"duplicate""#] {
+        let invalid = r#"{"workDoneToken":VALUE}"#.replace("VALUE", value)
+        let bad = jsonrpc.Request { id: .Int(1), method: "test/probe", params: .Some(move invalid) }
+        request_progress(bad, mut s.client)
+        assert s.client.work_done_token().is_none()
+    }
+}
+
+test "client progress cancellation needs no button and ignores an unsolicited editor token" {
+    let s = editor_server(CLIENT_CAPS)?
+    let token = ProgressToken.Integer(-2147483648)
+    assert s.client.create_work_done_progress(token)? == 1
+    let _ = drain_client(mut s.client)?
+    let _ = s.handle(client_result(1, "null"))?
+    s.client.progress(token, "No button")?
+    let _ = drain_client(mut s.client)?
+    assert s.handle(cancel_work("-2147483648"))?.len() == 1 && s.client.work.is_empty()
+    assert s.handle(cancel_work("-2147483648"))?.is_empty()
+    assert s.handle(cancel_work(r#""unknown""#))?.is_empty()
+}

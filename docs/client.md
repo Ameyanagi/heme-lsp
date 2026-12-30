@@ -1,0 +1,102 @@
+# Asking the editor for information
+
+Use the `mut client: heme.Client` argument of an initialized, analysis, removal or response handler. A request returns its numeric ID as soon as it is queued. Store the ID and any application context in your service, then return from the handler. Heme flushes the messages in order. The editor can send changes, requests and other replies before it answers.
+
+## Load a setting
+
+This service keeps its default until the editor supplies a usable value. The [downstream test](../tests/consumer/client_tests.blood) exercises this pattern with a minimal editor, a successful reply, an unrelated ID and an error.
+
+```blood
+namespace example
+
+@derive(Copy, std.Json)
+priv struct Format { width: u32 }
+
+priv struct Formatter {
+    pending: Option<i64> = .None
+    width: u32 = 80
+}
+
+priv fn load_format(mut service: Formatter, _workspace: heme.Workspace, mut client: heme.Client) {
+    let item = heme.ConfigurationItem { section: .Some("example.format") }
+    match try client.configuration(move [move item]) {
+        .Ok(id) => service.pending = .Some(id),
+        .Err(.Unsupported) => (),
+        .Err(_) => client.log_message(.Warning, "Could not request settings"),
+    }
+}
+
+priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace,
+    reply: heme.ClientResponse, mut client: heme.Client) {
+    if service.pending != .Some(reply.id) { return }
+    service.pending = .None
+    if reply.error is .Some(error) {
+        client.log_message(.Warning, error.message)
+        return
+    }
+    let .Ok(.Some(options)) = try reply.configuration<Format>(0) else { return }
+    service.width = options.width
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let handlers = heme.Handlers<Formatter> {
+        initialized: .Some(load_format), response: .Some(receive_format)
+    }
+    let server = heme.Server.new(move Formatter {}, move handlers)
+    server.serve_stdio() ?? 1u8
+}
+```
+
+A response carries the original `method`, the exact `id` and either a result or `error`. A remote error has a signed `code`, a `message` and optional `error.data<T>()`. The callback sees the **current** workspace. Recheck the relevant snapshot before acting on a late answer. Heme releases the pending slot before invoking the callback, so it can send a follow-up request.
+
+## Choose a method
+
+`client.support()` returns the negotiated [ClientFeatures](../heme/session/client_support.blood). The named helpers also check support when called. Missing, malformed and ambiguous flags grant no support. Each request returns `i64 fails { heme.ClientError }`.
+
+| Request on `client` | Editor capability | Success on `reply` |
+| --- | --- | --- |
+| `configuration(move items)` | `workspace.configuration` | `configuration<T>(index)?` decodes the requested setting. A null item returns `.None` |
+| `workspace_folders()` | `workspace.workspaceFolders` | `workspace_folders()?` distinguishes null from an empty folder list |
+| `apply_edit(workspace, move edit)` | `workspace.applyEdit` and `workspace.workspaceEdit.documentChanges` | `edit_result()?` has `applied`, optional `failure_reason` and optional `failed_change` |
+| `show_message_request(level, message, move actions)` | Basic prompts are always available | `selected_action()?` returns the selected `MessageActionItem` or `.None` for dismissal |
+| `show_document(params)` | `window.showDocument.support` | `document_shown()?` returns a boolean |
+| `register_capability(move registrations)` and `unregister_capability(move unregistrations)` | `supports_registration(method)` for each item | `is_null()` |
+| `create_work_done_progress(token)` | `window.workDoneProgress` | `is_null()` and `progress_token` |
+| `code_lens_refresh()`, `semantic_tokens_refresh()`, `inline_value_refresh()`, `inlay_hint_refresh()`, `workspace_diagnostic_refresh()` | `refreshSupport` under `workspace.codeLens`, `semanticTokens`, `inlineValue`, `inlayHint` or `diagnostics` respectively | `is_null()` |
+
+- A `ConfigurationItem` can specify a `section`, a `scope_uri`, both or neither. Item order is preserved. A folder reply leaves initialization settings unchanged.
+- Build a [checked workspace edit](actions.md) with `doc.edit` or `doc.edits`. Use `apply_edit_with_label(workspace, move edit, "Rename")` for an undo label. Heme checks open document versions, revisions, ranges and overlap before sending. The overlay changes when the editor sends `didChange`. A successful RPC can still return `applied: false`.
+- Create a button with `heme.MessageActionItem.new("Retry")`. Use `set_property(name, value)` and `property<T>(name)` for named fields, or `set_data(value)` and `data<T>()` for a single data field. Heme sends these properties only when the editor advertises `window.showMessage.messageActionItem.additionalPropertiesSupport`. Pass an empty vector to omit actions. `ShowDocumentParams` takes a URI and optional `external`, `take_focus` and `selection`.
+- Create a registration with `heme.Registration.new("watch", "workspace/didChangeWatchedFiles")`. Attach typed method-specific options with `set_options(value)`. Save `registration.unregistration()` for the matching removal. Check the response before relying on a registration. Heme checks the entire batch and writes the LSP 3.x spelling `unregisterations`. Avoid registering a capability twice for the same selector. Registration does not install a server handler.
+
+The existing `log_message`, `show_message`, `publish_diagnostics` and `publish_unversioned` methods retain their signatures. `telemetry_event(data)` accepts a typed value. It forwards objects and arrays and wraps a scalar in a one-element array. Use telemetry only when your service has permission to collect that data.
+
+## Extensions and failures
+
+Use `client.send_request("example/method", params)` or `client.send_notification("example/event", params)` with an object or vector implementing `std.Json`. Use `send_request_no_params` or `send_notification_no_params` to omit the field. The generic methods handle JSON-RPC and ordering. The application owns the extension's schema and capability negotiation. Use the named helpers above for standard methods, especially registrations, checked edits and progress.
+
+Use `reply.decode<T>()?` for an extension result, including `Option<T>` for a nullable result. Typed getters fail with `std.json.Bad` for a mismatched type. A valid response envelope finishes the call even if decoding its result fails. Unknown, duplicate, cancelled, stringified or malformed response IDs never consume a pending call. Heme sends no automatic response to a response. Only messages your callback queues are emitted.
+
+Call `client.cancel_request(id)` to send `$/cancelRequest` and retire a pending call. It returns false for an unknown or finished ID. A failed send leaves the call pending. Clear your own saved state on successful cancellation. Late replies are ignored. Applications can use `client.is_pending(id)`, `client.pending_count()` and `server.pending_client_requests()` to inspect outstanding work. Calls have no implicit timeout. Shutdown, exit and termination of the stdio connection discard pending calls and progress without invoking response handlers.
+
+## Work done progress
+
+1. Choose a fresh `heme.ProgressToken.Text("index-1")` or `.Integer(1)`. A string and a number are distinct tokens. Queue `client.create_work_done_progress(token)`.
+2. In `Handlers.response`, match the request ID and check `reply.is_null()`. Only this acknowledgement authorizes the token in `reply.progress_token`. Errors and malformed results release the token.
+3. Use `client.progress(token, "Indexing")` for a simple begin, or `client.progress_begin(token, heme.WorkDoneProgressBegin { title: "Indexing", percentage: .Some(0), cancellable: true })`.
+4. Send `client.progress_report(token, heme.WorkDoneProgressReport { percentage: .Some(50), message: .Some("Halfway") })` in a later callback. Percentages must stay within 0 through 100 and cannot decrease. Start with a percentage to enable percentage reports, and request a cancel button at begin to change its enablement later.
+5. Finish once with `client.progress_end(token, .Some("Done"))` or use `.None` for no final message.
+
+An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. Unknown or repeated cancellations are silent.
+
+For a client-provided `workDoneToken`, a request handler with access to `Client` can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response. Long synchronous callbacks delay all output until they return.
+
+## Bounds and verification
+
+- A connection issues positive numeric IDs from 1 through 2,147,483,647, independently of incoming request IDs. `next_request_id()` reserves a fresh number without opening a call. IDs are never reused. Exhaustion returns `.IdExhausted`.
+- Limits are 64 pending requests, 64 progress tokens and 256 queued messages per dispatch. Checked sends enforce a 16 MiB budget for encoded messages in the current dispatch. Method names and retained text tokens are limited to 4,096 UTF-8 bytes. Existing diagnostic and window notifications and required protocol cleanup can still be emitted.
+- `.QueueFull` signals exhausted capacity. `.TooLarge` signals an oversized message or name. Other local failures include `.NotReady`, `.Unsupported`, `.InvalidParams`, `.InvalidProgress` and `.InvalidEdit(reason)`. A rejected send consumes no request ID or pending slot.
+- In tests, read `editor.messages()[i].id` and reply with `respond(id, value)`, `respond_null(id)`, `respond_error(id, code, message)` or `respond_error_with_data(id, code, message, data)`. Each exchange replaces the last-action messages.
+- The [bounded model](../verification/client_tests.blood) starts with two pending calls and explores nine inputs across 17 reachable states and 153 transitions. It probes a disposable server copy to identify pending IDs, checks wire effects, and detects a negative control that confuses a string ID with a number. [Wire tests](../heme/session/client_rpc_tests.blood) cover saturation, late replies, framing and connection cleanup.
+
+See the [LSP 3.18 specification](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/) for the wire protocol and [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/struct.Client.html) for the corresponding Rust methods.
