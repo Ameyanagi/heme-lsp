@@ -375,3 +375,65 @@ test "client window preserves typed extra action properties only when negotiated
         assert (try std.json.Cursor.new(invalid).decode<MessageActionItem>()).is_err()
     }
 }
+
+test "client showDocument refuses malformed targets without reserving an ID" {
+    let s = editor_server(CLIENT_CAPS)?
+    for uri in ["", "no uri", "missing-scheme", "1bad:thing", "untitled:a b", "file:///a\nb"] {
+        assert (try s.client.show_document(ShowDocumentParams { uri: uri.clone() })) is .Err(.InvalidParams)
+    }
+    assert s.client.pending_count() == 0 && s.client.messages.is_empty()
+    assert s.client.show_document(ShowDocumentParams { uri: "vfs+note:水%20A" })? == 1
+}
+
+test "window messages round trip LSP 3.18 debug severity" {
+    let level = std.json.Cursor.new("5").decode<MessageType>()?
+    assert level == .Debug && std.json.encode(level) == "5"
+    assert (try std.json.Cursor.new("6").decode<MessageType>()).is_err()
+    let s = editor_server(CLIENT_CAPS)?
+    s.client.log_message(level, "Running")
+    s.client.show_message(level, "Running")
+    assert s.client.show_message_request(level, "Running", move [])? == 1
+    let frames = drain_client(mut s.client)?
+    assert frames.len() == 3
+    for frame in frames { assert std.json.Cursor.new(frame).field("params")?.field("type")?.as_u64()? == 5 }
+}
+
+priv fn refactor_request(mut _state: EditorReplies, ctx: Context, mut client: Client) {
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    let edit = ctx.document.edit(span, move "A")
+    let _ = try client.apply_edit(ctx.workspace, move edit, label: "Rename", is_refactoring: true)
+    let simple = ctx.document.edit(span, move "B")
+    let _ = try client.apply_edit(ctx.workspace, move simple)
+}
+
+test "workspace refactoring metadata needs explicit editor support and provider intent" {
+    for flag in ["true", "false", "null", "1", r#"true,"metadataSupport":true"#] {
+        let caps = CLIENT_CAPS.replace(r#""documentChanges":true"#,
+            r#""documentChanges":true,"metadataSupport":FLAG"#.replace("FLAG", flag))
+        let s = Server.new(move EditorReplies {}, analyze: .Some(refactor_request))
+        let _ = s.handle(INIT.replace("{}", caps))?
+        let _ = s.handle(READY)?
+        assert s.client.support().edit_metadata == (flag == "true")
+        let out = s.handle(OPEN)?
+        assert out.len() == 2
+        let params = std.json.Cursor.new(out[0]).field("params")?
+        assert params.field("label")?.as_str()? == "Rename"
+        if flag == "true" {
+            assert params.field("metadata")?.field("isRefactoring")?.as_bool()?
+        } else {
+            assert params.get_field("metadata")?.is_none()
+        }
+        let plain = std.json.Cursor.new(out[1]).field("params")?
+        assert plain.get_field("metadata")?.is_none() && plain.get_field("label")?.is_none()
+    }
+}
+
+test "a provider can tell whether the editor interprets diagnostic versions" {
+    let bare = editor_server("{}")?
+    assert !bare.client.support().diagnostic_versions
+    for flag in ["true", "false", "null", "1", r#"true,"versionSupport":true"#] {
+        let caps = r#"{"textDocument":{"publishDiagnostics":{"versionSupport":FLAG}}}"#.replace("FLAG", flag)
+        let s = editor_server(caps)?
+        assert s.client.support().diagnostic_versions == (flag == "true")
+    }
+}

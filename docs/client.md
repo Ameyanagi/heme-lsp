@@ -78,11 +78,15 @@ priv fn hover(mut _state: Notes, ctx: heme.Context, at: heme.Position, mut clien
 | `code_lens_refresh()`, `semantic_tokens_refresh()`, `inline_value_refresh()`, `inlay_hint_refresh()`, `workspace_diagnostic_refresh()` | `refreshSupport` under `workspace.codeLens`, `semanticTokens`, `inlineValue`, `inlayHint` or `diagnostics` respectively | `is_null()` |
 
 - A `ConfigurationItem` can specify a `section`, a `scope_uri`, both or neither. Item order is preserved. A folder reply leaves initialization settings unchanged.
-- Build a [checked workspace edit](actions.md) with `doc.edit` or `doc.edits`. Use `apply_edit_with_label(workspace, move edit, "Rename")` for an undo label. Heme checks open document versions, revisions, ranges and overlap before sending. The overlay changes when the editor sends `didChange`. A successful RPC can still return `applied: false`.
+- Build a [checked workspace edit](actions.md) with `doc.edit` or `doc.edits`. Use `client.apply_edit(workspace, move edit, label: "Rename", is_refactoring: true)?` to name the undo step and mark a refactoring. Heme omits the metadata if the editor lacks `workspace.workspaceEdit.metadataSupport`. The edit still runs through the same checks. Heme checks open document versions, revisions, ranges and overlap before sending. The overlay changes when the editor sends `didChange`. A successful RPC can still return `applied: false`.
 - Create a button with `heme.MessageActionItem.new("Retry")`. Use `set_property(name, value)` and `property<T>(name)` for named fields, or `set_data(value)` and `data<T>()` for a single data field. Heme sends these properties only when the editor advertises `window.showMessage.messageActionItem.additionalPropertiesSupport`. Pass an empty vector to omit actions. `ShowDocumentParams` takes a URI and optional `external`, `take_focus` and `selection`.
 - Create a registration with `heme.Registration.new("watch", "workspace/didChangeWatchedFiles")`. Attach typed method-specific options with `set_options(value)`. Save `registration.unregistration()` for the matching removal. Check the response before relying on a registration. Heme checks the entire batch and writes the LSP 3.x spelling `unregisterations`. Avoid registering a capability twice for the same selector. Registration does not install a server handler.
 
-The existing `log_message`, `show_message`, `publish_diagnostics` and `publish_unversioned` methods retain their signatures. `telemetry_event(data)` accepts a typed value. It forwards objects and arrays and wraps a scalar in a one-element array. Use telemetry only when your service has permission to collect that data.
+Use `log_message` for a log entry and `show_message` for a popup. Both accept `.Debug` for LSP 3.18 peers. A `show_document` target needs a URI scheme and no literal whitespace. For example, encode a space as `%20`.
+
+`publish_diagnostics` includes the document version. `client.support().diagnostic_versions` tells you whether the editor reports interpreting this field. Keep checking for stale work on the server, especially when the editor ignores versions. Use `publish_unversioned` for a URI managed outside the open document store.
+
+`telemetry_event(data)` accepts a typed value. It forwards objects and arrays and wraps a scalar in a one-element array. Use telemetry only when your service has permission to collect that data.
 
 ## Extensions and failures
 
