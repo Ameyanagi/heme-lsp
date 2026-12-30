@@ -1,0 +1,453 @@
+namespace heme
+
+@derive(Copy, Eq, Show)
+priv enum DynSlot { Completion, Signature, Diagnostics, Hover }
+
+@derive(Copy, Eq, Show)
+priv enum DynStep {
+    Register { provider: DynSlot, slot: u64, with_timeout: bool }
+    Unregister { provider: DynSlot, slot: u64, with_timeout: bool }
+    RespondNull { provider: DynSlot, slot: u64 }
+    RespondError { provider: DynSlot, slot: u64 }
+    RespondNonNull { provider: DynSlot, slot: u64 }
+    Cancel { provider: DynSlot, slot: u64 }
+    Timeout { provider: DynSlot, slot: u64 }
+    LateNull { provider: DynSlot, slot: u64 }
+    ProbeCompletion { kind: u64 }
+    ProbeSignature { kind: u64, retrigger: bool }
+    ProbePull { workspace: bool }
+    ProbeWorkDone
+}
+
+@derive(Show)
+priv struct DynLifecycleTrial {
+    modern: bool
+    pull_has_id: bool
+    work_done_mask: u64
+    steps: Vec<DynStep>
+    shutdown_at_end: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct DynWorkDoneFlags {
+    completion: bool = false
+    signature: bool = false
+    diagnostics: bool = false
+    hover: bool = false
+}
+
+@derive(Eq, Show)
+priv enum DynProbeResult {
+    Ok
+    Rejected { code: i32 }
+    Unexpected
+    PullOk { identifier: Option<str> }
+    WorkDone { flags: DynWorkDoneFlags }
+}
+
+@derive(Eq, Show)
+priv struct DynLifecycleOutcome {
+    initial_work_done: DynWorkDoneFlags
+    probes: Vec<DynProbeResult>
+    after_shutdown: Option<DynWorkDoneFlags>
+}
+
+@derive(Copy, Eq, Show)
+priv enum DynFault {
+    None
+    MissDynamicSigTrigger
+    AllowRetriggerWithoutFlag
+    OmitDynamicPullId
+    MissDynamicWorkDone
+    ActivateWhilePending
+    DeactivateWhileRetiring
+    IgnoreDuplicateSlot
+    KeepDynamicWorkDoneAfterShutdown
+    AcceptFailedInstall
+    DropActiveOnFailedRemove
+    AllowInvalidTrigger
+    MissStaticFallback
+}
+
+priv fn dyn_slot_index(slot: DynSlot) -> u64 {
+    match slot { .Completion => 0, .Signature => 1, .Diagnostics => 2, .Hover => 3 }
+}
+
+priv fn dyn_slot_name(slot: DynSlot) -> str {
+    match slot { .Completion => "completion", .Signature => "signature", .Diagnostics => "diagnostics", .Hover => "hover" }
+}
+
+priv fn dyn_slot_reg_id(provider: DynSlot, slot: u64) -> str { "${dyn_slot_name(provider)}-$slot" }
+
+priv fn draw_dyn_slot(mut t: std.Tape) -> DynSlot {
+    match t.pick(4) { 0 => .Completion, 1 => .Signature, 2 => .Diagnostics, _ => .Hover }
+}
+
+priv fn draw_probe_for(mut t: std.Tape, provider: DynSlot) -> DynStep {
+    if t.pick(3) == 0 { return .ProbeWorkDone }
+    match provider {
+        .Completion => .ProbeCompletion { kind: t.pick(5) },
+        .Signature => .ProbeSignature { kind: t.pick(5), retrigger: t.pick(2) == 1 },
+        .Diagnostics => .ProbePull { workspace: t.pick(2) == 1 },
+        .Hover => .ProbeWorkDone,
+    }
+}
+
+priv fn draw_dyn_trial(mut t: std.Tape) -> DynLifecycleTrial from {} {
+    let modern = t.pick(6) != 0
+    let pull_has_id = t.pick(3) != 0
+    let focus = draw_dyn_slot(mut t)
+    let peer = draw_dyn_slot(mut t)
+    let work_done_mask = t.pick(16)
+    if t.pick(4) != 0 { work_done_mask |= 1u64 << dyn_slot_index(focus) }
+    let count = 16 + t.pick(10)
+    let steps: Vec<DynStep> = []
+    let sim = [0u64; 8]
+    for _ in 0..count {
+        if t.pick(9) < 4 {
+            let probed = if t.pick(3) != 0 { focus } else { peer }
+            steps.push(draw_probe_for(mut t, probed))
+            continue
+        }
+        let provider = if t.pick(4) != 0 { focus } else { peer }
+        let slot = t.pick(2)
+        let idx = dyn_slot_index(provider) * 2 + slot
+        let step: DynStep = match sim[idx] {
+            0 => match t.pick(8) {
+                0 => .LateNull { provider, slot },
+                1 => .Unregister { provider, slot, with_timeout: false },
+                _ => {
+                    sim[idx] = 1
+                    .Register { provider, slot, with_timeout: t.pick(2) == 1 }
+                },
+            },
+            1 => match t.pick(10) {
+                0 | 1 | 2 | 3 | 4 => { sim[idx] = 2; .RespondNull { provider, slot } },
+                5 => { sim[idx] = 0; .RespondError { provider, slot } },
+                6 => { sim[idx] = 0; .RespondNonNull { provider, slot } },
+                7 => { sim[idx] = 0; .Cancel { provider, slot } },
+                8 => { sim[idx] = 0; .Timeout { provider, slot } },
+                _ => .LateNull { provider, slot },
+            },
+            2 => match t.pick(8) {
+                0 => .LateNull { provider, slot },
+                1 => .Register { provider, slot, with_timeout: false },
+                _ => {
+                    sim[idx] = 3
+                    .Unregister { provider, slot, with_timeout: t.pick(2) == 1 }
+                },
+            },
+            _ => match t.pick(10) {
+                0 | 1 | 2 | 3 => { sim[idx] = 0; .RespondNull { provider, slot } },
+                4 | 5 => { sim[idx] = 2; .RespondError { provider, slot } },
+                6 => { sim[idx] = 2; .RespondNonNull { provider, slot } },
+                7 => { sim[idx] = 2; .Cancel { provider, slot } },
+                8 => { sim[idx] = 2; .Timeout { provider, slot } },
+                _ => .LateNull { provider, slot },
+            },
+        }
+        steps.push(step)
+    }
+    DynLifecycleTrial { modern, pull_has_id, work_done_mask, steps, shutdown_at_end: t.pick(2) == 1 }
+}
+
+priv fn read_work_done_flags(c: TestClient<DynClientState>) -> DynWorkDoneFlags {
+    DynWorkDoneFlags {
+        completion: c.reports_work_done(.Completion)
+        signature: c.reports_work_done(.SignatureHelp)
+        diagnostics: c.reports_work_done(.Diagnostics)
+        hover: c.reports_work_done(.Hover)
+    }
+}
+
+priv fn run_dyn_subject(trial: DynLifecycleTrial) -> DynLifecycleOutcome from {} {
+    let wd: Vec<WorkDoneProvider> = []
+    if (trial.work_done_mask & 1) != 0 { wd.push(.Completion) }
+    if (trial.work_done_mask & 2) != 0 { wd.push(.SignatureHelp) }
+    if (trial.work_done_mask & 4) != 0 { wd.push(.Diagnostics) }
+    if (trial.work_done_mask & 8) != 0 { wd.push(.Hover) }
+    let pull_id: Option<str> = if trial.pull_has_id { .Some("dyn-lint") } else { .None }
+    let profile: TestProfile = if trial.modern { .Modern } else { .Standard }
+    let config = DynConfig {
+        pull_id
+        dynamic: [.Completion, .SignatureHelp, .Diagnostics, .Hover]
+        work_done: move wd
+        options: TestOptions { profile }
+        command_fallback: true
+    }
+    let empty = DynLifecycleOutcome { initial_work_done: DynWorkDoneFlags {}, probes: [], after_shutdown: .None }
+    let opened: Option<TestClient<DynClientState>> = try dyn_client(move config)
+    let .Some(c) = move opened else { return empty }
+    let outcome = DynLifecycleOutcome {
+        initial_work_done: read_work_done_flags(c), probes: [], after_shutdown: .None
+    }
+    let current = [0i64; 8]
+    let older = [0i64; 8]
+    let uri = "file:///a"
+
+    for step in trial.steps {
+        match step {
+            .Register { provider, slot, with_timeout } => {
+                let idx = dyn_slot_index(provider) * 2 + slot
+                let id = dyn_slot_reg_id(provider, slot)
+                let before = c.state().calls.lookup(id) ?? 0
+                let timeout_ms: Option<u64> = if with_timeout { .Some(1000) } else { .None }
+                let _ = try c.notify("test/dyn", DynOp { action: "register", id: id.clone(), provider: dyn_slot_name(provider), timeout_ms })
+                let after = c.state().calls.lookup(id) ?? 0
+                if after != before { older[idx] = current[idx]; current[idx] = after }
+            },
+            .Unregister { provider, slot, with_timeout } => {
+                let idx = dyn_slot_index(provider) * 2 + slot
+                let id = dyn_slot_reg_id(provider, slot)
+                let before = c.state().calls.lookup(id) ?? 0
+                let timeout_ms: Option<u64> = if with_timeout { .Some(1000) } else { .None }
+                let _ = try c.notify("test/dyn", DynOp { action: "unregister", id: id.clone(), timeout_ms })
+                let after = c.state().calls.lookup(id) ?? 0
+                if after != before { older[idx] = current[idx]; current[idx] = after }
+            },
+            .RespondNull { provider, slot } => {
+                let call = current[dyn_slot_index(provider) * 2 + slot]
+                if call > 0 { let _ = try c.respond_null(call) }
+            },
+            .RespondError { provider, slot } => {
+                let call = current[dyn_slot_index(provider) * 2 + slot]
+                if call > 0 { let _ = try c.respond_error(call, -32603, "refused") }
+            },
+            .RespondNonNull { provider, slot } => {
+                let call = current[dyn_slot_index(provider) * 2 + slot]
+                if call > 0 { let _ = try c.respond(call, true) }
+            },
+            .Cancel { provider, slot } => {
+                let _ = try c.notify("test/dyn", DynOp { action: "cancel", id: dyn_slot_reg_id(provider, slot) })
+            },
+            .Timeout { provider, slot } => {
+                let call = current[dyn_slot_index(provider) * 2 + slot]
+                if call > 0 { let _ = try c.timeout(call) }
+            },
+            .LateNull { provider, slot } => {
+                let prior = older[dyn_slot_index(provider) * 2 + slot]
+                if prior > 0 { let _ = try c.respond_null(prior) }
+            },
+            .ProbeCompletion { kind } => {
+                let trigger: CompletionTrigger = match kind {
+                    0 => .Invoked,
+                    1 => .Character("."),
+                    2 => .Character("第"),
+                    3 => .Character("@"),
+                    _ => .Character(".."),
+                }
+                let result: DynProbeResult = match try c.complete_with(uri, pos(0, 1), trigger) {
+                    .Ok(_) => .Ok,
+                    .Err(.Rejected { code, .. }) => .Rejected { code },
+                    .Err(.Unexpected { .. }) => .Unexpected,
+                }
+                outcome.probes.push(move result)
+            },
+            .ProbeSignature { kind, retrigger } => {
+                let trigger: SignatureTrigger = match kind {
+                    0 => .Invoked,
+                    1 => .Character("("),
+                    2 => .Character(","),
+                    3 => .Character("@"),
+                    _ => .Character(""),
+                }
+                let ctx = SignatureHelpContext { trigger, is_retrigger: retrigger }
+                let result: DynProbeResult = match try c.signature_help_with(uri, pos(0, 2), move ctx) {
+                    .Ok(_) => .Ok,
+                    .Err(.Rejected { code, .. }) => .Rejected { code },
+                    .Err(.Unexpected { .. }) => .Unexpected,
+                }
+                outcome.probes.push(move result)
+            },
+            .ProbePull { workspace } => {
+                let before = c.state().pull_identifiers.len()
+                let result: DynProbeResult = if workspace {
+                    match try c.pull_workspace_diagnostics() {
+                        .Ok(_) => .PullOk { identifier: c.state().pull_identifiers[before].clone() },
+                        .Err(.Rejected { code, .. }) => .Rejected { code },
+                        .Err(.Unexpected { .. }) => .Unexpected,
+                    }
+                } else {
+                    match try c.pull_diagnostics(uri) {
+                        .Ok(_) => .PullOk { identifier: c.state().pull_identifiers[before].clone() },
+                        .Err(.Rejected { code, .. }) => .Rejected { code },
+                        .Err(.Unexpected { .. }) => .Unexpected,
+                    }
+                }
+                outcome.probes.push(move result)
+            },
+            .ProbeWorkDone => outcome.probes.push(.WorkDone { flags: read_work_done_flags(c) }),
+        }
+    }
+
+    if trial.shutdown_at_end {
+        let _ = try c.shutdown()
+        outcome.after_shutdown = .Some(read_work_done_flags(c))
+    }
+    outcome
+}
+
+@derive(Copy, Eq)
+priv enum RefSlotState { Absent, Installing { timed: bool }, Active, Removing { timed: bool } }
+
+priv fn ref_provider_active(trial: DynLifecycleTrial, states: [RefSlotState; 8], p: u64, fault: DynFault) -> bool {
+    if !trial.modern { return !(fault is .MissStaticFallback) }
+    let a = states[p * 2]
+    let b = states[p * 2 + 1]
+    let count: u64 = 0
+    for st in [a, b] {
+        let counts = match st {
+            .Active => true,
+            .Removing { .. } => !(fault is .DeactivateWhileRetiring),
+            .Installing { .. } => fault is .ActivateWhilePending,
+            .Absent => false,
+        }
+        if counts { count += 1 }
+    }
+    count > 0
+}
+
+priv fn ref_work_done_flags(trial: DynLifecycleTrial, states: [RefSlotState; 8], fault: DynFault) -> DynWorkDoneFlags {
+    let active = [false; 4]
+    for p in 0..4 {
+        let opted = (trial.work_done_mask & (1u64 << p)) != 0
+        if !opted { continue }
+        if !trial.modern { active[p] = true; continue }
+        if fault is .MissDynamicWorkDone { continue }
+        active[p] = ref_provider_active(trial, states, p, fault)
+    }
+    DynWorkDoneFlags { completion: active[0], signature: active[1], diagnostics: active[2], hover: active[3] }
+}
+
+priv fn expected_dyn_trial(trial: DynLifecycleTrial, fault: DynFault) -> DynLifecycleOutcome from {} {
+    let states = [RefSlotState.Absent; 8]
+    let outcome = DynLifecycleOutcome {
+        initial_work_done: ref_work_done_flags(trial, states, fault)
+        probes: [], after_shutdown: .None
+    }
+    for step in trial.steps {
+        match step {
+            .Register { provider, slot, with_timeout } => {
+                if trial.modern {
+                    let idx = dyn_slot_index(provider) * 2 + slot
+                    if states[idx] is .Absent { states[idx] = .Installing { timed: with_timeout } }
+                }
+            },
+            .Unregister { provider, slot, with_timeout } => {
+                if trial.modern {
+                    let idx = dyn_slot_index(provider) * 2 + slot
+                    if states[idx] is .Active { states[idx] = .Removing { timed: with_timeout } }
+                }
+            },
+            .RespondNull { provider, slot } => {
+                let p = dyn_slot_index(provider)
+                let idx = p * 2 + slot
+                match states[idx] {
+                    .Installing { .. } => { states[idx] = .Active },
+                    .Removing { .. } => {
+                        states[idx] = .Absent
+                        if fault is .IgnoreDuplicateSlot {
+                            let peer = p * 2 + (1 - slot)
+                            if states[peer] is .Active { states[peer] = .Absent }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .RespondError { provider, slot } | .RespondNonNull { provider, slot } | .Cancel { provider, slot } => {
+                let idx = dyn_slot_index(provider) * 2 + slot
+                match states[idx] {
+                    .Installing { .. } => {
+                        states[idx] = if fault is .AcceptFailedInstall { .Active } else { .Absent }
+                    },
+                    .Removing { .. } => {
+                        states[idx] = if fault is .DropActiveOnFailedRemove { .Absent } else { .Active }
+                    },
+                    _ => (),
+                }
+            },
+            .Timeout { provider, slot } => {
+                let idx = dyn_slot_index(provider) * 2 + slot
+                match states[idx] {
+                    .Installing { timed: true } => {
+                        states[idx] = if fault is .AcceptFailedInstall { .Active } else { .Absent }
+                    },
+                    .Removing { timed: true } => {
+                        states[idx] = if fault is .DropActiveOnFailedRemove { .Absent } else { .Active }
+                    },
+                    _ => (),
+                }
+            },
+            .LateNull { .. } => (),
+            .ProbeCompletion { kind } => {
+                let active = ref_provider_active(trial, states, 0, fault)
+                let result: DynProbeResult = if kind == 0 {
+                    if active { .Ok } else { .Rejected { code: -32601 } }
+                } else {
+                    let valid_char = kind == 1 || kind == 2
+                    let advertised = active && (valid_char || fault is .AllowInvalidTrigger)
+                    if !advertised { .Unexpected }
+                    else if kind == 4 { .Rejected { code: INVALID_PARAMS } }
+                    else { .Ok }
+                }
+                outcome.probes.push(move result)
+            },
+            .ProbeSignature { kind, retrigger } => {
+                let active = ref_provider_active(trial, states, 1, fault)
+                let result: DynProbeResult = if kind == 0 {
+                    if active { .Ok } else { .Rejected { code: -32601 } }
+                } else {
+                    let can_offer = active && !(trial.modern && fault is .MissDynamicSigTrigger)
+                    let valid = kind == 1 || (kind == 2 && (retrigger || fault is .AllowRetriggerWithoutFlag))
+                    let advertised = can_offer && (valid || fault is .AllowInvalidTrigger)
+                    if !advertised { .Unexpected }
+                    else if kind == 4 { .Rejected { code: INVALID_PARAMS } }
+                    else { .Ok }
+                }
+                outcome.probes.push(move result)
+            },
+            .ProbePull { .. } => {
+                let active = ref_provider_active(trial, states, 2, fault)
+                let result: DynProbeResult = if !active {
+                    .Rejected { code: -32601 }
+                } else {
+                    let id: Option<str> = if trial.pull_has_id && !(trial.modern && fault is .OmitDynamicPullId) {
+                        .Some("dyn-lint")
+                    } else { .None }
+                    .PullOk { identifier: move id }
+                }
+                outcome.probes.push(move result)
+            },
+            .ProbeWorkDone => outcome.probes.push(.WorkDone { flags: ref_work_done_flags(trial, states, fault) }),
+        }
+    }
+    if trial.shutdown_at_end {
+        let after = if !trial.modern || fault is .KeepDynamicWorkDoneAfterShutdown {
+            ref_work_done_flags(trial, states, fault)
+        } else { DynWorkDoneFlags {} }
+        outcome.after_shutdown = .Some(after)
+    }
+    outcome
+}
+
+@tag("native")
+test "dynamic TestClient advertisements agree with an independent reference model across randomized lifecycles" {
+    let options = verify.TrialOptions { name: "dynamic-client-advertisements", seed: 4201, trials: 384 }
+    let checked = verify.check_compare<DynLifecycleTrial, DynLifecycleOutcome>(options, draw_dyn_trial,
+        run_dyn_subject, { trial: DynLifecycleTrial => expected_dyn_trial(trial, .None) })
+    checked.assert_ok()
+    assert checked is .Sampled { accepted: 384, rejected: 0, masked: 0 }
+
+    let caught: Vec<verify.BreakVerdict> = []
+    for fault in [
+        DynFault.MissDynamicSigTrigger, .AllowRetriggerWithoutFlag, .OmitDynamicPullId,
+        .MissDynamicWorkDone, .ActivateWhilePending, .DeactivateWhileRetiring,
+        .IgnoreDuplicateSlot, .KeepDynamicWorkDoneAfterShutdown, .AcceptFailedInstall,
+        .DropActiveOnFailedRemove, .AllowInvalidTrigger, .MissStaticFallback,
+    ] {
+        let wrong = verify.check_compare<DynLifecycleTrial, DynLifecycleOutcome>(options, draw_dyn_trial,
+            run_dyn_subject, { trial: DynLifecycleTrial => expected_dyn_trial(trial, fault) })
+        caught.push(verify.breaks("$fault", wrong, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(caught)
+}

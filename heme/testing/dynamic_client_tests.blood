@@ -1,0 +1,437 @@
+namespace heme
+
+priv struct DynClientState {
+    calls: Map<str, i64> = Map.new<str, i64>()
+    pull_identifiers: Vec<Option<str>> = []
+    completion_triggers: Vec<str> = []
+    signature_triggers: Vec<str> = []
+    signature_retriggers: Vec<bool> = []
+    commands_run: Vec<str> = []
+    timed_out_ids: Vec<i64> = []
+}
+
+@derive(std.Json)
+priv struct DynOp {
+    action: str
+    id: str = ""
+    provider: str = ""
+    timeout_ms: Option<u64> = .None
+    commands: Vec<str> = []
+}
+
+priv fn dyn_provider_by_name(name: str) -> Option<DynamicProvider> {
+    match name {
+        "hover" => .Some(.Hover),
+        "completion" => .Some(.Completion),
+        "signature" => .Some(.SignatureHelp),
+        "diagnostics" => .Some(.Diagnostics),
+        "semantic" => .Some(.SemanticTokens),
+        "rename" => .Some(.Rename),
+        "actions" => .Some(.CodeActions),
+        "command" => .Some(.ExecuteCommand),
+        _ => .None,
+    }
+}
+
+priv fn dyn_control(mut s: DynClientState, _ws: Workspace, params: CustomParams, mut client: Client) {
+    let .Ok(op) = try params.decode<DynOp>() else { return }
+    match op.action {
+        "register" => {
+            let .Some(provider) = dyn_provider_by_name(op.provider) else { return }
+            let sent: Result<i64, ClientError> = if provider is .ExecuteCommand && !op.commands.is_empty() {
+                try client.register_commands(op.id, op.commands.clone())
+            } else {
+                try client.register_provider(op.id, provider)
+            }
+            if sent is .Ok(call_id) {
+                if op.timeout_ms is .Some(ms) { let _ = client.set_timeout(call_id, ms) }
+                s.calls.insert(op.id.clone(), call_id)
+            }
+        },
+        "unregister" => {
+            if (try client.unregister_provider(op.id)) is .Ok(call_id) {
+                if op.timeout_ms is .Some(ms) { let _ = client.set_timeout(call_id, ms) }
+                s.calls.insert(op.id.clone(), call_id)
+            }
+        },
+        "cancel" => {
+            if s.calls.lookup(op.id) is .Some(call_id) {
+                let _ = try client.cancel_request(call_id)
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn dyn_response(mut s: DynClientState, _ws: Workspace, reply: ClientResponse, mut _client: Client) {
+    if reply.timed_out() { s.timed_out_ids.push(reply.id) }
+}
+
+priv fn dyn_hover(mut _s: DynClientState, ctx: Context, _at: Position, mut _c: Client) -> Answer<Hover> {
+    .Value(Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn dyn_completion(mut s: DynClientState, _ctx: Context, _at: Position, trigger: CompletionTrigger, mut _c: Client)
+    -> Answer<CompletionList> {
+    let tag = match trigger {
+        .Invoked => "invoked",
+        .Character(ch) => ch.clone(),
+        .Incomplete => "incomplete",
+    }
+    s.completion_triggers.push(tag.clone())
+    .Value(CompletionList { items: [CompletionItem { label: "item", detail: .Some(move tag) }] })
+}
+
+priv fn dyn_signature(mut s: DynClientState, _ctx: Context, _at: Position, context: SignatureHelpContext, mut _c: Client)
+    -> Answer<SignatureHelp> {
+    let tag = match context.trigger {
+        .Invoked => "invoked",
+        .Character(ch) => ch.clone(),
+        .ContentChange => "change",
+    }
+    s.signature_triggers.push(tag.clone())
+    s.signature_retriggers.push(context.is_retrigger)
+    .Value(SignatureHelp {
+        signatures: [SignatureInformation { label: "f(a, b) [$tag]" }]
+        active_signature: .Some(0)
+    })
+}
+
+priv fn dyn_pull_doc(mut s: DynClientState, ctx: Context, params: DocumentDiagnosticParams, mut _c: Client)
+    -> Answer<DocumentDiagnosticReport> {
+    s.pull_identifiers.push(params.request.identifier.clone())
+    .Value(DocumentDiagnosticReport {
+        report: .Full { items: [], result_id: .Some("doc:${ctx.document.version()}") }
+    })
+}
+
+priv fn dyn_pull_ws(mut s: DynClientState, _ws: Workspace, params: WorkspaceDiagnosticParams, mut _c: Client)
+    -> Answer<WorkspaceDiagnosticReport> {
+    s.pull_identifiers.push(params.request.identifier.clone())
+    .Value(WorkspaceDiagnosticReport {
+        items: [DocumentDiagnostics.unversioned("file:///generated", move .Full { items: [], result_id: .Some("ws:1") })]
+    })
+}
+
+priv fn dyn_tokens_full(mut _s: DynClientState, _ctx: Context, mut _c: Client) -> Answer<SemanticTokens> {
+    .Value(SemanticTokens { data: [] })
+}
+
+priv fn dyn_rename(mut _s: DynClientState, _ctx: Context, _at: Position, _name: str, mut _c: Client)
+    -> Answer<WorkspaceEdit> { .Empty }
+
+priv fn dyn_actions(mut _s: DynClientState, _ctx: Context, _range: Range, _context: CodeActionContext, mut _c: Client)
+    -> Answer<Vec<CodeAction>> { .Empty }
+
+priv fn dyn_exec(mut s: DynClientState, _ws: Workspace, params: ExecuteCommandParams, mut _c: Client)
+    -> Answer<JsonValue> {
+    s.commands_run.push(params.command.clone())
+    .Value(JsonValue.new(params.command))
+}
+
+priv struct DynConfig {
+    pull_id: Option<str> = .Some("dyn-lint")
+    dynamic: Vec<DynamicProvider> = [.Hover, .Completion, .SignatureHelp, .Diagnostics, .SemanticTokens, .ExecuteCommand]
+    work_done: Vec<WorkDoneProvider> = [.Hover, .Completion, .SignatureHelp, .Diagnostics, .SemanticTokens, .ExecuteCommand]
+    options: TestOptions = TestOptions { profile: .Modern }
+    command_fallback: bool = false
+}
+
+priv fn dyn_handlers(move config: DynConfig) -> Handlers<DynClientState> fails { CustomRouteError } {
+    let h = Handlers<DynClientState> {
+        hover: .Some(dyn_hover)
+        completion: .Some(dyn_completion)
+        completion_triggers: [".", "第"]
+        rename: .Some(dyn_rename)
+        code_actions: .Some(dyn_actions)
+        legacy_code_actions: true
+        assists: AssistHandlers<DynClientState> {
+            signature_help: .Some(dyn_signature)
+            signature_triggers: ["(", "（"]
+            signature_retriggers: [","]
+        }
+        pull: PullHandlers<DynClientState> {
+            identifier: move config.pull_id
+            document: .Some(dyn_pull_doc)
+            workspace: .Some(dyn_pull_ws)
+        }
+        semantic: SemanticHandlers<DynClientState> {
+            legend: SemanticTokensLegend { token_types: ["keyword"] }
+            semantic_tokens_full: .Some(dyn_tokens_full)
+        }
+        project: ProjectHandlers<DynClientState> {
+            commands: if config.command_fallback { ["static.cmd"] } else { [] }
+            execute_command: .Some(dyn_exec)
+        }
+        dynamic_providers: move config.dynamic
+        work_done_progress: move config.work_done
+        response: .Some(dyn_response)
+    }
+    h.custom_notification("test/dyn", dyn_control)?
+    h
+}
+
+priv fn dyn_client(move config: DynConfig = DynConfig {}) -> TestClient<DynClientState>
+    fails { CustomRouteError, RegistrationError, TestError } {
+    let options = config.options.clone()
+    let server = Server.checked(move DynClientState {}, dyn_handlers(move config)?)?
+    let c = TestClient.with_options(move server, move options)?
+    c.open("file:///a", "test", "f(a, b)")?
+    c
+}
+
+priv fn dyn_reg_id(c: TestClient<DynClientState>, id: str) -> i64 fails { TestError } {
+    let .Some(call_id) = c.state().calls.lookup(id) else {
+        fail TestError.Unexpected("Missing registration call for $id")
+    }
+    call_id
+}
+
+test "dynamic signature_help_with tracks triggers and retriggers across pending, failed, retiring, duplicate and reset" {
+    let c = dyn_client()?
+    let uri = "file:///a"
+    let at = pos(0, 2)
+    assert c.capabilities().signature_help.is_none()
+
+    // Before registration: character triggers fail locally (and consume next_request), invoked fails with -32601.
+    c.next_request(move TestRequestOptions { cancelled: true })?
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+    assert c.messages().is_empty()
+    assert (try c.signature_help(uri, at)) is .Err(.Rejected { code: -32601, .. })
+
+    // Pending install: still unadvertised until acknowledged.
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-1", provider: "signature", timeout_ms: .Some(1000) })?
+    let first_id = dyn_reg_id(c, "sig-1")?
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+
+    // Failed install via timeout keeps it unadvertised.
+    c.timeout(first_id)?
+    assert c.state().timed_out_ids == [first_id]
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+
+    // Failed install via error and non-null keep it unadvertised.
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-1", provider: "signature" })?
+    c.respond_error(dyn_reg_id(c, "sig-1")?, -32603, "refused")?
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-1", provider: "signature" })?
+    c.respond(dyn_reg_id(c, "sig-1")?, true)?
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+
+    // Failed install via server cancel keeps it unadvertised.
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-1", provider: "signature" })?
+    c.notify("test/dyn", DynOp { action: "cancel", id: "sig-1" })?
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+
+    // Acknowledge install: triggers (ASCII and Unicode) and retriggers now work; invalid triggers still fail.
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-1", provider: "signature" })?
+    c.respond_null(dyn_reg_id(c, "sig-1")?)?
+
+    let open_help = c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })?.get()?
+    assert open_help.signatures[0].label == "f(a, b) [(]"
+    let uni_help = c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("（") })?.get()?
+    assert uni_help.signatures[0].label == "f(a, b) [（]"
+    // Trigger char also works when is_retrigger is true.
+    let re_open = c.signature_help_with(uri, at, move SignatureHelpContext {
+        trigger: .Character("("), is_retrigger: true
+    })?.get()?
+    assert re_open.signatures[0].label == "f(a, b) [(]"
+    // Retrigger-only character fails when is_retrigger is false, succeeds when true.
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character(",") })) is .Err(.Unexpected)
+    let comma_help = c.signature_help_with(uri, at, move SignatureHelpContext {
+        trigger: .Character(","), is_retrigger: true, active_signature_help: .Some(move open_help)
+    })?.get()?
+    assert comma_help.signatures[0].label == "f(a, b) [,]"
+    // Invalid triggers (unadvertised, empty, multi-char) still fail locally.
+    for bad in ["@", "", "(("] {
+        assert (try c.signature_help_with(uri, at, move SignatureHelpContext {
+            trigger: .Character(bad.clone()), is_retrigger: true
+        })) is .Err(.Unexpected)
+    }
+
+    // Duplicate registration + retiring first leaves signature help active.
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-2", provider: "signature" })?
+    c.respond_null(dyn_reg_id(c, "sig-2")?)?
+    c.notify("test/dyn", DynOp { action: "unregister", id: "sig-1" })?
+    // Still active while sig-1 is retiring.
+    assert c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })?.is_some()
+    c.respond_null(dyn_reg_id(c, "sig-1")?)?
+    // Still active because sig-2 remains.
+    assert c.signature_help_with(uri, at, move SignatureHelpContext {
+        trigger: .Character(","), is_retrigger: true
+    })?.is_some()
+
+    // Retiring sig-2: stays active while pending or if removal fails, then deactivates on null.
+    c.notify("test/dyn", DynOp { action: "unregister", id: "sig-2", timeout_ms: .Some(1000) })?
+    let unreg_timeout = dyn_reg_id(c, "sig-2")?
+    assert c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })?.is_some()
+    c.timeout(unreg_timeout)?
+    assert c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })?.is_some()
+
+    c.notify("test/dyn", DynOp { action: "unregister", id: "sig-2" })?
+    c.respond_null(dyn_reg_id(c, "sig-2")?)?
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })) is .Err(.Unexpected)
+    assert (try c.signature_help(uri, at)) is .Err(.Rejected { code: -32601, .. })
+
+    // Re-registering after full retirement restores triggers cleanly.
+    c.notify("test/dyn", DynOp { action: "register", id: "sig-3", provider: "signature" })?
+    c.respond_null(dyn_reg_id(c, "sig-3")?)?
+    assert c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })?.is_some()
+    c.shutdown()?
+}
+
+test "dynamic pull_diagnostics and pull_workspace_diagnostics send registered identifiers when active" {
+    let c = dyn_client()?
+    let uri = "file:///a"
+    assert c.capabilities().pull.is_none()
+
+    // Inactive and pending install reject with -32601.
+    assert (try c.pull_diagnostics(uri)) is .Err(.Rejected { code: -32601, .. })
+    assert (try c.pull_workspace_diagnostics()) is .Err(.Rejected { code: -32601, .. })
+    c.notify("test/dyn", DynOp { action: "register", id: "diag-1", provider: "diagnostics" })?
+    assert (try c.pull_diagnostics(uri)) is .Err(.Rejected { code: -32601, .. })
+    // Refused install stays inactive.
+    c.respond_error(dyn_reg_id(c, "diag-1")?, -32603, "no")?
+    assert (try c.pull_workspace_diagnostics()) is .Err(.Rejected { code: -32601, .. })
+
+    // Acknowledged install delivers the negotiated identifier to both pull methods.
+    c.notify("test/dyn", DynOp { action: "register", id: "diag-1", provider: "diagnostics" })?
+    c.respond_null(dyn_reg_id(c, "diag-1")?)?
+    let doc = c.pull_diagnostics(uri)?
+    assert doc.report.result_id() == .Some("doc:1")
+    let ws = c.pull_workspace_diagnostics()?
+    assert ws.items.len() == 1
+    assert c.state().pull_identifiers == [.Some("dyn-lint"), .Some("dyn-lint")]
+
+    // Duplicate registration + retiring first keeps identifier active.
+    c.notify("test/dyn", DynOp { action: "register", id: "diag-2", provider: "diagnostics" })?
+    c.respond_null(dyn_reg_id(c, "diag-2")?)?
+    c.notify("test/dyn", DynOp { action: "unregister", id: "diag-1" })?
+    let _ = c.pull_diagnostics(uri)?
+    c.respond_null(dyn_reg_id(c, "diag-1")?)?
+    let _ = c.pull_workspace_diagnostics()?
+    assert c.state().pull_identifiers == [
+        .Some("dyn-lint"), .Some("dyn-lint"), .Some("dyn-lint"), .Some("dyn-lint")
+    ]
+
+    // Retiring last keeps identifier while pending/failed, then deactivates on null.
+    c.notify("test/dyn", DynOp { action: "unregister", id: "diag-2" })?
+    let _ = c.pull_diagnostics(uri)?
+    c.respond_error(dyn_reg_id(c, "diag-2")?, -32603, "keep")?
+    let _ = c.pull_workspace_diagnostics()?
+    assert c.state().pull_identifiers.len() == 6 && c.state().pull_identifiers[5] == .Some("dyn-lint")
+
+    c.notify("test/dyn", DynOp { action: "unregister", id: "diag-2" })?
+    c.respond_null(dyn_reg_id(c, "diag-2")?)?
+    assert (try c.pull_diagnostics(uri)) is .Err(.Rejected { code: -32601, .. })
+    assert (try c.pull_workspace_diagnostics()) is .Err(.Rejected { code: -32601, .. })
+    c.shutdown()?
+
+    // Dynamic diagnostics without an identifier preserves None; unchecked empty-string identifier stays Some("").
+    let d_none = dyn_client(pull_id: .None)?
+    d_none.notify("test/dyn", DynOp { action: "register", id: "diag", provider: "diagnostics" })?
+    d_none.respond_null(dyn_reg_id(d_none, "diag")?)?
+    let _ = d_none.pull_diagnostics(uri)?
+    let _ = d_none.pull_workspace_diagnostics()?
+    assert d_none.state().pull_identifiers == [Option<str>.None, .None]
+    d_none.shutdown()?
+
+    let empty_id = TestClient.with_options(
+        Server.new(move DynClientState {}, dyn_handlers(pull_id: .Some(""))?),
+        move TestOptions { profile: .Modern },
+    )?
+    empty_id.open(uri, "test", "f(a, b)")?
+    empty_id.notify("test/dyn", DynOp { action: "register", id: "diag", provider: "diagnostics" })?
+    empty_id.respond_null(dyn_reg_id(empty_id, "diag")?)?
+    let _ = empty_id.pull_diagnostics(uri)?
+    let _ = empty_id.pull_workspace_diagnostics()?
+    assert empty_id.state().pull_identifiers == [.Some(""), .Some("")]
+    empty_id.shutdown()?
+}
+
+test "reports_work_done tracks dynamic options across providers, lifecycle transitions, downlevels and shutdown" {
+    // Mix static Hover with dynamic Completion, SignatureHelp, Diagnostics, SemanticTokens, ExecuteCommand.
+    let c = dyn_client(
+        dynamic: [.Completion, .SignatureHelp, .Diagnostics, .SemanticTokens, .ExecuteCommand],
+        work_done: [.Hover, .Completion, .SignatureHelp, .SemanticTokens, .ExecuteCommand],
+    )?
+    // Static Hover reports work-done immediately; dynamic providers do not until acknowledged.
+    assert c.reports_work_done(.Hover)
+    assert !c.reports_work_done(.Completion) && !c.reports_work_done(.SignatureHelp)
+    assert !c.reports_work_done(.Diagnostics) && !c.reports_work_done(.SemanticTokens)
+    assert !c.reports_work_done(.ExecuteCommand)
+
+    // Register Diagnostics (NOT in work_done_progress): stays false even after acknowledgement.
+    c.notify("test/dyn", DynOp { action: "register", id: "diag", provider: "diagnostics" })?
+    c.respond_null(dyn_reg_id(c, "diag")?)?
+    assert !c.reports_work_done(.Diagnostics)
+
+    // Pending / failed install for Completion stays false; acknowledged install turns true.
+    c.notify("test/dyn", DynOp { action: "register", id: "comp-1", provider: "completion" })?
+    assert !c.reports_work_done(.Completion)
+    c.respond_error(dyn_reg_id(c, "comp-1")?, -32603, "no")?
+    assert !c.reports_work_done(.Completion)
+
+    c.notify("test/dyn", DynOp { action: "register", id: "comp-1", provider: "completion" })?
+    c.respond_null(dyn_reg_id(c, "comp-1")?)?
+    assert c.reports_work_done(.Completion) && !c.reports_work_done(.SignatureHelp)
+    // Verify dynamic completion trigger also works when workDoneProgress is present in registerOptions.
+    let list = c.complete_with("file:///a", pos(0, 1), .Character("."))?.get()?
+    assert list.items[0].detail == .Some(".")
+    let uni = c.complete_with("file:///a", pos(0, 1), .Character("第"))?.get()?
+    assert uni.items[0].detail == .Some("第")
+    for bad in ["@", "", ".."] {
+        assert (try c.complete_with("file:///a", pos(0, 1), .Character(bad.clone()))) is .Err(.Unexpected)
+    }
+
+    // Activate SemanticTokens and ExecuteCommand (via register_commands with empty static fallback).
+    c.notify("test/dyn", DynOp { action: "register", id: "sem", provider: "semantic" })?
+    c.notify("test/dyn", DynOp { action: "register", id: "cmd", provider: "command", commands: ["dyn.run"] })?
+    assert !c.reports_work_done(.SemanticTokens) && !c.reports_work_done(.ExecuteCommand)
+    c.respond_null(dyn_reg_id(c, "sem")?)?
+    assert c.reports_work_done(.SemanticTokens) && !c.reports_work_done(.ExecuteCommand)
+    c.respond_null(dyn_reg_id(c, "cmd")?)?
+    assert c.reports_work_done(.ExecuteCommand)
+
+    // Duplicate registration for Completion + retire one keeps it true; retire second turns it false while others stay true.
+    c.notify("test/dyn", DynOp { action: "register", id: "comp-2", provider: "completion" })?
+    c.respond_null(dyn_reg_id(c, "comp-2")?)?
+    c.notify("test/dyn", DynOp { action: "unregister", id: "comp-1" })?
+    assert c.reports_work_done(.Completion)
+    c.respond_null(dyn_reg_id(c, "comp-1")?)?
+    assert c.reports_work_done(.Completion)
+    c.notify("test/dyn", DynOp { action: "unregister", id: "comp-2" })?
+    assert c.reports_work_done(.Completion)
+    c.respond_null(dyn_reg_id(c, "comp-2")?)?
+    assert !c.reports_work_done(.Completion)
+    assert c.reports_work_done(.Hover) && c.reports_work_done(.SemanticTokens) && c.reports_work_done(.ExecuteCommand)
+
+    // Shutdown drops all active dynamic registrations.
+    c.shutdown()?
+    assert !c.reports_work_done(.SemanticTokens) && !c.reports_work_done(.ExecuteCommand)
+
+    // Editor with dynamicRegistration for rename and codeAction, but WITHOUT prepareSupport or codeActionLiteralSupport:
+    // LSP forbids options objects here, so workDoneProgress is NOT advertised even after acknowledgement.
+    let narrow_caps = r#"{"textDocument":{"rename":{"dynamicRegistration":true},"codeAction":{"dynamicRegistration":true}}}"#
+    let narrow = dyn_client(
+        dynamic: [.Rename, .CodeActions],
+        work_done: [.Rename, .CodeActions],
+        options: TestOptions { capabilities_json: .Some(narrow_caps) },
+        command_fallback: true,
+    )?
+    narrow.notify("test/dyn", DynOp { action: "register", id: "ren", provider: "rename" })?
+    narrow.notify("test/dyn", DynOp { action: "register", id: "act", provider: "actions" })?
+    narrow.respond_null(dyn_reg_id(narrow, "ren")?)?
+    narrow.respond_null(dyn_reg_id(narrow, "act")?)?
+    assert !narrow.reports_work_done(.Rename) && !narrow.reports_work_done(.CodeActions)
+    narrow.shutdown()?
+
+    // Static fallback editor (Standard lacks dynamicRegistration): static capabilities keep triggers, identifier and work-done.
+    let fallback = dyn_client(options: TestOptions { profile: .Standard }, command_fallback: true)?
+    assert fallback.reports_work_done(.Hover) && fallback.reports_work_done(.Completion)
+    assert fallback.reports_work_done(.SignatureHelp) && fallback.reports_work_done(.Diagnostics)
+    assert fallback.signature_help_with("file:///a", pos(0, 2), move SignatureHelpContext { trigger: .Character("(") })?.is_some()
+    let _ = fallback.pull_diagnostics("file:///a")?
+    assert fallback.state().pull_identifiers == [.Some("dyn-lint")]
+    fallback.shutdown()?
+}

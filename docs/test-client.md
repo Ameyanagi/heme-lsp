@@ -47,6 +47,8 @@ test "changing two words after an emoji uses the original positions" {
 ## Read the result
 
 - `messages()` contains the last exchange's notifications and server requests. Read it before the next operation. Use `message.params<T>()?` to decode a payload. A request has an `id` you can pass to `respond`.
+- `partial_results(token)` decodes partial-result `$/progress` payloads for `token`. Work-done notifications, even on a shared token, remain available through `messages()`.
+- `capabilities()` holds the static `initialize` capabilities. `complete_with`, `signature_help_with`, `pull_diagnostics`, `pull_workspace_diagnostics`, and `reports_work_done` also reflect active managed dynamic registrations once acknowledged and until the last registration for that provider retires.
 - `diagnostics(uri)` is `.None` if the operation sent no publication for that URI. An empty published list clears previous diagnostics.
 - A successful request can return `.None`. For example, a hover provider can have nothing to say at the cursor.
 - `TestError.Rejected` carries the protocol code, message and optional data. An unavailable method returns `-32601`. `TestError.Unexpected` covers problems such as an ambiguous fixture, an invalid edit or an undecodable reply.

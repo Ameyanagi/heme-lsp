@@ -31,3 +31,262 @@ test "partial results decode in order and only for their own token" {
     assert later.is_empty()
     c.shutdown()?
 }
+
+@derive(Eq, Show, std.Json)
+priv struct CustomKindPart {
+    kind: str
+    value: u64
+}
+
+priv fn shared_token_references(mut _s: EmptyParams, ctx: Context, _query: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> {
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress(token, "Searching")
+        let _ = try client.progress_report(token, WorkDoneProgressReport { message: .Some("Halfway") })
+    }
+    let found: Vec<Location> = [ctx.document.location(Range { start: pos(0, 0), end: pos(0, 1) })]
+    client.stream(ctx, mut found)
+    .Value(move found)
+}
+
+priv fn custom_kind_partial(mut _s: EmptyParams, _ws: Workspace, _params: CustomParams, mut client: Client) -> CustomReply {
+    let _ = try client.send_partial_result(CustomKindPart { kind: "begin", value: 42 })
+    CustomReply.null()
+}
+
+test "partial_results ignores work-done progress on a shared token without brittle raw JSON sniffing" {
+    let handlers = Handlers<EmptyParams> {
+        references: .Some(shared_token_references)
+        partial_batch_size: 1
+        initialized: .Some({ mut _s, _ws, mut client =>
+            let _ = try client.create_work_done_progress(.String("bg"))
+        })
+        response: .Some({ mut _s, _ws, reply, mut client =>
+            if reply.progress_token is .Some(token) && reply.is_null() {
+                let _ = try client.progress(token, "Indexing")
+            }
+        })
+    }
+    handlers.custom.request("test/custom_kind", custom_kind_partial)?
+    let c = TestClient.with_options(Server.new(move EmptyParams {}, move handlers), move TestOptions { profile: .Modern })?
+    let bg_create = c.messages()[0].id.get()?
+    c.open("file:///a", "text", "hello")?
+
+    // 1. Same token supplied for both workDoneToken and partialResultToken: work owns the token.
+    for shared in [ProgressToken.String("shared"), .Integer(9)] {
+        c.next_request(move TestRequestOptions {
+            work_done_token: .Some(shared.clone()), partial_result_token: .Some(shared.clone())
+        })?
+        let refs = c.references("file:///a", position: pos(0, 0))?.get()?
+        assert refs.len() == 1
+        // Work-done begin/report/end notifications are still visible in messages().
+        assert c.messages().len() == 3
+        // partial_results must neither fail to decode work-done frames nor return them as JsonValue.
+        let typed_pages: Vec<Vec<Location>> = c.partial_results(shared.clone())?
+        let raw_pages: Vec<JsonValue> = c.partial_results(shared.clone())?
+        assert typed_pages.is_empty() && raw_pages.is_empty()
+    }
+
+    // 2. Distinct int/string tokens (7 vs "7"): work owns 7, partial results stream on "7".
+    c.next_request(move TestRequestOptions {
+        work_done_token: .Some(.Integer(7)), partial_result_token: .Some(.String("7"))
+    })?
+    let rest = c.references("file:///a", position: pos(0, 0))?.get()?
+    assert rest.is_empty()
+    let streamed: Vec<Vec<Location>> = c.partial_results(.String("7"))?
+    let work_only_typed: Vec<Vec<Location>> = c.partial_results(.Integer(7))?
+    let work_only_raw: Vec<JsonValue> = c.partial_results(.Integer(7))?
+    assert streamed.len() == 1 && streamed[0].len() == 1
+    assert work_only_typed.is_empty() && work_only_raw.is_empty()
+
+    // 3. Server-created work-done stream ("bg"): acknowledgement emits begin; passing "bg" as
+    // partialResultToken while active never leaks work-done notifications as partial results;
+    // cancelling "bg" emits end (also ignored by partial_results), and reusing "bg" later works.
+    c.respond_null(bg_create)?
+    assert c.messages().len() == 1 && c.messages()[0].method == "$$/progress"
+    let bg_begin: Vec<JsonValue> = c.partial_results(.String("bg"))?
+    assert bg_begin.is_empty()
+
+    c.cancel_progress(.String("bg"))?
+    assert c.messages().len() == 1 && c.messages()[0].method == "$$/progress"
+    let bg_end: Vec<JsonValue> = c.partial_results(.String("bg"))?
+    assert bg_end.is_empty()
+
+    // After the server-created stream ends, "bg" is free to carry genuine partial results.
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.String("bg")) })?
+    let reused_rest = c.references("file:///a", position: pos(0, 0))?.get()?
+    let reused_pages: Vec<Vec<Location>> = c.partial_results(.String("bg"))?
+    assert reused_rest.is_empty() && reused_pages.len() == 1
+
+    // 4. Genuine custom partial result whose payload happens to have {"kind":"begin"} is preserved.
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.String("custom-kind")) })?
+    let _ = c.request("test/custom_kind", EmptyParams {})?
+    let parts: Vec<CustomKindPart> = c.partial_results(.String("custom-kind"))?
+    assert parts == [CustomKindPart { kind: "begin", value: 42 }]
+
+    c.shutdown()?
+}
+
+priv fn active_bg_references(mut _s: EmptyParams, ctx: Context, _query: ReferenceParams, mut client: Client)
+    -> Answer<Vec<Location>> {
+    let _ = try client.progress_report(.String("bg"), WorkDoneProgressReport { message: .Some("Tick") })
+    let found: Vec<Location> = [ctx.document.location(Range { start: pos(0, 0), end: pos(0, 1) })]
+    client.stream(ctx, mut found)
+    .Value(move found)
+}
+
+priv fn roundtrip_progress_cmd(mut _s: EmptyParams, _ws: Workspace, params: ExecuteCommandParams, mut client: Client)
+    -> RoundTrip<EmptyParams> {
+    if client.work_done_token() is .Some(token) {
+        let _ = try client.progress(token, "Roundtrip start")
+    }
+    if client.partial_result_token().is_some() {
+        let _ = try client.send_partial_result(CustomKindPart { kind: "begin", value: 1 })
+    }
+    let .Ok(req_id) = try client.send_request("rt/confirm", EmptyParams {}) else {
+        return .Reply(CustomReply.error(-32603, "Cannot send editor call"))
+    }
+    if params.command == "rt.timeout" { let _ = client.set_timeout(req_id, 500) }
+    RoundTrip.wait(req_id, { mut _s, _ws, reply, _state, mut client =>
+        if client.work_done_token() is .Some(token) {
+            let msg = if reply.timed_out() { "Timed out" } else { "Resumed" }
+            let _ = try client.progress_report(token, WorkDoneProgressReport { message: .Some(msg) })
+        }
+        if client.partial_result_token().is_some() {
+            let _ = try client.send_partial_result(CustomKindPart { kind: "end", value: 2 })
+        }
+        .Reply(CustomReply.value("done"))
+    })
+}
+
+test "partial_results excludes work-done progress across initialize, active server streams and roundtrips" {
+    // 1. Initialize work_done_token notifications are excluded from partial_results.
+    let init_handlers = Handlers<EmptyParams> {
+        initialize: .Some({ mut _s, _ws, mut _reply, mut client =>
+            if client.work_done_token() is .Some(token) { let _ = try client.progress(token, "Booting") }
+            .Ok(())
+        })
+    }
+    let booted = TestClient.with_options(Server.new(move EmptyParams {}, move init_handlers),
+        move TestOptions { work_done_token: .Some(.String("boot")) })?
+    assert booted.messages().len() == 2
+    let boot_parts: Vec<JsonValue> = booted.partial_results(.String("boot"))?
+    assert boot_parts.is_empty()
+    booted.shutdown()?
+
+    // 2. Active server-created stream colliding with partialResultToken, and rejected creation freeing token.
+    let handlers = Handlers<EmptyParams> {
+        references: .Some(active_bg_references)
+        partial_batch_size: 1
+        initialized: .Some({ mut _s, _ws, mut client =>
+            let _ = try client.create_work_done_progress(.String("bg"))
+            let _ = try client.create_work_done_progress(.String("denied"))
+        })
+        response: .Some({ mut _s, _ws, reply, mut client =>
+            if reply.progress_token is .Some(token) && reply.is_null() {
+                let _ = try client.progress(token, "Background")
+            }
+        })
+        project: ProjectHandlers<EmptyParams> {
+            commands: ["rt.run", "rt.timeout"]
+            execute_command_roundtrip: .Some(roundtrip_progress_cmd)
+        }
+    }
+    let c = TestClient.with_options(Server.new(move EmptyParams {}, move handlers), move TestOptions { profile: .Modern })?
+    let bg_id = c.messages()[0].id.get()?
+    let denied_id = c.messages()[1].id.get()?
+    c.open("file:///a", "text", "hello")?
+
+    c.respond_null(bg_id)?
+    c.respond_error(denied_id, -32603, "refused")?
+
+    // Passing active work token "bg" as partialResultToken: server reports on "bg" and returns full reply.
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.String("bg")) })?
+    let refs = c.references("file:///a", position: pos(0, 0))?.get()?
+    assert refs.len() == 1 && c.messages().len() == 1 && c.messages()[0].method == "$$/progress"
+    let bg_typed: Vec<Vec<Location>> = c.partial_results(.String("bg"))?
+    let bg_raw: Vec<JsonValue> = c.partial_results(.String("bg"))?
+    assert bg_typed.is_empty() && bg_raw.is_empty()
+
+    // Rejected creation "denied" was freed and can carry genuine partial results immediately.
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.String("denied")) })?
+    let rest = c.references("file:///a", position: pos(0, 0))?.get()?
+    let denied_pages: Vec<Vec<Location>> = c.partial_results(.String("denied"))?
+    assert rest.is_empty() && denied_pages.len() == 1
+
+    // 3. Roundtrip with shared token: work owns it across both suspension and resumption.
+    c.next_request(move TestRequestOptions {
+        work_done_token: .Some(.String("rt")), partial_result_token: .Some(.String("rt"))
+    })?
+    let shared_req = c.start_execute_command(ExecuteCommandParams { command: "rt.run" })?
+    let shared_ask = c.messages()[1].id.get()?
+    let start_raw: Vec<JsonValue> = c.partial_results(.String("rt"))?
+    assert c.messages()[0].method == "$$/progress" && start_raw.is_empty()
+    c.respond_null(shared_ask)?
+    let resume_raw: Vec<JsonValue> = c.partial_results(.String("rt"))?
+    assert c.messages().len() == 2 && resume_raw.is_empty()
+    assert c.take_response(shared_req)?.decode<str>()? == "done"
+
+    // 4. Roundtrip with distinct work and partial tokens: custom kind-bearing partial results survive both phases.
+    c.next_request(move TestRequestOptions {
+        work_done_token: .Some(.String("rt-w")), partial_result_token: .Some(.String("rt-p"))
+    })?
+    let split_req = c.start_execute_command(ExecuteCommandParams { command: "rt.run" })?
+    let split_ask = c.messages()[2].id.get()?
+    let p1: Vec<CustomKindPart> = c.partial_results(.String("rt-p"))?
+    let w1: Vec<JsonValue> = c.partial_results(.String("rt-w"))?
+    assert p1 == [CustomKindPart { kind: "begin", value: 1 }] && w1.is_empty()
+    c.respond_null(split_ask)?
+    let p2: Vec<CustomKindPart> = c.partial_results(.String("rt-p"))?
+    let w2: Vec<JsonValue> = c.partial_results(.String("rt-w"))?
+    assert p2 == [CustomKindPart { kind: "end", value: 2 }] && w2.is_empty()
+    assert c.take_response(split_req)?.decode<str>()? == "done"
+
+    // 5. Timed-out roundtrip with shared token also marks resumed work-done progress accurately.
+    c.next_request(move TestRequestOptions {
+        work_done_token: .Some(.String("rt-t")), partial_result_token: .Some(.String("rt-t"))
+    })?
+    let to_req = c.start_execute_command(ExecuteCommandParams { command: "rt.timeout" })?
+    let to_ask = c.messages()[1].id.get()?
+    c.timeout(to_ask)?
+    let to_raw: Vec<JsonValue> = c.partial_results(.String("rt-t"))?
+    assert to_raw.is_empty() && c.take_response(to_req)?.decode<str>()? == "done"
+
+    c.shutdown()?
+}
+
+test "a completed background work token can name a custom page later in the same batch" {
+    let handlers = Handlers<EmptyParams> {
+        initialized: .Some({ mut _s, _ws, mut client =>
+            let _ = try client.create_work_done_progress(.String("again"))
+        })
+        response: .Some({ mut _s, _ws, reply, mut client =>
+            if reply.progress_token is .Some(t) && reply.is_null() {
+                let _ = try client.progress(t, "Checking")
+                let _ = try client.progress_end(t, .None)
+                let _ = try client.send_notification("$$/progress", ProgressParams<u64> { token: t.clone(), value: 42 })
+            }
+        })
+    }
+    let c = TestClient.with_options(Server.new(move EmptyParams {}, move handlers), move TestOptions { profile: .Modern })?
+    let id = c.messages()[0].id.get()?
+    c.respond_null(id)?
+    assert c.messages().len() == 3
+    let pages: Vec<u64> = c.partial_results(.String("again"))?
+    assert pages == [42u64]
+}
+
+@tag("native")
+test "tracking work in TestClient does not copy a large notification to look for tokens" {
+    let c = TestClient.new(Server.new(move EmptyParams {}, move Handlers<EmptyParams> {}))?
+    let server = c.server.clone()
+    let raw = OPEN.replace("hello", "Token".repeat(40000))
+    let start = std.perf.heap_bytes()
+    let _ = server.handle(raw)?
+    let direct = std.perf.heap_bytes() - start
+    let mark = std.perf.heap_bytes()
+    let _ = test_exchange(mut c.server, mut c.messages, mut c.started, raw, .None)?
+    let cost = std.perf.heap_bytes() - mark
+    assert c.messages().is_empty()
+    assert cost <= direct + 1024
+}

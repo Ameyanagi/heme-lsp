@@ -7,23 +7,32 @@ pub fn TestClient.send_progress<S: std.Storable, T: std.Json>(mut c: TestClient<
 }
 
 /// The partial results that the last request sent for this token, one value
-/// per message. An editor appends the parts of a list in this order. Annotate
-/// the type, as in `let pages: Vec<Vec<heme.Location>> = c.partial_results(token)?`.
+/// per message. Work-done progress notifications on a shared or active work
+/// token are available through messages(). An editor appends the
+/// parts of a list in this order. Annotate the type, as in
+/// `let pages: Vec<Vec<heme.Location>> = c.partial_results(token)?`.
 pub fn TestClient.partial_results<S: std.Storable, T: std.Json + std.Storable>(c: TestClient<S>, token: ProgressToken)
     -> Vec<T> fails { TestError } {
     let parts: Vec<T> = []
     for message in c.messages {
-        if message.method != "$$/progress" { continue }
+        if message.method != "$$/progress" || message.work_done { continue }
         let progress = message.params<ProgressParams<JsonValue>>()?
         if progress.token == token { parts.push(decode_test<T>(progress.value.raw)?) }
     }
     parts
 }
 
-/// Whether the server marked this capability with workDoneProgress, so that an
-/// editor may show progress for its requests. See Handlers.work_done_progress.
+/// Whether the server currently advertises workDoneProgress for this
+/// capability, either statically from initialize or through an active
+/// managed dynamic registration. See Handlers.work_done_progress.
 pub fn TestClient.reports_work_done<S: std.Storable>(c: TestClient<S>, provider: WorkDoneProvider) -> bool {
-    c.work_done.contains(provider)
+    if c.work_done.contains(provider) { return true }
+    for offer in c.server.client.providers.values_view() {
+        if offer.active > 0 && provider_spec(offer.provider).progress == .Some(provider) {
+            return client_flag(std.json.Cursor.new(offer.options), "workDoneProgress")
+        }
+    }
+    false
 }
 
 /// Press the cancel button of a progress display. This names a progress token
@@ -31,4 +40,50 @@ pub fn TestClient.reports_work_done<S: std.Storable>(c: TestClient<S>, provider:
 /// stream is still open. To cancel a request, see TestClient.next_request.
 pub fn TestClient.cancel_progress<S: std.Storable>(mut c: TestClient<S>, token: ProgressToken) fails { TestError } {
     c.notify("window/workDoneProgress/cancel", WorkDoneParams { token: token.clone() })?
+}
+
+// Capture ownership before dispatch, when a reply, cancellation or timeout
+// can still name a stream that will be gone when the batch is inspected.
+priv struct TestWork {
+    live: Set<ProgressToken>
+    request: Option<[u8]> = .None
+}
+
+priv fn live_test_work<S: std.Storable>(server: Server<S>) -> Set<ProgressToken> from {} {
+    let live = Set.new<ProgressToken>()
+    for i in 0..server.client.work.len() {
+        // Held reserves either kind of token. Only a waiting request's
+        // work token belongs to this set.
+        if server.client.work.values_view()[i] is .Held { continue }
+        let _ = live.insert(server.client.work.keys_view()[i].clone())
+    }
+    for waiter in server.waiting.values_view() {
+        if waiter.tokens.work is .Some(token) { let _ = live.insert(token.clone()) }
+    }
+    live
+}
+
+// Read the request's proposed work token only if it actually sent progress.
+// A typed TestClient exchange contains exactly one JSON-RPC message.
+priv fn test_work_done(mut work: TestWork, params: str) -> bool {
+    if work.request is .Some(bytes) {
+        let message = std.json.Cursor.new(bytes)
+        if (try message.field("id")).is_ok() && (try message.field("method")).is_ok() &&
+            (try message.field("params")) is .Ok(input) &&
+            (progress_token(input, "workDoneToken") ?? .None) is .Some(token) {
+            let _ = work.live.insert(move token)
+        }
+        work.request = .None
+    }
+    if work.live.is_empty() { return false }
+    let fields = std.json.Cursor.new(params)
+    let .Some(token) = progress_token(fields, "token") ?? .None else { return false }
+    if !work.live.contains(token) { return false }
+    // A custom page can have a field called kind. Only interpret it on a
+    // token reserved for work. An end frees that token immediately.
+    let .Ok(value) = try fields.field("value") else { return false }
+    let .Ok(kind) = try value.field("kind") else { return false }
+    let .Ok(name) = try kind.as_str() else { return false }
+    if name == "end" { let _ = work.live.remove(token); return true }
+    name == "begin" || name == "report"
 }
