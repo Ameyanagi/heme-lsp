@@ -22,6 +22,8 @@ Review the lock file diff and work through the table. Run `blood test` once the 
 | A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` before computing edits. Editors that accept action literals can now receive commands even without versioned edits. |
 | `resolve_code_action` returns `Answer<WorkspaceEdit>` | Return `Answer<ActionResolution>` and wrap the edit in `.Edit`. See [below](#update-the-action-resolver) |
 | A `match` lists every `DeferredField` | Handle `.ActionCommand` or add a `_` case |
+| `capabilities().symbols` contains a boolean | Test `.is_some()` for availability and read the optional `label` from `DocumentSymbolProvider`. See [symbol options](symbols.md) |
+| `FormattingOptions` could be copied implicitly | Most callbacks still borrow the options. Use `options.clone()` to put the same options into two owned `RangesFormattingParams`. See [custom formatting options](editing.md) |
 | `capabilities().notebooks` compares `selector[0].notebook` with a string | Compare with `.Some(.Type("lab"))`. The field also holds [notebook filters](notebooks.md#select-by-scheme-pattern-or-cell-language). |
 | A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
 
@@ -76,7 +78,7 @@ priv fn finish(mut state: Index, ctx: heme.Context, action: heme.DeferredAction,
 .Value(ctx.document.edit(range, "x"))         // now .Value(.Edit(ctx.document.edit(range, "x")))
 ```
 
-Offers made with `CodeAction.deferred` and `deferred_for` need no change. They still promise an edit. [Deferred commands](resolution.md#defer-an-actions-edit-or-command) are optional.
+The Standard and Modern test profiles now advertise command resolution as well as edit resolution. Offers made with `CodeAction.deferred` and `deferred_for` need no change. They still promise an edit. [Deferred commands](resolution.md#defer-an-actions-edit-or-command) are optional.
 
 Update the calls in your tests too.
 
