@@ -117,6 +117,65 @@ test "project invalid searches and resolve inputs never reach providers" {
     assert project_test_error(s.handle(resolve.replace("gone", "invalid"))?)? == -32603
 }
 
+test "project resolve keeps a range the editor already has when the provider has nothing to add" {
+    let s = project_test_symbols()
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    let span = r#"{"start":{"line":4,"character":1},"end":{"line":5,"character":0}}"#
+    let params = r#"{"name":"known","kind":5,"tags":[1],"containerName":"m","location":{"uri":"mem:a","range":SPAN},"data":null}"#
+        .replace("SPAN", span)
+    let call = project_test_request("workspaceSymbol/resolve", params)
+    let reply = s.handle(call)?
+    let symbol = project_test_result(reply)?
+    assert symbol.field("name")?.as_str()? == "known" && symbol.field("containerName")?.as_str()? == "m"
+    assert symbol.field("tags")?.decode<Vec<SymbolTag>>()? == [SymbolTag.Deprecated]
+    assert symbol.field("location")?.field("uri")?.as_str()? == "mem:a"
+    assert symbol.field("location")?.field("range")?.raw()?.to_str()? == span
+    symbol.field("data")?.as_null()?
+    assert s.service.visited == ["mem:a"]
+    // Only .Empty means no change. A provider's failure or bad range still counts.
+    assert project_test_error(s.handle(call.replace("known", "error"))?)? == -32801
+    assert project_test_error(s.handle(call.replace("known", "invalid"))?)? == -32603
+    let updated = s.handle(call.replace(r#""data":null"#, r#""data":{"mode":"new"}"#))?
+    assert project_test_result(updated)?.decode<WorkspaceSymbol>()?.location.range.get()?.start.line == 2
+    // The kind and tags still follow this editor's capabilities.
+    let limited = project_test_symbols()
+    let _ = limited.handle(PROJECT_INIT.replace(r#""tagSupport":{"valueSet":[1]},"#, ""))?
+    let _ = limited.handle(READY)?
+    let plain = limited.handle(call.replace(r#""kind":5"#, r#""kind":26"#))?
+    assert project_test_result(plain)?.get_field("tags")?.is_none()
+    assert project_test_result(plain)?.field("kind")?.as_u64()? == symbol_number(legacy_symbol(.TypeParameter))
+}
+
+test "project symbols can point into an open document with an unusual URI" {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        workspace_symbols: .Some({ mut _s, workspace, params =>
+            let .Some(doc) = workspace.documents.get("untitled:my draft") else {
+                return Answer.Value([WorkspaceSymbol.deferred("closed", .File, "untitled:my draft")])
+            }
+            if params.query == "other" {
+                return Answer.Value([WorkspaceSymbol.deferred("other", .File, "untitled:other draft")])
+            }
+            let .Some(range) = doc.range(0, 1) else { return Answer.Empty }
+            Answer.Value([WorkspaceSymbol.at("h", .File, move doc.location(range))])
+        })
+        resolve_workspace_symbol: .Some({ mut _s, _w, _symbol => Answer.Empty })
+    } }
+    let s = Server.new(move Index {}, move handlers)
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    let search = project_test_request("workspace/symbol", r#"{"query":""}"#)
+    assert project_test_error(s.handle(search)?)? == -32603
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:my draft"))?
+    let found = s.handle(search)?
+    let raw = project_test_result(found)?.index(0)?.raw()?.to_str()?
+    let resolved = s.handle(project_test_request("workspaceSymbol/resolve", raw))?
+    assert project_test_result(resolved)?.field("location")?.field("uri")?.as_str()? == "untitled:my draft"
+    assert project_test_error(s.handle(search.replace(r#""query":"""#, r#""query":"other""#))?)? == -32603
+    let other = project_test_request("workspaceSymbol/resolve", raw.replace("my draft", "other draft"))
+    assert project_test_error(s.handle(other)?)? == -32602
+}
+
 test "project symbols require a search provider and never emit an unresolvable location" {
     let resolver = Handlers<Index> { project: ProjectHandlers { resolve_workspace_symbol: .Some(project_test_resolve) } }
     let s = Server.new(move Index {}, move resolver)
