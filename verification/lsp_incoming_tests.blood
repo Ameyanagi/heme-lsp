@@ -1,0 +1,726 @@
+namespace conformance
+
+// Independent public-API wire tests for the eight incoming LSP 3.18 methods
+// outside Tower 0.23.0's 67-method inventory:
+//   Requests:      textDocument/inlineCompletion, textDocument/rangesFormatting,
+//                  workspace/textDocumentContent
+//   Notifications: window/workDoneProgress/cancel, exit, $/setTrace,
+//                  $/cancelRequest, $/progress
+
+priv const INCOMING_OPEN: str = r#"{"textDocument":{"uri":"file:///incoming.txt","languageId":"text","version":1,"text":"alpha beta\nsecond"}}"#
+
+priv struct IncomingState {
+    calls: Vec<str> = []
+}
+
+@derive(Eq, Show)
+priv enum IncomingReply {
+    Result { value: std.json.Value }
+    Error { code: i64 }
+    Malformed
+}
+
+priv struct IncomingSession {
+    server: heme.Server<IncomingState>
+    capabilities: std.json.Value = .Null
+    next_id: i64 = 0
+}
+
+priv fn incoming_at(root: std.json.Value, path: str) -> Option<std.json.Value> from {} {
+    let value = root.clone()
+    for part in path.split(".") {
+        let next: std.json.Value = if value.is_array() {
+            value.at_view((try part.parse_u64()).ok()?)?.to_owned()
+        } else {
+            value.get_view(part)?.to_owned()
+        }
+        value = move next
+    }
+    .Some(value)
+}
+
+priv fn incoming_wire(id: str, method: str, params: str) -> str {
+    let body = r#"{"jsonrpc":"2.0","#
+    if !id.is_empty() { body.push(r#""id":ID,"#.replace("ID", id)) }
+    body.push(r#""method":"METHOD""#.replace("METHOD", method))
+    if !params.is_empty() { body.push(r#","params":PARAMS"#.replace("PARAMS", params)) }
+    body.push("}")
+    body
+}
+
+priv fn incoming_bytes(body: str) -> std.bytes.Bytes {
+    std.bytes.Bytes.from_vec(std.bytes.of_str(body))
+}
+
+priv fn incoming_parse_reply(body: [u8], expected_id: str) -> IncomingReply from {} fails { std.json.Bad } {
+    let msg = std.json.Value.parse_bytes(body)?
+    let want_id = std.json.Value.parse(expected_id)?
+    if !msg.is_object() || msg.len() != 3 { return .Malformed }
+    if msg.get_view("jsonrpc") != .Some(.Str("2.0")) { return .Malformed }
+    if msg.get_view("id") != .Some(want_id) { return .Malformed }
+    if msg.get_view("method").is_some() { return .Malformed }
+    if msg.get_view("result") is .Some(value) {
+        if msg.get_view("error").is_some() { return .Malformed }
+        return .Result(value.to_owned())
+    }
+    let .Some(code) = incoming_at(msg, "error.code") else { return .Malformed }
+    let .Some(message) = incoming_at(msg, "error.message") else { return .Malformed }
+    if (message.as_str() ?? "").is_empty() { return .Malformed }
+    .Error(code.as_i64() ?? 0)
+}
+
+priv fn incoming_is_log(body: [u8], expected: str) -> bool fails { std.json.Bad } {
+    let msg = std.json.Value.parse_bytes(body)?
+    msg.get_view("jsonrpc") == .Some(.Str("2.0")) &&
+        msg.get_view("id").is_none() &&
+        incoming_at(msg, "method") == .Some(.Str("window/logMessage")) &&
+        incoming_at(msg, "params.message") == .Some(.Str(expected.clone()))
+}
+
+priv fn IncomingSession.next_wire_id(mut s: IncomingSession) -> str {
+    s.next_id += 1
+    if s.next_id % 2 == 0 { "${s.next_id}" } else { "\"inc/${s.next_id}\"" }
+}
+
+priv fn IncomingSession.send(mut s: IncomingSession, id: str, method: str, params: str) -> Vec<std.bytes.Bytes> from {}
+    fails { heme.ProtocolError } {
+    s.server.handle(incoming_wire(id, method, params))?
+}
+
+priv fn IncomingSession.ask_id(mut s: IncomingSession, id: str, method: str, params: str) -> IncomingReply from {}
+    fails { heme.ProtocolError, std.json.Bad } {
+    let messages = s.send(id, method, params)?
+    if messages.len() != 1 { return .Malformed }
+    incoming_parse_reply(messages[0], id)?
+}
+
+priv fn IncomingSession.ask(mut s: IncomingSession, method: str, params: str) -> IncomingReply from {}
+    fails { heme.ProtocolError, std.json.Bad } {
+    let id = s.next_wire_id()
+    s.ask_id(id, method, params)?
+}
+
+priv fn IncomingSession.ask_logged(mut s: IncomingSession, id: str, method: str, params: str, expected_log: str)
+    -> IncomingReply from {} fails { heme.ProtocolError, std.json.Bad } {
+    let messages = s.send(id, method, params)?
+    if messages.len() != 2 || !incoming_is_log(messages[0], expected_log)? { return .Malformed }
+    incoming_parse_reply(messages[1], id)?
+}
+
+priv fn IncomingSession.calls(mut s: IncomingSession) -> Vec<str> from {} fails { heme.ProtocolError, std.json.Bad } {
+    let .Result(value) = s.ask("incoming/calls", "")? else { return ["unavailable"] }
+    std.json.decode<Vec<str>>(value.encode())?
+}
+
+// Custom inspection helpers (no initialize hook anywhere in this file).
+priv fn incoming_calls_cb(mut st: IncomingState, _w: heme.Workspace, _p: heme.CustomParams, mut _c: heme.Client)
+    -> heme.CustomReply {
+    heme.CustomReply.value(std.mem.replace(mut st.calls, move []))
+}
+
+priv fn incoming_trace_cb(mut _st: IncomingState, _w: heme.Workspace, _p: heme.CustomParams, mut client: heme.Client)
+    -> heme.CustomReply {
+    let _ = try client.log_trace("step", .Some("detail"))
+    heme.CustomReply.null()
+}
+
+@derive(std.Json)
+priv struct IncomingWorkArg { token: heme.ProgressToken }
+
+priv fn incoming_start_work_cb(mut _st: IncomingState, _w: heme.Workspace, params: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let .Ok(arg) = try params.decode<IncomingWorkArg>() else {
+        return heme.CustomReply.error(-32602, "Expected progress token")
+    }
+    match try client.create_work_done_progress(arg.token) {
+        .Ok(id) => heme.CustomReply.value(id),
+        .Err(_) => heme.CustomReply.error(-32803, "Unable to create progress"),
+    }
+}
+
+priv fn incoming_session(move handlers: heme.Handlers<IncomingState>, client_caps: str, open_doc: bool)
+    -> IncomingSession from {} needs { std.test.Asserts } fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    handlers.custom_request("incoming/calls", incoming_calls_cb)?
+    handlers.custom_request("incoming/trace", incoming_trace_cb)?
+    handlers.custom_request("incoming/startWork", incoming_start_work_cb)?
+    let s = IncomingSession { server: heme.Server.new(move IncomingState {}, move handlers) }
+    let reply = s.ask_id("0", "initialize", r#"{"capabilities":CAPS}"#.replace("CAPS", client_caps))?
+    let .Result(value) = reply else {
+        std.test.fail_msg("initialize failed")
+        return s
+    }
+    s.capabilities = incoming_at(value, "capabilities") ?? .Null
+    assert s.capabilities.is_object()
+    assert s.send("", "initialized", "{}")?.is_empty()
+    if open_doc {
+        assert s.send("", "textDocument/didOpen", INCOMING_OPEN)?.is_empty()
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 1. textDocument/inlineCompletion (trailing mut Client)
+// ---------------------------------------------------------------------------
+
+priv fn incoming_inline(mut st: IncomingState, ctx: heme.Context, input: heme.InlineCompletionParams,
+    mut client: heme.Client) -> heme.Answer<heme.InlineCompletionList> {
+    let kind = if input.trigger is .Automatic { "auto" } else { "invoked" }
+    let tag = "inline:$kind:${input.position.line}:${input.position.character}"
+    if input.selected is .Some(info) { tag.push(":${info.text}") }
+    st.calls.push(tag.clone())
+    client.log_message(.Info, tag)
+    let prefix = ctx.line_prefix(input.position) ?? ""
+    let snippet = heme.InlineCompletionItem.snippet("${prefix}_done$$0")
+    snippet.range = .Some(heme.Range { start: input.position, end: input.position })
+    .Value(heme.InlineCompletionList { items: [heme.InlineCompletionItem.text(" world"), move snippet] })
+}
+
+test "textDocument/inlineCompletion dispatches with client, capability, validation and silence" {
+    let valid_auto = r#"{"textDocument":{"uri":"file:///incoming.txt"},"position":{"line":0,"character":5},"context":{"triggerKind":2}}"#
+    let valid_sel = r#"{"textDocument":{"uri":"file:///incoming.txt"},"position":{"line":0,"character":5},"context":{"triggerKind":1,"selectedCompletionInfo":{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}},"text":"alpha"}}}"#
+
+    let s = incoming_session(heme.Handlers<IncomingState> { inline_completion: .Some(incoming_inline) }, "{}", true)?
+    assert incoming_at(s.capabilities, "inlineCompletionProvider") == .Some(.Bool(true))
+    assert incoming_at(s.capabilities, "completionProvider").is_none()
+
+    // String ID + trailing mut Client notification before the single reply.
+    let .Result(auto_res) = s.ask_logged("\"ic/1\"", "textDocument/inlineCompletion", valid_auto, "inline:auto:0:5")? else {
+        std.test.fail_msg("expected inlineCompletion result")
+        return
+    }
+    assert incoming_at(auto_res, "items.0.insertText") == .Some(.Str(" world"))
+    assert incoming_at(auto_res, "items.1.insertText.kind") == .Some(.Str("snippet"))
+    assert incoming_at(auto_res, "items.1.insertText.value") == .Some(.Str("alpha_done$0"))
+
+    // Integer ID + selectedCompletionInfo.
+    let .Result(sel_res) = s.ask_logged("7", "textDocument/inlineCompletion", valid_sel, "inline:invoked:0:5:alpha")? else {
+        std.test.fail_msg("expected selected inlineCompletion result")
+        return
+    }
+    assert incoming_at(sel_res, "items.0.insertText") == .Some(.Str(" world"))
+    assert s.calls()? == ["inline:auto:0:5", "inline:invoked:0:5:alpha"]
+
+    // Invalid params reject with -32602 before calling the provider.
+    for bad in [
+        "", "{}", "[]",
+        r#"{"textDocument":{"uri":"file:///incoming.txt"},"position":{"line":0,"character":0}}"#,
+        r#"{"textDocument":{"uri":"file:///incoming.txt"},"position":{"line":0,"character":0},"context":{"triggerKind":9}}"#,
+        r#"{"textDocument":{"uri":"file:///incoming.txt"},"position":{"line":99,"character":0},"context":{"triggerKind":1}}"#,
+        r#"{"textDocument":{"uri":"   "},"position":{"line":0,"character":0},"context":{"triggerKind":1}}"#
+    ] {
+        assert s.ask("textDocument/inlineCompletion", bad)? == .Error(-32602)
+    }
+    // Unopened document answers with null without calling the provider.
+    assert s.ask("textDocument/inlineCompletion",
+        r#"{"textDocument":{"uri":"file:///missing.txt"},"position":{"line":0,"character":0},"context":{"triggerKind":1}}"#)? == .Result(.Null)
+
+    // Wrong message kind: notification is silent and never reaches the provider.
+    assert s.send("", "textDocument/inlineCompletion", valid_auto)?.is_empty()
+    assert s.calls()?.is_empty()
+
+    // Unregistered provider: capability absent, -32601 before parameter parsing.
+    let off = incoming_session(heme.Handlers<IncomingState> {}, "{}", true)?
+    assert incoming_at(off.capabilities, "inlineCompletionProvider").is_none()
+    assert off.ask("textDocument/inlineCompletion", valid_auto)? == .Error(-32601)
+    assert off.ask("textDocument/inlineCompletion", "{}")? == .Error(-32601)
+    assert off.ask("textDocument/inlineCompletion", "")? == .Error(-32601)
+}
+
+// ---------------------------------------------------------------------------
+// 2. textDocument/rangesFormatting (trailing mut Client)
+// ---------------------------------------------------------------------------
+
+priv fn incoming_one_range(mut st: IncomingState, _ctx: heme.Context, span: heme.Range, _opts: heme.FormattingOptions,
+    mut client: heme.Client) -> heme.Answer<Vec<heme.TextEdit>> {
+    st.calls.push("single")
+    client.log_message(.Info, "single")
+    .Value([heme.TextEdit { range: span, new_text: "ONE" }])
+}
+
+priv fn incoming_ranges(mut st: IncomingState, _ctx: heme.Context, input: heme.RangesFormattingParams,
+    mut client: heme.Client) -> heme.Answer<Vec<heme.TextEdit>> {
+    let tag = "ranges:${input.ranges.len()}:${input.options.tab_size}:${input.options.insert_spaces}"
+    st.calls.push(tag.clone())
+    client.log_message(.Info, tag)
+    let edits: Vec<heme.TextEdit> = []
+    for span in input.ranges { edits.push(heme.TextEdit { range: span, new_text: "FMT" }) }
+    .Value(move edits)
+}
+
+test "textDocument/rangesFormatting negotiates capability, dispatches with client and validates" {
+    let ranges_caps = r#"{"textDocument":{"rangeFormatting":{"rangesSupport":true}}}"#
+    let valid_two = r#"{"textDocument":{"uri":"file:///incoming.txt"},"ranges":[{"start":{"line":0,"character":6},"end":{"line":0,"character":10}},{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}],"options":{"tabSize":2,"insertSpaces":false}}"#
+    let empty_ranges = r#"{"textDocument":{"uri":"file:///incoming.txt"},"ranges":[],"options":{"tabSize":4,"insertSpaces":true}}"#
+
+    let both = heme.Handlers<IncomingState> {
+        range_formatting: .Some(incoming_one_range)
+        ranges_formatting: .Some(incoming_ranges)
+    }
+    let s = incoming_session(both.clone(), ranges_caps, true)?
+    assert incoming_at(s.capabilities, "documentRangeFormattingProvider.rangesSupport") == .Some(.Bool(true))
+
+    // String ID + trailing mut Client log + document-ordered edits.
+    let .Result(edits) = s.ask_logged("\"rf/1\"", "textDocument/rangesFormatting", valid_two, "ranges:2:2:false")? else {
+        std.test.fail_msg("expected rangesFormatting edits")
+        return
+    }
+    assert edits.len() == 2
+    assert incoming_at(edits, "0.range.start.character").get()?.as_i64() == .Some(0)
+    assert incoming_at(edits, "1.range.start.character").get()?.as_i64() == .Some(6)
+    assert incoming_at(edits, "0.newText") == .Some(.Str("FMT"))
+    assert s.calls()? == ["ranges:2:2:false"]
+
+    // Integer ID + empty ranges returns [] without calling the provider.
+    let .Result(none) = s.ask_id("8", "textDocument/rangesFormatting", empty_ranges)? else {
+        std.test.fail_msg("expected empty array for empty ranges")
+        return
+    }
+    assert none.is_array() && none.len() == 0
+    assert s.calls()?.is_empty()
+
+    // Invalid params return -32602 before calling the provider.
+    for bad in [
+        "", "{}", "[]",
+        r#"{"textDocument":{"uri":"file:///incoming.txt"},"options":{"tabSize":2,"insertSpaces":true}}"#,
+        r#"{"textDocument":{"uri":"file:///incoming.txt"},"ranges":[{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}],"options":{"tabSize":0,"insertSpaces":true}}"#,
+        r#"{"textDocument":{"uri":"file:///incoming.txt"},"ranges":[{"start":{"line":0,"character":4},"end":{"line":0,"character":1}}],"options":{"tabSize":2,"insertSpaces":true}}"#,
+        r#"{"textDocument":{"uri":"   "},"ranges":[{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}],"options":{"tabSize":2,"insertSpaces":true}}"#
+    ] {
+        assert s.ask("textDocument/rangesFormatting", bad)? == .Error(-32602)
+    }
+    // Unopened document answers with null without calling the provider.
+    assert s.ask("textDocument/rangesFormatting",
+        r#"{"textDocument":{"uri":"file:///missing.txt"},"ranges":[{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}],"options":{"tabSize":2,"insertSpaces":true}}"#)? == .Result(.Null)
+
+    // Wrong message kind: notification is silent and never calls provider.
+    assert s.send("", "textDocument/rangesFormatting", valid_two)?.is_empty()
+    assert s.calls()?.is_empty()
+
+    // Client without rangesSupport keeps boolean provider and disables rangesFormatting.
+    let no_client_opt = incoming_session(both.clone(), "{}", true)?
+    assert incoming_at(no_client_opt.capabilities, "documentRangeFormattingProvider") == .Some(.Bool(true))
+    assert no_client_opt.ask("textDocument/rangesFormatting", valid_two)? == .Error(-32601)
+    assert no_client_opt.ask("textDocument/rangesFormatting", "{}")? == .Error(-32601)
+    assert no_client_opt.calls()?.is_empty()
+
+    // Unregistered or ranges_formatting without range_formatting is never advertised or dispatched.
+    let partial = heme.Handlers<IncomingState> { ranges_formatting: .Some(incoming_ranges) }
+    for handlers in [heme.Handlers<IncomingState> {}, move partial] {
+        let off = incoming_session(handlers.clone(), ranges_caps, true)?
+        assert incoming_at(off.capabilities, "documentRangeFormattingProvider").is_none()
+        assert off.ask("textDocument/rangesFormatting", valid_two)? == .Error(-32601)
+        assert off.ask("textDocument/rangesFormatting", "")? == .Error(-32601)
+        assert off.calls()?.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. workspace/textDocumentContent (trailing mut Client)
+// ---------------------------------------------------------------------------
+
+priv fn incoming_vdoc(mut st: IncomingState, _w: heme.Workspace, params: heme.TextDocumentContentParams,
+    mut client: heme.Client) -> heme.Answer<heme.TextDocumentContentResult> {
+    let scheme = (params.scheme() ?? "?").to_owned()
+    let tag = "vdoc:$scheme:${params.uri}"
+    st.calls.push(tag.clone())
+    client.log_message(.Info, tag)
+    if params.uri == "mem:missing" { return .Empty }
+    .Value(heme.TextDocumentContentResult { text: "content for ${params.uri}" })
+}
+
+test "workspace/textDocumentContent negotiates schemes, dispatches with client and validates" {
+    let vdoc_caps = r#"{"workspace":{"textDocumentContent":{}}}"#
+    let provider = heme.TextDocumentContentProvider<IncomingState> {
+        schemes: ["virtual", "mem"]
+        run: incoming_vdoc
+    }
+    let with_vdoc = heme.Handlers<IncomingState> {
+        project: heme.ProjectHandlers<IncomingState> { text_document_content: .Some(provider) }
+    }
+    let s = incoming_session(with_vdoc.clone(), vdoc_caps, false)?
+    assert incoming_at(s.capabilities, "workspace.textDocumentContent.schemes.0") == .Some(.Str("virtual"))
+    assert incoming_at(s.capabilities, "workspace.textDocumentContent.schemes.1") == .Some(.Str("mem"))
+
+    // String ID + trailing mut Client log + TextDocumentContentResult.
+    let .Result(doc) = s.ask_logged("\"vd/1\"", "workspace/textDocumentContent", r#"{"uri":"virtual:doc/1"}"#,
+        "vdoc:virtual:virtual:doc/1")? else {
+        std.test.fail_msg("expected textDocumentContent result")
+        return
+    }
+    assert incoming_at(doc, "text") == .Some(.Str("content for virtual:doc/1"))
+
+    // Integer ID + Answer.Empty maps to REQUEST_FAILED (-32803), never null.
+    assert s.ask_logged("9", "workspace/textDocumentContent", r#"{"uri":"mem:missing"}"#, "vdoc:mem:mem:missing")? == .Error(-32803)
+    assert s.calls()? == ["vdoc:virtual:virtual:doc/1", "vdoc:mem:mem:missing"]
+
+    // Invalid params and undeclared schemes return -32602 before calling the provider.
+    for bad in [
+        "", "{}", "[]",
+        r#"{"uri":7}"#,
+        r#"{"uri":"not-a-uri"}"#,
+        r#"{"uri":"other:doc"}"#
+    ] {
+        assert s.ask("workspace/textDocumentContent", bad)? == .Error(-32602)
+    }
+
+    // Wrong message kind: notification is silent and never reaches the provider.
+    assert s.send("", "workspace/textDocumentContent", r#"{"uri":"virtual:doc/1"}"#)?.is_empty()
+    assert s.calls()?.is_empty()
+
+    // Client without workspace.textDocumentContent disables capability and parsing.
+    let no_opt = incoming_session(with_vdoc, "{}", false)?
+    assert incoming_at(no_opt.capabilities, "workspace.textDocumentContent").is_none()
+    assert no_opt.ask("workspace/textDocumentContent", r#"{"uri":"virtual:doc/1"}"#)? == .Error(-32601)
+    assert no_opt.ask("workspace/textDocumentContent", "{}")? == .Error(-32601)
+    assert no_opt.calls()?.is_empty()
+
+    // Unregistered or empty schemes are never advertised or dispatched.
+    let empty_schemes = heme.Handlers<IncomingState> {
+        project: heme.ProjectHandlers<IncomingState> {
+            text_document_content: .Some(heme.TextDocumentContentProvider<IncomingState> {
+                schemes: [], run: incoming_vdoc
+            })
+        }
+    }
+    for handlers in [heme.Handlers<IncomingState> {}, move empty_schemes] {
+        let off = incoming_session(handlers.clone(), vdoc_caps, false)?
+        assert incoming_at(off.capabilities, "workspace.textDocumentContent").is_none()
+        assert off.ask("workspace/textDocumentContent", r#"{"uri":"virtual:doc/1"}"#)? == .Error(-32601)
+        assert off.ask("workspace/textDocumentContent", "")? == .Error(-32601)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. window/workDoneProgress/cancel
+// ---------------------------------------------------------------------------
+
+priv fn incoming_on_reply(mut st: IncomingState, _w: heme.Workspace, reply: heme.ClientResponse, mut client: heme.Client) {
+    if reply.is_null() && reply.progress_token is .Some(token) {
+        st.calls.push("created:$token")
+        let _ = try client.progress_begin(token, heme.WorkDoneProgressBegin { title: "Indexing", cancellable: true })
+    }
+}
+
+priv fn incoming_on_work_cancel(mut st: IncomingState, _w: heme.Workspace, token: heme.ProgressToken, mut client: heme.Client) {
+    let label = match token {
+        .String(text) => "cancel:str:$text",
+        .Integer(n) => "cancel:int:$n",
+    }
+    st.calls.push(label.clone())
+    client.log_message(.Info, label)
+}
+
+test "window/workDoneProgress/cancel ends active work, retires pending creates and stays silent on invalid input" {
+    let caps = r#"{"window":{"workDoneProgress":true}}"#
+    let handlers = heme.Handlers<IncomingState> {
+        response: .Some(incoming_on_reply)
+        work_done_progress_cancel: .Some(incoming_on_work_cancel)
+    }
+    let s = incoming_session(move handlers, caps, false)?
+
+    // Initiate one string token ("work/1") and one integer token (1).
+    let create_str = s.send("1", "incoming/startWork", r#"{"token":"work/1"}"#)?
+    assert create_str.len() == 2
+    let req1 = std.json.Value.parse_bytes(create_str[0])?
+    assert incoming_at(req1, "method") == .Some(.Str("window/workDoneProgress/create"))
+    assert incoming_at(req1, "params.token") == .Some(.Str("work/1"))
+    let id1 = incoming_at(req1, "id").get()?.as_i64().get()?
+
+    let create_int = s.send("2", "incoming/startWork", r#"{"token":1}"#)?
+    assert create_int.len() == 2
+    let req2 = std.json.Value.parse_bytes(create_int[0])?
+    assert incoming_at(req2, "params.token").get()?.as_i64() == .Some(1)
+    let id2 = incoming_at(req2, "id").get()?.as_i64().get()?
+    assert s.server.pending_client_requests() == 2
+
+    // Accept the string token creation so it transitions to Active via $/progress begin.
+    let begun = s.server.handle(r#"{"jsonrpc":"2.0","id":ID,"result":null}"#.replace("ID", "$id1"))?
+    assert begun.len() == 1
+    let begin_msg = std.json.Value.parse_bytes(begun[0])?
+    assert incoming_at(begin_msg, "method") == .Some(.Str("$$/progress"))
+    assert incoming_at(begin_msg, "params.token") == .Some(.Str("work/1"))
+    assert incoming_at(begin_msg, "params.value.kind") == .Some(.Str("begin"))
+    assert s.server.pending_client_requests() == 1
+    assert s.calls()?.len() == 1
+
+    // Invalid params and unknown tokens are silent and leave active work intact.
+    for bad in ["", "{}", "[]", r#"{"token":null}"#, r#"{"token":true}"#, r#"{"token":"other"}"#, r#"{"token":"1"}"#] {
+        assert s.send("", "window/workDoneProgress/cancel", bad)?.is_empty()
+    }
+    // Wrong message kind: request with id returns -32601 and does not cancel.
+    assert s.ask_id("\"wpc/1\"", "window/workDoneProgress/cancel", r#"{"token":"work/1"}"#)? == .Error(-32601)
+    assert s.calls()?.is_empty()
+    assert s.server.pending_client_requests() == 1
+
+    // Cancel active string token: emits $/progress end, then invokes callback.
+    let ended = s.send("", "window/workDoneProgress/cancel", r#"{"token":"work/1"}"#)?
+    assert ended.len() == 2
+    let end_msg = std.json.Value.parse_bytes(ended[0])?
+    assert end_msg.get_view("id").is_none()
+    assert incoming_at(end_msg, "method") == .Some(.Str("$$/progress"))
+    assert incoming_at(end_msg, "params.token") == .Some(.Str("work/1"))
+    assert incoming_at(end_msg, "params.value.kind") == .Some(.Str("end"))
+    assert incoming_is_log(ended[1], "cancel:str:work/1")?
+    // Repeated cancellation of the retired token is silent and does not re-run callback.
+    assert s.send("", "window/workDoneProgress/cancel", r#"{"token":"work/1"}"#)?.is_empty()
+
+    // Cancel still-creating integer token 1: retires pending request without $/progress end.
+    let cancelled_create = s.send("", "window/workDoneProgress/cancel", r#"{"token":1}"#)?
+    assert cancelled_create.len() == 1 && incoming_is_log(cancelled_create[0], "cancel:int:1")?
+    assert s.server.pending_client_requests() == 0
+    // A late creation response for id2 is now ignored.
+    assert s.server.handle(r#"{"jsonrpc":"2.0","id":ID,"result":null}"#.replace("ID", "$id2"))?.is_empty()
+    assert s.calls()? == ["cancel:str:work/1", "cancel:int:1"]
+
+    // Without a cancel callback, cancelling an active stream still emits $/progress end.
+    let plain = incoming_session(heme.Handlers<IncomingState> { response: .Some(incoming_on_reply) }, caps, false)?
+    let created = plain.send("1", "incoming/startWork", r#"{"token":"solo"}"#)?
+    let pid = incoming_at(std.json.Value.parse_bytes(created[0])?, "id").get()?.as_i64().get()?
+    assert plain.server.handle(r#"{"jsonrpc":"2.0","id":ID,"result":null}"#.replace("ID", "$pid"))?.len() == 1
+    let plain_end = plain.send("", "window/workDoneProgress/cancel", r#"{"token":"solo"}"#)?
+    assert plain_end.len() == 1 && incoming_at(std.json.Value.parse_bytes(plain_end[0])?, "params.value.kind") == .Some(.Str("end"))
+    assert plain.send("", "window/workDoneProgress/cancel", r#"{"token":"solo"}"#)?.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 5. exit
+// ---------------------------------------------------------------------------
+
+test "exit sets exit_code 0 after shutdown and 1 otherwise, staying silent and rejecting request form" {
+    // Graceful shutdown -> exit yields code 0.
+    let clean = incoming_session(heme.Handlers<IncomingState> {}, "{}", false)?
+    // Wrong message kind while Ready returns -32601 and does not exit.
+    assert clean.ask_id("\"exit/1\"", "exit", "")? == .Error(-32601)
+    assert clean.server.exit_code().is_none()
+
+    assert clean.ask_id("10", "shutdown", "null")? == .Result(.Null)
+    assert clean.server.exit_code().is_none()
+    assert clean.send("", "exit", "")?.is_empty()
+    assert clean.server.exit_code() == .Some(0u8)
+    // Post-exit messages are ignored silently and preserve exit code.
+    assert clean.send("11", "shutdown", "")?.is_empty()
+    assert clean.send("", "exit", "null")?.is_empty()
+    assert clean.server.exit_code() == .Some(0u8)
+
+    // Exit before initialize yields code 1 silently.
+    let early = heme.Server.new(move IncomingState {}, move heme.Handlers<IncomingState> {})
+    assert early.handle(incoming_wire("", "exit", "null"))?.is_empty()
+    assert early.exit_code() == .Some(1u8)
+    assert early.handle(incoming_wire("1", "initialize", r#"{"capabilities":{}}"#))?.is_empty()
+
+    // Exit while Ready without shutdown yields code 1 silently.
+    let abrupt = incoming_session(heme.Handlers<IncomingState> {}, "{}", false)?
+    assert abrupt.send("", "exit", "")?.is_empty()
+    assert abrupt.server.exit_code() == .Some(1u8)
+    assert abrupt.send("12", "incoming/calls", "")?.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 6. $/setTrace
+// ---------------------------------------------------------------------------
+
+test "$/setTrace updates trace level and $/logTrace output only when Ready with valid params" {
+    let server = heme.Server.new(move IncomingState {}, move heme.Handlers<IncomingState> {})
+    // Ignored before initialize and before initialized.
+    assert server.handle(incoming_wire("", "$$/setTrace", r#"{"value":"verbose"}"#))?.is_empty()
+    assert server.workspace().settings.trace == .Off
+    let _ = server.handle(incoming_wire("0", "initialize", r#"{"capabilities":{}}"#))?
+    assert server.handle(incoming_wire("", "$$/setTrace", r#"{"value":"verbose"}"#))?.is_empty()
+    assert server.workspace().settings.trace == .Off
+
+    let s = incoming_session(heme.Handlers<IncomingState> {}, "{}", false)?
+    assert s.server.workspace().settings.trace == .Off
+    assert s.ask_id("1", "incoming/trace", "")? == .Result(.Null)
+
+    // Invalid params are silent and keep trace unchanged.
+    for bad in ["", "{}", "[]", r#"{"value":"VERBOSE"}"#, r#"{"value":null}"#, r#"{"value":1}"#] {
+        assert s.send("", "$$/setTrace", bad)?.is_empty()
+    }
+    // Wrong message kind: request form returns -32601 and keeps trace unchanged.
+    assert s.ask_id("\"tr/1\"", "$$/setTrace", r#"{"value":"verbose"}"#)? == .Error(-32601)
+    assert s.server.workspace().settings.trace == .Off
+
+    // messages -> emits $/logTrace without verbose details.
+    assert s.send("", "$$/setTrace", r#"{"value":"messages"}"#)?.is_empty()
+    assert s.server.workspace().settings.trace == .Messages
+    let msg_out = s.send("2", "incoming/trace", "")?
+    assert msg_out.len() == 2
+    let trace_m = std.json.Value.parse_bytes(msg_out[0])?
+    assert trace_m.get_view("id").is_none()
+    assert incoming_at(trace_m, "method") == .Some(.Str("$$/logTrace"))
+    assert incoming_at(trace_m, "params.message") == .Some(.Str("step"))
+    assert incoming_at(trace_m, "params.verbose").is_none()
+    assert incoming_parse_reply(msg_out[1], "2")? == .Result(.Null)
+
+    // verbose -> emits $/logTrace with verbose details.
+    assert s.send("", "$$/setTrace", r#"{"value":"verbose"}"#)?.is_empty()
+    assert s.server.workspace().settings.trace == .Verbose
+    let verb_out = s.send("\"tr/2\"", "incoming/trace", "")?
+    assert verb_out.len() == 2
+    let trace_v = std.json.Value.parse_bytes(verb_out[0])?
+    assert incoming_at(trace_v, "method") == .Some(.Str("$$/logTrace"))
+    assert incoming_at(trace_v, "params.verbose") == .Some(.Str("detail"))
+    assert incoming_parse_reply(verb_out[1], "\"tr/2\"")? == .Result(.Null)
+
+    // off -> suppresses $/logTrace again.
+    assert s.send("", "$$/setTrace", r#"{"value":"off"}"#)?.is_empty()
+    assert s.server.workspace().settings.trace == .Off
+    assert s.ask_id("3", "incoming/trace", "")? == .Result(.Null)
+
+    // Ignored after shutdown.
+    assert s.ask_id("4", "shutdown", "")? == .Result(.Null)
+    assert s.send("", "$$/setTrace", r#"{"value":"verbose"}"#)?.is_empty()
+    assert s.server.workspace().settings.trace == .Off
+}
+
+// ---------------------------------------------------------------------------
+// 7. $/progress
+// ---------------------------------------------------------------------------
+
+@derive(std.Json)
+priv struct IncomingProgressEcho {
+    echo: bool = false
+    note: str = ""
+}
+
+priv fn incoming_on_progress(mut st: IncomingState, _w: heme.Workspace, progress: heme.ProgressParams<heme.JsonValue>,
+    mut client: heme.Client) {
+    let tag = match progress.token {
+        .Integer(n) => "int:$n",
+        .String(text) => "str:$text",
+    }
+    if progress.value.is_null() {
+        st.calls.push("$tag:null")
+        return
+    }
+    if (try progress.value.decode<IncomingProgressEcho>()) is .Ok(info) {
+        st.calls.push("$tag:${info.note}")
+        if info.echo { client.log_message(.Info, "$tag:${info.note}") }
+    } else {
+        st.calls.push("$tag:other")
+    }
+}
+
+test "$/progress delivers typed tokens and payloads only when opted in and Ready" {
+    // Before Ready: silent and callback does not run.
+    let pre = heme.Server.new(move IncomingState {}, move heme.Handlers<IncomingState> {
+        progress: .Some(incoming_on_progress)
+    })
+    assert pre.handle(incoming_wire("", "$$/progress", r#"{"token":7,"value":{"echo":true,"note":"early"}}"#))?.is_empty()
+    let _ = pre.handle(incoming_wire("0", "initialize", r#"{"capabilities":{}}"#))?
+    assert pre.handle(incoming_wire("", "$$/progress", r#"{"token":7,"value":{"echo":true,"note":"init"}}"#))?.is_empty()
+
+    let s = incoming_session(heme.Handlers<IncomingState> { progress: .Some(incoming_on_progress) }, "{}", false)?
+
+    // Integer token 7 with echo side effect (notification without id).
+    let echoed = s.send("", "$$/progress", r#"{"token":7,"value":{"echo":true,"note":"step1"}}"#)?
+    assert echoed.len() == 1 && incoming_is_log(echoed[0], "int:7:step1")?
+
+    // String token "7" with null value stays silent and distinct from integer 7.
+    assert s.send("", "$$/progress", r#"{"token":"7","value":null}"#)?.is_empty()
+
+    // Invalid params are silent and never invoke the callback.
+    for bad in [
+        "", "{}", "[]",
+        r#"{"token":7}"#,
+        r#"{"value":1}"#,
+        r#"{"token":null,"value":1}"#,
+        r#"{"token":true,"value":1}"#,
+        r#"{"token":7,"to\u006ben":"7","value":1}"#
+    ] {
+        assert s.send("", "$$/progress", bad)?.is_empty()
+    }
+
+    // Wrong message kind: request form returns -32601 and never invokes callback.
+    assert s.ask_id("11", "$$/progress", r#"{"token":7,"value":null}"#)? == .Error(-32601)
+    assert s.calls()? == ["int:7:step1", "str:7:null"]
+
+    // After shutdown: silent and ignored.
+    assert s.ask_id("12", "shutdown", "")? == .Result(.Null)
+    assert s.send("", "$$/progress", r#"{"token":7,"value":{"echo":true,"note":"late"}}"#)?.is_empty()
+
+    // Without opt-in callback, valid $/progress is silent.
+    let off = incoming_session(heme.Handlers<IncomingState> {}, "{}", false)?
+    assert off.send("", "$$/progress", r#"{"token":7,"value":{"echo":true,"note":"drop"}}"#)?.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// 8. $/cancelRequest
+// ---------------------------------------------------------------------------
+
+test "$/cancelRequest is silent for unmatched or invalid notifications and rejects request form" {
+    let s = incoming_session(heme.Handlers<IncomingState> {}, "{}", false)?
+    for params in [
+        r#"{"id":1}"#, r#"{"id":"req/1"}"#,
+        "", "{}", "[]", r#"{"id":null}"#, r#"{"id":1.5}"#, r#"{"id":[]}"#
+    ] {
+        assert s.send("", "$$/cancelRequest", params)?.is_empty()
+    }
+    assert s.ask_id("\"cr/1\"", "$$/cancelRequest", r#"{"id":1}"#)? == .Error(-32601)
+    assert s.ask_id("13", "$$/cancelRequest", r#"{"id":1}"#)? == .Error(-32601)
+}
+
+@tag("native")
+test "$/cancelRequest handles unmatched no-ops and cancels queued requests through Execution" {
+    let valid_inline = r#"{"textDocument":{"uri":"file:///incoming.txt"},"position":{"line":0,"character":5},"context":{"triggerKind":2}}"#
+    let s = incoming_session(heme.Handlers<IncomingState> { inline_completion: .Some(incoming_inline) }, "{}", true)?
+    let x = heme.Execution.new(heme.ExecutionLimits {})
+    defer heme.Execution.close(move x)
+
+    // Queue three requests: integer 1, string "1", and integer 2.
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("1", "textDocument/inlineCompletion", valid_inline)))).is_none()
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("\"1\"", "textDocument/inlineCompletion", valid_inline)))).is_none()
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("2", "textDocument/inlineCompletion", valid_inline)))).is_none()
+    assert x.load().queued == 3 && x.load().output_messages == 0
+
+    // Unmatched and malformed $/cancelRequest are silent no-ops.
+    for noop in [r#"{"id":99}"#, r#"{"id":"missing"}"#, "", "{}", r#"{"id":null}"#, r#"{"id":1.5}"#, r#"{"id":[]}"#] {
+        assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("", "$$/cancelRequest", noop)))).is_none()
+    }
+    assert x.load().queued == 3 && x.load().output_messages == 0
+
+    // Cancelling string "1" answers immediately with -32800 without touching integer 1.
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("", "$$/cancelRequest", r#"{"id":"1"}"#)))).is_none()
+    assert x.load().queued == 2 && x.load().output_messages == 1
+    // Repeated cancellation of "1" is a no-op.
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("", "$$/cancelRequest", r#"{"id":"1"}"#)))).is_none()
+    assert x.load().queued == 2 && x.load().output_messages == 1
+
+    // Cancelling integer 2 answers immediately with -32800.
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("", "$$/cancelRequest", r#"{"id":2}"#)))).is_none()
+    assert x.load().queued == 1 && x.load().output_messages == 2
+
+    // $/cancelRequest sent as a request with an id is queued and rejected with -32601.
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("\"cr/2\"", "$$/cancelRequest", r#"{"id":1}"#)))).is_none()
+    // Lifecycle shutdown cannot be cancelled.
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("\"stop\"", "shutdown", "")))).is_none()
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("", "$$/cancelRequest", r#"{"id":"stop"}"#)))).is_none()
+    assert x.offer(heme.Incoming.new(incoming_bytes(incoming_wire("", "exit", "")))).is_none()
+
+    let code = x.run(mut s.server)?
+    assert code == 0u8
+    assert s.server.exit_code() == .Some(0u8)
+
+    let outputs: Vec<std.bytes.Bytes> = []
+    while x.next_output() is .Some(batch) {
+        for item in move batch { outputs.push(move item) }
+    }
+    // Expected exact wire sequence:
+    //   0: -32800 for queued string "1"
+    //   1: -32800 for queued integer 2
+    //   2: window/logMessage from the sole surviving inlineCompletion (id 1)
+    //   3: result for integer 1
+    //   4: -32601 for request-form $/cancelRequest ("cr/2")
+    //   5: null result for shutdown ("stop")
+    assert outputs.len() == 6
+    assert incoming_parse_reply(outputs[0], "\"1\"")? == .Error(-32800)
+    assert incoming_parse_reply(outputs[1], "2")? == .Error(-32800)
+    assert incoming_is_log(outputs[2], "inline:auto:0:5")?
+    let .Result(ok_val) = incoming_parse_reply(outputs[3], "1")? else {
+        std.test.fail_msg("expected surviving inlineCompletion result for id 1")
+        return
+    }
+    assert incoming_at(ok_val, "items.0.insertText") == .Some(.Str(" world"))
+    assert incoming_parse_reply(outputs[4], "\"cr/2\"")? == .Error(-32601)
+    assert incoming_parse_reply(outputs[5], "\"stop\"")? == .Result(.Null)
+}
