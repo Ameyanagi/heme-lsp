@@ -1,0 +1,158 @@
+namespace checks
+
+// A four-message protocol. Its names are invented so that these tests cannot
+// pass by consulting a real method list.
+priv const SMALL_MODEL: str = r#"{"metaData":{"version":"3.18.0"},"requests":[
+{"method":"test/ask","messageDirection":"clientToServer","result":{"kind":"base","name":"null"}},
+{"method":"test/prompt","messageDirection":"serverToClient"}],"notifications":[
+{"method":"test/open","messageDirection":"clientToServer"},
+{"method":"$/both","messageDirection":"both"}],"structures":[{"name":"Skipped"}]}"#
+
+priv fn wire_row(method: str, direction: str, kind: str, suite: str) -> WireRow {
+    WireRow {
+        method: method.clone(), direction: direction.clone(), kind: kind.clone(), suite: suite.clone()
+        capability: .None, observed: "seen"
+    }
+}
+
+priv fn small_report() -> WireReport {
+    WireReport {
+        schema_version: 1, directional: 5, distinct: 4, tower: 2, incoming: 1, outgoing: 2
+        methods: [
+            wire_row("test/ask", "incoming", "request", "tower"),
+            wire_row("test/open", "incoming", "notification", "tower"),
+            wire_row("$/both", "incoming", "notification", "incoming"),
+            wire_row("$/both", "outgoing", "notification", "outgoing"),
+            wire_row("test/prompt", "outgoing", "request", "outgoing"),
+        ]
+    }
+}
+
+priv fn small_problems(model: str, report: WireReport) -> Vec<str> from {} fails { std.json.Bad } {
+    coverage_problems(std.json.decode<LspModel>(model)?, report)
+}
+
+/// The diagnostic of a rejected pair, or an empty string if it was accepted.
+priv fn rejection(model: str, report: str) -> str {
+    try { let _ = compare_coverage(model, report)?; "" } catch { Failure { message } => message }
+}
+
+test "protocol coverage accepts exactly the model in any row order" {
+    let report = small_report()
+    let summary = "Protocol coverage matches LSP 3.18.0: 4 methods, 5 directional rows"
+    assert compare_coverage(SMALL_MODEL, std.json.encode(report))? == summary
+    let last = report.methods.remove(4)?
+    report.methods.insert(0, move last)?
+    assert compare_coverage(SMALL_MODEL, std.json.encode(report))? == summary
+}
+
+test "protocol coverage names each omitted row and the totals it breaks" {
+    let keys = ["incoming request \"test/ask\"", "incoming notification \"test/open\"",
+        "incoming notification \"$/both\"", "outgoing notification \"$/both\"", "outgoing request \"test/prompt\""]
+    for i in 0..5u64 {
+        let report = small_report()
+        let _ = report.methods.remove(i)?
+        let problems = small_problems(SMALL_MODEL, report)?
+        assert problems[0] == "missing: ${keys[i]}"
+        assert problems.contains("count directional: report says 5, rows give 4")
+        // Correcting the report's own totals cannot hide the gap.
+        report.directional = 4
+        assert small_problems(SMALL_MODEL, report)?.contains("total directional: model has 5, report says 4")
+    }
+}
+
+test "protocol coverage rejects repeated, unsupported and misdescribed rows" {
+    let report = small_report()
+    report.methods.push(wire_row("test/ask", "incoming", "request", "tower"))
+    report.directional = 6
+    report.tower = 3
+    assert small_problems(SMALL_MODEL, report)? == ["duplicate: incoming request \"test/ask\"",
+        "total directional: model has 5, report says 6"]
+
+    let report = small_report()
+    report.methods[0].method = "test/other"
+    assert small_problems(SMALL_MODEL, report)? == ["unsupported: incoming request \"test/other\"",
+        "missing: incoming request \"test/ask\""]
+
+    let report = small_report()
+    report.methods[0].kind = "notification"
+    assert small_problems(SMALL_MODEL, report)? == [
+        "wrong kind: incoming notification \"test/ask\", expected request", "missing: incoming request \"test/ask\""]
+
+    let report = small_report()
+    report.methods[4] = wire_row("test/prompt", "incoming", "request", "incoming")
+    report.incoming = 2
+    report.outgoing = 1
+    assert small_problems(SMALL_MODEL, report)? == [
+        "wrong direction: incoming request \"test/prompt\"", "missing: outgoing request \"test/prompt\""]
+}
+
+test "protocol coverage rejects invalid labels, evidence, schema and totals" {
+    for error in 0..10 {
+        let report = small_report()
+        let want = match error {
+            0 => { report.schema_version = 2; "report schema: expected 1, found 2" },
+            1 => { report.directional = 6; "count directional: report says 6, rows give 5" },
+            2 => { report.distinct = 5; "count distinct: report says 5, rows give 4" },
+            3 => { report.tower = 3; "count tower: report says 3, rows give 2" },
+            4 => { report.incoming = 0; "count incoming: report says 0, rows give 1" },
+            5 => { report.outgoing = 9; "count outgoing: report says 9, rows give 2" },
+            6 => { report.methods[0].direction = "both"; "invalid direction: \"both\" for \"test/ask\"" },
+            7 => { report.methods[0].kind = "call"; "invalid kind: \"call\" for \"test/ask\"" },
+            8 => { report.methods[0].suite = "other"; "invalid suite: \"other\" for \"test/ask\"" },
+            _ => { report.methods[0].observed = " "; "no observation: \"test/ask\"" },
+        }
+        assert small_problems(SMALL_MODEL, report)?.contains(want)
+    }
+    let report = small_report()
+    report.methods[0].suite = "outgoing"
+    assert small_problems(SMALL_MODEL, report)?.contains("suite \"outgoing\" cannot hold incoming request \"test/ask\"")
+}
+
+test "protocol coverage rejects another model version, direction or a repeated definition" {
+    let report = small_report()
+    assert small_problems(SMALL_MODEL.replace("3.18.0", "3.17.0"), report)? ==
+        ["model version: expected 3.18.0, found \"3.17.0\""]
+    assert small_problems(SMALL_MODEL.replace("\"both\"", "\"sideways\""), report)?
+        .contains("model direction: \"sideways\" for notification \"$/both\"")
+    assert small_problems(SMALL_MODEL.replace("test/prompt\",\"messageDirection\":\"serverToClient",
+        "test/ask\",\"messageDirection\":\"clientToServer"), report)?
+        .contains("duplicate in model: incoming request \"test/ask\"")
+    // Two empty files must not agree with each other.
+    let empty = WireReport { schema_version: 1, directional: 0, distinct: 0, tower: 0, incoming: 0, outgoing: 0, methods: [] }
+    assert small_problems(r#"{"metaData":{"version":"3.18.0"},"requests":[],"notifications":[]}"#, empty)? ==
+        ["model has no requests", "model has no notifications"]
+}
+
+test "protocol coverage says which input is malformed" {
+    let good = std.json.encode(small_report())
+    assert rejection(SMALL_MODEL, good).is_empty()
+    let models: Vec<str> = ["", "[]", "{}", SMALL_MODEL.replace("\"requests\"", "\"other\""), "$SMALL_MODEL{}",
+        SMALL_MODEL.replace("\"both\"", "7"), SMALL_MODEL.replace("\"version\"", "\"release\"")]
+    for text in models { assert rejection(text, good).starts_with("Malformed LSP model: ") }
+    let reports: Vec<str> = ["", "null", "{}", "$good]", good.replace("\"tower\":2", "\"tower\":-2"),
+        good.replace("\"tower\":2", "\"tower\":2,\"tower\":2"), good.replace("\"tower\":2", "\"tower\":2,\"extra\":0"),
+        good.replace("\"kind\":\"request\"", "\"kind\":null")]
+    for text in reports { assert rejection(SMALL_MODEL, text).starts_with("Malformed protocol coverage report: ") }
+    let failure = rejection(SMALL_MODEL, good.replace("test/open", "test/shut"))
+    assert failure == "Protocol coverage does not match LSP 3.18.0 (problems: 2)\n  unsupported: incoming notification \"test/shut\"\n  missing: incoming notification \"test/open\""
+}
+
+@tag("native")
+test "protocol coverage reads both files and reports an unreadable one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write_atomic("model.json", SMALL_MODEL)?
+        std.sys.Fs.write_atomic("report.json", std.json.encode(small_report()))?
+        protocol_coverage("model.json", "report.json")?
+        assert (try { protocol_coverage("model.json", "absent.json")?; false } catch {
+            std.sys.IoError { path, .. } => path == "absent.json",
+            Failure { .. } => false,
+        })
+        let bytes: Vec<u8> = [255]
+        std.sys.Fs.write("binary.json", bytes)?
+        assert (try { protocol_coverage("binary.json", "report.json")?; false } catch {
+            Failure { message } => message == "Invalid UTF-8 in binary.json at byte 0",
+            std.sys.IoError { .. } => false,
+        })
+    }
+}

@@ -1,0 +1,194 @@
+namespace checks
+
+// Compare Heme's wire report with Microsoft's LSP metaModel.json. This file
+// shares no method list with Heme or its tests, so both inputs must agree on
+// their own. Neither file is fetched here. The caller supplies a pinned model.
+priv const LSP_VERSION: str = "3.18.0"
+
+@derive(std.Json)
+priv struct LspMetaData { version: str }
+
+@derive(std.Json)
+priv struct LspMethod {
+    method: str
+    @std.Json(rename: "messageDirection") sent_by: str
+}
+
+/// The parts of the model that name messages. Type definitions are skipped.
+@derive(std.Json)
+priv struct LspModel {
+    @std.Json(rename: "metaData") meta: LspMetaData
+    requests: Vec<LspMethod>
+    notifications: Vec<LspMethod>
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct WireRow {
+    method: str
+    direction: str
+    kind: str
+    suite: str
+    capability: Option<str>
+    observed: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+priv struct WireReport {
+    schema_version: u32
+    directional: u64
+    distinct: u64
+    tower: u64
+    incoming: u64
+    outgoing: u64
+    methods: Vec<WireRow>
+}
+
+/// One direction of one message, from the server's point of view.
+@derive(Eq)
+priv struct WireTriple { method: str, direction: str, kind: str }
+
+// JSON quoting keeps control characters in a bad file out of the terminal.
+priv fn describe(t: WireTriple) -> str { "${t.direction} ${t.kind} ${std.json.encode(t.method)}" }
+
+priv fn decode_input<T: std.Json>(label: str, text: str) -> T from {} fails { Failure } {
+    try { std.json.decode<T>(text)? } catch {
+        e => fail Failure { message: "Malformed $label: ${e.format_in(std.bytes.of_str(text))}" }
+    }
+}
+
+priv fn model_triples(model: LspModel, mut problems: Vec<str>) -> Vec<WireTriple> from {} {
+    let all: Vec<WireTriple> = []
+    let seen = Set.new<str>()
+    if model.meta.version != LSP_VERSION {
+        problems.push("model version: expected $LSP_VERSION, found ${std.json.encode(model.meta.version)}")
+    }
+    for kind in ["request", "notification"] {
+        let methods = if kind == "request" { model.requests } else { model.notifications }
+        if methods.is_empty() { problems.push("model has no ${kind}s") }
+        for item in methods {
+            if item.method.is_empty() { problems.push("model has a $kind without a method name") }
+            let directions: Vec<str> = match item.sent_by {
+                "clientToServer" => ["incoming"],
+                "serverToClient" => ["outgoing"],
+                "both" => ["incoming", "outgoing"],
+                _ => [],
+            }
+            if directions.is_empty() {
+                problems.push("model direction: ${std.json.encode(item.sent_by)} for $kind ${std.json.encode(item.method)}")
+            }
+            for direction in directions {
+                let row = WireTriple { method: item.method.clone(), direction: direction.clone(), kind: kind.clone() }
+                if !seen.insert(describe(row)) { problems.push("duplicate in model: ${describe(row)}") }
+                all.push(move row)
+            }
+        }
+    }
+    all
+}
+
+// Explain a row the model does not contain by its nearest match.
+priv fn explain_extra(row: WireTriple, expected: [WireTriple]) -> str {
+    let known = false
+    for want in expected {
+        if want.method != row.method { continue }
+        known = true
+        if want.direction == row.direction { return "wrong kind: ${describe(row)}, expected ${want.kind}" }
+    }
+    if known { "wrong direction: ${describe(row)}" } else { "unsupported: ${describe(row)}" }
+}
+
+priv fn check_count(mut problems: Vec<str>, name: str, claimed: u64, actual: u64) {
+    if claimed != actual { problems.push("count $name: report says $claimed, rows give $actual") }
+}
+
+/// Every disagreement between the report and the model. Empty means that the
+/// two sets of (method, direction, kind) are equal and each total is right.
+priv fn coverage_problems(model: LspModel, report: WireReport) -> Vec<str> from {} {
+    let problems: Vec<str> = []
+    let expected = model_triples(model, mut problems)
+    let wanted = Set.new<str>()
+    let names = Set.new<str>()
+    for want in expected {
+        let _ = wanted.insert(describe(want))
+        let _ = names.insert(want.method.clone())
+    }
+    if report.schema_version != 1 { problems.push("report schema: expected 1, found ${report.schema_version}") }
+
+    let seen = Set.new<str>()
+    let reported = Set.new<str>()
+    let tower: u64 = 0
+    let incoming: u64 = 0
+    let outgoing: u64 = 0
+    for row in report.methods {
+        let triple = WireTriple { method: row.method.clone(), direction: row.direction.clone(), kind: row.kind.clone() }
+        let _ = reported.insert(row.method.clone())
+        match row.suite {
+            "tower" => { tower += 1 },
+            "incoming" => { incoming += 1 },
+            "outgoing" => { outgoing += 1 },
+            _ => problems.push("invalid suite: ${std.json.encode(row.suite)} for ${std.json.encode(row.method)}"),
+        }
+        if row.observed.trim_view().is_empty() { problems.push("no observation: ${std.json.encode(row.method)}") }
+        let valid = true
+        if row.direction != "incoming" && row.direction != "outgoing" {
+            problems.push("invalid direction: ${std.json.encode(row.direction)} for ${std.json.encode(row.method)}")
+            valid = false
+        }
+        if row.kind != "request" && row.kind != "notification" {
+            problems.push("invalid kind: ${std.json.encode(row.kind)} for ${std.json.encode(row.method)}")
+            valid = false
+        }
+        if !valid { continue }
+        if (row.suite == "outgoing") != (row.direction == "outgoing") {
+            problems.push("suite ${std.json.encode(row.suite)} cannot hold ${describe(triple)}")
+        }
+        let key = describe(triple)
+        if !wanted.contains(key) { problems.push(explain_extra(triple, expected)) }
+        if !seen.insert(key.clone()) { problems.push("duplicate: $key") }
+    }
+    for want in expected {
+        let key = describe(want)
+        if !seen.contains(key) { problems.push("missing: $key") }
+    }
+
+    check_count(mut problems, "directional", report.directional, report.methods.len())
+    check_count(mut problems, "distinct", report.distinct, reported.len())
+    check_count(mut problems, "tower", report.tower, tower)
+    check_count(mut problems, "incoming", report.incoming, incoming)
+    check_count(mut problems, "outgoing", report.outgoing, outgoing)
+    if report.directional != expected.len() {
+        problems.push("total directional: model has ${expected.len()}, report says ${report.directional}")
+    }
+    if report.distinct != names.len() {
+        problems.push("total distinct: model has ${names.len()}, report says ${report.distinct}")
+    }
+    problems
+}
+
+/// Return the summary of a matching pair. Otherwise name every problem.
+priv fn compare_coverage(model_text: str, report_text: str) -> str fails { Failure } {
+    let model = decode_input<LspModel>("LSP model", model_text)?
+    let report = decode_input<WireReport>("protocol coverage report", report_text)?
+    let problems = coverage_problems(model, report)
+    if !problems.is_empty() {
+        let message = "Protocol coverage does not match LSP $LSP_VERSION (problems: ${problems.len()})"
+        for problem in problems { message.push("\n  $problem") }
+        fail Failure { message }
+    }
+    "Protocol coverage matches LSP $LSP_VERSION: ${report.distinct} methods, ${report.directional} directional rows"
+}
+
+priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { at } => fail Failure { message: "Invalid UTF-8 in $path at byte $at" },
+        _ => ?,
+    }
+}
+
+priv fn protocol_coverage(model: str, report: str) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, std.sys.IoError } {
+    let summary = compare_coverage(read_input(model)?, read_input(report)?)?
+    std.sys.Stdio.eprintln(summary)
+}
