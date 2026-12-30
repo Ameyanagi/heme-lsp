@@ -196,7 +196,8 @@ use `.Text` or `.Parts` labels. Each part can carry a tooltip, a location
 and a `Command`. Use `command.add_argument(value)` for each typed
 argument. A tooltip can be plain text or a `Markup` value with kind
 `plaintext` or `markdown`. Heme checks positions, simultaneous text edits,
-nonempty labels and locations in open documents.
+nonempty labels, locations in open documents and that a command's
+identifier is not blank.
 
 Check `ctx.workspace.settings.inlay_hint_resolve_support()` before deferring
 a tooltip, text edits or label part properties. Attach an application key

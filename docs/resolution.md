@@ -58,15 +58,15 @@ A resolve request does not name its document. Heme wraps provider data with the 
 | Response | Cause |
 | --- | --- |
 | `-32801` | The original document changed, closed or was reopened, or an action's edit target is stale |
-| `-32602` | A field is missing, duplicated, malformed or different from the offer, the returned additional edits are not valid for the document, or the data did not come from this feature |
+| `-32602` | A field is missing, duplicated, malformed or different from the offer, the returned additional edits are not valid for the document, the returned command is malformed or has a blank identifier, or the data did not come from this feature |
 | `-32803` | A deferred action is no longer available |
-| `-32603` | The resolver returned an invalid edit |
+| `-32603` | The resolver returned an invalid edit or a completion command with a blank identifier |
 
 Editors parse a command's `arguments` and write them again, so Heme compares their values and not their spelling. Key order, whitespace, string escapes and number forms such as `1.0`, `1` and `10e-1` make no difference. Neither does the sign of zero. Everything else does, including array order, Unicode normalization, and the presence, order and values of duplicate keys. Numbers are compared exactly. An editor that rounds a 64-bit integer to a JavaScript number has changed the command, and gets `-32602`. Send such integers as strings.
 
-An entry without data is returned byte for byte. Resolved responses keep unknown properties and data byte for byte too.
+An entry without data is returned byte for byte, after the same check of its command. Resolved responses keep unknown properties and data byte for byte too.
 
-The checksum detects stale, mixed-up and altered fields. It is **not a signature**, because a client can compute it. Detail, documentation, additional edits, diagnostics and the preferred flag are not covered. Heme checks returned additional edits against the document before calling the resolver. It rejects a returned action whose diagnostics carry malformed markup, or any markup the editor did not negotiate. Treat decoded data as untrusted input, and check it against `ctx.document`. Never use it to authorize access to a file or another resource.
+The checksum detects stale, mixed-up and altered fields. It is **not a signature**, because a client can compute it. Detail, documentation, additional edits, a completion item's command, diagnostics and the preferred flag are not covered. Heme checks returned additional edits against the document before calling the resolver. It also checks the shape and identifier of a returned completion command, but not whether it is the command that was offered. An editor may drop the command or send null. It rejects a returned action whose diagnostics carry malformed markup, or any markup the editor did not negotiate. Treat decoded data as untrusted input, and check it against `ctx.document`. Never use it to authorize access to a file or another resource.
 
 Any later edit makes an offer stale, including typing that an editor uses to filter an open completion list. Set `is_incomplete: true` if documentation must remain available while the user types. The editor then asks for a new list.
 

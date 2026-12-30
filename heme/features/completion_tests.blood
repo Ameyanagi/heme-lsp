@@ -57,7 +57,11 @@ priv fn open_menu(mut menu: Menu, _ctx: Context, _point: Position, _why: Complet
 
 priv fn pick(mut menu: Menu, _ctx: Context, item: CompletionItem, mut _client: Client) -> Answer<CompletionResolution> {
     menu.seen = .Some(item.clone())
-    let command = Command { title: "Next", command: if menu.mode == "bad" { "" } else { "menu.next" } }
+    let command = Command { title: "Next", command: match menu.mode {
+        "bad" => "",
+        "blank" => " \t",
+        _ => "menu.next",
+    } }
     command.add_argument("x")
     let more = if menu.mode == "overlap" {
         TextEdit { range: Range { start: pos(1, 4), end: pos(1, 5) }, new_text: "" }
@@ -225,6 +229,64 @@ test "edits offered with an item reach the resolver, survive it and must stay va
     }
 }
 
+test "a damaged command on a returned item is rejected instead of ignored and echoed" {
+    let s = menu_server(FULL_ITEM, "")?
+    let raw = menu_item(mut s)?
+    let offered = std.json.Cursor.new(raw).field("command")?.raw()?.to_str()?
+    let damaged = [
+        "7", "true", r#""menu.next""#, "[]", "{}", r#"{"title":"Run"}"#, r#"{"command":"run"}"#
+        r#"{"title":"Run","command":""}"#, r#"{"title":"Run","command":"   "}"#, r#"{"title":"Run","command":"\t\n"}"#
+        r#"{"title":"Run","command":null}"#, r#"{"title":3,"command":"run"}"#
+        r#"{"title":"Run","command":"run","arguments":{}}"#, r#"{"title":"Run","command":"run","comm\u0061nd":"other"}"#
+        r#"{"title":"Run","command":"run"},"comm\u0061nd":null"#
+    ]
+    for bad in damaged {
+        // An immediate item has no data to check, but its command still runs.
+        for sent in [raw.replace(offered, bad), "{\"label\":\"now\",\"command\":$bad}"] {
+            assert sent != raw
+            let reply = s.handle(resolve_call("completionItem", sent))?
+            assert reply.len() == 1 && error_code(reply)? == -32602
+            assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+            assert s.handle(resolve_call("completionItem", sent).replace(r#""id":"r-7","#, ""))?.is_empty()
+        }
+    }
+    assert s.service.seen.is_none()
+    // The offer itself is still usable, until its document changes.
+    let call = resolve_call("completionItem", raw)
+    assert s.handle(call)?[0].to_str()?.contains("menu.next")
+    let _ = s.handle(CHANGE)?
+    assert error_code(s.handle(call)?)? == CONTENT_MODIFIED.to_i64()
+}
+
+test "a returned command keeps valid editor conversions, arguments and unknown members" {
+    // This editor cannot resolve commands, so the reply keeps the one it sent.
+    let s = menu_server(r#"{"resolveSupport":{"properties":["documentation"]}}"#, "")?
+    let raw = menu_item(mut s)?
+    let offered = std.json.Cursor.new(raw).field("command")?.raw()?.to_str()?
+    for good in [
+        r#"{"title":"","command":"run"}"#, r#"{"command":" padded id ","title":"Run"}"#
+        r#"{"title":"Run","command":"run","arguments":[]}"#, r#"{"title":"Run","command":"run","tooltip":null,"arguments":null}"#
+        r#"{"title":"実行","command":"拡張.run","tooltip":"t","future":{"x":[1.0]},"arguments":[9007199254740993,null,{"b":1.20,"a":[" "]}]}"#
+    ] {
+        s.service.seen = .None
+        let reply = s.handle(resolve_call("completionItem", raw.replace(offered, good)))?
+        let result = std.json.Cursor.new(reply[reply.len() - 1]).field("result")?
+        assert result.field("command")?.raw()?.to_str()? == good
+        assert result.field("documentation")?.as_str()? == "Plain later"
+        assert s.service.seen.clone().get()?.command.is_some()
+        let immediate = "{\"label\":\"now\",\"command\":$good}"
+        assert result_text(s.handle(resolve_call("completionItem", immediate))?)? == immediate
+    }
+    // An editor may drop the command or write null.
+    for sent in [raw.replace("\"command\":$offered", r#""command":null"#), raw.replace(",\"command\":$offered", "")] {
+        s.service.seen = .None
+        assert sent != raw
+        let reply = s.handle(resolve_call("completionItem", sent))?
+        assert reply[reply.len() - 1].to_str()?.contains("Plain later")
+        assert s.service.seen.clone().get()?.command.is_none()
+    }
+}
+
 test "changing the snippet format, text or either span breaks an item's identity" {
     let s = menu_server(FULL_ITEM, "")?
     let raw = menu_item(mut s)?
@@ -271,7 +333,7 @@ test "lazy documentation and commands follow the same negotiation" {
         // The command from the first answer stays.
         assert result.field("command")?.field("command")?.as_str()? == "editor.action.triggerParameterHints"
     }
-    for mode in ["bad", "overlap"] {
+    for mode in ["bad", "blank", "overlap"] {
         let s = menu_server(FULL_ITEM, mode)?
         let reply = s.handle(resolve_call("completionItem", menu_item(mut s)?))?
         assert reply.len() == 1 && error_code(reply)? == -32603
