@@ -17,7 +17,8 @@ priv struct ClientCall {
     progress_token: Option<ProgressToken>
 }
 
-/// An editor's JSON-RPC error. Additional data has a method-specific type.
+/// An editor's JSON-RPC error, or a local protocol failure when an identifiable
+/// response was malformed or exceeded the message size limit.
 pub struct ClientResponseError {
     pub code: i32
     pub message: str
@@ -160,20 +161,102 @@ pub fn Client.cancel_request(mut client: Client, id: i64) -> bool fails { Client
     true
 }
 
-priv fn client_response<S: std.Storable>(mut server: Server<S>, move response: jsonrpc.Response, mut client: Client,
+priv fn is_jsonrpc_2_0(value: std.json.Cursor) -> bool {
+    let .Ok(raw) = try value.raw() else { return false }
+    // Even with every character escaped as \uXXXX, "2.0" fits in 20 bytes.
+    if raw.len() < 5 || raw.len() > 20 || raw[0] != '"' { return false }
+    let strict = std.json.Pull.with_surrogates(raw, .Reject)
+    let .Ok(text) = try strict.read_str() else { return false }
+    text == "2.0" && strict.at_end()
+}
+
+priv fn pending_int_id(value: std.json.Cursor) -> Option<i64> {
+    let .Ok(raw) = try value.raw() else { return .None }
+    // Positive 32-bit JSON integers are at most 10 ASCII digits (2147483647).
+    if raw.is_empty() || raw.len() > 10 { return .None }
+    let .Ok(.Int(id)) = try jsonrpc.parse_id_bytes(raw) else { return .None }
+    if id > 0 && valid_integer(id) { .Some(id) } else { .None }
+}
+
+// Identify a well-delimited JSON-RPC 2.0 response targeting a pending call
+// without decoding result or error payloads. Reject ambiguous, duplicated,
+// non-2.0, request-like or non-integer IDs.
+priv fn failed_response_id(body: [u8]) -> Option<i64> fails { std.json.Bad } {
+    if body.len() > MAX_MESSAGE_BYTES { return .None }
+    let cursor = std.json.Cursor.new(body)
+    if !(cursor.kind()? is .Object) { return .None }
+    let versions: u64 = 0
+    let version_ok = false
+    let ids: u64 = 0
+    let id: Option<i64> = .None
+    let has_response = false
+    while cursor.next_field()? is .Some(member) {
+        if member.key_eq("method") || member.key_eq("params") { return .None }
+        if member.key_eq("jsonrpc") {
+            versions += 1
+            if versions > 1 { return .None }
+            version_ok = is_jsonrpc_2_0(member.value)
+        } else if member.key_eq("id") {
+            ids += 1
+            if ids > 1 { return .None }
+            id = pending_int_id(member.value)
+        } else if member.key_eq("result") || member.key_eq("error") {
+            has_response = true
+        }
+    }
+    if versions == 1 && version_ok && ids == 1 && has_response { id } else { .None }
+}
+
+priv fn oversize_response_error() -> ClientResponseError {
+    ClientResponseError { code: REQUEST_FAILED, message: "Editor response exceeded 16 MiB", data: .None }
+}
+
+priv fn malformed_response_error(kind: jsonrpc.ErrorKind) -> ClientResponseError {
+    let message = if kind is .ParseError { "Invalid Unicode in editor response" } else { "Malformed editor response" }
+    ClientResponseError { code: jsonrpc.ERR_PARSE_ERROR, message, data: .None }
+}
+
+priv fn finish_client_response<S: std.Storable>(mut server: Server<S>, id: i64,
+    move error: Option<ClientResponseError>, move result: str, mut client: Client,
     cancellation: Option<view Cancellation>) {
-    let .Int(id) = response.id else { return }
     let .Some(call) = client.pending.remove(id) else { return }
-    let reply = ClientResponse { id, method: move call.method, progress_token: move call.progress_token }
-    match move response.outcome {
-        .Result(value) => reply.result = move value,
-        .Error(error) => {
-            reply.error = .Some(ClientResponseError { code: error.code, message: move error.message, data: move error.data })
-        },
+    let reply = ClientResponse {
+        id, method: move call.method, progress_token: move call.progress_token, error, result
     }
     created_progress(mut client, reply)
     if server.handlers.response is .Some(callback) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
         callback(mut server.service, workspace, reply, mut client)
     }
+}
+
+priv fn client_response<S: std.Storable>(mut server: Server<S>, move response: jsonrpc.Response, mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    let .Int(id) = response.id else { return }
+    let error: Option<ClientResponseError> = .None
+    let result = ""
+    match move response.outcome {
+        .Result(value) => result = move value,
+        .Error(err) => {
+            error = .Some(ClientResponseError { code: err.code, message: move err.message, data: move err.data })
+        },
+    }
+    finish_client_response(mut server, id, move error, move result, mut client, cancellation)
+}
+
+priv fn client_oversize_response<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    let .Int(n) = id else { return }
+    if n <= 0 || !valid_integer(n) { return }
+    finish_client_response(mut server, n, move .Some(oversize_response_error()), "", mut client, cancellation)
+}
+
+priv fn reject_client_response<S: std.Storable>(mut server: Server<S>, body: [u8], kind: jsonrpc.ErrorKind,
+    oversize: bool, cancellation: Option<view Cancellation>) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    let .Some(id) = failed_response_id(body) ?? .None else { return [] }
+    if !server.client.is_pending(id) { return [] }
+    let error = if oversize { oversize_response_error() } else { malformed_response_error(kind) }
+    let client = take_client(mut server)
+    finish_client_response(mut server, id, move .Some(move error), "", mut client, cancellation)
+    flush_client(mut server, move client)?
 }
