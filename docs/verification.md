@@ -18,9 +18,9 @@ scripts/verify.sh models
 blood test --frozen --tag model --skip-tag native --engine vm
 ```
 
-The first command runs the model tests and prints a table. The **Blood models** job publishes the same table in its GitHub Actions summary. The second command replays the portable tests in the interpreter. Only the native reporting test prints the table. The concurrency tests also use the scheduler. Both are test-only capabilities.
+The first command runs the model tests and prints two tables. The **Blood models** job publishes both tables in its GitHub Actions summary. The second command replays the portable tests in the interpreter. The native reporting tests generate the tables. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
-Both `scripts/verify.sh` and `scripts/verify.sh models` write the report. After a successful run, read `dist/model-coverage.json` or download the **model-coverage** artifact from CI. The file contains the same totals, the kind of proof for each model and a list of the required behaviors with their measured hit counts. To see exactly which deadline cases ran, for example, use this optional query.
+Both `scripts/verify.sh` and `scripts/verify.sh models` write the two reports. After a successful run, read `dist/model-coverage.json` or download the **model-coverage** artifact from CI. The file contains the same totals, the kind of proof for each model and a list of the required behaviors with their measured hit counts. To see exactly which deadline cases ran, for example, use this optional query.
 
 ```sh
 jq '.models[] | select(.name == "Editor reply deadlines") | .goals' dist/model-coverage.json
@@ -35,9 +35,19 @@ The [reporter](../verification/coverage_tests.blood) and its [shared test helper
 - **Depth** is the longest shortest path to a state. An edge check also takes the next action.
 - **Goals** counts named behaviors witnessed on those edges. A `verify.ReachTracker` registers each goal before the scan. If a goal never occurs the test fails, even when the state and edge counts stay constant. For instance, the overlay model must hide a broken edit and recover on a full replacement.
 
-Totals sum separate configurations. They measure finite models, not source lines, all message sequences or the probability of finding a bug. Two histories that reach the same abstract state may leave different hidden state in a server. Keep the randomized tests and real editor checks. Wire method tests and injected faults are separate evidence and do not increase transition counts.
+Totals sum separate configurations. They measure the finite models. They cannot establish a source coverage percentage or the probability of finding a bug. Two histories that reach the same abstract state may leave different hidden state in a server. Keep the randomized tests and real editor checks. Wire method tests and injected faults are separate evidence and do not increase transition counts.
 
 When extending a model, add an observable requirement to its goals, exercise it through the production API, and inspect any count changes. Keep the expected graph size next to the model. Register new configurations in the reporting test and update its expected configuration and goal counts after reviewing the differences. Use a negative control or a source mutation to demonstrate what regression the check detects. The [framing model](framing-verification.md) is a compact example.
+
+### Check editor capabilities
+
+The second table records inputs checked against Heme's public API. For example, the [code action test](../heme/features/action_resolution_tests.blood) varies the editor's support for resolving edits and commands. It checks which properties Heme sends immediately, which it may defer, and what happens when the editor asks for the rest. To inspect this group in the same CI artifact, use
+
+```sh
+jq '.matrices[] | select(.name == "Deferred edits and commands") | .goals' dist/capability-coverage.json
+```
+
+Declare expected conditions with [`heme.Matrix`](../heme/testing/matrix_tests.blood) before enumerating inputs. Use `.Reachable` for a path the test must exercise and `.Always` for a condition that must hold every time it is observed. Count an input with `case_checked()` after all its assertions, including on paths where Heme refuses a request. Pass the expected number of cases to `finish`. A missing case, unobserved condition or failed invariant fails the test. Add the matrix to the reporter and review the new totals.
 
 The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
 
@@ -172,23 +182,37 @@ blood test --release --seeds 16384 -k 'staging valid'
 
 The ordered generator builds the expected text independently from retained chunks. The mixed generator compares both the planner and the sequential interpreter with a fresh snapshot built after each change. It includes invalid positions and CRLF changes. A separate generator selects valid byte boundaries, constructs the expected byte string after each of 24 consecutive edits, and checks the final line index. The standalone peer still checks the real server against its separate Unicode implementation.
 
+## Check that a test catches a regression
+
+A named goal shows that a test visited a path. To check that the assertions can catch a mistake on that path, change one decision in a temporary copy of the source.
+
+```sh
+scripts/verify.sh mutations
+jq '.detections[] | select(.fault.file == "heme/execution/execution.blood") |
+    [.fault.name, .altered.choices[0].name]' dist/mutation-coverage.json
+```
+
+Choose a regression, such as accepting a reply after its deadline. Find a small test that observes the consequence and add a unique replacement and test selector to the [catalog](../checks/mutations.blood). Heme runs the selected test twice with verdict caching disabled. The [report validator](../checks/mutation_report.blood) requires a completed baseline and a failure in the same test on the changed source. A surviving fault, compiler error, stale replacement, cached result, timeout, crash or skipped test fails the check. The report includes the actual source replacements and both observations. Detection applies only to the faults in the catalog.
+
+CI divides the catalog among four workers. After building `heme-checks`, use `./heme-checks mutations 2 4 > shard-2.json` to replay worker two. Worker numbers start at one. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
+
 ## CI and releases
 
-Run `scripts/verify.sh` for all correctness checks. To repeat a single CI group, append `native`, `vm`, `models`, `concurrency` or `protocol`. The protocol group builds the executables used by the mutation and latency checks. Native includes optimized tests, VM includes fuzzing, and concurrency covers 2,048 generated schedules plus ThreadSanitizer.
+Run `scripts/verify.sh` for the core correctness checks. To repeat a single CI group, append `native`, `vm`, `models`, `concurrency` or `protocol`. The protocol group builds the executables used by the mutation and latency checks. Native includes optimized tests, VM includes fuzzing, and concurrency covers 2,048 generated schedules plus ThreadSanitizer.
 
-Run `./heme-checks mutations` for every deliberate fault. CI distributes them across three workers, so `./heme-checks mutations 2 3` replays just worker two. Selection is one-based and rejects an empty worker. Each worker runs a passing baseline and then requires the same test to fail on the mutated source. Packaging waits for every group, all mutation workers, memory checks and both editor tests.
+Packaging waits for every group, all mutation workers, memory checks and both editor tests.
 
 The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version tags and manual dispatch. All validation jobs have read-only repository permissions. Run the same checks locally on Linux with Clang, Node.js, npm, Neovim 0.11+, VS Code and Xvfb available.
 
 ```sh
 scripts/verify.sh
 scripts/test-memory.sh
-./heme-checks mutations
+scripts/verify.sh mutations
 scripts/test-editors.sh
 scripts/package.sh
 ```
 
-Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The memory job runs AddressSanitizer on tests and the native stdio executable, then exercises guard pages on the in-process tests. The source mutation tests use temporary copies, require the unmodified test to pass, then require one real test failure. Compiler errors, skipped tests and stale mutation sites fail the check.
+Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The memory job runs AddressSanitizer on tests and the native stdio executable, then exercises guard pages on the in-process tests.
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
 

@@ -59,6 +59,15 @@ verify_concurrency() {
     blood test --frozen --tsan --tag threads
 }
 
+verify_mutations() (
+    blood build --frozen --release checks.main -o heme-checks
+    local part
+    part=$(mktemp dist/mutations.XXXXXX)
+    trap 'rm -f "$part"' EXIT
+    ./heme-checks mutations >"$part"
+    ./heme-checks merge-mutations dist/mutation-coverage.json "$part"
+)
+
 verify_protocol() {
     blood build --frozen --release example.main -o notes-lsp
     blood build --frozen --release checks.main -o heme-checks
@@ -73,14 +82,17 @@ verify_protocol() {
     scripts/test-consumer.sh
 }
 
-if (( $# > 1 )) || [[ ! ${1-all} =~ ^(all|native|vm|models|concurrency|protocol)$ ]]; then
-    echo "Usage: $0 [all|native|vm|models|concurrency|protocol]" >&2
+if (( $# > 1 )) || [[ ! ${1-all} =~ ^(all|native|vm|models|concurrency|protocol|mutations)$ ]]; then
+    echo "Usage: $0 [all|native|vm|models|concurrency|protocol|mutations]" >&2
     exit 2
 fi
 
 if [[ ${1-all} == all || ${1-all} == models ]]; then
     mkdir -p dist
     rm -f dist/model-coverage.json dist/capability-coverage.json
+elif [[ $1 == mutations ]]; then
+    mkdir -p dist
+    rm -f dist/mutation-coverage.json
 fi
 scripts/fetch.sh
 case "${1-all}" in
@@ -100,4 +112,5 @@ case "${1-all}" in
         ;;
     concurrency) verify_concurrency ;;
     protocol) verify_protocol ;;
+    mutations) verify_mutations ;;
 esac

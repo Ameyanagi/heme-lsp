@@ -248,7 +248,9 @@ blood lint
 scripts/verify.sh
 ```
 
-The [model report](docs/verification.md#measure-model-coverage) lists the states, transitions and required behaviors Blood checked against the implementation. Run `scripts/verify.sh models` for that focused check. Both commands write `dist/model-coverage.json` with hit counts for each required behavior.
+Run `scripts/verify.sh models` to [check the finite models and editor capabilities](docs/verification.md#measure-model-coverage). Both commands write `dist/model-coverage.json` and `dist/capability-coverage.json` with hit counts for each required behavior.
+
+To see which regressions the suite catches, run `scripts/verify.sh mutations`. The [mutation report](docs/verification.md#check-that-a-test-catches-a-regression) pairs each deliberate source change with its passing and failing test runs.
 
 Read the [workflow study](docs/workflows.md) before designing editor interactions. See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.
 
