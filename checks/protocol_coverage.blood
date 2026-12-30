@@ -102,16 +102,24 @@ priv fn valid_reported_capability(direction: str, reported: str) -> bool {
     true
 }
 
-priv fn path_matches(expected: str, candidate: str) -> bool {
-    candidate == expected || candidate.starts_with("$expected.")
-}
-
-priv fn matches_capability_path(direction: str, expected: str, reported: str) -> bool {
-    if direction == "incoming" { return path_matches(expected, reported) }
-    for part in reported.split("+") {
-        if path_matches(expected, part) { return true }
+// The inventory may refine a broad model annotation only for these four
+// exchanges. A shared prefix alone would also accept misspelled fields.
+priv fn matches_capability_path(t: WireTriple, expected: str, reported: str) -> bool {
+    if reported == expected { return true }
+    if t.direction == "incoming" {
+        if t.kind == "notification" && t.method == "textDocument/didChange" {
+            return expected == "textDocumentSync" && reported == "textDocumentSync.change"
+        }
+        return t.kind == "request" && t.method == "textDocument/semanticTokens/full" &&
+            expected == "semanticTokensProvider" && reported == "semanticTokensProvider.full"
     }
-    false
+    if t.kind != "request" { return false }
+    if t.method == "workspace/codeLens/refresh" {
+        return expected == "workspace.codeLens" && reported == "workspace.codeLens.refreshSupport"
+    }
+    t.method == "workspace/applyEdit" && expected == "workspace.applyEdit" &&
+        (reported == "workspace.applyEdit+workspace.workspaceEdit.documentChanges" ||
+         reported == "workspace.workspaceEdit.documentChanges+workspace.applyEdit")
 }
 
 // Narrow LSP 3.18.0 exceptions where metaModel.json names an optional payload
@@ -128,43 +136,26 @@ priv fn is_non_gating_capability(triple: WireTriple, expected: str) -> bool {
         expected == "window.showMessage")
 }
 
-// Narrow LSP 3.18.0 exceptions where metaModel.json omits serverCapability or
-// clientCapability, while the LSP 3.18 specification or per-method dynamic
-// registration defines a concrete capability path. Only used when the model
-// leaves the preferred capability absent; if a model supplies one, normal
-// comparison applies instead.
-priv fn is_omitted_model_capability(triple: WireTriple, reported: str) -> bool {
-    // metaModel.json sets registrationMethod "notebookDocument/sync" without
-    // serverCapability, though ServerCapabilities.notebookDocumentSync and
-    // NotebookDocumentSyncOptions.save exist in LSP 3.18.
-    if triple.direction == "incoming" && triple.kind == "notification" {
-        if reported == "notebookDocumentSync" && (
-            triple.method == "notebookDocument/didOpen" ||
-            triple.method == "notebookDocument/didChange" ||
-            triple.method == "notebookDocument/didClose"
-        ) { return true }
-        if triple.method == "notebookDocument/didSave" && reported == "notebookDocumentSync.save" {
-            return true
+// The pinned 3.18.0 model omits a path for these messages. Require the
+// reviewed inventory path until the model supplies one of its own.
+priv fn inventory_capability(t: WireTriple) -> Option<str> {
+    if t.direction == "incoming" && t.kind == "notification" {
+        if t.method == "notebookDocument/didSave" { return .Some("notebookDocumentSync.save") }
+        if t.method == "notebookDocument/didOpen" || t.method == "notebookDocument/didChange" ||
+            t.method == "notebookDocument/didClose" { return .Some("notebookDocumentSync") }
+    }
+    if t.kind != "request" { return .None }
+    if t.direction == "incoming" {
+        if t.method == "typeHierarchy/supertypes" || t.method == "typeHierarchy/subtypes" {
+            return .Some("typeHierarchyProvider")
+        }
+    } else {
+        if t.method == "workspace/textDocumentContent/refresh" { return .Some("workspace.textDocumentContent") }
+        if t.method == "client/registerCapability" || t.method == "client/unregisterCapability" {
+            return .Some("<method>.dynamicRegistration")
         }
     }
-    // metaModel.json omits serverCapability on typeHierarchy follow-ups even
-    // though prepareTypeHierarchy (and callHierarchy follow-ups) set theirs.
-    if triple.direction == "incoming" && triple.kind == "request" && reported == "typeHierarchyProvider" && (
-        triple.method == "typeHierarchy/supertypes" ||
-        triple.method == "typeHierarchy/subtypes"
-    ) { return true }
-    if triple.direction == "outgoing" && triple.kind == "request" {
-        // metaModel.json omits clientCapability on workspace/textDocumentContent/refresh
-        // even though WorkspaceClientCapabilities.textDocumentContent gates the feature.
-        if triple.method == "workspace/textDocumentContent/refresh" &&
-            reported == "workspace.textDocumentContent" { return true }
-        // Dynamic registration is gated per target method, not by one fixed field.
-        if reported == "<method>.dynamicRegistration" && (
-            triple.method == "client/registerCapability" ||
-            triple.method == "client/unregisterCapability"
-        ) { return true }
-    }
-    false
+    .None
 }
 
 priv fn model_rows(model: LspModel, mut problems: Vec<str>) -> Vec<ModelRow> from {} {
@@ -235,12 +226,12 @@ priv fn check_capability(mut result: CoverageResult, expected: ModelRow, reporte
                 result.problems.push("invalid capability for ${describe(expected.triple)}: ${std.json.encode(got)}")
                 return
             }
-            if matches_capability_path(expected.triple.direction, want_path, got) {
+            if matches_capability_path(expected.triple, want_path, got) {
                 result.compared += 1
                 return
             }
             let detail = if other is .Some(other_path) && valid_capability_path(other_path) &&
-                matches_capability_path(expected.triple.direction, other_path, got) {
+                matches_capability_path(expected.triple, other_path, got) {
                 " (matches $other_name)"
             } else { "" }
             result.problems.push("wrong capability for ${describe(expected.triple)}: expected $preferred_name ${std.json.encode(want_path)}, found ${std.json.encode(got)}$detail")
@@ -254,10 +245,14 @@ priv fn check_capability(mut result: CoverageResult, expected: ModelRow, reporte
             result.problems.push("missing capability for ${describe(expected.triple)}: expected $preferred_name ${std.json.encode(want_path)}, found null")
         },
         (.None, .None) => {
+            if inventory_capability(expected.triple) is .Some(path) {
+                result.problems.push("missing capability for ${describe(expected.triple)}: the inventory requires ${std.json.encode(path)}")
+                return
+            }
             result.capability_free += 1
         },
         (.None, .Some(got)) => {
-            if is_omitted_model_capability(expected.triple, got) {
+            if inventory_capability(expected.triple) is .Some(path) && got == path {
                 result.model_omitted += 1
                 return
             }
@@ -266,7 +261,7 @@ priv fn check_capability(mut result: CoverageResult, expected: ModelRow, reporte
                 return
             }
             let detail = if other is .Some(other_path) && valid_capability_path(other_path) &&
-                matches_capability_path(expected.triple.direction, other_path, got) {
+                matches_capability_path(expected.triple, other_path, got) {
                 " (matches $other_name)"
             } else { "" }
             result.problems.push("unexpected capability for ${describe(expected.triple)}: model has no $preferred_name, found ${std.json.encode(got)}$detail")
