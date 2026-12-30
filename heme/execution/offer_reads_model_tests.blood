@@ -85,6 +85,7 @@ priv enum OfferFault {
     AdvancePastEdit
     AdvancePastBad
     AdvancePastEvent
+    KeepAfterEvent
     IgnoreBudget
     LeakWindow
 }
@@ -260,6 +261,7 @@ impl verify.Model<OfferState, OfferAction> for OfferModel {
             .PostEvent => {
                 next.barrier = .Event
                 next.barrier_stage = .Queued
+                if s.queue.is_empty() { next.offered = false }
                 next.queue.push(.Event)
             },
             .Cancel1 => match s.r1 {
@@ -330,6 +332,7 @@ priv struct OfferTraceState {
     r1_asked: bool = false
     r2_asked: bool = false
     r1_stale: bool = false
+    kept_offer: bool = false
     r1_reply: Option<OfferReadStage> = .None
     r2_reply: Option<OfferReadStage> = .None
     barrier: OfferBarrierKind = .None
@@ -451,6 +454,12 @@ priv fn model_observe_now(s: OfferTraceState, x: Execution, phase: OfferPhase, d
                 if phase is .Inside && out.barrier is .Event && out.barrier_stage is .Queued &&
                     out.r2 is .Queued { out.r2 = .Waiting(2) }
             },
+            .KeepAfterEvent => {
+                if phase is .Inside && s.kept_offer && !out.offered {
+                    out.offered = true
+                    out.snap_v2 += 1
+                }
+            },
             .IgnoreBudget => {
                 if phase is .Inside && out.old is .Running && !out.offered { out.offered = true }
             },
@@ -541,6 +550,7 @@ priv fn model_step_shared(mut s: OfferTraceState, x: Execution, action: OfferAct
         },
         .PostEvent => {
             s.barrier = .Event
+            if s.fault is .KeepAfterEvent { s.kept_offer = offer_window_open(x) && x.load().queued == 0 }
             if (try x.post("news", true)).is_err() { s.broken = true }
             true
         },
@@ -657,7 +667,7 @@ pub fn offer_reads_coverage() -> heme_verify.ReplayCoverage needs { std.test.Ass
 
     let spec = verify.spec<OfferModel, OfferState, OfferAction>(OfferModel {})
     let space = spec.explore(.{ name: "offered reads during analyze" })
-    assert space.is_exhausted() && space.states_len() == 1049 && space.generated_edges() == 2512
+    assert space.is_exhausted() && space.states_len() == 1021 && space.generated_edges() == 2420
 
     let sut = OfferTrace { base: move base }
     let report = heme_verify.replay_graph("offered reads during analyze", spec, space, mut sut, [
@@ -678,7 +688,13 @@ pub fn offer_reads_coverage() -> heme_verify.ReplayCoverage needs { std.test.Ass
             a is .OfferReads && s.r1 is .Queued && s.barrier is .Event &&
             t.r1 == .Waiting(2) && t.queue == [OfferQueueItem.Event] }),
         ("host event stops a later read although no message waits", { s, a, t =>
-            a is .Ask1 && s.phase is .Inside && s.offered && s.queue == [OfferQueueItem.Event] && t.r1 is .Queued }),
+            a is .Ask1 && s.phase is .Inside && s.queue == [OfferQueueItem.Event] && t.r1 is .Queued }),
+        ("post revokes an idle offer and frees the last snapshot pin", { s, a, t =>
+            a is .PostEvent && s.offered && s.queue.is_empty() && s.snap_v2 == 1 &&
+            !t.offered && t.snap_v2 == 0 }),
+        ("post leaves the worker pin on an admitted read", { s, a, t =>
+            a is .PostEvent && s.offered && s.queue.is_empty() && s.r1 == .Waiting(2) &&
+            !t.offered && t.snap_v2 == 1 }),
         ("host event runs before the read behind it once analyze returns", { s, a, t =>
             a is .Serve && s.queue == [OfferQueueItem.Event, .Read1] && t.queue == [OfferQueueItem.Read1] }),
         ("read behind edit observes the newer version after analyze returns", { s, a, t =>
@@ -705,11 +721,13 @@ pub fn offer_reads_coverage() -> heme_verify.ReplayCoverage needs { std.test.Ass
     ])
 
     // Negative controls: advancing past an edit, malformed input or a host event,
-    // ignoring tight budget, and leaking the offer window must all fail replay.
+    // violating the budget or retaining an offer after a host event or the
+    // return from analysis must all fail replay.
     for (fault, label) in [
         (OfferFault.AdvancePastEdit, "read advances past queued edit"),
         (OfferFault.AdvancePastBad, "read advances past malformed input"),
         (OfferFault.AdvancePastEvent, "read advances past a waiting host event"),
+        (OfferFault.KeepAfterEvent, "host event fails to release the offer pin"),
         (OfferFault.IgnoreBudget, "offer ignores tight snapshot budget"),
         (OfferFault.LeakWindow, "offer window leaks past analyze"),
     ] {

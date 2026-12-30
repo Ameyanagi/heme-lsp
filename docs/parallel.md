@@ -90,7 +90,7 @@ Reads and handlers can serve different methods of one server. Heme advertises bo
 
 ## Test without threads
 
-Every host other than the two parallel entry points runs reads inline and in order. An ordinary portable test can use the same `server()` as `main`. Save this as `main_tests.blood` next to the provider.
+`TestClient`, `Server.handle` and `Server.serve_stdio` run reads inline and in order. The parallel runners use workers, including the [transport](transports.md) and [caller-owned execution](background-work.md#serve-with-your-own-execution) variants. A portable test can use the same `server()` as `main`. Save this as `main_tests.blood` next to the provider.
 
 ```blood
 namespace outline
@@ -176,7 +176,7 @@ Call it from `analyze` during a text document open or change. It returns `true` 
 
 Heme takes up to `min(ReadLimits.waiting, 64)` eligible requests from the front of the queue. Once the queue empties, incoming requests for that document can go straight to workers. An edit, a request for another document or any message that needs the service thread blocks every request behind it. This includes [completion that needs eager resolution](completion.md#run-on-a-worker). Cancellation can remove a blocker. Call `offer_reads()` again at a convenient checkpoint to retry.
 
-The offer shares one snapshot with the workers until `analyze` returns. It counts against `ReadLimits.snapshot_bytes`, including the usual allowance for one large document alone. Opening the offer may copy a document even if the editor never requests a read. Use it for analysis that takes long enough to justify that cost.
+The offer shares one snapshot with the workers until `analyze` returns. When a host event is posted with no earlier message waiting, Heme releases the offer immediately. Reads already admitted keep their own references. It counts against `ReadLimits.snapshot_bytes`, including the usual allowance for one large document alone. Opening the offer may copy a document even if the editor never requests a read. Use it for analysis that takes long enough to justify that cost.
 
 Heme keeps ordinary dispatch in these cases.
 
