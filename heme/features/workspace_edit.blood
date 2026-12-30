@@ -41,24 +41,33 @@ pub struct TextDocumentEdit {
     pub edits: Vec<TextEdit>
 }
 
-/// Checked wire form. Only text edits against open, versioned documents
-/// are supported. No unversioned map or implicit filesystem operations.
-@derive(std.Json)
+/// Checked wire form. Text changes only target open, versioned documents.
+/// A consumer of changes must also handle resources, or check is_text_only.
 pub struct PreparedEdit {
-    @std.Json(rename: "documentChanges") pub changes: Vec<TextDocumentEdit>
+    pub changes: Vec<TextDocumentEdit>
+    /// Ordered file operations, each placed between the text changes.
+    pub resources: Vec<PreparedResource> = []
 }
 
-/// Gather edits from the borrowed snapshots used to compute them. Heme
-/// checks all target documents again when preparing a response.
+pub fn PreparedEdit.is_empty(edit: PreparedEdit) -> bool { edit.changes.is_empty() && edit.resources.is_empty() }
+
+/// Whether changes describes the entire edit.
+pub fn PreparedEdit.is_text_only(edit: PreparedEdit) -> bool { edit.resources.is_empty() }
+
+priv enum EditStep { Text { change: TextDocumentEdit }, Resource { operation: ResourceOperation } }
+
+/// Gather steps in the order the editor should apply them. Text edits come
+/// from the borrowed snapshots used to compute them. Heme checks all steps
+/// and target documents again when preparing a response.
 pub struct WorkspaceEdit {
-    priv proposals: Vec<TextDocumentEdit> = []
+    priv steps: Vec<EditStep> = []
 }
 
 pub fn WorkspaceEdit.new() -> WorkspaceEdit { WorkspaceEdit {} }
 
 pub fn WorkspaceEdit.add(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>) {
     let document = VersionedDocument { uri: doc.uri.clone(), version: doc.version, revision: doc.revision }
-    edit.proposals.push(TextDocumentEdit { document, edits })
+    edit.steps.push(.Text(TextDocumentEdit { document, edits }))
 }
 
 pub fn Document.edits(doc: Document, move edits: Vec<TextEdit>) -> WorkspaceEdit from {} {
@@ -72,7 +81,23 @@ pub fn Document.edit(doc: Document, range: Range, move new_text: str) -> Workspa
 }
 
 @derive(Copy, Eq, Show)
-pub enum EditError { Stale, DuplicateDocument, Empty, InvalidRange, Overlap, TooLarge }
+pub enum EditError {
+    Stale, DuplicateDocument, Empty, InvalidRange, Overlap, TooLarge
+    /// The editor did not offer one of the file operations.
+    Unsupported
+    /// A file operation needs an absolute URI below its root.
+    InvalidUri
+    /// Initial contents need the Fail policy.
+    InvalidOptions
+    /// Source and target are the same, or one contains the other.
+    InvalidRename
+    /// Created earlier in this edit, or open and about to be replaced.
+    TargetExists
+    /// Deleted or renamed earlier in this edit.
+    TargetMissing
+    /// Text edits must precede file operations on the same document.
+    LateTextEdit
+}
 
 // Inserts at the same point retain their input order. A replacement can
 // follow such inserts, but an insert cannot come after a replacement there.
@@ -112,22 +137,37 @@ pub fn Document.apply_edits(doc: Document, move edits: Vec<TextEdit>) -> str fro
     process_edits(doc, mut edits, true)?
 }
 
+/// Check every step without side effects. One invalid step rejects them all.
 pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit)
     -> PreparedEdit from {} fails { EditError } {
-    if edit.proposals.is_empty() { fail EditError.Empty }
+    if edit.steps.is_empty() { fail EditError.Empty }
     let seen = Map.new<str, bool>()
-    let multiple = edit.proposals.len() > 1
+    let multiple = edit.steps.len() > 1
     let result = PreparedEdit { changes: [] }
-    for change in move edit.proposals {
-        let uri = change.document.uri
-        let .Some(doc) = workspace.documents.get(uri) else { fail EditError.Stale }
-        if doc.version != change.document.version || doc.revision != change.document.revision { fail EditError.Stale }
-        if multiple {
-            if seen.contains(uri) { fail EditError.DuplicateDocument }
-            seen.insert(uri.clone(), true)
+    let plan: Option<ResourcePlan> = .None
+    for step in move edit.steps {
+        match move step {
+            .Text(change) => {
+                let uri = change.document.uri
+                if plan is .Some(files) && resource_state(files, resource_key(uri)).is_some() {
+                    fail EditError.LateTextEdit
+                }
+                let .Some(doc) = workspace.documents.get(uri) else { fail EditError.Stale }
+                if doc.version != change.document.version || doc.revision != change.document.revision { fail EditError.Stale }
+                if multiple {
+                    if seen.contains(uri) { fail EditError.DuplicateDocument }
+                    seen.insert(uri.clone(), true)
+                }
+                let _ = process_edits(doc, mut change.edits, false)?
+                result.changes.push(move change)
+            },
+            .Resource(operation) => {
+                let files = std.mem.replace(mut plan, .None) ?? ResourcePlan { support: workspace.resource_support() }
+                plan_resource(mut files, workspace.documents, operation)?
+                plan = .Some(move files)
+                result.resources.push(PreparedResource { after: result.changes.len(), operation })
+            },
         }
-        let _ = process_edits(doc, mut change.edits, false)?
-        result.changes.push(move change)
     }
     result
 }

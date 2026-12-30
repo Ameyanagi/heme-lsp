@@ -1,0 +1,458 @@
+namespace heme
+
+/// What the editor does when the target of a create or rename exists.
+@derive(Copy, Eq, Show)
+pub enum IfExists { Fail, Ignore, Overwrite }
+
+/// Contents are inserted right after creation. They need the default Fail
+/// policy, which guarantees that the insertion lands in an empty new file.
+pub struct CreateFileOptions {
+    pub if_exists: IfExists = .Fail
+    pub contents: str = ""
+}
+
+@derive(Copy)
+pub struct RenameFileOptions { pub if_exists: IfExists = .Fail }
+
+@derive(Copy)
+pub struct DeleteFileOptions {
+    pub recursive: bool = false
+    pub ignore_missing: bool = false
+}
+
+/// One file or folder operation for the editor to carry out. Heme never
+/// touches the filesystem itself.
+pub enum ResourceOperation {
+    Create { uri: str, if_exists: IfExists, contents: str }
+    Rename { old_uri: str, new_uri: str, if_exists: IfExists }
+    Delete { uri: str, recursive: bool, ignore_missing: bool }
+}
+
+/// An operation in a PreparedEdit. It runs after that many of its text
+/// changes, and after any earlier entry in the list.
+pub struct PreparedResource {
+    pub after: u64
+    pub operation: ResourceOperation
+}
+
+/// File operations the connected editor accepts in a workspace edit.
+@derive(Copy, Eq, Show)
+pub struct ResourceSupport {
+    pub create: bool = false
+    pub rename: bool = false
+    pub delete: bool = false
+}
+
+/// Check this to offer an alternative or explain a missing feature. An edit
+/// with an unsupported operation is always refused as a whole.
+pub fn Workspace.resource_support(workspace: Workspace) -> ResourceSupport {
+    let caps = std.json.Cursor.new(workspace.settings.capabilities)
+    let edits = project_section(project_section(caps, "workspace"), "workspaceEdit")
+    // Operations can only be written in documentChanges.
+    if !project_flag(edits, "documentChanges") { return ResourceSupport {} }
+    let .Some(list) = optional_member(edits, "resourceOperations") ?? .None else { return ResourceSupport {} }
+    let .Ok(names) = try list.decode<Vec<str>>() else { return ResourceSupport {} }
+    ResourceSupport {
+        create: names.contains("create"), rename: names.contains("rename"), delete: names.contains("delete")
+    }
+}
+
+/// Create an empty file, or one with `contents: "..."`. Steps run in the
+/// order they were added.
+pub fn WorkspaceEdit.create_file(mut edit: WorkspaceEdit, uri: view str, move options: CreateFileOptions = CreateFileOptions {}) {
+    edit.steps.push(.Resource(.Create {
+        uri: uri.to_owned(), if_exists: options.if_exists, contents: move options.contents
+    }))
+}
+
+/// Rename or move a file or folder. Add text edits for it beforehand.
+pub fn WorkspaceEdit.rename_file(mut edit: WorkspaceEdit, old_uri: view str, new_uri: view str,
+    options: RenameFileOptions = RenameFileOptions {}) {
+    edit.steps.push(.Resource(.Rename {
+        old_uri: old_uri.to_owned(), new_uri: new_uri.to_owned(), if_exists: options.if_exists
+    }))
+}
+
+/// Delete a file. A folder with children needs `recursive: true`.
+pub fn WorkspaceEdit.delete_file(mut edit: WorkspaceEdit, uri: view str, options: DeleteFileOptions = DeleteFileOptions {}) {
+    edit.steps.push(.Resource(.Delete {
+        uri: uri.to_owned(), recursive: options.recursive, ignore_missing: options.ignore_missing
+    }))
+}
+
+// Keys drop trailing slashes, so a folder has one spelling. All other
+// characters are opaque. No path is resolved or normalized.
+priv fn resource_key(uri: str) -> view str from { uri } {
+    let end = uri.len()
+    while end > 0 && uri.byte(end - 1) == '/' { end -= 1 }
+    uri[..end]
+}
+
+priv fn resource_parent(uri: str, before: u64) -> Option<u64> {
+    let i = before
+    while i > 0 {
+        i -= 1
+        if uri.byte(i) == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether child is the same resource or inside the folder at parent.
+priv fn resource_covers(parent: str, child: str) -> bool {
+    child.starts_with(parent) && (child.len() == parent.len() || child.byte(parent.len()) == '/')
+}
+
+// An operation must name something below a root, and dot segments would
+// hide that two operations affect the same file.
+priv fn resource_uri(uri: str) -> bool {
+    if !project_uri(uri) { return false }
+    let .Ok(colon) = try uri.find(":") else { return false }
+    let start = colon + 1
+    if uri[start..].starts_with("//") {
+        start += 2
+        while start < uri.len() && uri.byte(start) != '/' { start += 1 }
+    }
+    let end = start
+    while end < uri.len() && uri.byte(end) != '?' && uri.byte(end) != '#' { end += 1 }
+    let path = std.text.lower(uri[start..end]).replace("%2e", ".").replace("%3a", ":")
+    let at: u64 = 0
+    let named: u64 = 0
+    let drive = false
+    while at <= path.len() {
+        let next = at
+        while next < path.len() && path.byte(next) != '/' { next += 1 }
+        let part: view str = path[at..next]
+        if part == "." || part == ".." { return false }
+        if !part.is_empty() {
+            named += 1
+            drive = part.len() == 2 && part.byte(1) == ':'
+        }
+        at = next + 1
+    }
+    named > 1 || (named == 1 && !drive)
+}
+
+@derive(Copy)
+priv enum ResourceState { Present, Absent, Unknown }
+
+@derive(Copy)
+priv struct ResourceMark { state: ResourceState, order: u64 }
+
+// What the earlier operations of one proposal did. A URI without a mark is
+// untouched, and only then does an open snapshot still describe it.
+priv struct ResourcePlan {
+    support: ResourceSupport
+    marks: Map<str, ResourceMark> = Map.new<str, ResourceMark>()
+    order: u64 = 0
+    size: u64 = 0
+}
+
+priv fn resource_state(plan: ResourcePlan, key: str) -> Option<ResourceState> {
+    let latest = plan.marks.lookup(key)
+    let end = resource_parent(key, key.len())
+    while end is .Some(n) {
+        let parent = key[..n]
+        if plan.marks.lookup(parent) is .Some(mark) {
+            let newer = if latest is .Some(own) { mark.order > own.order } else { true }
+            if newer {
+                // Contents of a folder disappear with it. Nothing else is
+                // known about the children of a created or moved folder.
+                let state: ResourceState = if mark.state is .Absent { .Absent } else { .Unknown }
+                latest = .Some(ResourceMark { state, order: mark.order })
+            }
+        }
+        end = resource_parent(key, n)
+    }
+    let .Some(mark) = latest else { return .None }
+    .Some(mark.state)
+}
+
+priv fn mark_resource(mut plan: ResourcePlan, move key: str, state: ResourceState) {
+    plan.order += 1
+    plan.marks.insert(key.clone(), ResourceMark { state, order: plan.order })
+    if state is .Absent { return }
+    // Creating a child can bring a deleted folder back.
+    let end = resource_parent(key, key.len())
+    while end is .Some(n) {
+        let parent = key[..n]
+        if plan.marks.lookup(parent) is .Some(mark) && mark.state is .Absent {
+            plan.marks.insert(parent.clone(), ResourceMark { state: .Unknown, order: mark.order })
+        }
+        end = resource_parent(key, n)
+    }
+}
+
+// Include buffers whose text was invalidated. They are still open.
+priv fn resource_open(docs: Documents, key: str) -> bool {
+    if docs.version(key).is_some() { return true }
+    for uri in docs.open.keys_view() { if resource_covers(key, uri) { return true } }
+    for uri in docs.invalid.keys_view() { if resource_covers(key, uri) { return true } }
+    false
+}
+
+// Replacing an open file would discard a buffer without a version check.
+priv fn check_resource_target(plan: ResourcePlan, docs: Documents, key: str, policy: IfExists) fails { EditError } {
+    let state = resource_state(plan, key)
+    if policy is .Ignore || state is .Some(.Absent) { return }
+    if (policy is .Fail && state is .Some(.Present)) || resource_open(docs, key) { fail EditError.TargetExists }
+}
+
+priv fn plan_resource(mut plan: ResourcePlan, docs: Documents, operation: ResourceOperation) fails { EditError } {
+    match operation {
+        .Create { uri, if_exists, contents } => {
+            if !plan.support.create { fail EditError.Unsupported }
+            if !resource_uri(uri) { fail EditError.InvalidUri }
+            let key = resource_key(uri)
+            if !contents.is_empty() {
+                if !(if_exists is .Fail) { fail EditError.InvalidOptions }
+                // Even after deleting it, an editor may keep the old buffer.
+                if resource_open(docs, key) { fail EditError.TargetExists }
+                plan.size += contents.len()
+                if plan.size > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
+            }
+            check_resource_target(plan, docs, key, if_exists)?
+            mark_resource(mut plan, key.to_owned(), .Present)
+        },
+        .Rename { old_uri, new_uri, if_exists } => {
+            if !plan.support.rename { fail EditError.Unsupported }
+            if !resource_uri(old_uri) || !resource_uri(new_uri) { fail EditError.InvalidUri }
+            let source = resource_key(old_uri)
+            let target = resource_key(new_uri)
+            if resource_covers(source, target) || resource_covers(target, source) { fail EditError.InvalidRename }
+            if resource_state(plan, source) is .Some(.Absent) { fail EditError.TargetMissing }
+            check_resource_target(plan, docs, target, if_exists)?
+            // An ignored rename leaves the source in place, unless the target
+            // is known to be vacant.
+            let vacant = resource_state(plan, target) is .Some(.Absent)
+            let left: ResourceState = if if_exists is .Ignore && !vacant { .Unknown } else { .Absent }
+            mark_resource(mut plan, source.to_owned(), left)
+            mark_resource(mut plan, target.to_owned(), .Present)
+        },
+        .Delete { uri, ignore_missing, .. } => {
+            if !plan.support.delete { fail EditError.Unsupported }
+            if !resource_uri(uri) { fail EditError.InvalidUri }
+            let key = resource_key(uri)
+            if !ignore_missing && resource_state(plan, key) is .Some(.Absent) { fail EditError.TargetMissing }
+            mark_resource(mut plan, key.to_owned(), .Absent)
+        },
+    }
+}
+
+// The user's own operation runs after the edits of a before callback. It
+// needs its sources in place and its targets vacant.
+priv struct PendingFiles {
+    sources: Vec<str> = []
+    targets: Vec<str> = []
+}
+
+// Every pending URI and its parents, for a lookup independent of the number
+// of files the user selected.
+priv fn pending_parents(uris: Vec<str>) -> Set<str> {
+    let found = Set.new<str>()
+    for uri in uris {
+        let key = resource_key(uri)
+        let _ = found.insert(key.to_owned())
+        let end = resource_parent(key, key.len())
+        while end is .Some(n) {
+            let parent = key[..n]
+            let _ = found.insert(parent.clone())
+            end = resource_parent(key, n)
+        }
+    }
+    found
+}
+
+priv fn conflicts_with_pending(prepared: PreparedEdit, pending: PendingFiles) -> bool {
+    if prepared.resources.is_empty() { return false }
+    let targets = Set.new<str>()
+    for uri in pending.targets { let _ = targets.insert(resource_key(uri).to_owned()) }
+    let above_targets = pending_parents(pending.targets)
+    let above_sources = pending_parents(pending.sources)
+    for item in prepared.resources {
+        let touched: Vec<str> = match item.operation {
+            .Create { uri, .. } => [uri.clone()],
+            .Rename { old_uri, new_uri, .. } => [old_uri.clone(), new_uri.clone()],
+            .Delete { uri, .. } => [uri.clone()],
+        }
+        for uri in touched {
+            let key = resource_key(uri).to_owned()
+            if above_targets.contains(key) || above_sources.contains(key) { return true }
+            let end = resource_parent(key, key.len())
+            while end is .Some(n) {
+                if targets.contains(key[..n]) { return true }
+                end = resource_parent(key, n)
+            }
+        }
+    }
+    false
+}
+
+// Wire form. A field order and spelling as in the specification, with
+// default options omitted. The versionless edit appears only in Create.
+priv fn put_member(mut out: [u8], mut at: u64, name: str, value: str) {
+    std.json.put(mut out, mut at, name)
+    std.json.put_str(mut out, mut at, value)
+}
+
+priv fn put_policy(mut out: [u8], mut at: u64, policy: IfExists) {
+    match policy {
+        .Fail => (),
+        .Ignore => std.json.put(mut out, mut at, r#","options":{"ignoreIfExists":true}"#),
+        .Overwrite => std.json.put(mut out, mut at, r#","options":{"overwrite":true}"#),
+    }
+}
+
+priv fn put_resource(mut out: [u8], mut at: u64, operation: ResourceOperation) {
+    match operation {
+        .Create { uri, if_exists, contents } => {
+            put_member(mut out, mut at, r#"{"kind":"create","uri":"#, uri)
+            put_policy(mut out, mut at, if_exists)
+            if !contents.is_empty() {
+                put_member(mut out, mut at, r#"},{"textDocument":{"uri":"#, uri)
+                std.json.put(mut out, mut at, r#","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}"#)
+                put_member(mut out, mut at, r#","newText":"#, contents)
+                std.json.put(mut out, mut at, "}]")
+            }
+        },
+        .Rename { old_uri, new_uri, if_exists } => {
+            put_member(mut out, mut at, r#"{"kind":"rename","oldUri":"#, old_uri)
+            put_member(mut out, mut at, r#","newUri":"#, new_uri)
+            put_policy(mut out, mut at, if_exists)
+        },
+        .Delete { uri, recursive, ignore_missing } => {
+            put_member(mut out, mut at, r#"{"kind":"delete","uri":"#, uri)
+            if recursive && ignore_missing {
+                std.json.put(mut out, mut at, r#","options":{"recursive":true,"ignoreIfNotExists":true}"#)
+            } else if recursive {
+                std.json.put(mut out, mut at, r#","options":{"recursive":true}"#)
+            } else if ignore_missing {
+                std.json.put(mut out, mut at, r#","options":{"ignoreIfNotExists":true}"#)
+            }
+        },
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+@derive(Copy, std.Json)
+priv struct WireFileOptions {
+    @std.Json(omit_empty: true) overwrite: Option<bool> = .None
+    @std.Json(rename: "ignoreIfExists", omit_empty: true) ignore_existing: Option<bool> = .None
+    @std.Json(omit_empty: true) recursive: Option<bool> = .None
+    @std.Json(rename: "ignoreIfNotExists", omit_empty: true) ignore_missing: Option<bool> = .None
+}
+
+@derive(std.Json)
+priv struct WireEditTarget { uri: str, version: Option<i32> = .None }
+
+@derive(std.Json)
+priv struct WireStep {
+    @std.Json(omit_empty: true) kind: Option<str> = .None
+    @std.Json(omit_empty: true) uri: Option<str> = .None
+    @std.Json(rename: "oldUri", omit_empty: true) old_uri: Option<str> = .None
+    @std.Json(rename: "newUri", omit_empty: true) new_uri: Option<str> = .None
+    @std.Json(omit_empty: true) options: Option<WireFileOptions> = .None
+    @std.Json(rename: "annotationId", omit_empty: true) annotation: Option<str> = .None
+    @std.Json(rename: "textDocument", omit_empty: true) document: Option<WireEditTarget> = .None
+    @std.Json(omit_empty: true) edits: Option<Vec<TextEdit>> = .None
+}
+
+@derive(std.Json)
+priv struct WireSteps { @std.Json(rename: "documentChanges") steps: Vec<WireStep> }
+
+priv fn bad_step(at: u64, move expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .Some("documentChanges"), expected, found: .Open }
+}
+
+priv fn wire_operation(move step: WireStep, at: u64) -> ResourceOperation from {} fails { std.json.Bad } {
+    // An annotation can require confirmation. Do not lose that silently.
+    if step.annotation.is_some() || step.document.is_some() || step.edits.is_some() {
+        fail bad_step(at, "a file operation without annotations or text edits")
+    }
+    let options = step.options ?? WireFileOptions {}
+    let policy: IfExists = if options.overwrite ?? false { .Overwrite }
+        else if options.ignore_existing ?? false { .Ignore } else { .Fail }
+    let kind = step.kind ?? ""
+    if kind == "rename" {
+        let .Some(old_uri) = move step.old_uri else { fail bad_step(at, "oldUri") }
+        let .Some(new_uri) = move step.new_uri else { fail bad_step(at, "newUri") }
+        return .Rename { old_uri, new_uri, if_exists: policy }
+    }
+    let .Some(uri) = move step.uri else { fail bad_step(at, "uri") }
+    if kind == "create" { return .Create { uri, if_exists: policy, contents: "" } }
+    if kind == "delete" {
+        return .Delete { uri, recursive: options.recursive ?? false, ignore_missing: options.ignore_missing ?? false }
+    }
+    fail bad_step(at, "create, rename or delete")
+}
+
+// Accept a null version just where Heme writes it, directly after a create.
+priv fn fold_contents(mut result: PreparedEdit, uri: str, move edits: Vec<TextEdit>) -> bool {
+    if result.resources.is_empty() || edits.len() != 1 { return false }
+    let last = result.resources.len() - 1
+    let start = Position { line: 0, character: 0 }
+    if result.resources[last].after != result.changes.len() || edits[0].range.start != start ||
+        edits[0].range.end != start || edits[0].new_text.is_empty() { return false }
+    let text = edits[0].new_text.clone()
+    if result.resources[last].operation is .Create { uri: created, if_exists, contents } &&
+        created == uri && if_exists is .Fail && contents.is_empty() {
+        result.resources[last].operation = .Create { uri: uri.clone(), if_exists: .Fail, contents: move text }
+        return true
+    }
+    false
+}
+
+impl std.Json for PreparedEdit {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"documentChanges\":[")
+        let first = true
+        let next: u64 = 0
+        for i in 0..(x.changes.len() + 1) {
+            // A caller can shorten changes. Any operation past the end still
+            // has to reach the editor.
+            while next < x.resources.len() && (x.resources[next].after <= i || i == x.changes.len()) {
+                if !first { std.json.put(mut out, mut at, ",") }
+                first = false
+                put_resource(mut out, mut at, x.resources[next].operation)
+                next += 1
+            }
+            if i < x.changes.len() {
+                if !first { std.json.put(mut out, mut at, ",") }
+                first = false
+                std.Json.to_json(x.changes[i], mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "]}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> PreparedEdit fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PreparedEdit fails { std.json.Bad } {
+        let start = at
+        let wire: WireSteps = std.Json.from_json_at(bytes, mut at, depth)?
+        let result = PreparedEdit { changes: [] }
+        for step in move wire.steps {
+            if step.kind.is_some() {
+                let operation = wire_operation(move step, start)?
+                result.resources.push(PreparedResource { after: result.changes.len(), operation })
+                continue
+            }
+            let .Some(document) = move step.document else { fail bad_step(start, "textDocument") }
+            let .Some(edits) = move step.edits else { fail bad_step(start, "edits") }
+            if document.version is .Some(version) {
+                let target = VersionedDocument { uri: move document.uri, version }
+                result.changes.push(TextDocumentEdit { document: target, edits })
+            } else if !fold_contents(mut result, document.uri, move edits) {
+                fail bad_step(start, "a document version")
+            }
+        }
+        result
+    }
+
+    fn absent() -> PreparedEdit fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "PreparedEdit", found: .Missing }
+    }
+}
+
+priv const UNSUPPORTED_FILES: str = "The editor does not support these file operations"

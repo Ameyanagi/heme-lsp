@@ -1,0 +1,68 @@
+# Create, rename and delete files
+
+A `WorkspaceEdit` can mix text edits with file operations. The editor applies the steps in the order you add them. Heme checks the proposal and encodes it. It never reads, writes, moves or deletes a file.
+
+```blood
+priv fn rename(mut _service: Notes, ctx: heme.Context, _at: heme.Position, name: str)
+    -> heme.Answer<heme.WorkspaceEdit> {
+    let .Some(title) = ctx.document.range(0, 5) else { return .Empty }
+    let edit = heme.WorkspaceEdit.new()
+    edit.add(ctx.document, move [heme.TextEdit { range: title, new_text: name.clone() }])
+    edit.rename_file(ctx.document.uri(), "file:///notes/$name")
+    edit.create_file("file:///notes/index", contents: "See $name")
+    edit.delete_file("file:///notes/cache", recursive: true, ignore_missing: true)
+    .Value(edit)
+}
+```
+
+The same value works for renames, code actions, resolved code actions and the `will_create_files`, `will_rename_files` and `will_delete_files` callbacks.
+
+| Method | Options | Default |
+| --- | --- | --- |
+| `create_file(uri)` | `if_exists`, `contents` | Fail if the file exists, create it empty |
+| `rename_file(old_uri, new_uri)` | `if_exists` | Fail if the target exists |
+| `delete_file(uri)` | `recursive`, `ignore_missing` | Fail if the file is missing or the folder has children |
+
+`if_exists` is `.Fail`, `.Ignore` or `.Overwrite`.
+
+## Editor support
+
+The editor must advertise `workspace.workspaceEdit.documentChanges` and list each operation used in [`workspaceEdit.resourceOperations`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#workspaceEditClientCapabilities). Otherwise Heme refuses the whole proposal with `-32803` (`REQUEST_FAILED`). It does not send the text edits alone. In a list of code actions only the affected action is skipped, with a warning in the log.
+
+Check `ctx.workspace.resource_support()` to offer an alternative. It returns a `ResourceSupport` with `create`, `rename` and `delete` flags.
+
+## Rules
+
+One invalid step rejects the entire edit. `workspace.prepare_edit(move edit)` runs the same checks and fails with an `EditError`.
+
+- Text edits need a current snapshot of an open document, and each document appears once. Add them **before** any file operation that affects the document. A later one fails with `LateTextEdit`.
+- A file operation needs an absolute URI that names something below the root. Dot segments such as `/../` are refused (`InvalidUri`).
+- A rename cannot target itself, its parent or its own child (`InvalidRename`).
+- A step cannot use a file that an earlier step deleted or renamed (`TargetMissing`). It cannot create a file twice (`TargetExists`).
+- A create or rename cannot replace an open document or a folder containing one, because the editor could not check its version (`TargetExists`). Edit the text, use `.Ignore`, or delete the file in an earlier step to state the intent.
+- `contents` needs the default `.Fail` policy (`InvalidOptions`) and a URI that is not open, even if an earlier step deletes it (`TargetExists`).
+
+A before callback has one more rule. Its edit runs before the operation the user asked for, so it cannot create, rename or delete the affected files or a parent folder. It also cannot put anything at or below a pending target. Such a proposal fails with `-32603`.
+
+## Initial contents
+
+`contents` is sent as a create operation followed by an insertion at the start of the file, with a `null` document version. This is the only versionless edit Heme writes. The create fails if the file exists, and the editor then stops before the insertion. There is no way to edit any other closed file, because its text cannot be checked.
+
+## Read a prepared edit
+
+`PreparedEdit.changes` still holds the text edits. `PreparedEdit.resources` holds the file operations. Each has an `after` field, the number of text changes that come before it. Code that only handles text must check `edit.is_text_only()` first. Encoding always writes both in order.
+
+`TestClient` advertises all three operations by default. Inspect `resources` in a test. `TestClient.apply` has no file tree, so it refuses an edit with file operations before it sends any change.
+
+```blood
+let edit = client.rename("file:///a", point, "b")?.get()?
+assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "file:///notes/b"
+```
+
+## Limits
+
+- Heme knows only the open documents. The editor finds out whether a closed file exists. If an operation fails there, the editor's `failureHandling` strategy decides whether earlier steps are undone.
+- LSP has no version on a delete or rename. A document can change after Heme replies and before the editor acts.
+- URIs are compared as text, apart from trailing slashes. Two spellings of the same file, such as different case or percent encoding, are treated as separate files.
+- An editor may leave the inserted `contents` unsaved.
+- Change annotations are not supported. Decoding a file operation that has one fails.
