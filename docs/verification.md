@@ -101,6 +101,10 @@ The ordered generator builds the expected text independently from retained chunk
 
 ## CI and releases
 
+Run `scripts/verify.sh` for all correctness checks. To repeat a single CI group, append `native`, `vm`, `concurrency` or `protocol`. The protocol group builds the executables used by the mutation and latency checks. Native includes optimized tests, VM includes fuzzing, and concurrency covers 2,048 generated schedules plus ThreadSanitizer.
+
+Run `./heme-checks mutations` for every deliberate fault. CI distributes them across three workers, so `./heme-checks mutations 2 3` replays just worker two. Selection is one-based and rejects an empty worker. Each worker runs a passing baseline and then requires the same test to fail on the mutated source. Packaging waits for every group, all mutation workers, memory checks and both editor tests.
+
 The [workflow](../.github/workflows/ci.yml) runs on pull requests, main, version tags and manual dispatch. All validation jobs have read-only repository permissions. Run the same checks locally on Linux with Clang, Node.js, npm, Neovim 0.11+, VS Code and Xvfb available.
 
 ```sh
