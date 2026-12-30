@@ -439,52 +439,85 @@ priv fn race_overlap(a: verify.Call<RaceOp>, b: verify.Call<RaceOp>) -> bool {
     a.client != b.client && a.invoke_t < (b.return_t ?? 0) && b.invoke_t < (a.return_t ?? 0)
 }
 
-@tag("model", "native", "threads")
-@timeout(ms: 60000)
-test "concurrent offers, cancellations, loads and replies linearize for every four message script" {
-    provide { std.tasks.PoolTasks } {
-        let base = race_server()?
-        let rejected: u64 = 0
-        let stale: u64 = 0
-        for limits in [heme.ExecutionLimits { messages: 2, output_messages: 1 },
-            heme.ExecutionLimits { messages: 1, output_messages: 2 }] {
-            for code in 0..256u64 {
-                // Two bits per message: request or cancel, then which of two ids.
-                let script: Vec<RaceInput> = []
-                let rest = code
-                for serial in 1..5u64 {
-                    let id = 1 + rest % 2
-                    script.push(if rest % 4 < 2 { .Request { job: RaceJob { serial, id }, hold: false } } else { .Cancel(id) })
-                    rest /= 4
-                }
-                let calls = race_history(base, script, limits, 16)?
-                let name = "script $code, ${limits.messages} in, ${limits.output_messages} out"
-                race_assert_proved(calls, limits, name)
+@derive(Copy)
+priv enum RaceEnd { Request, Cancel }
 
-                race_rejects(race_with_stale_end(calls), limits, "$name, running after run").assert_caught()
-                stale += 1
+// Guarded allocations make the full matrix expensive. Give each queue size
+// and last operation its own deadline while retaining all 512 histories.
+priv fn race_scripts(limits: heme.ExecutionLimits, last: RaceEnd)
+    needs { std.tasks.Tasks, std.test.Asserts } fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad } {
+    let base = race_server()?
+    let rejected: u64 = 0
+    let stale: u64 = 0
+    // The highest bit selects the last operation. Its lower bit selects the id.
+    let first = if last is .Cancel { 128u64 } else { 0u64 }
+    for code in first..(first + 128) {
+        // Two bits per message: request or cancel, then which of two ids.
+        let script: Vec<RaceInput> = []
+        let rest = code
+        for serial in 1..5u64 {
+            let id = 1 + rest % 2
+            script.push(if rest % 4 < 2 { .Request { job: RaceJob { serial, id }, hold: false } } else { .Cancel(id) })
+            rest /= 4
+        }
+        let calls = race_history(base, script, limits, 16)?
+        let name = "script $code, ${limits.messages} in, ${limits.output_messages} out"
+        race_assert_proved(calls, limits, name)
 
-                let replies = race_replies(calls)
-                let requests = [input for input in script if input is .Request { .. }].len()
-                // The first request always finds room, so a reply must exist.
-                assert replies.is_empty() == (requests == 0)
-                if replies.is_empty() { continue }
-                let waited = false
-                for call in calls {
-                    if call.op is .Take(_) {
-                        for other in calls { if other.op is .Offer { .. } && race_overlap(call, other) { waited = true } }
-                    }
-                }
-                assert waited
-                // The same real history with its last reply sent twice.
-                replies.push(replies[replies.len() - 1])
-                race_rejects(race_with_replies(calls, replies), limits, "$name, repeated reply").assert_caught()
-                rejected += 1
+        race_rejects(race_with_stale_end(calls), limits, "$name, running after run").assert_caught()
+        stale += 1
+
+        let replies = race_replies(calls)
+        let requests = [input for input in script if input is .Request { .. }].len()
+        // The first request always finds room, so a reply must exist.
+        assert replies.is_empty() == (requests == 0)
+        if replies.is_empty() { continue }
+        let waited = false
+        for call in calls {
+            if call.op is .Take(_) {
+                for other in calls { if other.op is .Offer { .. } && race_overlap(call, other) { waited = true } }
             }
         }
-        // All scripts except the sixteen per limit that only cancel.
-        assert rejected == 480
-        assert stale == 512
+        assert waited
+        // The same real history with its last reply sent twice.
+        replies.push(replies[replies.len() - 1])
+        race_rejects(race_with_replies(calls, replies), limits, "$name, repeated reply").assert_caught()
+        rejected += 1
+    }
+    // Sixteen scripts per queue size contain no requests at all.
+    assert rejected == (if last is .Cancel { 112 } else { 128 })
+    assert stale == 128
+}
+
+@tag("model", "native", "threads")
+@timeout(ms: 60000)
+test "concurrent offers, cancellations, loads and replies linearize with 1 input slot and a final request" {
+    provide { std.tasks.PoolTasks } {
+        race_scripts(heme.ExecutionLimits { messages: 1, output_messages: 2 }, .Request)?
+    }
+}
+
+@tag("model", "native", "threads")
+@timeout(ms: 60000)
+test "concurrent offers, cancellations, loads and replies linearize with 1 input slot and a final cancellation" {
+    provide { std.tasks.PoolTasks } {
+        race_scripts(heme.ExecutionLimits { messages: 1, output_messages: 2 }, .Cancel)?
+    }
+}
+
+@tag("model", "native", "threads")
+@timeout(ms: 60000)
+test "concurrent offers, cancellations, loads and replies linearize with 2 input slots and a final request" {
+    provide { std.tasks.PoolTasks } {
+        race_scripts(heme.ExecutionLimits { messages: 2, output_messages: 1 }, .Request)?
+    }
+}
+
+@tag("model", "native", "threads")
+@timeout(ms: 60000)
+test "concurrent offers, cancellations, loads and replies linearize with 2 input slots and a final cancellation" {
+    provide { std.tasks.PoolTasks } {
+        race_scripts(heme.ExecutionLimits { messages: 2, output_messages: 1 }, .Cancel)?
     }
 }
 

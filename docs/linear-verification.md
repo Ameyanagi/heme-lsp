@@ -20,9 +20,9 @@ Each history has four threads. Each execution method runs in the role its API as
 | Output | `next_output` until it returns `None` |
 | Watcher | `load`, which has no assigned role |
 
-The first test runs every script of four messages drawn from a request or a cancellation with id 1 or 2. That gives 256 scripts, each under two limits (two queued messages with one reply, then one queued message with two replies). Each of the 512 histories also has 16 loads from the watcher and one from the service thread after `run`. A refused message is recorded and not retried, so a history is always finite.
+Four tests together run every script of four messages drawn from a request or a cancellation with id 1 or 2. That gives 256 scripts, each under two limits (two queued messages with one reply, then one queued message with two replies). Each queue size has a separate test for scripts ending in a request and one for scripts ending in a cancellation. This gives memory guards a separate time budget for each set of 128 histories. Each of the 512 histories also has 16 loads from the watcher and one from the service thread after `run`. A refused message is recorded and not retried, so a history is always finite.
 
-The second test holds a callback until its own cancellation arrives. The queue is full, contains another request with the same id, and the id is used again after the cancellation. The replies and the refusal are therefore fixed, though the thread schedule is not.
+A separate test holds a callback until its own cancellation arrives. The queue is full, contains another request with the same id, and the id is used again after the cancellation. The replies and the refusal are therefore fixed, though the thread schedule is not.
 
 ## How calls are recorded
 
