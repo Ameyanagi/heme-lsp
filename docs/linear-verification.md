@@ -16,19 +16,21 @@ Each history has four threads. Each execution method runs in the role its API as
 | Thread | Calls |
 | --- | --- |
 | Input | `offer` with requests and cancellations, then `end_input` |
-| Service | one `run` with a hover callback that polls `is_cancelled` twice |
+| Service | one `run` with a hover callback that polls `is_cancelled` twice, then one `load` |
 | Output | `next_output` until it returns `None` |
 | Watcher | `load`, which has no assigned role |
 
-The first test runs every script of four messages drawn from a request or a cancellation with id 1 or 2. That gives 256 scripts, each under two limits (two queued messages with one reply, then one queued message with two replies). Each of the 512 histories also has 16 loads. A refused message is recorded and not retried, so a history is always finite.
+The first test runs every script of four messages drawn from a request or a cancellation with id 1 or 2. That gives 256 scripts, each under two limits (two queued messages with one reply, then one queued message with two replies). Each of the 512 histories also has 16 loads from the watcher and one from the service thread after `run`. A refused message is recorded and not retried, so a history is always finite.
 
 The second test holds a callback until its own cancellation arrives. The queue is full, contains another request with the same id, and the id is used again after the cancellation. The replies and the refusal are therefore fixed, though the thread schedule is not.
 
 ## How calls are recorded
 
+The service thread takes a stamp directly before and after `run`, then makes one load of its own before joining any thread. The last completion, publication and stop must therefore fit before `run` returned. A load that begins later cannot be explained by placing them after it, even while the output thread is still draining.
+
 Stamps come from one process-wide atomic counter with a fence on each side. No lock spans a call. A call that returned before another began must come first in the sequential order. Overlapping calls may take either order.
 
-`run` is a single long call, so its callback marks the steps inside it. Between two callbacks the model must place one completion, one publication of the answer and one start of the next request, in that order. Completion and publication are separate because a load can see that the callback is over before its reply is queued. Each `next_output` call first releases the previous batch, then takes everything pending.
+`run` is a single long call, so its callback marks the steps inside it. Between two callbacks the model must place one completion, one publication of the answer and one start of the next request, in that order. Completion and publication are separate because a load can see that the callback is over before its reply is queued. Each `next_output` call after the first releases the previous batch, then takes everything pending. The model refuses a release with nothing to release, so a call cannot free the batch it has just taken.
 
 The first `next_output` call is stamped before the other threads may start, and it returns only when a reply exists. In every history with a request it therefore overlaps an offer. The test checks that overlap.
 
@@ -46,14 +48,23 @@ The model keeps the queue, the request whose reply is still owed, the cancellati
 ## Negative controls
 
 - Each of the 480 histories with a request is checked again with its last reply repeated. Every one must be rejected.
-- Seven altered copies of the second history must be rejected. They admit a request to a full queue, refuse a cancellation that has room, miss a queued request in a load, clear the flag during a callback, swap two answers, lose a cancelled reply, and answer a cancelled request.
+- Each of the 512 histories is checked again with the load after `run` reporting a running callback. Every one must be rejected. The test also requires that this load began after the recorded end of `run`.
+- Eight altered copies of the second history must be rejected. They admit a request to a full queue, refuse a cancellation that has room, miss a queued request in a load, clear the flag during a callback, swap two answers, lose a cancelled reply, answer a cancelled request, and report a running callback after `run` returned.
 - A stale load is accepted while it overlaps the offer and rejected once the offer has returned. This shows that the search uses real-time order.
+- A fixed history has a load that reports a running callback after `run` returned, while output is still draining. It is rejected. It is accepted if the load overlaps the return, or if the end of `run` is stamped late. The same history rejects a load that sees the first batch freed before the next `next_output` call.
+
+Source mutations of [the queue](../heme/execution/execution.blood) check the recording as well as the model. Removing `t.busy = false` from `complete` leaves the callback marked as running, and this test must then fail:
+
+```sh
+blood test --frozen -k 'a running cancellation with a reused id'
+```
 
 Blood must decide every history within 200,000 configurations. An exhausted budget fails the test.
 
 ## Limits
 
 - Scripts are exhaustive but thread schedules are sampled. A pass covers the schedules that occurred in that run. A race with a window of a few nanoseconds can escape.
+- State after `run` returns is observed by one load per history. It follows the return closely, so a fault that appears later can escape.
 - Which optional interleavings occur varies by run and machine. The test does not require a minimum number of them.
 - `abort`, `expire`, `wait_room`, shutdown, exit, byte limits and progress sent during a callback are outside the model. `output_bytes` is not compared.
 - The stamps order memory between threads. They can hide a data race from ThreadSanitizer and shift the timing of a race. Keep the unstamped [thread test](../runner/execution_tests.blood).

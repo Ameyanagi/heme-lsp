@@ -12,7 +12,7 @@ priv enum RaceReply { Answered { job: RaceJob }, Cancelled { id: u64 } }
 
 // The service thread makes one long run call. Its callback brackets the steps
 // an editor can tell apart, so Begin, Finish, Publish and Stop come from there.
-// Each next_output call first frees the previous batch, then takes a new one.
+// Each next_output call after the first frees the previous batch, then takes a new one.
 @derive(Eq)
 priv enum RaceOp {
     Offer { job: RaceJob, admitted: bool }
@@ -117,7 +117,9 @@ impl verify.Model<RaceState, RaceOp> for RaceModel {
                 s.closed = true
                 s.ended && s.queue.is_empty() && !s.busy && s.answer.is_none()
             },
+            // Never placed after the Take of its own call, which it would undo.
             .Release => {
+                if s.writing == 0 { return .None }
                 s.writing = 0
                 true
             },
@@ -288,28 +290,10 @@ priv fn race_decode(raw: std.bytes.Bytes) -> RaceReply fails { std.json.Bad } {
     .Answered(RaceJob { serial: std.json.Cursor.new(text).as_u64()?, id })
 }
 
-priv fn race_history(base: heme.Server<RaceService>, script: Vec<RaceInput>, limits: heme.ExecutionLimits, loads: u64)
-    -> Vec<verify.Call<RaceOp>> needs { std.tasks.Tasks, std.test.Asserts } fails { heme.ProtocolError, std.json.Bad } {
-    let server = base.clone()
-    let execution = heme.Execution.new(limits)
-    defer heme.Execution.close(move execution)
-    let gate = std.sync.Barrier.new(4)
-    let started = race_tick()
-    let (calls, watched, batches) = scope {
-        let output = fork { race_collect(execution, gate) }
-        let watcher = fork { race_watch(execution, loads, gate) }
-        let input = fork { race_feed(execution, script, gate) }
-        let _ = gate.wait()
-        let code = execution.run(mut server) ?? 9u8
-        assert code == 1
-        (input.join_ok(), watcher.join_ok(), output.join_ok())
-    }
-    let stopped = race_tick()
-    calls.append_move(move watched)
-
-    let answer = server.handle(r#"{"jsonrpc":"2.0","id":9,"method":"test/marks"}"#)?
-    let marks = std.json.Cursor.new(answer[0]).field("result")?.decode<Vec<RaceMark>>()?
-    let free = started
+// began and stopped are taken by the service thread directly around run.
+priv fn race_service_calls(began: u64, marks: Vec<RaceMark>, stopped: u64) -> Vec<verify.Call<RaceOp>> {
+    let calls: Vec<verify.Call<RaceOp>> = []
+    let free = began
     let finishing = false
     for mark in marks {
         // Everything run did since the previous callback fits this interval.
@@ -328,13 +312,49 @@ priv fn race_history(base: heme.Server<RaceService>, script: Vec<RaceInput>, lim
         calls.push(race_call(RACE_SERVICE, free, stopped, .Publish))
     }
     calls.push(race_call(RACE_SERVICE, free, stopped, .Stop))
+    calls
+}
 
+priv fn race_output_calls(batches: Vec<RaceBatch>) -> Vec<verify.Call<RaceOp>> fails { std.json.Bad } {
+    let calls: Vec<verify.Call<RaceOp>> = []
     for batch in batches {
-        calls.push(race_call(RACE_OUTPUT, batch.invoked, batch.returned, .Release))
+        // The first call has no earlier batch to free.
+        if !calls.is_empty() { calls.push(race_call(RACE_OUTPUT, batch.invoked, batch.returned, .Release)) }
         let replies = [race_decode(raw)? for raw in batch.messages]
         calls.push(race_call(RACE_OUTPUT, batch.invoked, batch.returned,
             if replies.is_empty() { .Drained } else { .Take(move replies) }))
     }
+    calls
+}
+
+priv fn race_history(base: heme.Server<RaceService>, script: Vec<RaceInput>, limits: heme.ExecutionLimits, loads: u64)
+    -> Vec<verify.Call<RaceOp>> needs { std.tasks.Tasks, std.test.Asserts } fails { heme.ProtocolError, std.json.Bad } {
+    let server = base.clone()
+    let execution = heme.Execution.new(limits)
+    defer heme.Execution.close(move execution)
+    let gate = std.sync.Barrier.new(4)
+    let (calls, watched, batches, began, stopped, after) = scope {
+        let output = fork { race_collect(execution, gate) }
+        let watcher = fork { race_watch(execution, loads, gate) }
+        let input = fork { race_feed(execution, script, gate) }
+        let _ = gate.wait()
+        let began = race_tick()
+        let code = execution.run(mut server) ?? 9u8
+        // Stamp before any join. A later stamp would let the final Finish,
+        // Publish and Stop explain a load that began after run returned.
+        let stopped = race_tick()
+        let after = race_load(execution, RACE_SERVICE)
+        assert code == 1
+        (input.join_ok(), watcher.join_ok(), output.join_ok(), began, stopped, move after)
+    }
+    calls.append_move(move watched)
+
+    let answer = server.handle(r#"{"jsonrpc":"2.0","id":9,"method":"test/marks"}"#)?
+    let marks = std.json.Cursor.new(answer[0]).field("result")?.decode<Vec<RaceMark>>()?
+    calls.append_move(race_service_calls(began, marks, stopped))
+    calls.append_move(race_output_calls(batches)?)
+    // Last, so the tests can find the load that follows run.
+    calls.push(move after)
     calls
 }
 
@@ -376,6 +396,24 @@ priv fn race_with(calls: Vec<verify.Call<RaceOp>>, from: RaceOp, to: RaceOp) -> 
     changed
 }
 
+// The last call is the service thread's own load after run returned. Report
+// the callback as still running there, as a missed completion would.
+priv fn race_with_stale_end(calls: Vec<verify.Call<RaceOp>>) -> Vec<verify.Call<RaceOp>>
+    needs { std.test.Asserts } {
+    let changed = calls.clone()
+    let last = changed.len() - 1
+    // Real order, not only client order: run had returned before this load began.
+    for call in calls { if call.op is .Stop { assert (call.return_t ?? ~0) < calls[last].invoke_t } }
+    let .Load(load) = calls[last].op else {
+        assert false
+        return changed
+    }
+    assert !load.running && load.queued == 0
+    load.running = true
+    changed[last].op = .Load(load)
+    changed
+}
+
 priv fn race_replies(calls: Vec<verify.Call<RaceOp>>) -> Vec<RaceReply> {
     let all: Vec<RaceReply> = []
     for call in calls { if call.op is .Take(replies) { for reply in replies { all.push(reply) } } }
@@ -407,6 +445,7 @@ test "concurrent offers, cancellations, loads and replies linearize for every fo
     provide { std.tasks.PoolTasks } {
         let base = race_server()?
         let rejected: u64 = 0
+        let stale: u64 = 0
         for limits in [heme.ExecutionLimits { messages: 2, output_messages: 1 },
             heme.ExecutionLimits { messages: 1, output_messages: 2 }] {
             for code in 0..256u64 {
@@ -421,6 +460,9 @@ test "concurrent offers, cancellations, loads and replies linearize for every fo
                 let calls = race_history(base, script, limits, 16)?
                 let name = "script $code, ${limits.messages} in, ${limits.output_messages} out"
                 race_assert_proved(calls, limits, name)
+
+                race_rejects(race_with_stale_end(calls), limits, "$name, running after run").assert_caught()
+                stale += 1
 
                 let replies = race_replies(calls)
                 let requests = [input for input in script if input is .Request { .. }].len()
@@ -442,6 +484,7 @@ test "concurrent offers, cancellations, loads and replies linearize for every fo
         }
         // All scripts except the sixteen per limit that only cancel.
         assert rejected == 480
+        assert stale == 512
     }
 }
 
@@ -484,6 +527,7 @@ test "a running cancellation with a reused id linearizes and altered returns do 
             race_rejects(race_with_replies(calls, [replies[0], replies[2], replies[3]]), limits, "cancelled twin unanswered"),
             race_rejects(race_with_replies(calls, [replies[0], .Answered(twin), replies[2], replies[3]]), limits,
                 "queued twin answered"),
+            race_rejects(race_with_stale_end(calls), limits, "running after run returned"),
         ])
     }
 }
@@ -497,4 +541,35 @@ test "a stale load is rejected only once the offer has returned" {
         limits, "overlapping load")
     race_rejects([race_call(RACE_INPUT, 1, 2, offer.clone()), race_call(RACE_WATCHER, 3, 4, .Load(empty))],
         limits, "stale load").assert_caught()
+}
+
+// One request, then a load, on fixed stamps. The callback ends at 8. The first
+// output call returns at 20 and the second runs from 24 to 30.
+priv fn race_drain_history(stopped: u64, invoked: u64, returned: u64, load: heme.ExecutionLoad)
+    -> Vec<verify.Call<RaceOp>> fails { std.json.Bad } {
+    let job = RaceJob { serial: 1, id: 1 }
+    let reply = std.bytes.Bytes.from_vec(std.bytes.of_str(r#"{"id":1,"result":{"contents":{"value":"1"}}}"#))
+    let marks: Vec<RaceMark> = [RaceMark { serial: 1, entered: 6, first: 7, saw: false, second: 8, still: false }]
+    let calls = [race_call(RACE_INPUT, 1, 2, .Offer { job, admitted: true }), race_call(RACE_INPUT, 3, 4, .End)]
+    calls.append_move(race_service_calls(5, marks, stopped))
+    calls.append_move(race_output_calls([RaceBatch { invoked: 0, returned: 20, messages: [reply] },
+        RaceBatch { invoked: 24, returned: 30, messages: [] }])?)
+    calls.push(race_call(RACE_WATCHER, invoked, returned, .Load(load)))
+    calls
+}
+
+@tag("model", "native")
+test "a stale load is rejected once run has returned even while output drains" {
+    let limits = heme.ExecutionLimits { messages: 2, output_messages: 1 }
+    let running = heme.ExecutionLoad { queued: 0, queued_bytes: 0, running: true, output_messages: 0, output_bytes: 0 }
+    let idle = heme.ExecutionLoad { queued: 0, queued_bytes: 0, running: false, output_messages: 1, output_bytes: 0 }
+    let freed = heme.ExecutionLoad { queued: 0, queued_bytes: 0, running: false, output_messages: 0, output_bytes: 0 }
+    race_assert_proved(race_drain_history(10, 11, 12, idle)?, limits, "idle after run")
+    race_assert_proved(race_drain_history(10, 9, 12, running)?, limits, "load overlaps the end of run")
+    race_rejects(race_drain_history(10, 11, 12, running)?, limits, "running after run").assert_caught()
+    // The same load would pass if run were stamped only after the joins.
+    race_assert_proved(race_drain_history(31, 11, 12, running)?, limits, "late stamp")
+    // The first batch occupies its space until next_output is called again.
+    race_assert_proved(race_drain_history(10, 25, 26, freed)?, limits, "batch freed")
+    race_rejects(race_drain_history(10, 21, 22, freed)?, limits, "batch freed early").assert_caught()
 }
