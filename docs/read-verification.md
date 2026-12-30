@@ -64,4 +64,4 @@ Each change below was made alone in a copy of the source. The unchanged copy pas
 - Each action is atomic. A cancellation while `route_read` copies the document is covered by a [separate test](../heme/execution/read_pool_tests.blood), and real threads by the [runner tests](../runner/reads_tests.blood).
 - Shutdown, exit, expiry, abort, full output and document symbols are outside the graph. The read pool tests cover them.
 - Stages do not name the worker slot. Two histories that differ only in the slot share one state, and only a shortest one is replayed.
-- This is a safety check. It does not prove that a provider returns or that a waiting worker wakes up.
+- This is a safety check. It does not prove that a provider returns or that a waiting worker wakes up. [Read pool liveness](read-liveness.md) shows what follows if they do.

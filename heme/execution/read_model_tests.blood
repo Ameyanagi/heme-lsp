@@ -380,17 +380,20 @@ impl verify.Sut<PoolState, PoolEvent> for PoolHost {
     }
 }
 
+// An empty budget still admits any number of readers of one snapshot.
+priv fn pool_limits(model: PoolModel) -> ReadLimits {
+    ReadLimits { workers: POOL_WORKERS, waiting: 1, snapshot_bytes: if model.tight { 0 } else { 4096 } }
+}
+
 priv fn pool_graph(name: str, model: PoolModel, states: u64, edges: u64,
     goals: Vec<(str, fn(PoolState, PoolEvent, PoolState) -> bool)>) -> ReplayCoverage needs { std.test.Asserts } {
     let spec = verify.spec<PoolModel, PoolState, PoolEvent>(model)
     let found = spec.explore(.{ name: name.clone() })
     assert found.is_exhausted()
     assert found.states_len() == states && found.generated_edges() == edges
-    // An empty budget still admits any number of readers of one snapshot.
-    let limits = ReadLimits { workers: POOL_WORKERS, waiting: 1, snapshot_bytes: if model.tight { 0 } else { 4096 } }
     let place = std.sync.Mutex.new(Option<Rig>.None)
     defer drop_rig(move std.sync.Mutex.into_inner(move place))
-    let host = PoolHost { place, limits, server: Server.new(move Probe {}, move Handlers<Probe> {}) }
+    let host = PoolHost { place, limits: pool_limits(model), server: Server.new(move Probe {}, move Handlers<Probe> {}) }
     replay_graph(name, spec, found, mut host, goals)
 }
 
@@ -438,3 +441,188 @@ pub fn tight_read_pool_coverage() -> ReplayCoverage needs { std.test.Asserts } {
             e is .Serve && s.before_readers == 1 && t.before_readers == 2 }),
     ])
 }
+
+// Who has to act for a read to finish. A provider whose read was cancelled is
+// a separate promise, because its reply has already been sent.
+@derive(Copy, Eq, Show)
+priv enum PoolMover { Service, Worker, Provider { who: Invocation }, StaleProvider { who: Invocation } }
+
+// Only the number 1 can be cancelled, so the string's provider is never stale.
+// The editor owes nothing. It may also repeat a pointless cancellation forever.
+priv const MOVERS: [PoolMover; 7] = [.Service, .Worker, .Provider(.First), .Provider(.Reused), .Provider(.Other),
+    .StaleProvider(.First), .StaleProvider(.Reused)]
+
+@derive(Copy, Eq, Show)
+priv struct Turn { event: PoolEvent, by: Option<PoolMover> }
+
+// Every promise below holds eventually and from then on.
+@derive(Copy, Eq, Show)
+priv enum Promise { Replied { who: Invocation }, Released { text: Wording } }
+
+priv const PROMISES: [Promise; 5] = [.Replied(.First), .Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]
+
+// The same graph as PoolModel, with each action labelled by its mover.
+@derive(Copy)
+priv struct PoolSchedule { pool: PoolModel }
+
+priv fn mover(s: PoolState, event: PoolEvent) -> Option<PoolMover> {
+    match event {
+        .Serve => .Some(.Service),
+        .Start => .Some(.Worker),
+        .Return(who) => .Some(if stage(s, who) is .Stale(_) { .StaleProvider(who) } else { .Provider(who) }),
+        .Ask(_) | .Edit | .Cancel => .None,
+    }
+}
+
+impl verify.Model<PoolState, Turn> for PoolSchedule {
+    fn init(m: Self, mut out: Vec<PoolState>) { verify.Model.init(m.pool, mut out) }
+
+    fn actions(m: Self, s: PoolState, mut out: Vec<Turn>) {
+        let events: Vec<PoolEvent> = []
+        verify.Model.actions(m.pool, s, mut events)
+        for event in events { out.push(Turn { event, by: mover(s, event) }) }
+    }
+
+    fn step(m: Self, s: PoolState, turn: Turn) -> Option<PoolState> {
+        if turn.by != mover(s, turn.event) { return .None }
+        verify.Model.step(m.pool, s, turn.event)
+    }
+}
+
+impl verify.Temporal<PoolState, Turn, Promise, PoolMover> for PoolSchedule {
+    fn holds(_m: Self, p: Promise, s: PoolState) -> bool {
+        match p {
+            .Replied(who) => stage(s, who) is .Absent || replied(stage(s, who)),
+            .Released(text) => (if text is .Before { s.before_readers } else { s.after_readers }) == 0,
+        }
+    }
+
+    fn law(_m: Self, turn: Turn) -> Option<PoolMover> { turn.by }
+
+    fn law_bit(_m: Self, law: PoolMover) -> u8 {
+        let bit: u8 = 0
+        for known in MOVERS {
+            if known == law { return bit }
+            bit += 1
+        }
+        bit
+    }
+}
+
+priv fn turn_of(m: PoolSchedule, s: PoolState, by: PoolMover) -> Option<Turn> {
+    let turns: Vec<Turn> = []
+    verify.Model.actions(m, s, mut turns)
+    for turn in turns { if turn.by == .Some(by) { return .Some(turn) } }
+    .None
+}
+
+// One step of Heme, which must land where the model does.
+priv fn follow(m: PoolSchedule, mut host: PoolHost, turn: Turn) needs { std.test.Asserts } {
+    let expected = verify.Model.step(m, host.observe(), turn)
+    assert (try host.apply(turn.event)).is_ok()
+    assert expected == .Some(host.observe())
+}
+
+// Repeat a counterexample against Heme. It must stay stuck until the missing
+// movers act again, and then a round robin of all movers must finish the work.
+priv fn replay_stall(m: PoolSchedule, mut host: PoolHost, missing: Vec<PoolMover>, promise: Promise, stem: Vec<Turn>,
+    cycle: Vec<Turn>) needs { std.test.Asserts } {
+    host.reset()
+    for turn in stem { follow(m, mut host, turn) }
+    let stuck = host.observe()
+    assert !verify.Temporal.holds(m, promise, stuck)
+    for _ in 0..2 {
+        for turn in cycle {
+            if turn.by is .Some(by) { assert !missing.contains(by) }
+            follow(m, mut host, turn)
+        }
+        assert host.observe() == stuck
+    }
+    // Nobody else can move the pool, and somebody missing can.
+    let helpful: u64 = 0
+    for by in MOVERS {
+        let .Some(turn) = turn_of(m, stuck, by) else { continue }
+        if verify.Model.step(m, stuck, turn) == .Some(stuck.clone()) { continue }
+        assert missing.contains(by)
+        helpful += 1
+    }
+    assert helpful > 0
+    let moving = true
+    while moving {
+        let before = host.observe()
+        for by in MOVERS { if turn_of(m, host.observe(), by) is .Some(turn) { follow(m, mut host, turn) } }
+        moving = host.observe() != before
+    }
+    for each in PROMISES { assert verify.Temporal.holds(m, each, host.observe()) }
+}
+
+priv fn pool_liveness(name: str, pool: PoolModel, states: u64, edges: u64, stalls: Vec<(Vec<PoolMover>, Vec<Promise>)>)
+    -> LivenessCoverage needs { std.test.Asserts } {
+    let m = PoolSchedule { pool }
+    let spec = verify.spec<PoolSchedule, PoolState, Turn>(m)
+    let space = spec.explore(.{ name: "read pool schedule", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == states && space.generated_edges() == edges
+
+    let promises: Vec<(Promise, str)> = [(p, "$p") for p in PROMISES]
+    let assumptions: Vec<(PoolMover, str)> = [(by, "$by") for by in MOVERS]
+    // One component per state and pass. No cycle visits two states.
+    let report = liveness_graph(name, "Admitted reads get replies and both snapshots are released",
+        spec, space, promises, assumptions, true)
+
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let host = PoolHost { place, limits: pool_limits(pool), server: Server.new(move Probe {}, move Handlers<Probe> {}) }
+    for (missing, expected) in stalls {
+        let rest: Vec<verify.Fairness<PoolMover>> = [.Weak { law } for law in MOVERS if !missing.contains(law)]
+        let broken: Vec<Promise> = []
+        for promise in PROMISES {
+            let one: Vec<verify.Property<Promise>> = [.EventuallyAlways { pred: promise }]
+            let result = spec.try_liveness_of(space, one, rest, .{ name: "without $missing" })
+            if result is .Proved { .. } { continue }
+            let .Violated { id, witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = result else {
+                std.test.fail_msg("No verdict on $promise without $missing")
+                continue
+            }
+            assert id.kind is .Liveness && !cycle.is_empty()
+            replay_stall(m, mut host, missing, promise, stem, cycle)
+            report.record("Without $missing", "$promise", move ["${a.event}" for a in stem], move ["${a.event}" for a in cycle])
+            broken.push(promise)
+        }
+        assert broken == expected
+    }
+    report
+}
+
+pub fn read_pool_liveness() -> LivenessCoverage needs { std.test.Asserts } {
+    pool_liveness("Read pool", PoolModel {}, 1215, 4990, [
+        ([.Service], [.Replied(.First), .Replied(.Reused), .Replied(.Other)]),
+        ([.Worker], [.Replied(.First), .Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.Provider(.First)], [.Replied(.First), .Released(.Before), .Released(.After)]),
+        ([.Provider(.Reused)], [.Replied(.Reused), .Released(.Before), .Released(.After)]),
+        ([.Provider(.Other)], [.Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.StaleProvider(.First)], [.Released(.Before), .Released(.After)]),
+        ([.StaleProvider(.Reused)], [.Released(.Before), .Released(.After)]),
+        ([.StaleProvider(.First), .StaleProvider(.Reused)], [.Replied(.Other), .Released(.Before), .Released(.After)]),
+    ])
+}
+
+pub fn tight_read_pool_liveness() -> LivenessCoverage needs { std.test.Asserts } {
+    pool_liveness("Read pool with tight budget", PoolModel { tight: true }, 1127, 4585, [
+        ([.Service], [.Replied(.First), .Replied(.Reused), .Replied(.Other)]),
+        ([.Worker], [.Replied(.First), .Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.Provider(.First)], [.Replied(.First), .Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.Provider(.Reused)], [.Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.Provider(.Other)], [.Replied(.First), .Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.StaleProvider(.First)], [.Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.StaleProvider(.Reused)], [.Replied(.Other), .Released(.Before), .Released(.After)]),
+        ([.StaleProvider(.First), .StaleProvider(.Reused)], [.Replied(.Reused), .Replied(.Other), .Released(.Before), .Released(.After)]),
+    ])
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "every admitted read finishes under fair turns and each assumption is needed" { assert read_pool_liveness().fair_components == 86 }
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "a tight pool finishes under the same assumptions but one stale provider can block it" { assert tight_read_pool_liveness().fair_components == 86 }

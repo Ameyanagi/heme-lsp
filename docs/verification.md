@@ -18,7 +18,7 @@ scripts/verify.sh models
 blood test --frozen --tag model --skip-tag native --engine vm
 ```
 
-The first command runs the model tests and prints two tables. The **Blood models** job publishes both tables in its GitHub Actions summary. The second command replays the portable tests in the interpreter. The native reporting tests generate the tables. The concurrency tests also use the scheduler. Both are test-only capabilities.
+The first command runs the model tests and prints three tables. The **Blood models** job publishes all three in its GitHub Actions summary. The second command replays the portable tests in the interpreter. The native reporting tests generate the tables. The concurrency tests also use the scheduler. Both are test-only capabilities.
 
 Both `scripts/verify.sh` and `scripts/verify.sh models` write the two reports. After a successful run, read `dist/model-coverage.json` or download the **model-coverage** artifact from CI. The file contains the same totals, the kind of proof for each model and a list of the required behaviors with their measured hit counts. To see exactly which deadline cases ran, for example, use this optional query.
 
@@ -39,9 +39,22 @@ Totals sum separate configurations. They measure the finite models. They cannot 
 
 When extending a model, add an observable requirement to its goals, exercise it through the production API, and inspect any count changes. Keep the expected graph size next to the model. Register new configurations in the reporting test and update its expected configuration and goal counts after reviewing the differences. Use a negative control or a source mutation to demonstrate what regression the check detects. The [framing model](framing-verification.md) is a compact example.
 
+### Check when a request can wait forever
+
+The liveness table pairs each guarantee with the assumptions needed for it to hold. For example, even if an editor never replies, a limited call eventually leaves the pending table if the clock advances and the service keeps dispatching. A prompt without a deadline can stay open indefinitely.
+
+```sh
+jq '.liveness[] | select(.name == "Editor reply deadlines") |
+    {guarantee, assumptions, counterexamples}' dist/model-coverage.json
+```
+
+The [liveness helper](../heme/testing/liveness_tests.blood) uses `verify.Temporal` and requires an exhaustive graph with at least one fair execution. Each assumption names an action that must eventually run if it remains enabled. Each promise must be outstanding in at least one state. The hit counts on promises measure those states. The counts on assumptions measure transitions where the named action changes state.
+
+The tests then remove assumptions or change the promise. A counterexample includes a finite `prefix` and a nonempty `cycle` of events that can repeat forever. The tests replay each prefix and two cycles on Heme. A failed proof alone gives no such evidence. The [read pool analysis](read-liveness.md) also checks recovery once missing workers or providers resume. These results reuse the safety graphs, so the transition total stays the same.
+
 ### Check editor capabilities
 
-The second table records inputs checked against Heme's public API. For example, the [code action test](../heme/features/action_resolution_tests.blood) varies the editor's support for resolving edits and commands. It checks which properties Heme sends immediately, which it may defer, and what happens when the editor asks for the rest. To inspect this group in the same CI artifact, use
+The editor capability table records inputs checked against Heme's public API. For example, the [code action test](../heme/features/action_resolution_tests.blood) varies the editor's support for resolving edits and commands. It checks which properties Heme sends immediately, which it may defer, and what happens when the editor asks for the rest. To inspect this group in the same CI artifact, use
 
 ```sh
 jq '.matrices[] | select(.name == "Deferred edits and commands") | .goals' dist/capability-coverage.json
@@ -112,6 +125,8 @@ The model assumes that each continuously pending call eventually receives an ide
 
 This is a conditional property of this model. It gives no wall-clock guarantee. An unresponsive editor can keep an unanswered call pending. Run `blood test --frozen -k 'fair delivery'` to inspect this case. The same states and transitions already appear in the editor request counts.
 
+[Read pool liveness](read-liveness.md) asks the same kind of question about parallel reads. It lists who must keep acting for every read to get its reply and release its snapshot.
+
 ## Incremental document model
 
 The [overlay model](../verification/overlay_tests.blood) exercises the modular constructor through its public API. It has 19 reachable states and 323 directed transitions. The inputs include open, a valid UTF-16 edit, an edit splitting a surrogate pair, a malformed batch alongside an unpaired UTF-16 unit, an unrelated trace notification with a lone unit, a foreign language open, damaged open metadata, a close with a damaged envelope, close notifications with and without readable identities, a version jump, replacement, close, hover, malformed JSON, initialized and shutdown. It checks exact text, version watermarks, stale-event suppression, recovery, and the number, type and version of outgoing notifications. A parse error and a diagnostic clear may legitimately occur in the same step.
@@ -132,7 +147,7 @@ The [work-done progress model](progress-verification.md) covers 34 states and 40
 
 The [execution tests](../heme/execution/execution_tests.blood) place each cancellation in each queue state and after an id is reused. No timing is involved. The `interleaving` test compares random sequences of admissions, cancellations and completions with an independent list of who owes which reply, including output order. The [thread test](../runner/execution_tests.blood) races three threads over queues of four and three messages, requires exactly one reply per request, and also runs under ThreadSanitizer. These tests are native only, because the Blood VM refuses atomics.
 
-The [parallel peer](../checks/parallel.blood) checks that a second request can finish first, cancellation frees the request ID even when a worker keeps running, and backpressure, large replies and shutdown preserve message boundaries. The memory job repeats these checks against the instrumented runner and replays Unicode edit sequences against the mirror server. [Deadline tests](../heme/execution/read_deadlines_tests.blood) also hold a read open while an independent editor request times out.
+The [parallel peer](../checks/parallel.blood) checks that a second request can finish first, cancellation frees the request ID even when a worker keeps running, and backpressure, large replies and shutdown preserve message boundaries. The peer also fills every worker and waiting slot, recreates a progress token after timeout, then stays silent until the second timeout arrives. The memory job repeats these checks against the instrumented runner and replays Unicode edit sequences against the mirror server. [Deadline tests](../heme/execution/read_deadlines_tests.blood) also hold a read open while an independent editor request times out.
 
 The [native peer](../checks/cancellation.blood) drives the [fixture server](../tests/cancellation/main.blood) over real pipes with a time limit on every step. It covers a callback that observes its cancellation, one that ignores it for 700 ms, string and numeric ids, reuse, shutdown, exit and EOF during a callback with stdin open, a broken frame, a hangup behind a full queue, 1 MiB replies to a slow client, and a client that stops reading. The mirror program repeats the edit traces through the queue.
 

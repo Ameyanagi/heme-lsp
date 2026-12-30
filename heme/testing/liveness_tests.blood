@@ -1,10 +1,11 @@
 namespace heme
 
-// Test-only. A liveness proof examines infinite executions of the same
-// finite model as a safety replay. Do not add their edge counts together.
+// Test-only. Liveness examines infinite executions of the same finite
+// model as a safety replay. Never add their edge counts together.
 @derive(std.Json, Eq)
 pub struct WaitTrace {
     pub condition: str
+    pub promise: str
     pub prefix: Vec<str>
     pub cycle: Vec<str>
 }
@@ -13,40 +14,71 @@ pub struct WaitTrace {
 pub struct LivenessCoverage {
     pub name: str
     pub guarantee: str
-    pub assumptions: Vec<str>
     pub states: u64
     pub transitions: u64
     pub fair_components: u64
+    pub promises: Vec<ReplayGoal> = []
+    pub assumptions: Vec<ReplayGoal> = []
     pub counterexamples: Vec<WaitTrace> = []
 }
 
-// Require a proved exact graph and an actual fair execution. In particular
-// an impossible combination of assumptions cannot prove a useful guarantee.
-pub fn liveness_graph<A>(name: str, guarantee: str, move assumptions: Vec<str>, proof: verify.Proof<A>)
-    -> LivenessCoverage from {} needs { std.test.Asserts } {
-    proof.assert_proved()
-    let .Proved { stats: verify.ProofStats.Graph { states, edges, folded, fair, .. } } = proof else {
-        std.test.fail_msg("Expected a complete liveness proof for $name")
-        return LivenessCoverage {
-            name: "", guarantee: "", assumptions: [], states: 0, transitions: 0, fair_components: 0
-        }
-    }
-    assert states > 0 && edges > 0 && folded == 0 && fair > 0
-    assert !name.trim_view().is_empty() && !guarantee.trim_view().is_empty()
-    let seen: Vec<str> = []
-    for law in assumptions {
-        assert !law.trim_view().is_empty() && !seen.contains(law)
-        seen.push(law.clone())
-    }
-    LivenessCoverage { name: name.clone(), guarantee: guarantee.clone(), assumptions: move assumptions,
-        states, transitions: edges, fair_components: fair }
+priv fn coverage_site(mut sites: Vec<ReplayGoal>, name: str) needs { std.test.Asserts } {
+    assert !name.trim_view().is_empty()
+    for site in sites { assert site.name != name }
+    sites.push(ReplayGoal { name: name.clone(), hits: 0 })
 }
 
-// A duplicate fairness bit is also reported as a violation. It has no
-// repeating execution and must never count as the expected counterexample.
-pub fn LivenessCoverage.record(mut row: LivenessCoverage, condition: str, move prefix: Vec<str>,
+// A promise has to be owed somewhere. A fairness assumption has to label
+// some state-changing transition. Check both against the graph we prove.
+pub fn liveness_graph<M: verify.Model<S, A> + verify.Temporal<S, A, P, K>,
+    S: std.Clone + std.Eq + std.Hash, A: std.Clone, P: std.Clone, K: std.Clone + std.Eq>(
+    name: str, guarantee: str, spec: verify.Spec<M, S, A, verify.Exact<M, S>>,
+    space: verify.Space<S, A, verify.Exact<M, S>>, promises: Vec<(P, str)>, weak: Vec<(K, str)>,
+    single_state_cycles: bool = false) -> LivenessCoverage from {} needs { std.test.Asserts } {
+    let properties: Vec<verify.Property<P>> = [.EventuallyAlways { pred: p.clone() } for (p, _) in promises]
+    let fair: Vec<verify.Fairness<K>> = [.Weak { law: law.clone() } for (law, _) in weak]
+    let proof = spec.try_liveness_of(space, properties, fair, .{ name: name.clone() })
+    proof.assert_proved()
+    let .Proved { stats: verify.ProofStats.Graph { states, edges, sccs, folded, fair: count, .. } } = proof else {
+        std.test.fail_msg("Expected a complete liveness proof for $name")
+        return LivenessCoverage { name: "", guarantee: "", states: 0, transitions: 0, fair_components: 0 }
+    }
+    assert space.is_exhausted() && states == space.states_len() && edges == space.generated_edges()
+    assert states > 0 && edges > 0 && folded == 0 && count > 0
+    if single_state_cycles { assert sccs == states * promises.len() }
+    assert !name.trim_view().is_empty() && !guarantee.trim_view().is_empty()
+    let row = LivenessCoverage { name: name.clone(), guarantee: guarantee.clone(),
+        states, transitions: edges, fair_components: count }
+    for (_, label) in promises { coverage_site(mut row.promises, label) }
+    for (_, label) in weak { coverage_site(mut row.assumptions, label) }
+    let actions: Vec<A> = []
+    for i in 0..states {
+        let .Some(s) = space.get_cloned(i) else { std.test.fail_msg("Missing state $i in $name"); continue }
+        for k in 0..promises.len() {
+            let (p, _) = promises[k]
+            if !verify.Temporal.holds(spec.model, p, s) { row.promises[k].hits += 1 }
+        }
+        actions.clear()
+        verify.Model.actions(spec.model, s, mut actions)
+        for a in actions {
+            let .Some(by) = verify.Temporal.law(spec.model, a) else { continue }
+            let .Some(after) = verify.Model.step(spec.model, s, a) else { continue }
+            if after == s { continue }
+            for k in 0..weak.len() {
+                let (law, _) = weak[k]
+                if by == law { row.assumptions[k].hits += 1 }
+            }
+        }
+    }
+    for promise in row.promises { assert promise.hits > 0 }
+    for law in row.assumptions { assert law.hits > 0 }
+    row
+}
+
+pub fn LivenessCoverage.record(mut row: LivenessCoverage, condition: str, promise: str, move prefix: Vec<str>,
     move cycle: Vec<str>) needs { std.test.Asserts } {
-    assert !condition.trim_view().is_empty() && !cycle.is_empty()
-    for other in row.counterexamples { assert other.condition != condition }
-    row.counterexamples.push(WaitTrace { condition: condition.clone(), prefix: move prefix, cycle: move cycle })
+    assert !condition.trim_view().is_empty() && !promise.trim_view().is_empty() && !cycle.is_empty()
+    for other in row.counterexamples { assert other.condition != condition || other.promise != promise }
+    row.counterexamples.push(WaitTrace { condition: condition.clone(), promise: promise.clone(),
+        prefix: move prefix, cycle: move cycle })
 }
