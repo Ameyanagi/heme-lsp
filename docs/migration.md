@@ -129,7 +129,7 @@ Providers can keep returning full items. Heme now [shares repeated item fields](
 
 ## Reuse a read provider table
 
-`Reads` and `SnapshotReads<I>` now hold up to eight callbacks. Both tables follow `Handlers` and move on assignment. Passing a table to a function that borrows it is unchanged. If you used an implicit copy to supply two owners, call the named factory twice, for example `let first = reads()` and `let second = reads()`. The worker entry points already take this factory.
+`Reads` and `SnapshotReads<I>` now hold up to nine callbacks, including completion. Both tables follow `Handlers` and move on assignment. Passing a table to a function that borrows it is unchanged. If you used an implicit copy to supply two owners, call the named factory twice, for example `let first = reads()` and `let second = reads()`. The worker entry points already take this factory.
 
 ## Optional changes
 

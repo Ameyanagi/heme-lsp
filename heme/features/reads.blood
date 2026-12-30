@@ -10,6 +10,7 @@ pub struct ReadContext {
     /// How the editor handles stale results for this request's method.
     pub stale_requests: StaleRequestSupport = StaleRequestSupport {}
     priv runtime: Option<view CallbackRuntime> = .None
+    priv completion: Option<view CompletionInput> = .None
 }
 
 /// Poll this between units of work and return early with any answer. Heme
@@ -24,6 +25,8 @@ pub fn ReadContext.is_cancelled(ctx: ReadContext) -> bool {
 /// heme_concurrent compute them on worker threads. Every other host runs them
 /// inline.
 pub struct Reads {
+    /// The list may run inline when the editor needs eager resolution.
+    pub completion: Option<fn(ReadContext, Position, CompletionTrigger) -> Answer<CompletionList>> = .None
     pub hover: Option<fn(ReadContext, Position) -> Answer<Hover>> = .None
     pub document_symbols: Option<fn(ReadContext) -> Answer<Vec<DocumentSymbol>>> = .None
     pub definition: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
@@ -38,6 +41,7 @@ pub struct Reads {
 // In particular they do not need the type of a worker's index.
 @derive(Copy, Eq)
 priv struct ReadMethods {
+    completion: bool = false
     hover: bool = false
     document_symbols: bool = false
     definition: bool = false
@@ -49,12 +53,13 @@ priv struct ReadMethods {
 }
 
 priv fn has_any_read(methods: ReadMethods) -> bool {
-    methods.hover || methods.document_symbols || methods.definition || methods.references ||
+    methods.completion || methods.hover || methods.document_symbols || methods.definition || methods.references ||
         methods.document_highlight || methods.declaration || methods.type_definition || methods.implementation
 }
 
 priv fn read_methods(reads: Reads) -> ReadMethods {
     ReadMethods {
+        completion: reads.completion.is_some()
         hover: reads.hover.is_some()
         document_symbols: reads.document_symbols.is_some()
         definition: reads.definition.is_some()
@@ -99,6 +104,7 @@ pub fn Server.register_reads<S: std.Storable>(mut server: Server<S>, reads: fn()
 
 priv fn check_read_methods<S>(handlers: Handlers<S>, methods: ReadMethods) fails { ReadsError } {
     if !has_any_read(methods) { fail .Empty }
+    if methods.completion && handlers.completion.is_some() { fail .Duplicate("textDocument/completion") }
     if methods.hover && handlers.hover.is_some() { fail .Duplicate("textDocument/hover") }
     if methods.document_symbols && handlers.document_symbols.is_some() {
         fail .Duplicate("textDocument/documentSymbol")
@@ -129,6 +135,7 @@ pub fn Server.require_reads<S: std.Storable>(server: Server<S>) fails { ReadsErr
 
 @derive(Copy)
 priv enum ReadMethod {
+    Completion
     Hover
     Symbols
     Definition
@@ -140,8 +147,8 @@ priv enum ReadMethod {
 }
 
 // A validated request, without the function that answers it.
-@derive(Copy)
 priv enum ReadCall {
+    Completion { input: CompletionInput }
     Hover { at: Position }
     Symbols
     Definition { at: Position }
@@ -152,7 +159,6 @@ priv enum ReadCall {
     Implementation { at: Position }
 }
 
-@derive(Copy)
 priv struct ReadPlan {
     document: view Document
     call: ReadCall
@@ -166,6 +172,7 @@ priv fn inline_context(plan: ReadPlan, support: ReadSupport, runtime: Option<vie
 
 priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
     match method {
+        "textDocument/completion" => if reads.completion { .Some(.Completion) } else { .None },
         "textDocument/hover" => if reads.hover { .Some(.Hover) } else { .None },
         "textDocument/documentSymbol" => if reads.document_symbols { .Some(.Symbols) } else { .None },
         "textDocument/definition" => if reads.definition { .Some(.Definition) } else { .None },
@@ -189,10 +196,14 @@ priv fn plan_read(documents: Documents, client: Client, method: ReadMethod, req:
         return .Some(ReadPlan { document, call: .Symbols, stale })
     }
     let at = required_member(params, "position")?.decode<Position>()?
+    let .Some(trigger) = query_trigger(method is .Completion, params, req.id, mut out)? else { return .None }
     let include = if method is .References { reference_include(params)? } else { false }
     let .Some(target) = query_point(documents, uri, at, req.id, mut out) else { return .None }
     let point = target.point.position
     let call: ReadCall = match method {
+        .Completion => .Completion(CompletionInput {
+            at: target.point, trigger: move trigger, prefs: client.read_completion
+        }),
         .Hover => .Hover(point),
         .Definition => .Definition(point),
         .References => .References(ReferenceParams { position: point, include_declaration: include }),
@@ -202,13 +213,19 @@ priv fn plan_read(documents: Documents, client: Client, method: ReadMethod, req:
         .Implementation => .Implementation(point),
         .Symbols => .Symbols,
     }
-    .Some(ReadPlan { document: target.document, call, stale })
+    .Some(ReadPlan { document: target.document, call: move call, stale })
 }
 
 // Inline hosts and workers share this. It always writes exactly one response.
 priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadContext, mut out: std.bytes.Bytes) {
     let targets = TargetDocs.Single(ctx.document)
     match call {
+        .Completion(input) => if reads.completion is .Some(run) {
+            let answer = run(completing(ctx, input), input.at.position, input.trigger)
+            let list = std.mem.replace(mut answer, .Empty)
+            write_read_completion(id, move list, ctx, input, mut out)
+            return
+        },
         .Hover(at) => if reads.hover is .Some(run) {
             encode_hover(id, run(ctx, at), ctx.document, ctx.support.hover_markdown, mut out)
             return
@@ -253,10 +270,21 @@ priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadConte
     reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Read provider is missing", mut out)
 }
 
-priv fn inline_read<S: std.Storable>(server: Server<S>, client: Client, method: ReadMethod, req: jsonrpc.Request,
+priv fn inline_read<S: std.Storable>(mut server: Server<S>, mut client: Client, method: ReadMethod, req: jsonrpc.Request,
     mut out: std.bytes.Bytes, runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
     let .Some(plan) = plan_read(server.documents, client, method, req, mut out)? else { return }
     let ctx = inline_context(plan, server.presentation.reads, runtime)
+    if plan.call is .Completion(input) && completion_needs_service(input.prefs) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+        let context = Context {
+            document: plan.document, workspace, resolved: .Some(input.at), resolution: input.prefs.resolution
+        }
+        let answer = inline_completion_read(server, workspace, completing(ctx, input), input)
+        let list = std.mem.replace(mut answer, .Empty)
+        encode_completion(req.id, move list, context, input.at.position, mut server.service, server.handlers,
+            server.presentation, mut out, mut client)
+        return
+    }
     if server.snapshot_reads.inline is .Some(run) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
         run(server.service, workspace, plan.call, req.id, ctx, mut out)

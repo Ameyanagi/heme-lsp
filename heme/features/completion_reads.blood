@@ -1,0 +1,85 @@
+namespace heme
+
+// A worker must use the same policy as the session that seals and resolves
+// its items. The trigger is owned so the input frame can leave the queue.
+priv struct CompletionInput {
+    at: ResolvedPoint
+    trigger: CompletionTrigger
+    prefs: CompletionPolicy
+}
+
+priv fn completing(ctx: ReadContext, input: CompletionInput) -> ReadContext from { ctx, input } {
+    let next = ctx
+    next.completion = .Some(input)
+    next
+}
+
+/// Reuse the validated completion caret or look up another position in this snapshot.
+pub fn ReadContext.offset_at(ctx: ReadContext, pos: Position) -> Option<u64> {
+    if ctx.completion is .Some(input) && pos == input.at.position { return .Some(input.at.offset) }
+    ctx.document.offset_at(pos)
+}
+
+/// Borrow the text between the start of the line and the cursor.
+pub fn ReadContext.line_prefix(ctx: ReadContext, pos: Position) -> Option<view str> from { ctx } {
+    let end = ctx.offset_at(pos)?
+    .Some(ctx.document.text[ctx.document.starts[pos.line]..end])
+}
+
+/// Whether a completion resolver can supply this field after the list is sent.
+/// Always false outside a completion request or for code action fields.
+pub fn ReadContext.can_defer(ctx: ReadContext, field: DeferredField) -> bool {
+    if field is .ActionEdit | .ActionCommand { return false }
+    let .Some(input) = ctx.completion else { return false }
+    can_defer(input.prefs.resolution, field)
+}
+
+// A legacy editor may require any promised property in the initial reply.
+// Decide before scheduling, when no provider has run and no snapshot is held.
+priv fn completion_needs_service(prefs: CompletionPolicy) -> bool {
+    let lazy = prefs.resolution
+    prefs.has_resolver && !(lazy.detail && lazy.documentation && lazy.additional_edits && lazy.command)
+}
+
+priv fn write_read_completion(id: jsonrpc.Id, move answer: Answer<CompletionList>, ctx: ReadContext,
+    input: CompletionInput, mut out: std.bytes.Bytes) {
+    if completion_needs_service(input.prefs) {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Completion requires the session resolver", mut out)
+        return
+    }
+    let reply = CompletionContext { document: ctx.document, prefs: input.prefs, runtime: ctx.runtime }
+    write_completion(id, move answer, reply, input.at.position, mut out) { mut _items, mut _stop => true }
+}
+
+// An eager resolver needs mutable service access. End the immutable snapshot
+// borrow before calling the ordinary completion encoder and the resolver.
+priv fn inline_completion_read<S: std.Storable>(server: Server<S>, workspace: Workspace, ctx: ReadContext,
+    input: CompletionInput) -> Answer<CompletionList> from {} {
+    if server.snapshot_reads.complete is .Some(run) {
+        let answer = run(server.service, workspace, ctx, input)
+        return std.mem.replace(mut answer, .Empty)
+    }
+    if server.reads.completion is .Some(run) {
+        let answer = run(ctx, input.at.position, input.trigger)
+        return std.mem.replace(mut answer, .Empty)
+    }
+    .Error { code: jsonrpc.ERR_INTERNAL_ERROR, message: "Read provider is missing" }
+}
+
+priv fn inline_snapshot_completion<S: std.Storable + ReadSnapshot<I>, I>(service: S, workspace: Workspace,
+    ctx: ReadContext, input: CompletionInput) -> Answer<CompletionList> from {} {
+    if ReadSnapshot.snapshot_key<S>(service, ctx.document, workspace).is_none() { return .Empty }
+    let table = ReadSnapshot.reads<S>()
+    let .Some(run) = table.completion else {
+        return .Error { code: jsonrpc.ERR_INTERNAL_ERROR, message: "Read provider is missing" }
+    }
+    let answer: Answer<CompletionList> = .Empty
+    let answered = false
+    ReadSnapshot.with_snapshot<S>(service, ctx.document, workspace) { snapshot => {
+        if answered { return }
+        answered = true
+        let result = run(snapshot, ctx, input.at.position, input.trigger)
+        answer = std.mem.replace(mut result, .Empty)
+    } }
+    answer
+}

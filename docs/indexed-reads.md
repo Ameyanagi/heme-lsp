@@ -1,6 +1,6 @@
 # Share a provider index with parallel reads
 
-Use `Server.checked_with_snapshot` for an expensive hover, outline or read-only
+Use `Server.checked_with_snapshot` for an expensive hover, completion, outline or read-only
 navigation query (`definition`, `references`, `document_highlight`,
 `declaration`, `type_definition` and `implementation`) that depends on an
 analysis index. The service thread chooses the index at the request's turn,
@@ -177,11 +177,11 @@ test "an edit to the referenced document changes hover, definition and reference
 
 ## Supported providers and validation boundary
 
-`SnapshotReads<I>` accepts the same eight read-only providers as
-[`Reads`](parallel.md#choosing-a-provider): `hover`, `document_symbols`,
-`definition`, `references`, `document_highlight`, `declaration`,
-`type_definition` and `implementation`. Each callback receives the borrowed
-snapshot `I` before `ReadContext` and its method parameters.
+`SnapshotReads<I>` accepts the same [read providers](parallel.md#choosing-a-provider)
+as `Reads`. Each callback receives the borrowed snapshot `I` before
+`ReadContext` and its method parameters. For [completion](completion.md#run-on-a-worker),
+Heme releases the inline snapshot borrow before invoking an eager resolver.
+The resolver can then safely update the service.
 
 Because workers never copy `Documents`, Heme checks `origin_selection_range`,
 highlights, document symbols and any location targeting `ctx.document` against

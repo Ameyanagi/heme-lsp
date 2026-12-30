@@ -1,0 +1,219 @@
+namespace heme
+
+// Precompute the same list as the ordinary completion benchmark. The immutable
+// index can stay in the worker cache. Each answer owns its labels and data.
+impl ReadSnapshot<Vec<CompletionItem>> for Later {
+    fn snapshot_key(_s: Self, _doc: Document, _ws: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey { revision: 1, bytes: 1024 * 1024 })
+    }
+
+    fn build_snapshot(s: Self, _doc: Document, _ws: Workspace) -> Option<Vec<CompletionItem>> {
+        .Some(s.items.clone())
+    }
+
+    fn with_snapshot(s: Self, _doc: Document, _ws: Workspace, visit: |Vec<CompletionItem>| -> ()) {
+        visit(s.items)
+    }
+
+    fn reads() -> SnapshotReads<Vec<CompletionItem>> {
+        SnapshotReads { completion: .Some({ items, ctx, at, why =>
+            if !ctx.can_defer(.Detail) || ctx.line_prefix(at) != .Some("map") || !(why is .Invoked) {
+                Answer.Empty
+            } else {
+                Answer.Value(CompletionList { items: items.clone() })
+            }
+        }) }
+    }
+}
+
+priv fn indexed_fixture(count: u64) -> Server<Later> fails { RegistrationError, ProtocolError } {
+    let s = Server.checked_with_snapshot(move Later { items: fixture_items(count, true) },
+        resolve_completion: .Some(later_finish))?
+    let caps = menu_caps(.AllLater)
+    let _ = s.handle(INIT.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", LAZY_TEXT))?
+    s
+}
+
+// Keep transport, allocation of test strings and thread scheduling out of
+// the measurement. Include admission, queues, index lookup and item sealing.
+priv fn indexed_list(mut rig: SnapRig<Vec<CompletionItem>>, mut server: Server<Later>) -> std.bytes.Bytes from {} {
+    let x: view SnapshotExecution<Vec<CompletionItem>> = rig.x
+    if !accepted(x.execution, ITEMS) { return std.bytes.Bytes.new() }
+    let step = try advance_with(x.execution, mut server, mut rig.held, .None, 0) { mut session, job =>
+        route_snapshot_read(x, mut session, job)
+    }
+    if !(step is .Ok(.Ran)) || !begin_snap(mut rig) { return std.bytes.Bytes.new() }
+    let .Some(read) = move rig.taken.try_remove(0) else { return std.bytes.Bytes.new() }
+    let TakenSnapRead { slot, job, document, snapshot } = move read
+    let table = ReadSnapshot.reads<Later>()
+    let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
+    finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, 0, job.observe)
+    if rig.x.execution.load().output_messages != 1 { return std.bytes.Bytes.new() }
+    let batch = rig.x.execution.next_output() ?? []
+    rig.x.execution.traffic.with { mut t => { t.writing = 0; t.writing_bytes = 0 } }
+    batch.try_remove(0) ?? std.bytes.Bytes.new()
+}
+
+@tag("native")
+test "an indexed completion reuses one list and sends the same items as an inline host" {
+    let rig = new_snap_rig<Vec<CompletionItem>>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    let count = 1000u64
+    let s = indexed_fixture(count)?
+    let serial = s.handle(ITEMS)?
+    let first = indexed_list(mut rig, mut s)
+    let before = std.perf.heap_allocs()
+    let second = indexed_list(mut rig, mut s)
+    let used = std.perf.heap_allocs() - before
+    assert s.service.asked.is_empty() && serial.len() == 1
+    assert first.to_str()? == serial[0].to_str()? && second.to_str()? == first.to_str()?
+    let list = std.json.Cursor.new(second).field("result")?.decode<CompletionList>()?
+    assert list.items.len() == count && list.items[999].label == "name_999" && !list.items[999].data_json.is_empty()
+    assert rig.x.snapshot_load().cached == 1 && rig.x.snapshot_load().active == 0
+    // At most one owned result plus bounded per-request scratch and framing.
+    assert used <= count + 40
+}
+
+priv fn time_indexed_list(mut b: std.perf.Bencher, limit: u64) -> u64 {
+    let prepared: Option<Server<Later>> = try { indexed_fixture(1000)? }
+    let .Some(s) = move prepared else { return 0 }
+    let rig = new_snap_rig<Vec<CompletionItem>>(ReadLimits { snapshot_bytes: limit })
+    defer close_snap_rig(move rig)
+    let total = 0u64
+    while b.step() { total += indexed_list(mut rig, mut s).len() }
+    total
+}
+
+pub fn bench_snapshot_completion_cached(mut b: std.perf.Bencher) -> u64 { time_indexed_list(mut b, 2 * 1024 * 1024) }
+pub fn bench_snapshot_completion_rebuild(mut b: std.perf.Bencher) -> u64 { time_indexed_list(mut b, 0) }
+
+@tag("native")
+test "completion workers own character triggers across edits and report one observation per handoff" {
+    let s = Server.checked_with_reads(move ReadObs {}, prefix_reads,
+        observer: .{ after_handoff: .Some(read_obs_done) })?
+    let _ = s.handle(START)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("untitled:a", "one"))?
+    let rig = new_rig(ReadLimits { workers: 2 })
+    defer close_rig(move rig)
+    let first = menu_wire("7", r#"{"triggerKind":2,"triggerCharacter":"🦀"}"#)
+    let second = menu_wire(r#""7""#, r#"{"triggerKind":3}"#)
+    assert accepted(rig.x, first) && accepted(rig.x, change_body(2, "two")) && accepted(rig.x, second)
+    assert run_obs_service(mut rig, mut s)? == 3 && begin(mut rig) && begin(mut rig)
+    assert s.service.log.is_empty() && bodies(rig.x).is_empty()
+    finish(mut rig, 1, 0, prefix_reads())
+    finish(mut rig, 0, 0, prefix_reads())
+    let _ = run_obs_service(mut rig, mut s)?
+    assert s.service.log == ["read textDocument/completion ok", "read textDocument/completion ok"]
+    let replies = bodies(rig.x)
+    assert replies.len() == 2 && replies[0].contains("t/1/more") && replies[1].contains("o/1/🦀")
+    assert std.json.Cursor.new(replies[0]).field("id")?.as_str()? == "7"
+    assert std.json.Cursor.new(replies[1]).field("id")?.as_i64()? == 7
+
+    let bad = menu_wire("8", r#"{"triggerKind":1,"triggerCharacter":"."}"#)
+    assert accepted(rig.x, bad) && run_obs_service(mut rig, mut s)? == 1
+    assert sent(rig.x)? == ["8 -32602"] && !begin(mut rig) && s.service.log.len() == 2
+    assert accepted(rig.x, first) && run_obs_service(mut rig, mut s)? == 1 && begin(mut rig)
+    assert accepted(rig.x, cancel_body("7"))
+    finish(mut rig, 0, 0, prefix_reads())
+    let _ = run_obs_service(mut rig, mut s)?
+    assert sent(rig.x)? == ["7 -32800"] && rig.x.read_load().snapshots == 0
+    assert s.service.log.len() == 3 && s.service.log[2] == "read textDocument/completion cancelled"
+}
+
+// This ordinary handler is the wire reference for both read signatures.
+// It has no access to the worker policy or its decision to fall back.
+priv fn ordinary_menu(mut s: MenuService, ctx: Context, at: Position, _why: CompletionTrigger, mut _c: Client)
+    -> Answer<CompletionList> {
+    let .Some(prefix) = ctx.line_prefix(at) else { return .Empty }
+    let item = CompletionItem {
+        label: "${s.index}/$prefix/${ctx.can_defer(.Documentation)}/${ctx.can_defer(.Command)}"
+    }
+    item.resolve_with("from-${s.index}", ALL_FIELDS)
+    .Value(CompletionList { items: [move item] })
+}
+
+priv fn menu_handshake(bits: u64, neovim: bool) -> str {
+    let names = ["detail", "documentation", "additionalTextEdits", "command"]
+    let offered: Vec<str> = []
+    for i in 0u64..4 {
+        if ((bits >> i.to_u32()) & 1) != 0 { offered.push(names[i].clone()) }
+    }
+    let init = START.replace("{}", menu_caps(.Eager).replace("[]", std.json.encode(offered)))
+    if neovim { return init.replace(r#""capabilities":"#, r#""clientInfo":{"name":"Neovim"},"capabilities":"#) }
+    init
+}
+
+pub fn completion_read_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { ProtocolError, RegistrationError, std.json.Bad, std.Malformed } {
+    let matrix = heme_verify.Matrix.new()
+    for goal in ["advertisement identical", "worker only for complete lazy support", "initial answer identical",
+        "resolver receives exactly the missing fields", "selection identical", "all four fields delivered"] {
+        matrix.expect_each(goal)
+    }
+    for goal in ["local worker", "indexed worker", "editor needs all properties early", "Neovim needs import now"] {
+        matrix.expect(.Reachable, goal)
+    }
+    for bits in 0u64..16 { for neovim in [false, true] { for indexed in [false, true] {
+        let init = menu_handshake(bits, neovim)
+        let index = if indexed { "Symbols" } else { "Local" }
+        let serial = Server.checked(move MenuService { index }, completion: .Some(ordinary_menu),
+            resolve_completion: .Some(finish_menu))?
+        let s = menu_read_server(indexed)?
+        let a = serial.handle(init)?
+        let b = s.handle(init)?
+        let lazy = if neovim { bits & 3 } else { bits }
+        let eager = 15 - lazy
+        assert a.len() == 1 && b.len() == 1
+        let options = std.json.Cursor.new(b[0]).field("result")?.field("capabilities")?.field("completionProvider")?
+        assert matrix.always("advertisement identical", a[0].to_str()? == b[0].to_str()? &&
+            options.decode<CompletionOptions>()?.resolve == (if lazy == 0 { .None } else { .Some(true) }))
+        let open = open_msg("untitled:a", "one")
+        for note in [READY.clone(), open] {
+            assert s.handle(note)?.is_empty() && serial.handle(note)?.is_empty()
+        }
+        let rig = new_snap_rig<str>(ReadLimits { workers: 1 })
+        defer close_snap_rig(move rig)
+        let req = menu_wire("12", r#"{"triggerKind":2,"triggerCharacter":"$"}"#)
+        let expected = serial.handle(req)?
+        assert menu_turn(mut rig, mut s, indexed, req)?
+        let queued = rig.x.execution.read_load().waiting == 1
+        assert matrix.always("worker only for complete lazy support", queued == (lazy == 15) &&
+            (rig.x.snapshot_load().active == 1) == (queued && indexed))
+        if queued {
+            assert begin_snap(mut rig) && finish_menu_read(mut rig, indexed)
+            matrix.reachable(if indexed { "indexed worker" } else { "local worker" })
+        }
+        let got = bodies(rig.x.execution)
+        assert got.len() == 1 && expected.len() == 1
+        assert matrix.always("initial answer identical", got[0] == expected[0].to_str()?)
+        let list = std.json.Cursor.new(got[0]).field("result")?.decode<CompletionList>()?
+        assert list.items.len() == 1 && held_bits(list.items[0]) == eager
+        if lazy == 0 { matrix.reachable("editor needs all properties early") }
+        if neovim && (bits & 4) != 0 && (eager & 4) != 0 { matrix.reachable("Neovim needs import now") }
+        let select = resolve_call("completionItem", std.json.encode(list.items[0]))
+        let ready = serial.handle(select)?
+        assert menu_turn(mut rig, mut s, indexed, select)?
+        let actual = bodies(rig.x.execution)
+        assert actual.len() == 1 && ready.len() == 1
+        assert matrix.always("selection identical", actual[0] == ready[0].to_str()?)
+        let calls: Vec<DeferredCompletion> = []
+        if eager != 0 { calls.push(expected_fields(eager)) }
+        if lazy != 0 { calls.push(expected_fields(lazy)) }
+        assert matrix.always("resolver receives exactly the missing fields", calls == s.service.asked)
+        let done = std.json.Cursor.new(actual[0])
+        let complete = if lazy == 0 {
+            done.field("error")?.field("code")?.as_i64()? == -32601 && held_bits(list.items[0]) == 15
+        } else { held_bits(done.field("result")?.decode<CompletionItem>()?) == 15 }
+        assert matrix.always("all four fields delivered", complete)
+        matrix.case_checked()
+    } } }
+    matrix.finish("Completion scheduling", 64)
+}
+
+@tag("native")
+test "completion read routing matches ordinary responses for every subset of lazy fields" {
+    let _ = completion_read_matrix()?
+}

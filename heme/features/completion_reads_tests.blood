@@ -1,0 +1,246 @@
+namespace heme
+
+priv fn prefix_completion(ctx: ReadContext, at: Position, why: CompletionTrigger) -> Answer<CompletionList> {
+    let .Some(prefix) = ctx.line_prefix(at) else { return .Empty }
+    let .Some(offset) = ctx.offset_at(at) else { return .Empty }
+    let trigger = match why {
+        .Invoked => "direct",
+        .Incomplete => "more",
+        .Character(ch) => ch.clone(),
+    }
+    let item = CompletionItem { label: "$prefix/$offset/$trigger" }
+    .Value(CompletionList { items: [move item], is_incomplete: why is .Invoked })
+}
+
+priv fn prefix_reads() -> Reads { Reads { completion: .Some(prefix_completion) } }
+
+test "completion reads keep the resolved prefix and distinguish all three triggers" {
+    let server = Server.checked_with_reads(move Echo {}, prefix_reads,
+        completion_triggers: ["🔭"], completion_commit_characters: [";"])?
+    let c = TestClient.new(move server)?
+    let .Some(options) = c.capabilities().completion else { assert false; return }
+    assert options.triggers == ["🔭"] && options.all_commit_characters == [";"]
+    assert options.resolve.is_none()
+    c.open("untitled:a", "test", "a\r\n🍐:name")?
+    let at = Position { line: 1, character: 3 }
+    let .Some(a) = c.completion("untitled:a", at)? else { assert false; return }
+    let .Some(b) = c.complete_with("untitled:a", at, .Incomplete)? else { assert false; return }
+    let .Some(d) = c.complete_with("untitled:a", at, .Character("🔭"))? else { assert false; return }
+    assert a.is_incomplete && a.items[0].label == "🍐:/8/direct"
+    assert !b.is_incomplete && b.items[0].label == "🍐:/8/more"
+    assert d.items[0].label == "🍐:/8/🔭"
+    assert c.completion("untitled:missing", at)?.is_none()
+    c.shutdown()?
+}
+
+priv struct MenuService {
+    index: str = "Symbols"
+    skip: bool = false
+    twice: bool = false
+    asked: Vec<DeferredCompletion> = []
+    values: Vec<str> = []
+}
+
+priv fn menu_list(index: str, ctx: ReadContext, at: Position, _why: CompletionTrigger) -> Answer<CompletionList> {
+    let .Some(prefix) = ctx.line_prefix(at) else { return .Empty }
+    if ctx.can_defer(.ActionEdit) || ctx.can_defer(.ActionCommand) { return .Empty }
+    let text = ctx.can_defer(.Documentation)
+    let command = ctx.can_defer(.Command)
+    let item = CompletionItem { label: "$index/$prefix/$text/$command" }
+    item.resolve_with("from-$index", ALL_FIELDS)
+    .Value(CompletionList { items: [move item] })
+}
+
+priv fn menu_reads() -> Reads {
+    Reads { completion: .Some({ ctx, at, why => menu_list("Local", ctx, at, why) }) }
+}
+
+impl ReadSnapshot<str> for MenuService {
+    fn snapshot_key(service: Self, _doc: Document, _work: Workspace) -> Option<SnapshotKey> {
+        if service.index.is_empty() { return .None }
+        .Some(SnapshotKey { revision: 1, bytes: service.index.len() })
+    }
+    fn build_snapshot(service: Self, _doc: Document, _work: Workspace) -> Option<str> {
+        if service.skip { return .None }
+        .Some(service.index.clone())
+    }
+    fn with_snapshot(service: Self, _doc: Document, _work: Workspace, visit: |str| -> ()) {
+        if !service.skip { visit(service.index) }
+        if service.twice { visit("second") }
+    }
+    fn reads() -> SnapshotReads<str> { SnapshotReads { completion: .Some(menu_list) } }
+}
+
+priv fn finish_menu(mut state: MenuService, ctx: Context, item: CompletionItem, mut _client: Client)
+    -> Answer<CompletionResolution> {
+    state.asked.push(item.defers)
+    let .Ok(.Some(value)) = try item.data<str>() else { return .Empty }
+    state.values.push(value.clone())
+    .Value(CompletionResolution {
+        detail: .Some("selected $value"), documentation: .Some(ctx.document.text.clone())
+        command: .Some(Command { title: "Run", command: "run" })
+        additional_edits: [replacement(0, 0, "import\n")]
+    })
+}
+
+priv fn menu_read_server(indexed: bool) -> Server<MenuService> fails { RegistrationError } {
+    let handlers = Handlers<MenuService> { resolve_completion: .Some(finish_menu) }
+    if indexed { return Server.checked_with_snapshot(move MenuService { twice: true }, move handlers)? }
+    Server.checked_with_reads(move MenuService {}, menu_reads, move handlers)?
+}
+
+test "completion reads preserve deferred properties and reject a stale selection after reopen" {
+    for indexed in [false, true] {
+        let server = menu_read_server(indexed)?
+        let c = TestClient.with_options(move server, profile: .Modern)?
+        assert c.capabilities().completion is .Some(caps) && caps.resolve == .Some(true)
+        c.open("untitled:a", "x", "use")?
+        let offered = c.completion("untitled:a", pos(0, 2))?.get()?
+        assert offered.items.len() == 1
+        let item = offered.items[0]
+        let source = if indexed { "Symbols" } else { "Local" }
+        assert item.label == "$source/us/true/true"
+        assert item.detail.is_none() && item.command.is_none() && item.additional_edits.is_empty()
+        assert !item.data_json.is_empty() && c.state().asked.is_empty()
+        let ready = c.resolve_completion(item)?
+        assert ready.detail == .Some("selected from-$source") && ready.documentation == .Some("use")
+        assert ready.command is .Some(command) && command.command == "run"
+        assert ready.additional_edits.len() == 1 && ready.additional_edits[0].new_text == "import\n"
+        assert c.state().asked == [ALL_FIELDS] && c.state().values == ["from-$source"]
+        c.close("untitled:a")?
+        c.open("untitled:a", "x", "use")?
+        assert (try c.resolve_completion(item)) is .Err(.Rejected { code: -32801, .. })
+        assert c.state().asked == [ALL_FIELDS]
+    }
+}
+
+test "completion reads fill eager fields once per offer even when a snapshot visits twice" {
+    for indexed in [false, true] {
+        let source = if indexed { "Symbols" } else { "Local" }
+        for partial in [false, true] {
+            let server = menu_read_server(indexed)?
+            let options = TestOptions { profile: .Modern, client_info: .Some(ClientInfo { name: "Neovim" }) }
+            if !partial {
+                options.capabilities_json = .Some(r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":[]}}}}}"#)
+            }
+            let c = TestClient.with_options(move server, move options)?
+            c.open("untitled:a", "x", "use")?
+            let offered = c.completion("untitled:a", pos(0, 1))?.get()?
+            assert offered.items.len() == 1
+            let item = offered.items[0]
+            assert item.label == "$source/u/$partial/false" && item.command.is_some() && item.additional_edits.len() == 1
+            assert c.state().values == ["from-$source"]
+            if partial {
+                assert item.detail.is_none() && !item.data_json.is_empty()
+                assert c.state().asked == [DeferredCompletion { command: true, additional_edits: true }]
+                let ready = c.resolve_completion(item)?
+                assert ready.documentation == .Some("use") && ready.additional_edits.len() == 1
+                assert c.state().asked.len() == 2
+                assert c.state().asked[1] == DeferredCompletion { detail: true, documentation: true }
+            } else {
+                assert item.data_json.is_empty() && item.detail == .Some("selected from-$source")
+                assert c.state().asked == [ALL_FIELDS]
+                assert (try c.resolve_completion(item)) is .Err(.Rejected { code: -32601, .. })
+            }
+        }
+    }
+}
+
+test "completion reads skip missing indexes and refuse deferred edits without a resolver" {
+    for skip in [false, true] {
+        let index = if skip { "ready" } else { "" }
+        let server = Server.checked_with_snapshot(move MenuService { index, skip }, resolve_completion: .Some(finish_menu))?
+        let c = TestClient.with_options(move server, profile: .Minimal)?
+        c.open("untitled:a", "x", "hi")?
+        assert c.completion("untitled:a", pos(0, 1))?.is_none() && c.state().asked.is_empty()
+    }
+    let server = Server.checked_with_reads(move Echo {}, menu_reads, move Handlers<Echo> {})?
+    let c = TestClient.with_options(move server, profile: .Modern)?
+    c.open("untitled:a", "x", "hi")?
+    assert (try c.completion("untitled:a", pos(0, 1))) is .Err(.Rejected { code: -32603, .. })
+}
+
+test "completion reads reject duplicate owners and progress while accepting trigger and resolver options" {
+    let both = Handlers<Echo> { completion: .Some({ mut _s, _c, _p, _t, mut _client => Answer.Empty }) }
+    let server = Server.new(move Echo {}, move both)
+    assert (try server.register_reads(prefix_reads)) is .Err(e) && e == ReadsError.Duplicate("textDocument/completion")
+    assert refused_reads(move Handlers<Echo> {
+        completion: .Some({ mut _s, _c, _p, _t, mut _client => Answer.Empty })
+    }, prefix_reads).field == "reads.completion"
+    assert (try Server.checked_with_snapshot(move MenuService {}, work_done_progress: [.Completion])) is .Err(e) &&
+        e.field == "work_done_progress[0]" && e.message.contains("reads.completion") && e.message.contains("cannot report progress")
+    assert (try Server.checked_with_snapshot(move MenuService {},
+        completion: .Some({ mut _s, _c, _p, _t, mut _client => Answer.Empty }))) is .Err(e) &&
+        e.field == "reads.completion"
+    assert (try Server.checked_with_snapshot(move MenuService {},
+        completion_triggers: [".", "."])) is .Err(e) && e.field == "completion_triggers[1]"
+    assert (try Server.checked_with_snapshot(move MenuService {},
+        completion_commit_characters: ["ab"])) is .Err(e) && e.field == "completion_commit_characters[0]"
+}
+
+test "completion reads and their resolver activate together on the editor's acknowledgement" {
+    let server = Server.checked_with_snapshot(move MenuService {},
+        completion_triggers: ["."], completion_commit_characters: [";"],
+        resolve_completion: .Some(finish_menu), dynamic_providers: [.Completion],
+        initialized: .Some({ mut _s, _ws, mut client => {
+            let _ = try client.register_provider("menu", .Completion)
+        } })
+    )?
+    let c = TestClient.with_options(move server, profile: .Modern)?
+    assert c.capabilities().completion.is_none() && c.messages().len() == 1
+    let id = c.messages()[0].id.get()?
+    assert c.messages()[0].method == "client/registerCapability"
+    let registration = std.json.Cursor.new(c.messages()[0].params).field("registrations")?.decode<Vec<Registration>>()?
+    assert registration.len() == 1 && registration[0].method == "textDocument/completion"
+    let options = registration[0].options<CompletionOptions>()?.get()?
+    assert options.resolve == .Some(true) && options.triggers == ["."] && options.all_commit_characters == [";"]
+    c.open("untitled:a", "x", "use")?
+    assert (try c.completion("untitled:a", pos(0, 1))) is .Err(.Rejected { code: -32601, .. })
+    assert (try c.resolve_completion(CompletionItem { label: "us" })) is .Err(.Rejected { code: -32601, .. })
+    assert (try c.complete_with("untitled:a", pos(0, 2), .Character("."))) is .Err(.Unexpected(_))
+    c.respond_null(id)?
+    let offered = c.complete_with("untitled:a", pos(0, 2), .Character("."))?.get()?
+    assert (try c.complete_with("untitled:a", pos(0, 2), .Character("?"))) is .Err(.Unexpected(_))
+    let ready = c.resolve_completion(offered.items[0])?
+    assert ready.detail == .Some("selected from-Symbols") && c.state().asked == [ALL_FIELDS]
+    let removal = c.server.client.unregister_provider("menu")?
+    let _ = drain_client(mut c.server.client)?
+    assert c.complete_with("untitled:a", pos(0, 2), .Character("."))?.is_some()
+    c.respond_null(removal)?
+    assert (try c.complete_with("untitled:a", pos(0, 2), .Character("."))) is .Err(.Unexpected(_))
+    assert (try c.resolve_completion(offered.items[0])) is .Err(.Rejected { code: -32601, .. })
+    assert c.state().asked == [ALL_FIELDS]
+}
+
+priv fn menu_wire(id: str, trigger: str, uri: str = "untitled:a") -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/completion","params":{"textDocument":{"uri":"URI"},"position":{"line":0,"character":1},"context":TRIGGER}}"#
+        .replace("ID", id).replace("URI", uri).replace("TRIGGER", trigger)
+}
+
+test "completion reads validate the trigger before document lookup and ignore notifications" {
+    let bad = [r#"{"triggerKind":2,"triggerCharacter":"::"}"#, r#"{"triggerKind":0}"#,
+        r#"{"triggerKind":3,"triggerCharacter":"."}"#, r#"{"triggerKind":2}"#,
+        r#"{"triggerKind":2,"\u0074riggerKind":1,"triggerCharacter":"."}"#]
+    for enabled in [false, true] {
+        let server = Server.new(move Echo {}, move Handlers<Echo> {})
+        if enabled { server.register_reads(prefix_reads)? }
+        let _ = server.handle(START)?
+        let _ = server.handle(READY)?
+        let _ = server.handle(open_msg("untitled:a", "use"))?
+        for trigger in bad {
+            let wire = menu_wire(r#""0""#, trigger, "untitled:gone")
+            let reply = server.handle(wire)?
+            assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "0"
+            assert error_code(reply)? == (if enabled { -32602 } else { -32601 })
+            assert server.handle(wire.replace(r#""id":"0","#, ""))?.is_empty()
+        }
+        let valid = menu_wire("0", r#"{"triggerKind":2,"triggerCharacter":"🍐"}"#)
+        let reply = server.handle(valid)?
+        assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_i64()? == 0
+        if enabled {
+            let list = std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionList>()?
+            assert list.items[0].label == "u/1/🍐"
+        } else { assert error_code(reply)? == -32601 }
+        assert server.handle(valid.replace(r#""id":0,"#, ""))?.is_empty()
+    }
+}

@@ -118,6 +118,59 @@ A [resolver](resolution.md) can return `detail`, `documentation`, `markdown`, `a
 
 The snippet format and both ranges are part of the item's identity, so an altered or stale item never reaches the resolver.
 
+## Run on a worker
+
+For a list that depends on the current document, put the provider in
+[`Reads`](parallel.md). This example offers a call after `log.` and leaves
+the plain text fallback to the snippet builder.
+
+```blood
+priv fn log_methods(ctx: heme.ReadContext, at: heme.Position, _why: heme.CompletionTrigger)
+    -> heme.Answer<heme.CompletionList> {
+    let .Some(prefix) = ctx.line_prefix(at) else { return .Empty }
+    if !prefix.ends_with("log.") { return .Empty }
+    let item = heme.CompletionItem { label: "warn", kind: .Method }
+    let call = heme.Snippet.new()
+    call.text("warn(")
+    call.placeholder(1, "message")
+    call.text(")")
+    item.set_snippet(call)
+    .Value(heme.CompletionList { items: [move item] })
+}
+
+priv fn log_reads() -> heme.Reads {
+    heme.Reads { completion: .Some(log_methods) }
+}
+```
+
+Pass `log_reads` to `Server.checked_with_reads` with `completion_triggers: ["."]`.
+An [indexed provider](indexed-reads.md) receives the index as its first argument.
+Both providers can use `ctx.offset_at(at)` or `ctx.line_prefix(at)` to reuse
+the validated cursor offset. Check `ctx.support.completion_snippets` or
+`ctx.support.completion_markdown` before doing expensive optional work.
+
+Keep `resolve_completion` on `Handlers`. It has access to mutable service
+state and the client. The editor's advertised properties determine the
+scheduling of the list.
+
+| Server and editor | Where Heme builds the list on a parallel host |
+| --- | --- |
+| No resolver | Worker |
+| Resolver and the editor can defer detail, documentation, additional edits and commands | Worker |
+| Resolver and any of those fields might be needed immediately | Service thread |
+
+Heme chooses before calling the provider. Each request builds one list, even
+if it needs eager fields. `ctx.can_defer(.Documentation)` and its counterparts
+report which properties can wait for selection. A later `completionItem/resolve`
+always runs on the service thread. If the original document changed or closed,
+the editor gets `ContentModified` and the resolver does not run.
+
+The [installed package tests](../tests/consumer/completion_reads_tests.blood)
+exercise both signatures with `TestClient`. Like other reads, they run inline
+on synchronous hosts.
+
 ## Test it
+
+`TestClient.complete_with` checks character triggers against the static options or an active managed registration. A dynamic trigger becomes available on acknowledgement and remains available until removal succeeds.
 
 `TestClient` supports every property above. It applies list defaults, so received items are always complete. Only the `.Modern` profile declares `completionList` and `insertTextModeSupport`. Set `prefer_markdown: true` in `TestOptions` to receive Markdown, or use `set_capabilities` to model an older editor. A received item with a `snippet` has that same source in `text_edit.new_text` or `insert_text`, because LSP does not send the plain form to an editor that supports snippets. The [consumer test](../tests/consumer/completion_tests.blood) runs one provider with both kinds of editor.

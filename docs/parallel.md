@@ -1,6 +1,6 @@
 # Parallel reads
 
-By default every callback runs on one thread, in arrival order. A slow hover or navigation query then delays the next edit. `heme_concurrent.serve_registered` moves read-only document queries (`hover`, `document_symbols`, `definition`, `references`, `document_highlight`, `declaration`, `type_definition` and `implementation`) to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
+By default every callback runs on one thread, in arrival order. A slow hover, completion or navigation query then delays the next edit. `heme_concurrent.serve_registered` moves read-only document queries (`hover`, `completion`, `document_symbols`, `definition`, `references`, `document_highlight`, `declaration`, `type_definition` and `implementation`) to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
 
 Use it when an answer needs only the text of one document and can take more than a few milliseconds. For answers that need a provider's index, see [indexed reads](indexed-reads.md). For fast providers `heme_concurrent.serve_stdio` is simpler.
 
@@ -122,11 +122,12 @@ Blood cannot stop a running thread. A provider that does not poll `ctx.is_cancel
 
 ## Choosing a provider
 
-These eight read-only providers can run on worker threads via `heme.Reads` (or with a shared index via [`heme.SnapshotReads<I>`](indexed-reads.md)):
+The following providers can run on worker threads via `heme.Reads` or share an index via [`heme.SnapshotReads<I>`](indexed-reads.md).
 
 | Field in `Reads` | LSP method | Callback arguments after `ReadContext` | Result |
 | --- | --- | --- | --- |
 | `hover` | `textDocument/hover` | `Position` | `Answer<Hover>` |
+| `completion` | `textDocument/completion` | `Position`, `CompletionTrigger` | `Answer<CompletionList>` |
 | `document_symbols` | `textDocument/documentSymbol` | *(none)* | `Answer<Vec<DocumentSymbol>>` |
 | `definition` | `textDocument/definition` | `Position` | `Answer<GotoResult>` |
 | `references` | `textDocument/references` | `ReferenceParams` | `Answer<Vec<Location>>` |
@@ -139,9 +140,11 @@ For queries that depend on other files, use [indexed reads](indexed-reads.md). D
 
 `ctx.support` holds the same `heme.ReadSupport` as `client.support().reads` in ordinary callbacks. Use `ctx.support.hover_markdown` to skip expensive Markdown formatting or `ctx.support.definition_links` to decide whether to compute an origin range. Heme still adapts the result if you always supply both forms. The worker gets these choices with its snapshot, without parsing capability JSON.
 
+A [completion read](completion.md#run-on-a-worker) gets the validated trigger and a cached cursor offset. Register triggers, commit characters and a resolver on `Handlers`. When the editor may need the resolver before receiving its list, Heme runs that read inline on the service thread.
+
 Parallel outlines follow the editor's preferences for nesting, symbol kinds and deprecation tags. Check `ctx.support.hierarchical_symbols` or ask `ctx.support.symbol_kind(.Struct)` which kind the editor will see. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches](symbols.md) or progress. A provider label works with either.
 
-Parallel goto methods (`definition`, `declaration`, `type_definition` and `implementation`) negotiate each method's `linkSupport` independently and downgrade `.Links` to selection locations when unsupported, just like `Handlers` and `Handlers.structure`. Dynamic registration in `Handlers.dynamic_providers` works with all eight providers.
+Parallel goto methods (`definition`, `declaration`, `type_definition` and `implementation`) negotiate each method's `linkSupport` independently and downgrade `.Links` to selection locations when unsupported, just like `Handlers` and `Handlers.structure`. Dynamic registration in `Handlers.dynamic_providers` works with every read provider.
 
 Heme validates `origin_selection_range`, document highlights, document symbols and any target in `ctx.document` against `ctx.document`'s exact scalar boundaries. Because workers intentionally do not copy `Documents`, targets pointing to other URIs are checked structurally (non-blank URI, valid range ordering and `target_range` containing `target_selection_range`), matching closed-file targets in `Handlers`. Inline hosts (`TestClient`, `Server.handle` and `Server.serve_stdio`) apply the same validation rules so tests and workers agree.
 

@@ -1,0 +1,283 @@
+namespace heme
+
+// A completion differs from most reads. A resolver can mutate the service
+// both before and after the list is sent, and an intervening edit invalidates
+// the second half. Exercise document-only and indexed providers in one graph.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum MenuMode { Eager, TextLater, AllLater }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum MenuPhase { New, Waiting, Running, Draining, Cancelled, Offered, Selected, Stale }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct MenuView {
+    version: u8 = 1
+    mode: MenuMode = .Eager
+    indexed: bool = false
+    phase: MenuPhase = .New
+    offered: u8 = 0
+    early: u8 = 0
+    late: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum MenuTurn {
+    Ask { mode: MenuMode, indexed: bool }
+    Start
+    Finish
+    Cancel
+    Edit
+    Select
+    Inspect
+}
+
+@derive(Copy)
+priv struct MenuModel {}
+
+impl verify.Named<MenuTurn> for MenuModel {
+    fn action_name(_m: Self, turn: MenuTurn) -> str { "$turn" }
+}
+
+impl verify.Model<MenuView, MenuTurn> for MenuModel {
+    fn init(_m: Self, mut out: Vec<MenuView>) { out.push(MenuView {}) }
+
+    fn actions(_m: Self, s: MenuView, mut out: Vec<MenuTurn>) {
+        if s.phase is .New {
+            for mode in [MenuMode.Eager, .TextLater, .AllLater] {
+                out.push(.Ask { mode, indexed: false })
+                out.push(.Ask { mode, indexed: true })
+            }
+        }
+        if s.version == 1 { out.push(.Edit) }
+        if s.phase is .Waiting { out.push(.Start) }
+        if s.phase is .Waiting | .Running { out.push(.Cancel) }
+        if s.phase is .Running | .Draining { out.push(.Finish) }
+        if s.phase is .Offered && !(s.mode is .Eager) { out.push(.Select) }
+        out.push(.Inspect)
+    }
+
+    fn step(_m: Self, s: MenuView, a: MenuTurn) -> Option<MenuView> {
+        let next = s
+        match a {
+            .Ask { mode, indexed } => {
+                next.mode = mode
+                next.indexed = indexed
+                next.offered = s.version
+                next.early = match mode { .Eager => 15, .TextLater => 12, .AllLater => 0 }
+                next.phase = if mode is .AllLater { MenuPhase.Waiting } else { MenuPhase.Offered }
+            },
+            .Start => { next.phase = .Running },
+            .Finish => { next.phase = if s.phase is .Draining { MenuPhase.Cancelled } else { MenuPhase.Offered } },
+            .Cancel => { next.phase = if s.phase is .Running { MenuPhase.Draining } else { MenuPhase.Cancelled } },
+            .Edit => { next.version = 2 },
+            .Select => {
+                if s.version != s.offered { next.phase = .Stale }
+                else {
+                    next.phase = .Selected
+                    next.late = if s.mode is .TextLater { 3 } else { 15 }
+                }
+            },
+            .Inspect => (),
+        }
+        .Some(next)
+    }
+}
+
+priv fn menu_caps(mode: MenuMode) -> str {
+    let props = match mode {
+        .Eager => "[]",
+        .TextLater => r#"["documentation","detail"]"#,
+        .AllLater => r#"["documentation","detail","command","additionalTextEdits"]"#,
+    }
+    r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":PROPS}}}}}"#.replace("PROPS", props)
+}
+
+// Use the same queues for both kinds of read. For the document-only provider
+// no index gets pinned and the worker never consults the store.
+priv fn menu_turn(mut rig: SnapRig<str>, mut server: Server<MenuService>, indexed: bool, body: str)
+    -> bool fails { ProtocolError } {
+    let x: view SnapshotExecution<str> = rig.x
+    if !accepted(x.execution, body) { return false }
+    let step = advance_with(x.execution, mut server, mut rig.held, .None, 0) { mut session, job =>
+        if indexed { route_snapshot_read(x, mut session, job) } else { route_read(x.execution, mut session, job) }
+    }?
+    step is .Ran
+}
+
+priv fn finish_menu_read(mut rig: SnapRig<str>, indexed: bool) -> bool {
+    let next = rig.taken.try_remove(0)
+    let .Some(item) = move next else { return false }
+    let TakenSnapRead { slot, job, document, snapshot } = move item
+    if indexed {
+        let table = ReadSnapshot.reads<MenuService>()
+        let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
+        finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, 0, job.observe)
+    } else {
+        if move snapshot is .Some(value) { Shared.release(move value) }
+        let out = compute_read(rig.x.execution, menu_reads(), slot, job, document)
+        finish_read(rig.x.execution, slot, move document, move out, 0, job.observe)
+    }
+    true
+}
+
+priv fn menu_bits(fields: DeferredCompletion) -> u8 {
+    let mask = 0u8
+    if fields.detail { mask += 1 }
+    if fields.documentation { mask += 2 }
+    if fields.additional_edits { mask += 4 }
+    if fields.command { mask += 8 }
+    mask
+}
+
+priv fn menu_fields(item: CompletionItem) -> u8 {
+    menu_bits(DeferredCompletion {
+        detail: item.detail.is_some(), documentation: item.documentation.is_some()
+        additional_edits: item.additional_edits.len() == 1, command: item.command.is_some()
+    })
+}
+
+@derive(Copy, Eq, Show)
+priv enum MenuFault { None, UseLatest, LoseImport, RepeatResolver }
+
+priv struct MenuHistory { turns: Vec<MenuTurn> = [], fault: MenuFault = .None }
+
+priv fn replay_menu(history: MenuHistory) -> MenuView fails { RegistrationError, ProtocolError, std.json.Bad } {
+    let wrong = MenuView { version: 0 }
+    let mode = MenuMode.Eager
+    let indexed = false
+    for turn in history.turns {
+        if turn is .Ask { mode: choice, indexed: use_index } { mode = choice; indexed = use_index }
+    }
+    let server = menu_read_server(indexed)?
+    let _ = server.handle(START.replace("{}", menu_caps(mode)))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(open_msg("untitled:a", "one"))?
+    let rig = new_snap_rig<str>(ReadLimits { workers: 1 })
+    defer close_snap_rig(move rig)
+    let seen = MenuView {}
+    let offered = ""
+    for turn in history.turns {
+        match turn {
+            .Ask { mode: choice, indexed: use_index } => {
+                seen.indexed = use_index
+                seen.mode = choice
+                seen.offered = seen.version
+                if !menu_turn(mut rig, mut server, indexed, menu_wire(r#""7""#, r#"{"triggerKind":1}"#))? { return wrong }
+                if rig.x.execution.read_load().waiting == 1 { seen.phase = .Waiting }
+            },
+            .Start => {
+                if !begin_snap(mut rig) { return wrong }
+                seen.phase = .Running
+            },
+            .Finish => {
+                if !finish_menu_read(mut rig, indexed) { return wrong }
+                if seen.phase is .Draining { seen.phase = .Cancelled }
+            },
+            .Cancel => {
+                if !accepted(rig.x.execution, cancel_body(r#""7""#)) { return wrong }
+                let replies = bodies(rig.x.execution)
+                if replies.len() != 1 { return wrong }
+                let reply = std.json.Cursor.new(replies[0])
+                if reply.field("id")?.as_str()? != "7" || reply.field("error")?.field("code")?.as_i64()? != -32800 {
+                    return wrong
+                }
+                seen.phase = if rig.x.execution.read_load().running == 1 { MenuPhase.Draining } else { MenuPhase.Cancelled }
+            },
+            .Edit => {
+                if !menu_turn(mut rig, mut server, indexed, change_body(2, "two"))? { return wrong }
+                let .Some(doc) = server.documents.get("untitled:a") else { return wrong }
+                if doc.version != 2 || doc.text != "two" { return wrong }
+                seen.version = 2
+            },
+            .Select => {
+                if !menu_turn(mut rig, mut server, indexed, resolve_call("completionItem", offered))? { return wrong }
+                let replies = bodies(rig.x.execution)
+                if replies.len() != 1 { return wrong }
+                let reply = std.json.Cursor.new(replies[0])
+                if reply.field("id")?.as_str()? != "r-7" { return wrong }
+                if reply.opt_field("error")? is .Some(err) {
+                    if err.field("code")?.as_i64()? != -32801 { return wrong }
+                    seen.phase = .Stale
+                } else {
+                    let item = reply.field("result")?.decode<CompletionItem>()?
+                    if menu_fields(item) != 15 { return wrong }
+                    seen.phase = .Selected
+                }
+            },
+            .Inspect => (),
+        }
+        if (turn is .Ask || turn is .Finish) && !(seen.phase is .Waiting | .Cancelled) {
+            let replies = bodies(rig.x.execution)
+            if replies.len() != 1 { return wrong }
+            let reply = std.json.Cursor.new(replies[0])
+            if reply.field("id")?.as_str()? != "7" { return wrong }
+            let list = reply.field("result")?.decode<CompletionList>()?
+            if list.items.len() != 1 { return wrong }
+            let item = list.items[0]
+            let index = if indexed { "Symbols" } else { "Local" }
+            let prefix = if seen.offered == 1 { "o" } else { "t" }
+            let later = !(mode is .Eager)
+            let command = mode is .AllLater
+            if item.label != "$index/$prefix/$later/$command" || item.data_json.is_empty() == later { return wrong }
+            offered = std.json.encode(item)
+            seen.early = menu_fields(item)
+            seen.phase = .Offered
+            if history.fault is .UseLatest { seen.offered = seen.version }
+            if history.fault is .LoseImport && seen.early == 12 { seen.early = 8 }
+        }
+        let load = rig.x.execution.read_load()
+        let pinned = seen.phase is .Waiting | .Running | .Draining
+        if load.snapshots != (if pinned { 1u64 } else { 0u64 }) ||
+            load.running + load.waiting != load.snapshots { return wrong }
+        let indexes = rig.x.snapshot_load()
+        if indexes.active != (if indexed && pinned { 1u64 } else { 0u64 }) { return wrong }
+        if rig.x.execution.load().output_messages != 0 { return wrong }
+    }
+    let calls = server.service.asked
+    let first = if seen.early != 0 { 1u64 } else { 0u64 }
+    if first == 1 && (calls.is_empty() || menu_bits(calls[0]) != seen.early) { return wrong }
+    if calls.len() > first {
+        if calls.len() != first + 1 { return wrong }
+        seen.late = menu_bits(calls[first])
+    }
+    if history.fault is .RepeatResolver && seen.phase is .Stale { seen.late = 15 }
+    seen
+}
+
+impl verify.Sut<MenuView, MenuTurn> for MenuHistory {
+    fn reset(mut h: Self) { h.turns.clear() }
+    fn apply(mut h: Self, turn: MenuTurn) fails { verify.Refused } { h.turns.push(turn) }
+    fn observe(h: Self) -> MenuView {
+        let result: Option<MenuView> = try replay_menu(h)
+        result ?? MenuView { version: 0 }
+    }
+}
+
+pub fn parallel_completion_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<MenuModel, MenuView, MenuTurn>(MenuModel {})
+    let space = spec.explore(.{ name: "parallel completion", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 60 && space.generated_edges() == 133
+    let history = MenuHistory {}
+    let report = heme_verify.replay_graph("parallel completion", spec, space, mut history, [
+        ("resolve everything before a legacy offer", { _s, a, t => a is .Ask && t.early == 15 }),
+        ("split text from edits and command", { _s, a, t => a is .Select && t.early == 12 && t.late == 3 }),
+        ("document worker defers all four fields", { _s, a, t => a is .Select && !t.indexed && t.late == 15 }),
+        ("indexed worker defers all four fields", { _s, a, t => a is .Select && t.indexed && t.late == 15 }),
+        ("admitted menu reads its original text", { _s, a, t =>
+            a is .Finish && t.phase is .Offered && t.version != t.offered }),
+        ("selection after edit skips the resolver", { _s, a, t => a is .Select && t.phase is .Stale && t.late == 0 }),
+        ("queued cancellation releases index", { s, a, t => s.indexed && a is .Cancel && t.phase is .Cancelled }),
+        ("cancelled running menu drains silently", { s, a, t => s.phase is .Draining && a is .Finish && t.phase is .Cancelled }),
+    ])
+    for fault in [MenuFault.UseLatest, .LoseImport, .RepeatResolver] {
+        history.fault = fault
+        let bad = spec.try_conform(space, mut history, .{ name: "menu $fault" })
+        verify.breaks("menu $fault", bad, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    report
+}
+
+@tag("model", "native")
+test "parallel completion preserves the offer and separates early resolution from selection" {
+    let _ = parallel_completion_coverage()
+}
