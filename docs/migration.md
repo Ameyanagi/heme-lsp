@@ -1,0 +1,79 @@
+# Migrate a prototype server
+
+These notes are for applications written against [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb17d6ca482dddbe6fd755289e4db646bbf4c0e1) or a nearby revision. Update the dependency, run `blood check --all-errors` and work through the table. Then run your tests.
+
+| Prototype | Now |
+| --- | --- |
+| Request providers end with their inputs | Add a final `mut _client: heme.Client`, also on inline closures |
+| `definition` returns `Answer<Vec<Location>>` | Return `Answer<GotoResult>` and wrap the list in `.Locations` |
+| `references` takes a `Position` and a `bool` | Take one `heme.ReferenceParams` with `position` and `include_declaration` |
+| `client.references(uri, point, true)` in a test | `client.references(uri, position: point, include_declaration: true)` |
+| `client.definition(uri, point)` in a test yields a list | It yields a `GotoResult`. Match `.Location`, `.Locations` or `.Links` |
+| A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
+
+`analyze`, `initialized` and `removed` already took a client and keep their signatures.
+
+## Update the providers
+
+The prototype versions looked like this.
+
+```text
+priv fn definition(mut state: Index, ctx: heme.Context, at: heme.Position)
+    -> heme.Answer<Vec<heme.Location>>
+
+priv fn references(mut state: Index, ctx: heme.Context, at: heme.Position, include: bool)
+    -> heme.Answer<Vec<heme.Location>>
+```
+
+Change them as follows.
+
+```blood
+namespace migrated
+
+@derive(Copy)
+priv struct Index {}
+
+priv fn definition(mut _state: Index, ctx: heme.Context, at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.GotoResult> {
+    let .Some(range) = ctx.document.line_range(at.line, 0, 1) else { return .Empty }
+    .Value(.Locations([ctx.document.location(range)]))
+}
+
+priv fn references(mut _state: Index, ctx: heme.Context, params: heme.ReferenceParams, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.Location>> {
+    if !params.include_declaration { return .Value([]) }
+    let .Some(range) = ctx.document.line_range(params.position.line, 0, 1) else { return .Empty }
+    .Value([ctx.document.location(range)])
+}
+
+priv fn index_server() -> heme.Server<Index> fails { heme.RegistrationError } {
+    heme.Server.checked(move Index {}, definition: .Some(definition), references: .Some(references))?
+}
+```
+
+Update the calls in your tests too.
+
+```blood
+namespace migrated
+
+test "navigation works after the migration" {
+    let client = heme.TestClient.new(move index_server()?)?
+    let uri = "untitled:sample"
+    let point = heme.Position { line: 0, character: 0 }
+    client.open(uri, "example", "Hello")?
+    assert client.definition(uri, point)?.get()? is .Locations(targets) && targets.len() == 1
+    assert client.references(uri, position: point, include_declaration: true)?.get()?.len() == 1
+    client.shutdown()?
+}
+```
+
+## Optional changes
+
+- `heme.Server.new(move state, hover: .Some(hover))` is a shorter way to write the constructor. Passing a `Handlers` value still works.
+- [`Server.checked`](registration.md) reports incomplete registrations that `Server.new` turns off.
+- `Server.serve_stdio` behaves as before. The separate `heme_concurrent` package adds [live progress and cancellation](../README.md#report-progress-and-stop-early).
+- Tests keep working with the default editor. Select a [test profile](test-profiles.md) to try a smaller or larger set of capabilities.
+
+## Older revisions
+
+Before the prototype above, Heme had two constructors. Use `Server.new(move state, move handlers)` for both. Register `removed` for `.Closed` and `.Invalidated`. Diagnostic severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
