@@ -1,0 +1,61 @@
+# Preflight handler validation
+
+`Server.new` stays backward-compatible and silently drops or disables incomplete handler registrations during normalization and initialization. Use `Handlers.validate()` or `Server.checked` when you want static registration mistakes to fail immediately with an actionable `RegistrationError`.
+
+```blood
+namespace sample
+
+priv struct State {}
+
+priv fn hover(mut _s: State, ctx: heme.Context, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn checked_inline() -> heme.Server<State> fails { heme.RegistrationError } {
+    heme.Server.checked(move State {}, hover: .Some(hover))?
+}
+
+priv fn checked_explicit() -> heme.Server<State> fails { heme.RegistrationError } {
+    let handlers = heme.Handlers<State> {
+        server_info: .Some(heme.ServerInfo { name: "Sample" })
+        hover: .Some(hover)
+    }
+    handlers.validate()?
+    heme.Server.new(move State {}, move handlers)
+}
+```
+
+## API
+
+- `Handlers.validate()` borrows `Handlers<S>` and fails with `RegistrationError { field: str, message: str }` on the first static mistake.
+- `Server.checked(move service, move handlers)` calls `handlers.validate()?` before forwarding to `Server.new(move service, move handlers)`. Because `handlers` is the trailing struct parameter, Blood also accepts inline handler fields such as `heme.Server.checked(move State {}, hover: .Some(hover))?`.
+- `RegistrationError.field` names the exact offending or missing field path (with `[index]` for invalid list entries, such as `completion_triggers[1]` or `project.will_create_files.filters[0].scheme`). `RegistrationError.message` states what is wrong and how to fix it.
+
+## Rules checked
+
+Preflight validation reuses Heme's existing capability rules (`valid_action_kind`, `action_label`, `SemanticTokensLegend.valid`, `project_valid_filters`, `project_scheme`, `hierarchy_calls_enabled`, `hierarchy_types_enabled`) so static checks match runtime advertisement.
+
+| Group | Static mistakes rejected |
+| --- | --- |
+| Identity and document selection | Blank or multi-line `server_info.name` or `server_info.version`; blank, padded, duplicate or `"*"` entries in `language_ids` (leave `language_ids` empty to accept all languages) |
+| Notebooks | Blank, padded or duplicate entries in `notebooks.notebook_types`; combining `"*"` with specific notebook types in `notebooks.notebook_types` |
+| Rename and formatting | `prepare_rename` without `rename`; `ranges_formatting` without `range_formatting`; `on_type_formatting` without `formatting_triggers`; `formatting_triggers` without `on_type_formatting`; multi-scalar, empty or duplicate triggers |
+| Code actions | `code_action_kinds`, `legacy_code_actions: true`, or `resolve_code_action` without `code_actions`; malformed or duplicate entries in `code_action_kinds` |
+| Completion | `completion_triggers` or `resolve_completion` without `completion`; multi-scalar, empty or duplicate entries in `completion_triggers` |
+| Semantic features | `semantic.semantic_tokens_full_delta` without `semantic.semantic_tokens_full`; invalid `semantic.legend` when `semantic_tokens_full` or `semantic_tokens_range` is registered; non-empty `semantic.legend` or positive `semantic.partial_batch_size` without a semantic tokens provider; `semantic.inlay_hint_resolve` without `semantic.inlay_hint` |
+| Pull diagnostics | `pull.workspace`, `pull.identifier`, `pull.inter_file_dependencies: true`, or positive `pull.partial_batch_size` without `pull.document`; blank or whitespace-padded `pull.identifier` |
+| Assists | `assists.resolve_document_link` without `assists.document_links`; `assists.resolve_code_lens` without `assists.code_lenses`; `assists.signature_triggers` or `assists.signature_retriggers` without `assists.signature_help`; multi-scalar, empty or duplicate signature triggers; only one of `assists.document_colors` and `assists.color_presentations` |
+| Project | `project.save_include_text: true` without `project.did_save`; `project.resolve_workspace_symbol` without `project.workspace_symbols`; `project.execute_command` without `project.commands` or vice versa; blank, padded or duplicate command IDs; empty filter lists, invalid URI schemes, or blank/multi-line globs on any of the six file operation handlers |
+| Structure | Incomplete call hierarchy (`prepare_call_hierarchy`, `incoming_calls`, `outgoing_calls`) or incomplete type hierarchy (`prepare_type_hierarchy`, `supertypes`, `subtypes`) |
+
+## What stays allowed
+
+- Empty `Handlers<S> {}` and standalone providers (`hover`, `inline_completion`, `formatting`, `semantic.inline_value`, `semantic.inlay_hint`, etc.).
+- Optional features left unset, such as `code_actions` with empty `code_action_kinds` (defaults to `["quickfix"]`), `completion` or `assists.signature_help` with empty triggers, `rename` without `prepare_rename`, `range_formatting` without `ranges_formatting`, and `semantic_tokens_range` without `semantic_tokens_full`.
+- Notebook synchronization enabled via `notebooks.notebook_types: ["*"]` or specific types without hooks, or via hooks with empty `notebook_types`.
+- Client capability negotiation: a server created with `Server.checked` still degrades gracefully when an editor lacks optional client capabilities (for example `prepareSupport`, `rangesSupport`, or `documentChanges`).
+
+## Scope and limitations
+
+- Validation stops at the first `RegistrationError` rather than collecting all errors in a batch.
+- Only static `Handlers<S>` wiring is checked. Custom method names are already validated when registered via `CustomMethods.request` and `CustomMethods.notification`. Client-dependent negotiation, runtime `initialize` hook replies, and provider return values are still checked during the session.
