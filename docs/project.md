@@ -1,0 +1,108 @@
+# Saves and workspace providers
+
+Register the callbacks you need on [`Handlers.project`](../heme/features/project.blood). Each server owns its handlers, settings and open documents. Leaving the group empty preserves the original initialization reply. An unavailable request returns `MethodNotFound` (`-32601`). Malformed parameters on an available request return `InvalidParams` (`-32602`). Notifications never get a JSON-RPC response. A callback can still publish diagnostics or send a message through `Client`.
+
+## Propose an edit before saving
+
+This sibling test enables a final newline through configuration. It asks for the save edits, checks the original version, then applies the edits as the editor would.
+
+```blood
+namespace project_demo
+
+@derive(Copy)
+priv struct Service { newline: bool = false }
+
+@derive(Copy, std.Json)
+priv struct Preferences { newline: bool }
+
+priv fn configure(mut service: Service, workspace: heme.Workspace, mut _client: heme.Client) {
+    let .Ok(settings) = try workspace.settings.configuration<Preferences>() else { return }
+    service.newline = settings is .Some(p) && p.newline
+}
+
+priv fn before_save(mut service: Service, ctx: heme.Context, reason: heme.TextDocumentSaveReason)
+    -> heme.Answer<Vec<heme.TextEdit>> {
+    let doc = ctx.document
+    if !service.newline || !(reason is .Manual) || doc.text().ends_with("\n") { return .Empty }
+    let end = doc.text().len()
+    let .Some(range) = doc.range(end, end) else { return .Empty }
+    .Value([heme.TextEdit { range, new_text: "\n" }])
+}
+
+test "save edits are proposals" {
+    let handlers = heme.Handlers<Service> { project: heme.ProjectHandlers {
+        did_change_configuration: .Some(configure)
+        will_save_wait_until: .Some(before_save)
+    } }
+    let editor = heme.TestClient.new(heme.Server.new(move Service {}, move handlers))?
+    let uri = "untitled:draft"
+    editor.open(uri, "text", "水🔬")?
+    editor.did_change_configuration(Preferences { newline: true })?
+    let edits = editor.will_save_wait_until(uri, .Manual)?.get()?
+    assert editor.workspace().documents.get(uri).get()?.version() == 1
+    editor.apply_edits(uri, move edits)?
+    assert editor.workspace().documents.get(uri).get()?.text() == "水🔬\n"
+    editor.shutdown()?
+}
+```
+
+Heme negotiates the three [save methods](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_willSave) independently using the corresponding flags under `textDocument.synchronization`.
+
+| Handler | Callback input after service state | Result or effect |
+| --- | --- | --- |
+| `will_save` | `Context`, `TextDocumentSaveReason`, `mut Client` | Observe a pending save |
+| `will_save_wait_until` | `Context`, `TextDocumentSaveReason` | `Answer<Vec<TextEdit>>` with simultaneous edits in the negotiated encoding |
+| `did_save` | `Context`, `Option<str>`, `mut Client` | Observe a completed save. Set `save_include_text: true` to request a copy of the saved text |
+
+The reasons are `.Manual`, `.AfterDelay` and `.FocusOut`. Save notifications require a readable open document. A wait request returns null for a missing document and `ContentModified` (`-32801`) for an invalidated one. Heme checks edit boundaries, size and overlap. Save events never replace the open text, advance its version or repair a lost change. Even when the editor includes different text in [`didSave`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_didSave), only a synchronized document change can update the snapshot.
+
+## Search and resolve workspace symbols
+
+Register `workspace_symbols` to receive `Workspace` and `WorkspaceSymbolParams`. Return `Answer<Vec<WorkspaceSymbol>>`. The query can be empty. `params.matches(name)` implements an ordered subsequence match with simple Unicode case folding. The handler decides which index or open documents to search.
+
+- Use `WorkspaceSymbol.at(name, kind, move doc.location(range))` for a known location. Set `container` and `tags` as needed. Heme adapts symbol kinds and the `.Deprecated` tag to the client's workspace symbol capabilities.
+- Use `WorkspaceSymbol.deferred(name, kind, uri)` and `symbol.set_data(key)` to postpone computing the range. Register `resolve_workspace_symbol` with a `Workspace` and `WorkspaceSymbol` argument. Read the key with `symbol.data<Key>()`, recheck it against your index and return `Answer<Range>`. Heme fills in the range and preserves the other fields. An empty answer becomes `RequestFailed` because a [resolve response](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_symbolResolve) requires a symbol.
+- Heme advertises `workspaceSymbolProvider.resolveProvider` only when both callbacks exist and `workspace.symbol.resolveSupport.properties` includes `location.range`. For other clients it resolves deferred entries during search and omits private data. A missing range without a resolver is a provider error.
+- Optional progress tokens use `ProjectToken.Integer` or `ProjectToken.Text`. These handlers return one complete result.
+
+## Receive workspace events
+
+Every callback below receives `mut S`, the current `Workspace` and a final `mut Client`. Register each event explicitly. Heme validates a whole event before invoking its callback.
+
+| Handler | Additional argument before `mut Client` | Behavior |
+| --- | --- | --- |
+| `did_change_configuration` | None | `workspace.settings.configuration<T>()` decodes the latest `settings` value. Null clears it. `settings.options<T>()` still returns initialization options. |
+| `did_change_workspace_folders` | `WorkspaceFoldersChangeEvent` | With client support for `workspace.workspaceFolders`, Heme advertises `supported` and `changeNotifications` and updates the roots before the callback. |
+| `did_change_watched_files` | `DidChangeWatchedFilesParams` | Iterate `changes` in order. Each `FileEvent` has a URI and a `.Created`, `.Changed` or `.Deleted` kind. |
+
+Use `settings.workspace_folders()` to borrow the current roots. Removals match the exact URI. Additions follow in input order and update the name for a repeated URI. The original `root_uri` remains available. Folder removals and file events leave open documents alone.
+
+The [configuration](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_didChangeConfiguration) and [watched-file](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_didChangeWatchedFiles) notifications have no static server capability. These callbacks receive events sent by the editor. This group does not start a filesystem watcher or issue dynamic registrations. Arrange subscriptions with the editor or embedding host where needed.
+
+## Respond to file operations
+
+Each [file operation](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_willCreateFiles) has its own registration. Supply a `FileRequest` for the before callback and a `FileNotification` for the after callback. Both contain a named function in `run` and a nonempty list of `filters`.
+
+| Before | After | Parameters after `Workspace` |
+| --- | --- | --- |
+| `will_create_files` | `did_create_files` | `CreateFilesParams.files` contains `FileCreate { uri }` |
+| `will_rename_files` | `did_rename_files` | `RenameFilesParams.files` contains `FileRename { old_uri, new_uri }` |
+| `will_delete_files` | `did_delete_files` | `DeleteFilesParams.files` contains `FileDelete { uri }` |
+
+Use `FileOperationFilter.files("**/*.txt")` for files under the `file` scheme. Construct `FileOperationFilter` directly for a different scheme, a folder pattern or an optional `ignore_case` setting. Heme advertises valid filters under the matching `workspace.fileOperations` field only when the editor supports that operation. The editor performs glob matching. Treat every received URI as untrusted input.
+
+Before callbacks return `Answer<WorkspaceEdit>`. Build edits using `doc.edit`, `doc.edits` or `WorkspaceEdit.add`. After callbacks receive a final `mut Client`. No callback implicitly reads, writes, creates, renames or deletes a file.
+
+**Edit limits.** The before callbacks require `workspace.workspaceEdit.documentChanges`. This implementation sends versioned text edits for open documents only. It cannot express an unversioned `changes` map, edits to closed documents, change annotations or resource operations. A create request cannot edit a URI about to be created. An edit for a changed, closed or reopened snapshot fails with `-32801`. Invalid provider edits fail with `-32603`. Return `.Empty` when no edit is needed.
+
+## Dispatch a command
+
+Register both `commands` and `execute_command`. Heme advertises the deduplicated list of valid identifiers under [`executeCommandProvider.commands`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_executeCommand). It rejects unlisted names before calling the provider. It never invokes a shell or an operating-system command.
+
+The provider receives `mut S`, `Workspace`, `ExecuteCommandParams` and `mut Client`. Inspect `params.command`, check `params.argument_count()` and decode individual arguments with `params.argument<T>(index)`. An absent index returns `.None`. A mismatched value fails decoding. Use `argument<Option<T>>` for an argument that may explicitly be null. Validate all arguments before changing state. Return `.Value(ProjectValue.new(result))`, `.Empty` or `.Error { code: INVALID_PARAMS, message: "..." }` as appropriate.
+
+## Test the integration
+
+The [typed test client](../heme/session/project_client.blood) has a method for each handler. Its default capabilities enable the project features. Use `TestOptions.set_capabilities` for an older or more limited editor. A returned file-operation edit can be applied explicitly with `editor.apply(move edit)?`. The client checks the version and document lifetime first.
+
+The [public API model](../verification/project_tests.blood) explores 12 combinations of configuration, workspace root and document version with 12 events each. It checks all 144 transitions and verifies that deliberately dropping a configuration reset produces a counterexample. The [sibling tests](../heme/session/project_client_tests.blood) also exercise edits, deferred symbols, commands and notification delivery.

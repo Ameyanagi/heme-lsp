@@ -1,0 +1,231 @@
+namespace heme
+
+// A URI is an opaque editor identity. Check the scheme and reject whitespace
+// and controls, but never resolve a path, stat a file or normalize spelling.
+priv fn project_uri(uri: str) -> bool {
+    let .Ok(colon) = try uri.find(":") else { return false }
+    if !project_scheme(uri[..colon]) { return false }
+    for c in uri.chars() {
+        if c <= 32 || (c >= 127 && c <= 159) || std.text.is_whitespace(c) { return false }
+    }
+    true
+}
+
+priv fn project_check_uri(uri: str) fails { std.json.Bad } {
+    if !project_uri(uri) {
+        fail std.json.Bad { at: 0, field: .Some("uri"), expected: "URI", found: .Str }
+    }
+}
+
+// These fields may be absent. When present they must have the declared
+// type, so a null arguments field cannot trigger a no-argument command.
+priv fn project_optional<T: std.Json>(params: std.json.Cursor, name: str) -> Option<T> fails { std.json.Bad } {
+    let .Some(value) = unique_member(params, name)? else { return .None }
+    .Some(value.decode<T>()?)
+}
+
+priv fn project_save_uri(params: std.json.Cursor) -> str fails { std.json.Bad } {
+    let document = required_member(params, "textDocument")?
+    let uri = required_member(document, "uri")?.as_str()?
+    project_check_uri(uri)?
+    uri
+}
+
+priv fn project_save_edits(id: jsonrpc.Id, doc: Document, mut answer: Answer<Vec<TextEdit>>, mut out: std.bytes.Bytes) {
+    let result = std.mem.replace(mut answer, .Empty)
+    match move result {
+        .Value(edits) => {
+            if !edits.is_empty() && (try process_edits(doc, mut edits, false)).is_err() {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid save edits", mut out)
+                return
+            }
+            jsonrpc.encode_result_into(id, edits, mut out)
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+    }
+}
+
+// Return false only for unavailable methods. A rejected request still owns
+// its response, including a missing or invalidated save target.
+priv fn project_request<S: std.Storable>(mut service: S, handlers: ProjectHandlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    match req.method {
+        "textDocument/willSaveWaitUntil" => {
+            let .Some(run) = handlers.will_save_wait_until else { return false }
+            let uri = project_save_uri(params)?
+            let reason = required_member(params, "reason")?.decode<TextDocumentSaveReason>()?
+            let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+            let answer = run(mut service, Context { document: doc, workspace }, reason)
+            project_save_edits(req.id, doc, mut answer, mut out)
+        },
+        "workspace/symbol" => {
+            let .Some(run) = handlers.workspace_symbols else { return false }
+            let query = WorkspaceSymbolParams {
+                query: required_member(params, "query")?.as_str()?
+                work_done_token: project_optional<ProjectToken>(params, "workDoneToken")?
+                partial_result_token: project_optional<ProjectToken>(params, "partialResultToken")?
+            }
+            let answer = run(mut service, workspace, query)
+            // Release the callback borrow before resolving through the same service.
+            let symbols = std.mem.replace(mut answer, .Empty)
+            project_symbols(mut service, handlers, workspace, req.id, move symbols, client.workspace_symbols, mut out)
+        },
+        "workspaceSymbol/resolve" => {
+            if !client.workspace_symbols.resolve { return false }
+            let symbol = params.decode<WorkspaceSymbol>()?
+            if !project_valid_symbol(symbol) ||
+                (symbol.container.is_none() && unique_member(params, "containerName")?.is_some()) ||
+                (symbol.location.range.is_none() && unique_member(required_member(params, "location")?, "range")?.is_some()) {
+                reject(req.id, INVALID_PARAMS, "Invalid workspace symbol", mut out)
+                return true
+            }
+            let .Some(span) = project_resolve(mut service, handlers, workspace, req.id, symbol, mut out)
+                else { return true }
+            symbol.location.range = .Some(span)
+            project_adapt_symbol(mut symbol, client.workspace_symbols)
+            jsonrpc.encode_result_into(req.id, symbol, mut out)
+        },
+        "workspace/willCreateFiles" => {
+            let .Some(provider) = handlers.will_create_files else { return false }
+            let files = project_creates(params)?
+            let run = provider.run
+            let answer = run(mut service, workspace, files)
+            project_file_edits(req.id, workspace, mut answer, .Some(files), mut out)
+        },
+        "workspace/willRenameFiles" => {
+            let .Some(provider) = handlers.will_rename_files else { return false }
+            let files = project_renames(params)?
+            let run = provider.run
+            let answer = run(mut service, workspace, files)
+            project_file_edits(req.id, workspace, mut answer, .None, mut out)
+        },
+        "workspace/willDeleteFiles" => {
+            let .Some(provider) = handlers.will_delete_files else { return false }
+            let files = project_deletes(params)?
+            let run = provider.run
+            let answer = run(mut service, workspace, files)
+            project_file_edits(req.id, workspace, mut answer, .None, mut out)
+        },
+        "workspace/executeCommand" => {
+            let .Some(run) = handlers.execute_command else { return false }
+            let name = required_member(params, "command")?.as_str()?
+            if !handlers.commands.contains(name) {
+                reject(req.id, INVALID_PARAMS, "Unknown command", mut out)
+                return true
+            }
+            let command = ExecuteCommandParams {
+                command: move name
+                arguments: project_optional<Vec<ProjectValue>>(params, "arguments")?
+                work_done_token: project_optional<ProjectToken>(params, "workDoneToken")?
+            }
+            let answer = run(mut service, workspace, command, mut client)
+            encode_answer(req.id, answer, mut out)
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn project_notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client) {
+    // A malformed notification never receives a reply. Decode the entire
+    // event, including every item in a batch, before committing a change.
+    try { project_notification(mut server, note, mut client)? } catch { std.json.Bad { .. } => return }
+}
+
+priv fn project_notification<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client)
+    fails { std.json.Bad } {
+    let raw = note.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    let handlers = server.handlers.project
+    match note.method {
+        "textDocument/willSave" => {
+            let .Some(run) = handlers.will_save else { return }
+            let uri = project_save_uri(params)?
+            let reason = required_member(params, "reason")?.decode<TextDocumentSaveReason>()?
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            if workspace.context(uri) is .Some(ctx) { run(mut server.service, ctx, reason, mut client) }
+        },
+        "textDocument/didSave" => {
+            let .Some(run) = handlers.did_save else { return }
+            let uri = project_save_uri(params)?
+            let text = project_optional<str>(params, "text")?
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            if workspace.context(uri) is .Some(ctx) { run(mut server.service, ctx, text, mut client) }
+        },
+        "workspace/didChangeConfiguration" => {
+            let .Some(run) = handlers.did_change_configuration else { return }
+            let value = required_member(params, "settings")?.decode<ProjectValue>()?
+            server.settings.configuration = move value.raw
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            run(mut server.service, workspace, mut client)
+        },
+        "workspace/didChangeWorkspaceFolders" => {
+            let .Some(run) = handlers.did_change_workspace_folders else { return }
+            let event = required_member(params, "event")?.decode<WorkspaceFoldersChangeEvent>()?
+            project_update_folders(mut server.settings, event)?
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            run(mut server.service, workspace, event, mut client)
+        },
+        "workspace/didCreateFiles" => {
+            let .Some(provider) = handlers.did_create_files else { return }
+            let files = project_creates(params)?
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            let run = provider.run
+            run(mut server.service, workspace, files, mut client)
+        },
+        "workspace/didRenameFiles" => {
+            let .Some(provider) = handlers.did_rename_files else { return }
+            let files = project_renames(params)?
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            let run = provider.run
+            run(mut server.service, workspace, files, mut client)
+        },
+        "workspace/didDeleteFiles" => {
+            let .Some(provider) = handlers.did_delete_files else { return }
+            let files = project_deletes(params)?
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            let run = provider.run
+            run(mut server.service, workspace, files, mut client)
+        },
+        "workspace/didChangeWatchedFiles" => {
+            let .Some(run) = handlers.did_change_watched_files else { return }
+            let files = params.decode<DidChangeWatchedFilesParams>()?
+            for change in files.changes { project_check_uri(change.uri)? }
+            let workspace = workspace_view(server.documents, server.settings, server.encoding)
+            run(mut server.service, workspace, files, mut client)
+        },
+        _ => (),
+    }
+}
+
+// Apply removals by URI, then additions in input order. Repeated additions
+// update the folder name without introducing duplicate roots.
+priv fn project_update_folders(mut settings: Settings, event: WorkspaceFoldersChangeEvent) fails { std.json.Bad } {
+    let removed = Set.new<str>()
+    for folder in event.removed {
+        project_check_uri(folder.uri)?
+        let _ = removed.insert(folder.uri.clone())
+    }
+    for folder in event.added { project_check_uri(folder.uri)? }
+    let next: Vec<WorkspaceFolder> = []
+    let index = Map.new<str, u64>()
+    if settings.folders is .Some(folders) {
+        for folder in folders {
+            if removed.contains(folder.uri) || index.contains(folder.uri) { continue }
+            index.insert(folder.uri.clone(), next.len())
+            next.push(folder.clone())
+        }
+    }
+    for folder in event.added {
+        if index.lookup(folder.uri) is .Some(i) {
+            next[i].name = folder.name.clone()
+        } else {
+            index.insert(folder.uri.clone(), next.len())
+            next.push(folder.clone())
+        }
+    }
+    settings.folders = .Some(move next)
+}

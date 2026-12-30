@@ -1,0 +1,80 @@
+namespace heme
+
+test "project test client sends distinct save events and applies edits only on request" {
+    let c = TestClient.new(project_test_saves())?
+    let uri = "untitled:draft"
+    assert c.capabilities().sync.save is .Some(options) && options.include_text
+    c.open(uri, "text", "hello")?
+    c.will_save(uri, .Manual)?
+    assert c.messages().is_empty()
+    let edits = c.will_save_wait_until(uri, .Manual)?.get()?
+    assert c.workspace().documents.get(uri).get()?.version() == 1
+    c.apply_edits(uri, move edits)?
+    c.did_save(uri, .Some("Hello"))?
+    assert c.state().visited == ["TextDocumentSaveReason.Manual hello", "wait TextDocumentSaveReason.Manual", "Hello 2"]
+    assert c.workspace().documents.get(uri).get()?.version() == 2
+    assert c.workspace().documents.get(uri).get()?.text() == "Hello"
+    c.shutdown()?
+}
+
+test "project test client resolves symbols, observes folder and configuration changes and decodes command replies" {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        workspace_symbols: .Some(project_test_search), resolve_workspace_symbol: .Some(project_test_resolve)
+        commands: ["index.find", "index.reset"], execute_command: .Some(project_test_command)
+        did_change_configuration: .Some(project_test_configuration)
+        did_change_workspace_folders: .Some(project_test_folders)
+        did_change_watched_files: .Some(project_test_watched)
+    } }
+    let c = TestClient.new(Server.new(move Index {}, move handlers))?
+    c.did_change_configuration(Options { mode: "configured" })?
+    assert c.workspace().settings.configuration<Options>()?.get()?.mode == "configured"
+    c.did_change_workspace_folders(move WorkspaceFoldersChangeEvent {
+        added: [WorkspaceFolder { uri: "mem:work", name: "work" }], removed: []
+    })?
+    assert c.workspace().settings.workspace_folders().get()?[0].name == "work"
+    c.did_change_watched_files(DidChangeWatchedFilesParams { changes: [FileEvent { uri: "mem:x", kind: .Changed }] })?
+    assert c.state().visited == ["configured", "+1 -0", "mem:work work", "changed mem:x"]
+    let entries = c.workspace_symbols("音")?.get()?
+    assert entries.len() == 1 && entries[0].location.range.is_none()
+    let full = c.resolve_workspace_symbol(entries[0])?
+    assert full.location.range.get()?.end.character == 3
+    let none: Option<str> = .None
+    let words: Vec<str> = ["result"]
+    let call = ExecuteCommandParams {
+        command: "index.find", work_done_token: .Some(.Text("run"))
+        arguments: .Some([ProjectValue.new(Options { mode: "test" }), ProjectValue.new(words), ProjectValue.new(none)])
+    }
+    assert c.execute_command(call)?.decode<Vec<str>>()? == ["result"]
+    assert c.execute_command(ExecuteCommandParams { command: "index.reset" })?.is_null()
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/logMessage"
+    c.shutdown()?
+}
+
+test "project test client guards file edit lifetimes and relays all did events" {
+    let c = TestClient.new(project_test_files())?
+    let uri = "file:///a"
+    c.open(uri, "text", "hello")?
+    let create = CreateFilesParams { files: [FileCreate { uri: "file:///b" }] }
+    let rename = RenameFilesParams { files: [FileRename { old_uri: "file:///b", new_uri: "file:///c" }] }
+    let delete = DeleteFilesParams { files: [FileDelete { uri: "file:///c" }] }
+    let proposal = c.will_create_files(create)?.get()?
+    c.did_create_files(create)?
+    c.close(uri)?
+    c.open(uri, "text", "again")?
+    assert (try c.apply(move proposal)) is .Err(.Unexpected)
+    assert c.workspace().documents.get(uri).get()?.text() == "again"
+    let edit = c.will_rename_files(rename)?.get()?
+    c.apply(move edit)?
+    c.did_rename_files(rename)?
+    assert c.workspace().documents.get(uri).get()?.text() == "renamegain"
+    let pending = c.will_delete_files(delete)?.get()?
+    assert pending.changes[0].document.version == 2
+    c.did_delete_files(delete)?
+    assert c.messages().is_empty()
+    assert c.state().visited == [
+        "will create file:///b", "did create file:///b",
+        "will rename file:///b file:///c", "did rename file:///b file:///c",
+        "will delete file:///c", "did delete file:///c"
+    ]
+    c.shutdown()?
+}

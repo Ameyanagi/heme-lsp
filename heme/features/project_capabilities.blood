@@ -1,0 +1,170 @@
+namespace heme
+
+@derive(Copy, std.Json)
+pub struct WorkspaceFoldersServerCapabilities {
+    pub supported: bool = true
+    @std.Json(rename: "changeNotifications") pub change_notifications: bool = true
+}
+
+@derive(std.Json)
+pub struct FileOperationServerCapabilities {
+    @std.Json(rename: "willCreate", omit_empty: true) pub will_create: Option<FileOperationRegistrationOptions> = .None
+    @std.Json(rename: "didCreate", omit_empty: true) pub did_create: Option<FileOperationRegistrationOptions> = .None
+    @std.Json(rename: "willRename", omit_empty: true) pub will_rename: Option<FileOperationRegistrationOptions> = .None
+    @std.Json(rename: "didRename", omit_empty: true) pub did_rename: Option<FileOperationRegistrationOptions> = .None
+    @std.Json(rename: "willDelete", omit_empty: true) pub will_delete: Option<FileOperationRegistrationOptions> = .None
+    @std.Json(rename: "didDelete", omit_empty: true) pub did_delete: Option<FileOperationRegistrationOptions> = .None
+}
+
+@derive(std.Json)
+pub struct WorkspaceServerCapabilities {
+    @std.Json(rename: "workspaceFolders", omit_empty: true) pub folders: Option<WorkspaceFoldersServerCapabilities> = .None
+    @std.Json(rename: "fileOperations", omit_empty: true) pub file_operations: Option<FileOperationServerCapabilities> = .None
+}
+
+// Use each opt-in independently. An unrecognized optional flag must not
+// disable other, unrelated capabilities on the same connection.
+priv fn project_section(parent: std.json.Cursor, name: str) -> std.json.Cursor from { parent } {
+    (optional_member(parent, name) ?? .None) ?? std.json.Cursor.new("{}")
+}
+
+priv fn project_flag(parent: std.json.Cursor, name: str) -> bool {
+    let .Some(value) = optional_member(parent, name) ?? .None else { return false }
+    value.as_bool() ?? false
+}
+
+priv fn project_scheme(scheme: str) -> bool {
+    if scheme.is_empty() || !std.text.is_ascii_alpha(scheme.byte(0)) { return false }
+    for i in 1..scheme.len() {
+        let b = scheme.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn project_valid_filters(filters: Vec<FileOperationFilter>) -> bool {
+    if filters.is_empty() { return false }
+    for filter in filters {
+        if filter.scheme is .Some(scheme) && !project_scheme(scheme) { return false }
+        if !action_label(filter.pattern.glob) { return false }
+    }
+    true
+}
+
+priv fn project_filter_request<S, P>(mut provider: Option<FileRequest<S, P>>, enabled: bool) {
+    if provider is .Some(registration) && (!enabled || !project_valid_filters(registration.filters)) {
+        provider = .None
+    }
+}
+
+priv fn project_filter_notification<S, P>(mut provider: Option<FileNotification<S, P>>, enabled: bool) {
+    if provider is .Some(registration) && (!enabled || !project_valid_filters(registration.filters)) {
+        provider = .None
+    }
+}
+
+priv fn project_has_files<S>(handlers: ProjectHandlers<S>) -> bool {
+    handlers.will_create_files.is_some() || handlers.did_create_files.is_some() ||
+        handlers.will_rename_files.is_some() || handlers.did_rename_files.is_some() ||
+        handlers.will_delete_files.is_some() || handlers.did_delete_files.is_some()
+}
+
+priv fn project_configure_files<S>(mut handlers: ProjectHandlers<S>, workspace: std.json.Cursor) {
+    let files = project_section(workspace, "fileOperations")
+    // WorkspaceEdit currently emits versioned documentChanges only.
+    let edits = project_flag(project_section(workspace, "workspaceEdit"), "documentChanges")
+    project_filter_request(mut handlers.will_create_files, edits && project_flag(files, "willCreate"))
+    project_filter_request(mut handlers.will_rename_files, edits && project_flag(files, "willRename"))
+    project_filter_request(mut handlers.will_delete_files, edits && project_flag(files, "willDelete"))
+    project_filter_notification(mut handlers.did_create_files, project_flag(files, "didCreate"))
+    project_filter_notification(mut handlers.did_rename_files, project_flag(files, "didRename"))
+    project_filter_notification(mut handlers.did_delete_files, project_flag(files, "didDelete"))
+}
+
+priv fn project_resolves_range(symbols: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let resolve = project_section(symbols, "resolveSupport")
+    let properties = required_member(resolve, "properties")?
+    let supported = false
+    while properties.next_elem()? is .Some(property) {
+        if property.as_str()? == "location.range" { supported = true }
+    }
+    supported
+}
+
+priv fn project_configure<S>(mut handlers: ProjectHandlers<S>, mut settings: Settings) -> ProjectSymbolSupport {
+    // Configuration belongs to didChangeConfiguration, never initialize.
+    settings.configuration = ""
+    if handlers.execute_command.is_some() {
+        let seen = Set.new<str>()
+        let commands: Vec<str> = []
+        for command in handlers.commands {
+            if action_label(command) && command.trim() == command && seen.insert(command.clone()) {
+                commands.push(command.clone())
+            }
+        }
+        handlers.commands = move commands
+        if handlers.commands.is_empty() { handlers.execute_command = .None }
+    }
+
+    let caps = std.json.Cursor.new(settings.capabilities)
+    if handlers.will_save.is_some() || handlers.will_save_wait_until.is_some() || handlers.did_save.is_some() {
+        let sync = project_section(project_section(caps, "textDocument"), "synchronization")
+        if !project_flag(sync, "willSave") { handlers.will_save = .None }
+        if !project_flag(sync, "willSaveWaitUntil") { handlers.will_save_wait_until = .None }
+        if !project_flag(sync, "didSave") { handlers.did_save = .None }
+    }
+    let support = ProjectSymbolSupport {}
+    let files = project_has_files(handlers)
+    if !files && handlers.did_change_workspace_folders.is_none() && handlers.workspace_symbols.is_none() { return support }
+    let workspace = project_section(caps, "workspace")
+    if !project_flag(workspace, "workspaceFolders") { handlers.did_change_workspace_folders = .None }
+    if files { project_configure_files(mut handlers, workspace) }
+    if handlers.workspace_symbols.is_some() {
+        let symbols = project_section(workspace, "symbol")
+        support.kinds = value_set(project_section(symbols, "symbolKind")) ?? ValueSet {}
+        let tags = value_set(project_section(symbols, "tagSupport")) ?? ValueSet {}
+        support.deprecated = has_kind(tags, 1)
+        support.resolve = handlers.resolve_workspace_symbol.is_some() && (project_resolves_range(symbols) ?? false)
+    }
+    support
+}
+
+priv fn project_capabilities<S>(handlers: ProjectHandlers<S>, mut caps: ServerCapabilities) {
+    if handlers.will_save.is_some() { caps.sync.will_save = .Some(true) }
+    if handlers.will_save_wait_until.is_some() { caps.sync.will_save_wait_until = .Some(true) }
+    if handlers.did_save.is_some() { caps.sync.save = .Some(SaveOptions { include_text: handlers.save_include_text }) }
+    if handlers.execute_command.is_some() {
+        caps.execute_command = .Some(ExecuteCommandOptions { commands: handlers.commands.clone() })
+    }
+    let files = project_has_files(handlers)
+    if !files && handlers.did_change_workspace_folders.is_none() { return }
+    let workspace = WorkspaceServerCapabilities {}
+    if handlers.did_change_workspace_folders.is_some() {
+        workspace.folders = .Some(WorkspaceFoldersServerCapabilities {})
+    }
+    if files { workspace.file_operations = .Some(project_file_capabilities(handlers)) }
+    caps.workspace = .Some(move workspace)
+}
+
+priv fn project_file_capabilities<S>(handlers: ProjectHandlers<S>) -> FileOperationServerCapabilities {
+    let files = FileOperationServerCapabilities {}
+    if handlers.will_create_files is .Some(p) {
+        files.will_create = .Some(FileOperationRegistrationOptions { filters: p.filters.clone() })
+    }
+    if handlers.did_create_files is .Some(p) {
+        files.did_create = .Some(FileOperationRegistrationOptions { filters: p.filters.clone() })
+    }
+    if handlers.will_rename_files is .Some(p) {
+        files.will_rename = .Some(FileOperationRegistrationOptions { filters: p.filters.clone() })
+    }
+    if handlers.did_rename_files is .Some(p) {
+        files.did_rename = .Some(FileOperationRegistrationOptions { filters: p.filters.clone() })
+    }
+    if handlers.will_delete_files is .Some(p) {
+        files.will_delete = .Some(FileOperationRegistrationOptions { filters: p.filters.clone() })
+    }
+    if handlers.did_delete_files is .Some(p) {
+        files.did_delete = .Some(FileOperationRegistrationOptions { filters: p.filters.clone() })
+    }
+    files
+}

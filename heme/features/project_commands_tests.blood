@@ -1,0 +1,102 @@
+namespace heme
+
+priv fn project_test_command(mut state: Index, _workspace: Workspace, params: ExecuteCommandParams, mut client: Client)
+    -> Answer<ProjectValue> {
+    state.visited.push(params.command.clone())
+    if params.command == "index.reset" {
+        if params.argument_count() > 0 { return .Error { code: INVALID_PARAMS, message: "No arguments expected" } }
+        client.log_message(.Info, "Reset index")
+        return .Empty
+    }
+    if params.argument_count() != 3 || !(params.work_done_token is .Some(.Text("run"))) {
+        return .Error { code: INVALID_PARAMS, message: "Expected a token and three arguments" }
+    }
+    let .Some(first) = params.argument<Options>(0) ?? .None else {
+        return .Error { code: INVALID_PARAMS, message: "Expected options" }
+    }
+    let .Some(second) = params.argument<Vec<str>>(1) ?? .None else {
+        return .Error { code: INVALID_PARAMS, message: "Expected a list" }
+    }
+    let .Some(third) = params.argument<ProjectValue>(2) ?? .None else {
+        return .Error { code: INVALID_PARAMS, message: "Expected null" }
+    }
+    if !third.is_null() || (params.argument<str>(3) ?? .None).is_some() {
+        return .Error { code: INVALID_PARAMS, message: "Bad tail" }
+    }
+    state.visited.push(first.mode.clone())
+    .Value(ProjectValue.new(second))
+}
+
+priv fn project_test_commands() -> Server<Index> {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        commands: ["index.find", "", "  ", "index.find", "bad\ncommand", " index.find", "index.reset"]
+        execute_command: .Some(project_test_command)
+    } }
+    Server.new(move Index {}, move handlers)
+}
+
+priv const PROJECT_COMMAND: str = r#"{"command":"index.find","arguments":[{"mode":"参照"},["a","b"],null],"workDoneToken":"run"}"#
+
+test "project executeCommand checks an exact allowlist and preserves opaque typed argument boundaries" {
+    let s = project_test_commands()
+    let init = s.handle(INIT)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    let provider = caps.field("executeCommandProvider")?.decode<ExecuteCommandOptions>()?
+    assert provider.commands == ["index.find", "index.reset"]
+    let _ = s.handle(READY)?
+    for params in ["{}", r#"{"command":3}"#, r#"{"command":"index"}"#, r#"{"command":"INDEX.FIND"}"#,
+        r#"{"command":"index.find.more"}"#, r#"{"command":" index.find"}"#, r#"{"command":"rm","arguments":[]}"#,
+        r#"{"command":"index.reset","arguments":null}"#, r#"{"command":"index.reset","workDoneToken":null}"#,
+        r#"{"command":"index.find","arguments":{}}"#, r#"{"command":"index.find","workDoneToken":true}"#,
+        r#"{"command":"index.find","workDoneToken":-2147483649}"#, r#"{"command":"index.find","command":"other"}"#] {
+        assert project_test_error(s.handle(project_test_request("workspace/executeCommand", params))?)? == -32602
+    }
+    assert s.handle(project_test_note("workspace/executeCommand", PROJECT_COMMAND))?.is_empty()
+    assert s.service.visited.is_empty()
+    let reply = s.handle(project_test_request("workspace/executeCommand", PROJECT_COMMAND))?
+    assert project_test_result(reply)?.decode<Vec<str>>()? == ["a", "b"]
+    assert s.service.visited == ["index.find", "参照"]
+    let invalid = project_test_request("workspace/executeCommand", PROJECT_COMMAND.replace(r#""参照""#, "77"))
+    assert project_test_error(s.handle(invalid)?)? == -32602
+    let reset = project_test_request("workspace/executeCommand", r#"{"command":"index.reset"}"#)
+    let replies = s.handle(reset.replace(r#""project-🔬""#, "-2147483648"))?
+    assert replies.len() == 2
+    let log = std.json.Cursor.new(replies[0])
+    assert log.get_field("id")?.is_none() && log.field("method")?.as_str()? == "window/logMessage"
+    let response = std.json.Cursor.new(replies[1])
+    assert response.field("id")?.as_i64()? == -2147483648i64
+    response.field("result")?.as_null()?
+}
+
+test "project command registration requires both a valid name and a callback" {
+    let empty = ProjectHandlers<Index> { execute_command: .Some(project_test_command), commands: ["", "  "] }
+    let no_handler = ProjectHandlers<Index> { commands: ["index.reset"] }
+    let groups: Vec<ProjectHandlers<Index>> = [move empty, move no_handler]
+    for project in move groups {
+        let s = Server.new(move Index {}, move Handlers<Index> { project })
+        let init = s.handle(PROJECT_INIT)?
+        assert !init[0].to_str()?.contains("executeCommandProvider")
+        let _ = s.handle(READY)?
+        assert project_test_error(s.handle(project_test_request("workspace/executeCommand", PROJECT_COMMAND))?)? == -32601
+        assert s.service.visited.is_empty()
+    }
+}
+
+test "project typed command values round trip scalars, objects and explicit null arguments" {
+    let empty: Option<str> = .None
+    let params = ExecuteCommandParams {
+        command: "test", arguments: .Some([
+            ProjectValue.new(empty), ProjectValue.new(false), ProjectValue.new(3i32),
+            ProjectValue.new(Options { mode: "two" })
+        ]), work_done_token: .Some(.Integer(-9))
+    }
+    let wire = std.json.encode(params)
+    let parsed = std.json.decode<ExecuteCommandParams>(wire)?
+    assert parsed.argument_count() == 4 && parsed.work_done_token == .Some(ProjectToken.Integer(-9))
+    assert parsed.argument<Option<str>>(0)?.get()?.is_none()
+    assert !parsed.argument<bool>(1)?.get()?
+    assert parsed.argument<i32>(2)? == .Some(3)
+    assert parsed.argument<Options>(3)?.get()?.mode == "two"
+    assert (try parsed.argument<str>(1)).is_err()
+    assert parsed.argument<str>(4)?.is_none()
+}
