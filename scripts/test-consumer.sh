@@ -91,14 +91,18 @@ blood check --frozen
 blood build --release --frozen threaded.main -o mirror
 "$work/checks" mirror ./mirror
 # Compile the same checked read provider in a portable test and a threaded host.
+# Keep this package separate. The README later replaces the threaded entry point.
 parallel="$(dirname "$readme")/docs/parallel.md"
-extract_example "$parallel" 1 "$work/provider"
-extract_example "$parallel" 2 "$work/hover-test"
-sed 's/^namespace outline$/namespace threaded/' "$work/provider" >main.blood
-sed 's/^namespace outline$/namespace threaded/' "$work/hover-test" >main_tests.blood
+mkdir "$work/outline"
+sed 's/threaded/outline/g' package.blood > "$work/outline/package.blood"
+cd "$work/outline"
+extract_example "$parallel" 1 main.blood
+extract_example "$parallel" 2 main_tests.blood
+blood pkg lock
+blood pkg fetch --frozen
 blood test --frozen
 blood test --frozen --engine vm
-blood build --release --frozen threaded.main -o outline
+blood build --release --frozen outline.main -o outline-lsp
 unset BLOOD_PKG_ALLOW_LOCAL
 
 # Keep the first-server walkthrough executable even before this revision has
