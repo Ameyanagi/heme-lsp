@@ -97,7 +97,15 @@ let files = client.apply_external(move edit, [index])?
 assert files.lookup("file:///notes/index") == .Some("See final")
 ```
 
-It refuses edits with file operations or a required confirmation. Supply one reading per file, using exactly the URI from the edit and the test client’s current encoding. The test client checks for open buffers and duplicate aliases before changing any text.
+For an edit that needs confirmation, use `apply_external_reviewed`. The callback sees each distinct required annotation once. Its answer applies across all open and closed files in the group.
+
+```blood
+let wanted = "Names"
+let changed = client.apply_external_reviewed(move prepared, [b], |note: heme.ChangeAnnotation| -> bool { note.label == wanted })?
+assert changed.lookup("file:///b") == .Some("aBc")
+```
+
+Both helpers return only the closed files with accepted edits. They refuse file operations. Plain `apply_external` also refuses required confirmations. Supply one reading per file, using exactly the URI from the edit and the test client’s current encoding. The test client checks the accepted edits for open buffers, duplicate aliases and stale versions before changing any text.
 
 ## Limits
 

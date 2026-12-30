@@ -83,6 +83,8 @@ test "the user decides about the mentions" {
 
 The function runs once per distinct annotation that needs confirmation. `false` leaves out its edits. If nothing remains, no message is sent.
 
+For an edit that includes [closed files](closed-files.md), pass their contents and the same callback to `client.apply_external_reviewed(move edit, files, approve)`. A single decision covers the entire group, including any open buffers. The result maps each changed closed file URI to its new text.
+
 ## Limits
 
 - The editor controls the prompt. Treat its reply as a client report. For instance, [Neovim 0.13.0](https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/handlers.lua) can report `applied: true` when execution finishes without an error, even if the user declined. Never use the reply as proof of consent.

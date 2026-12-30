@@ -64,22 +64,44 @@ pub fn TestClient.apply_reviewed<S: std.Storable>(mut c: TestClient<S>, move edi
     approve: ChangeAnnotation -> bool) fails { TestError } {
     c.messages.clear()
     refuse_resources(edit)?
-    let answers = Map.new<ChangeAnnotation, bool>()
-    let left: Vec<TextDocumentEdit> = []
-    for change in move edit.changes {
-        let kept: Vec<AnnotatedTextEdit> = []
-        let declined = false
-        for item in move std.mem.take(mut change.annotated) {
-            let note = item.annotation
-            if note.needs_confirmation && !answers.contains(note) { answers.insert(note.clone(), approve(note)) }
-            if !note.needs_confirmation || answers.lookup(note) == .Some(true) { kept.push(move item) }
-            else { declined = true }
-        }
-        change.annotated = move kept
-        if !declined || !change.edits.is_empty() || !change.annotated.is_empty() { left.push(move change) }
+    if review_groups(mut edit, approve) { return }
+    apply_text(mut c, move edit)?
+}
+
+// An empty group was malformed to begin with. Keep it for validation.
+// An originally nonempty group may disappear after the review.
+priv fn review_notes(mut notes: Vec<AnnotatedTextEdit>, mut answers: Map<ChangeAnnotation, bool>,
+    approve: ChangeAnnotation -> bool) -> bool {
+    if notes.is_empty() { return true }
+    let kept: Vec<AnnotatedTextEdit> = []
+    for item in move std.mem.take(mut notes) {
+        let note = item.annotation
+        if note.needs_confirmation && !answers.contains(note) { answers.insert(note.clone(), approve(note)) }
+        if !note.needs_confirmation || answers.lookup(note) == .Some(true) { kept.push(move item) }
     }
-    if left.is_empty() && !answers.is_empty() { return }
-    apply_text(mut c, move PreparedEdit { changes: move left })?
+    notes = move kept
+    !notes.is_empty()
+}
+
+// Return true only when review removed the entire proposal. The same
+// annotation can cover both an open buffer and any number of closed files.
+priv fn review_groups(mut edit: PreparedEdit, approve: ChangeAnnotation -> bool) -> bool {
+    let answers = Map.new<ChangeAnnotation, bool>()
+    let open: Vec<TextDocumentEdit> = []
+    for change in move std.mem.take(mut edit.changes) {
+        if review_notes(mut change.annotated, mut answers, approve) || !change.edits.is_empty() {
+            open.push(move change)
+        }
+    }
+    edit.changes = move open
+    let closed: Vec<ExternalTextEdit> = []
+    for change in move std.mem.take(mut edit.external) {
+        if review_notes(mut change.annotated, mut answers, approve) || !change.edits.is_empty() {
+            closed.push(move change)
+        }
+    }
+    edit.external = move closed
+    !answers.is_empty() && edit.is_empty()
 }
 
 /// Like apply, for an edit that includes closed files. Pass the contents of
@@ -88,9 +110,28 @@ pub fn TestClient.apply_reviewed<S: std.Storable>(mut c: TestClient<S>, move edi
 ///
 /// Everything is checked before the first message. Fails if contents are
 /// missing or stale, or if any part of the edit needs confirmation.
+/// Use apply_external_reviewed to test the user's decision.
 pub fn TestClient.apply_external<S: std.Storable>(mut c: TestClient<S>, move edit: PreparedEdit,
     files: Vec<ClosedDocument>) -> Map<str, str> from {} fails { TestError } {
     c.messages.clear()
+    refuse_file_operations(edit)?
+    let confirmation = edit.needs_confirmation()
+    if confirmation { fail TestError.Unexpected("This edit needs confirmation. Use apply_external_reviewed") }
+    apply_project_text(mut c, move edit, files)?
+}
+
+/// Like apply_external, but ask once for each required confirmation.
+/// An answer applies to the entire group, across open and closed files.
+pub fn TestClient.apply_external_reviewed<S: std.Storable>(mut c: TestClient<S>, move edit: PreparedEdit,
+    files: Vec<ClosedDocument>, approve: ChangeAnnotation -> bool) -> Map<str, str> from {} fails { TestError } {
+    c.messages.clear()
+    refuse_file_operations(edit)?
+    if review_groups(mut edit, approve) { return Map.new<str, str>() }
+    apply_project_text(mut c, move edit, files)?
+}
+
+priv fn apply_project_text<S: std.Storable>(mut c: TestClient<S>, move edit: PreparedEdit,
+    files: Vec<ClosedDocument>) -> Map<str, str> from {} fails { TestError } {
     let known = Map.new<str, u64>()
     let names = Set.new<str>()
     let current = c.workspace().closed_files()
@@ -109,9 +150,6 @@ pub fn TestClient.apply_external<S: std.Storable>(mut c: TestClient<S>, move edi
     for item in move std.mem.take(mut edit.external) {
         let .Some(i) = known.lookup(item.uri) else { fail TestError.Unexpected("Missing contents of a closed file") }
         if written.contains(item.uri) { fail TestError.Unexpected("Duplicate edit target") }
-        for note in item.annotated {
-            if note.annotation.needs_confirmation { fail TestError.Unexpected("This edit needs confirmation") }
-        }
         let change = TextDocumentEdit {
             document: VersionedDocument { uri: item.uri.clone(), version: 0 }, edits: item.edits, annotated: item.annotated
         }
@@ -120,13 +158,17 @@ pub fn TestClient.apply_external<S: std.Storable>(mut c: TestClient<S>, move edi
         }
         written.insert(change.document.uri.clone(), move text)
     }
-    if written.is_empty() || !edit.is_empty() { c.apply(move edit)? }
+    if written.is_empty() || !edit.is_empty() { apply_text(mut c, move edit)? }
     written
 }
 
 // No file tree is modeled, so refuse before sending anything.
-priv fn refuse_resources(edit: PreparedEdit) fails { TestError } {
+priv fn refuse_file_operations(edit: PreparedEdit) fails { TestError } {
     if !edit.resources.is_empty() { fail TestError.Unexpected("Cannot apply file operations. Inspect PreparedEdit.resources") }
+}
+
+priv fn refuse_resources(edit: PreparedEdit) fails { TestError } {
+    refuse_file_operations(edit)?
     if !edit.external.is_empty() {
         fail TestError.Unexpected("Cannot apply edits of closed files without their contents. Use apply_external")
     }
