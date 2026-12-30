@@ -1,0 +1,204 @@
+namespace heme
+
+priv struct EditFixture {
+    calls: u64 = 0
+    seen: str = ""
+    bare: bool = false
+}
+
+priv fn edit_first(doc: Document) -> Range {
+    Range { start: Position { line: 0, character: 0 }, end: doc.position_at(1) ?? Position { line: 0, character: 1 } }
+}
+
+priv fn edit_prepare(mut s: EditFixture, ctx: Context, point: Position) -> Answer<PrepareRename> {
+    s.calls += 1
+    let range = edit_first(ctx.document)
+    if !range.touches(point) { return .Empty }
+    if s.bare { return .Value(PrepareRename { range }) }
+    .Value(PrepareRename { range, placeholder: .Some("old") })
+}
+
+priv fn edit_rename(mut s: EditFixture, ctx: Context, _at: Position, name: str) -> Answer<WorkspaceEdit> {
+    s.calls += 1
+    s.seen = name.clone()
+    .Value(ctx.document.edit(edit_first(ctx.document), move name.clone()))
+}
+
+priv fn edit_format(mut s: EditFixture, ctx: Context, opts: FormattingOptions) -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    if !opts.insert_spaces { return .Value([]) }
+    .Value([TextEdit { range: edit_first(ctx.document), new_text: "  " }])
+}
+
+priv fn edit_format_range(mut s: EditFixture, _ctx: Context, span: Range, _opts: FormattingOptions)
+    -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    .Value([TextEdit { range: span, new_text: "ok" }])
+}
+
+priv fn edit_format_typed(mut s: EditFixture, _ctx: Context, point: Position, ch: str, _opts: FormattingOptions)
+    -> Answer<Vec<TextEdit>> {
+    s.calls += 1
+    s.seen = ch.clone()
+    .Value([TextEdit { range: Range { start: point, end: point }, new_text: " " }])
+}
+
+priv fn edit_handlers() -> Handlers<EditFixture> {
+    Handlers<EditFixture> {
+        prepare_rename: .Some(edit_prepare), rename: .Some(edit_rename)
+        formatting: .Some(edit_format), range_formatting: .Some(edit_format_range)
+        on_type_formatting: .Some(edit_format_typed)
+        formatting_triggers: ["", "two", ";", "。", ";", "\n"]
+    }
+}
+
+priv const EDIT_INIT: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"rename":{"prepareSupport":true}},"workspace":{"workspaceEdit":{"documentChanges":true}}}}}"#
+
+priv fn edit_request(method: str, extra: str) -> str {
+    let base = r#"{"jsonrpc":"2.0","id":"a/b","method":"textDocument/METHOD","params":{"textDocument":{"uri":"file:///a"}"#.replace("METHOD", method)
+    base.push(extra)
+    base.push("}}")
+    base
+}
+
+priv fn edit_fields(a: str, b: str) -> str { "$a$b" }
+
+priv const EDIT_POINT: str = r#","position":{"line":0,"character":1}"#
+priv const EDIT_SPAN: str = r#","range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}}"#
+priv const EDIT_OPTIONS: str = r#","options":{"tabSize":2,"insertSpaces":true}"#
+
+test "editor transforms advertise only available callbacks and keep trigger order" {
+    let s = Server.new(move EditFixture {}, move edit_handlers())
+    let reply = s.handle(EDIT_INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    assert caps.field("renameProvider")?.field("prepareProvider")?.as_bool()?
+    assert caps.field("documentFormattingProvider")?.as_bool()?
+    assert caps.field("documentRangeFormattingProvider")?.as_bool()?
+    let on_type = caps.field("documentOnTypeFormattingProvider")?
+    assert on_type.field("firstTriggerCharacter")?.as_str()? == ";"
+    let more = on_type.field("moreTriggerCharacter")?.decode<Vec<str>>()?
+    assert more.len() == 2 && more[0] == "。" && more[1] == "\n"
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    for call in [
+        edit_request("prepareRename", EDIT_POINT),
+        edit_request("rename", edit_fields(EDIT_POINT, r#","newName":"長い名前""#)),
+        edit_request("formatting", EDIT_OPTIONS),
+        edit_request("rangeFormatting", "$EDIT_OPTIONS$EDIT_SPAN"),
+        edit_request("onTypeFormatting", edit_fields("$EDIT_POINT$EDIT_OPTIONS", r#","ch":"。""#))
+    ] {
+        let before = s.service.calls
+        let result = s.handle(call)?
+        assert result.len() == 1 && s.service.calls == before + 1
+        let envelope = std.json.Cursor.new(result[0])
+        assert envelope.field("id")?.as_str()? == "a/b"
+        let _ = envelope.field("result")?
+        assert s.handle(call.replace(r#""id":"a/b","#, ""))?.is_empty()
+        assert s.service.calls == before + 1
+    }
+    assert s.service.seen == "。"
+    assert s.documents().get("file:///a").get()?.text() == "hello"
+}
+
+test "disabled edits neither parse nor invoke any callbacks" {
+    let handlers = Handlers<EditFixture> {
+        prepare_rename: .Some(edit_prepare)
+        on_type_formatting: .Some(edit_format_typed), formatting_triggers: ["", "two"]
+    }
+    let s = Server.new(move EditFixture {}, move handlers)
+    let reply = s.handle(EDIT_INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    for provider in ["renameProvider", "documentFormattingProvider", "documentRangeFormattingProvider",
+        "documentOnTypeFormattingProvider"] { assert caps.get_field(provider)?.is_none() }
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    for method in ["prepareRename", "rename", "formatting", "rangeFormatting", "onTypeFormatting"] {
+        assert error_code(s.handle(edit_request(method, ""))?)? == -32601
+    }
+    assert s.service.calls == 0
+}
+
+test "rename negotiates preparation independently from versioned changes" {
+    let s = Server.new(move EditFixture {}, move edit_handlers())
+    let reply = s.handle(INIT)?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    assert caps.field("renameProvider")?.as_bool()?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    assert error_code(s.handle(edit_request("prepareRename", EDIT_POINT))?)? == -32601
+    let response = s.handle(edit_request("rename", edit_fields(EDIT_POINT, r#","newName":"  x→🍎  ""#)))?
+    let edits = std.json.Cursor.new(response[0]).field("result")?.field("changes")?.field("file:///a")?
+    assert edits.index(0)?.field("newText")?.as_str()? == "  x→🍎  "
+    assert s.service.seen == "  x→🍎  " && s.service.calls == 1
+}
+
+test "invalid editing requests do not invoke services or lose IDs" {
+    let s = Server.new(move EditFixture {}, move edit_handlers())
+    let _ = s.handle(EDIT_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "h🍵o"))?
+    for call in [
+        edit_request("prepareRename", EDIT_POINT.replace("1", "2")),
+        edit_request("rename", EDIT_POINT),
+        edit_request("rename", edit_fields(EDIT_POINT, r#","newName":true"#)),
+        edit_request("rename", edit_fields(EDIT_POINT, r#","newName":"a","new\u004eame":"b""#)),
+        edit_request("formatting", EDIT_OPTIONS.replace("true", "null")),
+        edit_request("formatting", EDIT_OPTIONS.replace("2", "0")),
+        edit_request("rangeFormatting", edit_fields(EDIT_OPTIONS, EDIT_SPAN.replace("1", "2"))),
+        edit_request("rangeFormatting", EDIT_OPTIONS),
+        edit_request("onTypeFormatting", edit_fields("$EDIT_POINT$EDIT_OPTIONS", r#","ch":"?""#)),
+        edit_request("onTypeFormatting", edit_fields(EDIT_POINT, r#","ch":"。""#))
+    ] {
+        let result = s.handle(call)?
+        assert error_code(result)? == -32602
+        assert std.json.Cursor.new(result[0]).field("id")?.as_str()? == "a/b"
+    }
+    assert s.service.calls == 0
+}
+
+test "typed editor client keeps edits pending, applies negotiated positions and rejects stale rename" {
+    let uri = "untitled:demo"
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        for bare in [false, true] {
+            let app = Server.new(move EditFixture { bare }, move edit_handlers())
+            let c = TestClient.with_options(move app, move TestOptions { encoding })?
+            assert c.capabilities().rename is .Some(provider) && provider.prepare
+            c.open(uri, "test", "x🍵。")?
+            let caret = Position { line: 0, character: 1 }
+            let info = c.prepare_rename(uri, caret)?.get()?
+            assert info.range.end == caret && info.placeholder.is_none() == bare
+            let opts = FormattingOptions { tab_size: 2, insert_spaces: true }
+            let whole = c.formatting(uri, opts)?.get()?
+            assert whole.len() == 1 && whole[0].new_text == "  "
+            let span = Range { start: caret, end: Position { line: 1, character: 0 } }
+            let selection = c.range_formatting(uri, span, opts)?.get()?
+            assert selection.len() == 1 && selection[0].range.end.character == encoding.units("x🍵。")
+            let typed = c.on_type_formatting(uri, selection[0].range.end, "。", opts)?.get()?
+            assert typed.len() == 1 && typed[0].new_text == " "
+            assert c.workspace().documents.get(uri).get()?.text() == "x🍵。"
+            let edit = c.rename(uri, caret, "木")?.get()?
+            assert edit.changes[0].document.version == 1
+            let stale = edit.clone()
+            c.apply(move edit)?
+            assert c.workspace().documents.get(uri).get()?.text() == "木🍵。"
+            c.close(uri)?
+            c.open(uri, "test", "y")?
+            assert (try c.apply(move stale)).is_err()
+            assert c.workspace().documents.get(uri).get()?.text() == "y"
+            c.shutdown()?
+        }
+    }
+}
+
+test "test client normalizes legacy rename maps and rejects prepare without support" {
+    let app = Server.new(move EditFixture {}, move edit_handlers())
+    let c = TestClient.with_options(move app, move TestOptions { capabilities_json: .Some("{}") })?
+    let uri = "file:///t"
+    c.open(uri, "test", "abc")?
+    let caret = Position { line: 0, character: 0 }
+    assert (try c.prepare_rename(uri, caret)) is .Err(.Rejected { code, .. }) && code == -32601
+    let edit = c.rename(uri, caret, "go")?.get()?
+    c.apply(move edit)?
+    assert c.workspace().documents.get(uri).get()?.text() == "gobc"
+    c.shutdown()?
+}

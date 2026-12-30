@@ -46,6 +46,12 @@ The [overlay model](../verification/overlay_tests.blood) exercises the modular c
 
 The lifecycle model uses a hover-only service and no open documents. The overlay model uses one tracked URI, a second excluded URI, three versions and a fixed set of messages. The checker resets a fresh implementation and replays a shortest prefix and each offered edge. Histories that collapse to the same state may still differ internally. The randomized multi-URI tests complement this check.
 
+## Rename across open files
+
+The [edit model](../verification/rename_tests.blood) proposes a two-file rename, then accepts it, writes either file, reopens a file with the original text and version, or writes an unrelated file. A proposal remains available for a second attempt. The model tracks content and freshness without consulting version numbers or implementation revision counters. It has 22 reachable states and 154 directed transitions. Every edge runs through the public test client and checks both target contents. A failed acceptance must leave both version numbers unchanged.
+
+The model covers the effects of these seven editor operations on two named targets and a third independent buffer. The client tests also exercise arbitrary positions, encodings, fallback edits and refusal cases. Each mutation test explicitly sets `BLOOD_NO_VERDICT_CACHE=1` for both executions so a reused baseline cannot count as a new run.
+
 ## External checks
 
 ```sh

@@ -1,0 +1,143 @@
+namespace heme
+
+/// Encodes as true for clients without prepareSupport. A client must
+/// explicitly opt in before the server can return an options object.
+@derive(Copy, Eq, Show)
+pub struct RenameProvider { pub prepare: bool }
+
+@derive(Copy, std.Json)
+priv struct RenameOptions { @std.Json(rename: "prepareProvider") prepare: bool }
+
+impl std.Json for RenameProvider {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.prepare { std.json.put(mut out, mut at, r#"{"prepareProvider":true}"#) }
+        else { std.json.put(mut out, mut at, "true") }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let flag = try std.Json.from_json_at<bool>(bytes, mut at, depth)
+        if flag is .Ok(true) { return RenameProvider { prepare: false } }
+        at = start
+        let opt: RenameOptions = std.Json.from_json_at(bytes, mut at, depth)?
+        RenameProvider { prepare: opt.prepare }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "rename support", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct OnTypeOptions {
+    @std.Json(rename: "firstTriggerCharacter") pub first: str
+    @std.Json(rename: "moreTriggerCharacter", omit_empty: true) pub more: Vec<str> = []
+}
+
+priv fn configure_formatting<S>(mut handlers: Handlers<S>) {
+    if handlers.on_type_formatting.is_none() { return }
+    let seen = Map.new<str, bool>()
+    let triggers: Vec<str> = []
+    for ch in handlers.formatting_triggers {
+        if ch.char_count() != 1 || seen.contains(ch) { continue }
+        seen.insert(ch.clone(), true)
+        triggers.push(ch.clone())
+    }
+    if triggers.is_empty() { handlers.on_type_formatting = .None }
+    handlers.formatting_triggers = move triggers
+}
+
+priv fn editing_capabilities<S>(handlers: Handlers<S>, prefs: Presentation, mut caps: ServerCapabilities) {
+    if handlers.rename.is_some() {
+        caps.rename = .Some(RenameProvider { prepare: prefs.prepare_rename && handlers.prepare_rename.is_some() })
+    }
+    if handlers.formatting.is_some() { caps.formatting = .Some(true) }
+    if handlers.range_formatting.is_some() { caps.range_formatting = .Some(true) }
+    if handlers.on_type_formatting.is_some() && !handlers.formatting_triggers.is_empty() {
+        let triggers = handlers.formatting_triggers
+        let options = OnTypeOptions { first: triggers[0].clone() }
+        for i in 1..triggers.len() { options.more.push(triggers[i].clone()) }
+        caps.on_type_formatting = .Some(move options)
+    }
+}
+
+@derive(Copy)
+priv enum EditorTransform<S> {
+    Prepare { run: fn(mut S, Context, Position) -> Answer<PrepareRename> }
+    Rename { run: fn(mut S, Context, Position, str) -> Answer<WorkspaceEdit> }
+    Format { run: fn(mut S, Context, FormattingOptions) -> Answer<Vec<TextEdit>> }
+    Selection { run: fn(mut S, Context, Range, FormattingOptions) -> Answer<Vec<TextEdit>> }
+    Typed { run: fn(mut S, Context, Position, str, FormattingOptions) -> Answer<Vec<TextEdit>> }
+}
+
+priv fn resolve_transform<S>(handlers: Handlers<S>, name: str, prefs: Presentation) -> Option<EditorTransform<S>> {
+    match name {
+        "textDocument/prepareRename" => {
+            if !prefs.prepare_rename || handlers.rename.is_none() { return .None }
+            .Some(.Prepare(handlers.prepare_rename?))
+        },
+        "textDocument/rename" => .Some(.Rename(handlers.rename?)),
+        "textDocument/formatting" => .Some(.Format(handlers.formatting?)),
+        "textDocument/rangeFormatting" => .Some(.Selection(handlers.range_formatting?)),
+        "textDocument/onTypeFormatting" => .Some(.Typed(handlers.on_type_formatting?)),
+        _ => .None,
+    }
+}
+
+priv fn has_trigger(triggers: Vec<str>, ch: str) -> bool {
+    for trigger in triggers { if ch == trigger { return true } }
+    false
+}
+
+priv fn apply_transform<S: std.Storable>(mut service: S, edit: EditorTransform<S>, workspace: Workspace,
+    triggers: Vec<str>, prefs: Presentation, uri: str, id: jsonrpc.Id, params: std.json.Cursor, mut out: std.bytes.Bytes)
+    fails { std.json.Bad } {
+    let options: Option<FormattingOptions> = if edit is .Format | .Selection | .Typed { formatting_options(params)? }
+        else { .None }
+    if options.is_none() && !(edit is .Prepare | .Rename) {
+        reject(id, INVALID_PARAMS, "Invalid formatting options", mut out)
+        return
+    }
+    if edit is .Format(run) && options is .Some(opts) {
+        let .Some(doc) = query_target(workspace.documents, uri, id, mut out) else { return }
+        let edits = run(mut service, Context { document: doc, workspace }, opts)
+        encode_formatting(id, mut edits, doc, mut out)
+        return
+    }
+    if edit is .Selection(run) && options is .Some(opts) {
+        let span = required_member(params, "range")?.decode<Range>()?
+        let .Some(doc) = query_target(workspace.documents, uri, id, mut out) else { return }
+        let .Some(selection) = formatting_range(doc, span) else {
+            reject(id, INVALID_PARAMS, "Invalid formatting range", mut out)
+            return
+        }
+        let edits = run(mut service, Context { document: doc, workspace }, selection, opts)
+        encode_formatting(id, mut edits, doc, mut out)
+        return
+    }
+    let pos = required_member(params, "position")?.decode<Position>()?
+    let name = if edit is .Rename { required_member(params, "newName")?.as_str()? } else { "" }
+    let ch = if edit is .Typed { required_member(params, "ch")?.as_str()? } else { "" }
+    if edit is .Typed && !has_trigger(triggers, ch) {
+        reject(id, INVALID_PARAMS, "Unknown formatting trigger", mut out)
+        return
+    }
+    let .Some(doc) = query_target(workspace.documents, uri, id, mut out) else { return }
+    let .Some(resolved) = resolve_point(doc, pos) else {
+        reject(id, INVALID_PARAMS, "Invalid position", mut out)
+        return
+    }
+    let point = resolved.position
+    let ctx = Context { document: doc, workspace, resolved: .Some(resolved) }
+    if edit is .Prepare(run) {
+        let answer = run(mut service, ctx, point)
+        encode_prepare_rename(id, answer, doc, point, mut out)
+    } else if edit is .Rename(run) {
+        let answer = run(mut service, ctx, point, name)
+        encode_rename(id, mut answer, workspace, uri, prefs.document_changes, mut out)
+    } else if edit is .Typed(run) && options is .Some(opts) {
+        let edits = run(mut service, ctx, point, ch, opts)
+        encode_formatting(id, mut edits, doc, mut out)
+    }
+}

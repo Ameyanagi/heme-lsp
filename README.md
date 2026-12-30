@@ -96,6 +96,8 @@ Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each 
 | `document_symbols` | Names, ranges and optional child symbols for Outline. Heme flattens the result when required |
 | `code_actions` | A caret or selected range, optional kind filters and diagnostic hints. Return [versioned fixes](docs/actions.md) for the user to choose |
 | `completion` | Trigger information and a completion list. A text edit can replace the exact prefix under the cursor |
+| `prepare_rename` and `rename` | Select the name and propose [checked edits](docs/editing.md) across open documents |
+| `formatting`, `range_formatting`, `on_type_formatting` | Format a whole document, a selection or the area around a typed character |
 
 The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
 

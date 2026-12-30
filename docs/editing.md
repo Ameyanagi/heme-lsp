@@ -11,6 +11,7 @@ negotiated encoding. Return `.Empty` for a successful null response or
 | `rename` | `Position`, new name as `str` | `WorkspaceEdit` |
 | `formatting` | `FormattingOptions` | `Vec<TextEdit>` |
 | `range_formatting` | `Range`, `FormattingOptions` | `Vec<TextEdit>` |
+| `on_type_formatting` | `Position`, character as `str`, `FormattingOptions` | `Vec<TextEdit>` |
 
 ## Renaming a symbol
 
@@ -58,6 +59,38 @@ For a selection, Heme clamps excessive columns to the line end and maps
 a linewise end just past the last line to the actual file end. Return the
 smallest edits your formatter needs. It may expand the selection to cover
 a syntactic unit. An already formatted document can return `.Value([])`.
+
+## Format as the user types
+
+Set `formatting_triggers` on `Handlers` and register `on_type_formatting`.
+Heme keeps one copy of each single-character trigger, in order. A newline
+is a valid trigger. An empty list disables the feature. The callback gets
+the position **after** the typed character and the document containing it.
+An unadvertised trigger is rejected before the callback runs.
+
+## Rejecting stale work
+
+Use `doc.snapshot_id()` for an analysis that may outlive a callback. This
+retains the URI and a connection-local revision without copying the buffer.
+At delivery, `workspace.documents.lookup(key)` returns the original document
+only if it is still current. For an analysis with more than one input, pass
+the array of keys to `workspace.documents.current(inputs)`. Editing a file
+outside that array leaves the result usable. Changes to external configuration
+and files outside the open overlay need a separate invalidation policy.
+
+Keep keys inside one connection. A manually constructed `Document` has no
+live identity. Closing a document and reopening the same URI at the same
+version creates a new identity, even when the text is identical.
+
+## Test the interaction
+
+`TestClient` exposes the same five method names. The default test editor
+supports prepare-rename and versioned edits. For an older client, pass
+`TestOptions` with `capabilities_json: .Some("{}")`. Both variants return
+an optional `PreparedEdit` from `rename`. Inspect the proposed changes and
+call `apply` explicitly. For formatting, use `apply_edits` on the returned
+list. A stale rename is rejected even if a document closes and reopens at
+the same URI and version.
 
 ## Edit coordinates
 

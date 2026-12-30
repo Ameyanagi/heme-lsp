@@ -1,0 +1,149 @@
+namespace conformance
+
+// The model uses neither editor version numbers nor Heme revision keys.
+// It records which user actions happened after proposing a rename.
+@derive(Copy, Eq, std.Hash)
+priv enum Content { Original, Changed, Renamed, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv enum Offer { None, Fresh, Stale }
+
+@derive(Copy, Eq, std.Hash)
+priv struct Editing {
+    left: Content = .Original
+    right: Content = .Original
+    offer: Offer = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum EditStep { Propose, Accept, WriteLeft, WriteRight, ReopenLeft, ReopenRight, WriteOther }
+
+@derive(Copy)
+priv struct EditingModel {}
+
+impl verify.Named<EditStep> for EditingModel {
+    fn action_name(_m: Self, op: EditStep) -> str { "$op" }
+}
+
+impl verify.Model<Editing, EditStep> for EditingModel {
+    fn init(_m: Self, mut out: Vec<Editing>) { out.push(Editing {}) }
+    fn actions(_m: Self, _s: Editing, mut out: Vec<EditStep>) {
+        for op in [EditStep.Propose, EditStep.Accept, EditStep.WriteLeft, EditStep.WriteRight,
+            EditStep.ReopenLeft, EditStep.ReopenRight, EditStep.WriteOther] { out.push(op) }
+    }
+    fn step(_m: Self, s: Editing, op: EditStep) -> Option<Editing> {
+        let next = s
+        match op {
+            .Propose => { next.offer = .Fresh },
+            .Accept => {
+                if s.offer == .Fresh { next = Editing { left: .Renamed, right: .Renamed, offer: .Stale } }
+            },
+            .WriteOther => (),
+            _ => {
+                if s.offer == .Fresh { next.offer = .Stale }
+                if op == .WriteLeft { next.left = .Changed }
+                if op == .WriteRight { next.right = .Changed }
+                if op == .ReopenLeft { next.left = .Original }
+                if op == .ReopenRight { next.right = .Original }
+            },
+        }
+        .Some(next)
+    }
+}
+
+priv const LEFT: str = "untitled:one"
+priv const RIGHT: str = "untitled:two"
+priv const OTHER: str = "untitled:other"
+
+@derive(Copy)
+priv struct Refactoring {}
+
+priv fn rename_both(mut _state: Refactoring, ctx: heme.Context, _pos: heme.Position, name: str)
+    -> heme.Answer<heme.WorkspaceEdit> {
+    let edit = heme.WorkspaceEdit.new()
+    for uri in [LEFT, RIGHT] {
+        let .Some(doc) = ctx.workspace.documents.get(uri) else { return .Empty }
+        let .Some(span) = doc.range(0, doc.text().len()) else { return .Empty }
+        edit.add(doc, move [heme.TextEdit { range: span, new_text: name.clone() }])
+    }
+    .Value(move edit)
+}
+
+priv fn start_editor() -> heme.TestClient<Refactoring> fails { heme.TestError } {
+    let handlers = heme.Handlers<Refactoring> { rename: .Some(rename_both) }
+    let app = heme.Server.new(move Refactoring {}, move handlers)
+    let editor = heme.TestClient.new(move app)?
+    for uri in [LEFT, RIGHT, OTHER] { editor.open(uri, "test", "名")? }
+    editor
+}
+
+priv fn contents(editor: heme.TestClient<Refactoring>, uri: str) -> Content {
+    let .Some(doc) = editor.workspace().documents.get(uri) else { return .Unexpected }
+    match doc.text() {
+        "名" => .Original, "🍵" => .Changed, "別名" => .Renamed, _ => .Unexpected,
+    }
+}
+
+priv struct EditingSession {
+    client: heme.TestClient<Refactoring>
+    saved: Option<heme.PreparedEdit> = .None
+    inputs: Vec<heme.SnapshotId> = []
+    broken: bool = false
+}
+
+priv fn exercise_edit(mut s: EditingSession, op: EditStep) fails { heme.TestError } {
+    let uri = if op is .WriteRight || op is .ReopenRight { RIGHT } else { LEFT }
+    match op {
+        .Propose => {
+            s.inputs.clear()
+            for source in [LEFT, RIGHT] {
+                let .Some(doc) = s.client.workspace().documents.get(source) else { s.broken = true; return }
+                s.inputs.push(doc.snapshot_id())
+            }
+            s.saved = s.client.rename(LEFT, heme.Position { line: 0, character: 0 }, "別名")?
+        },
+        .Accept => {
+            if s.saved is .Some(edit) {
+                let fresh = s.client.workspace().documents.current(s.inputs)
+                let left = s.client.workspace().documents.version(LEFT)
+                let right = s.client.workspace().documents.version(RIGHT)
+                let accept = try s.client.apply(move edit.clone())
+                if accept.is_ok() != fresh { s.broken = true }
+                if !fresh && (s.client.workspace().documents.version(LEFT) != left ||
+                    s.client.workspace().documents.version(RIGHT) != right) { s.broken = true }
+            }
+        },
+        .ReopenLeft | .ReopenRight => {
+            s.client.close(uri)?
+            s.client.open(uri, "test", "名")?
+        },
+        .WriteLeft | .WriteRight => s.client.replace(uri, "🍵")?,
+        .WriteOther => s.client.replace(OTHER, "🍵")?,
+    }
+}
+
+impl verify.Sut<Editing, EditStep> for EditingSession {
+    fn reset(mut s: Self) {
+        let .Ok(editor) = try start_editor() else { s.broken = true; return }
+        s = EditingSession { client: move editor }
+    }
+    fn observe(s: Self) -> Editing {
+        if s.broken { return Editing { left: .Unexpected } }
+        let offer: Offer = if s.saved.is_none() { .None }
+            else if s.client.workspace().documents.current(s.inputs) { .Fresh } else { .Stale }
+        Editing { left: contents(s.client, LEFT), right: contents(s.client, RIGHT), offer }
+    }
+    fn apply(mut s: Self, op: EditStep) fails { verify.Refused } {
+        if (try exercise_edit(mut s, op)).is_err() || s.broken { fail verify.Refused {} }
+    }
+}
+
+test "a prepared multi-document rename stays atomic across editor actions" {
+    let spec = verify.spec<EditingModel, Editing, EditStep>(EditingModel {})
+    let space = spec.explore(.{ name: "rename", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 22
+    assert space.generated_edges() == 154
+    let s = EditingSession { client: start_editor()? }
+    spec.conform(space, mut s, .{ name: "rename" })
+}
