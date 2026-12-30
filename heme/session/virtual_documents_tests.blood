@@ -1,0 +1,209 @@
+namespace heme
+
+priv const REFRESH_CAPS_BOTH: str = r#"{
+    "workspace":{
+        "textDocumentContent":{"dynamicRegistration":true},
+        "foldingRange":{"refreshSupport":true}
+    }
+}"#
+
+priv struct RefreshSessionLog {
+    ids: Vec<i64> = []
+    events: Vec<str> = []
+}
+
+priv fn refresh_on_ready(mut log: RefreshSessionLog, _workspace: Workspace, mut client: Client) {
+    if (try client.text_document_content_refresh("virtual:日本語/🔬?k=水")) is .Ok(id) { log.ids.push(id) }
+    if (try client.folding_range_refresh()) is .Ok(id) { log.ids.push(id) }
+}
+
+priv fn refresh_on_reply(mut log: RefreshSessionLog, _workspace: Workspace, reply: ClientResponse, mut client: Client) {
+    if reply.error is .Some(err) {
+        let code = err.code
+        let detail = (err.data<ClientProbe>() ?? .None)
+        let n = if detail is .Some(d) { d.n } else { 0i32 }
+        log.events.push("err:${reply.method}:${reply.id}:$code:${err.message}:$n")
+        return
+    }
+    let ok = if reply.is_null() { "null" } else { "other" }
+    log.events.push("ok:${reply.method}:${reply.id}:$ok")
+    if reply.id == 2 {
+        if (try client.text_document_content_refresh("virtual:followup")) is .Ok(id) { log.ids.push(id) }
+    }
+}
+
+priv fn refresh_session_server(caps: str) -> Server<RefreshSessionLog> fails { ProtocolError } {
+    let server = Server.new(move RefreshSessionLog {},
+        initialized: .Some(refresh_on_ready),
+        response: .Some(refresh_on_reply))
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    server
+}
+
+test "client textDocumentContent and foldingRange refresh negotiate exact independent capabilities" {
+    // Only workspace.textDocumentContent ({} without dynamicRegistration) enables text_document_content_refresh.
+    let vdoc_only = editor_server(r#"{"workspace":{"textDocumentContent":{}}}"#)?
+    assert vdoc_only.client.support() == ClientFeatures { text_document_content_refresh: true }
+    assert !vdoc_only.client.supports_registration("workspace/textDocumentContent")
+    assert vdoc_only.client.text_document_content_refresh("virtual:doc")? == 1
+    assert (try vdoc_only.client.folding_range_refresh()) is .Err(.Unsupported)
+    assert vdoc_only.pending_client_requests() == 1
+
+    // Explicit dynamicRegistration:false still supports static textDocumentContent refresh.
+    let no_dyn = editor_server(r#"{"workspace":{"textDocumentContent":{"dynamicRegistration":false}}}"#)?
+    assert no_dyn.client.support().text_document_content_refresh
+    assert !no_dyn.client.supports_registration("workspace/textDocumentContent")
+    assert no_dyn.client.text_document_content_refresh("doc+v1:a")? == 1
+
+    // Only workspace.foldingRange.refreshSupport:true enables folding_range_refresh.
+    let fold_only = editor_server(r#"{"workspace":{"foldingRange":{"refreshSupport":true}}}"#)?
+    assert fold_only.client.support() == ClientFeatures { folding_range_refresh: true }
+    assert fold_only.client.folding_range_refresh()? == 1
+    assert (try fold_only.client.text_document_content_refresh("virtual:doc")) is .Err(.Unsupported)
+    assert fold_only.pending_client_requests() == 1
+
+    // Missing, disabled, misplaced, duplicate or malformed capabilities grant neither refresh.
+    for caps in [
+        "{}",
+        r#"{"workspace":null}"#,
+        r#"{"workspace":{"textDocumentContent":null,"foldingRange":null}}"#,
+        r#"{"workspace":{"textDocumentContent":true,"foldingRange":{"refreshSupport":false}}}"#,
+        r#"{"workspace":{"textDocumentContent":false,"foldingRange":{"refreshSupport":1}}}"#,
+        r#"{"workspace":{"textDocumentContent":[],"foldingRange":true}}"#,
+        r#"{"workspace":{"textDocumentContent":{},"textDocumentContent":{},"foldingRange":{"refreshSupport":true},"foldingRange":{"refreshSupport":true}}}"#,
+        r#"{"workspace":{"textDocumentContent":{},"textDocumentConten\u0074":{},"foldingRange":{"refreshSupport":true,"refreshSuppor\u0074":false}}}"#,
+        r#"{"workspace":{"textDocumentContent":{"dynamicRegistration":"yes"},"foldingRange":{}}}"#,
+        // textDocument.foldingRange must never authorize workspace/foldingRange/refresh.
+        r#"{"textDocument":{"foldingRange":{"refreshSupport":true,"lineFoldingOnly":true}}}"#,
+    ] {
+        let s = editor_server(caps)?
+        assert !s.client.support().text_document_content_refresh
+        assert !s.client.support().folding_range_refresh
+        assert (try s.client.text_document_content_refresh("virtual:a")) is .Err(.Unsupported)
+        assert (try s.client.folding_range_refresh()) is .Err(.Unsupported)
+        assert s.pending_client_requests() == 0 && s.client.messages.is_empty()
+    }
+}
+
+test "client refresh APIs validate URIs, emit exact wire shapes and enforce readiness and bounds" {
+    let not_ready = Client {
+        ready: false
+        support: ClientFeatures { text_document_content_refresh: true, folding_range_refresh: true }
+    }
+    assert (try not_ready.text_document_content_refresh("virtual:a")) is .Err(.NotReady)
+    assert (try not_ready.folding_range_refresh()) is .Err(.NotReady)
+
+    let s = editor_server(REFRESH_CAPS_BOTH)?
+    assert s.client.support().text_document_content_refresh && s.client.support().folding_range_refresh
+    assert s.client.supports_registration("workspace/textDocumentContent")
+
+    // Invalid URIs fail atomically without consuming an ID or queueing a message.
+    for bad_uri in ["", "relative/path", "1bad:x", "virtual:a b", "virtual:a\nb", "virtual:a\u{0}", "仮想:a"] {
+        assert (try s.client.text_document_content_refresh(bad_uri)) is .Err(.InvalidParams)
+    }
+    assert s.pending_client_requests() == 0 && s.client.messages.is_empty()
+
+    let uri = "virtual:日本語/🔬/doc?q=水#節"
+    assert s.client.text_document_content_refresh(uri)? == 1
+    assert s.client.folding_range_refresh()? == 2
+    let out = drain_client(mut s.client)?
+    assert out.len() == 2
+
+    let vdoc = std.json.Cursor.new(out[0])
+    assert vdoc.field("jsonrpc")?.as_str()? == "2.0"
+    assert vdoc.field("id")?.as_i64()? == 1
+    assert vdoc.field("method")?.as_str()? == "workspace/textDocumentContent/refresh"
+    assert vdoc.field("params")?.decode<TextDocumentContentRefreshParams>()? == TextDocumentContentRefreshParams { uri: uri.clone() }
+
+    let fold = std.json.Cursor.new(out[1])
+    assert fold.field("jsonrpc")?.as_str()? == "2.0"
+    assert fold.field("id")?.as_i64()? == 2
+    assert fold.field("method")?.as_str()? == "workspace/foldingRange/refresh"
+    assert fold.get_field("params")?.is_none()
+
+    // Bounded pending queue and ID exhaustion apply via shared outbound client RPC.
+    for i in 3i64..=MAX_CLIENT_REQUESTS.to_i64() {
+        assert s.client.folding_range_refresh()? == i
+    }
+    assert (try s.client.text_document_content_refresh("virtual:overflow")) is .Err(.QueueFull)
+    assert (try s.client.folding_range_refresh()) is .Err(.QueueFull)
+    let _ = drain_client(mut s.client)?
+    assert s.client.cancel_request(1)?
+    assert s.client.text_document_content_refresh("virtual:freed")? == MAX_CLIENT_REQUESTS.to_i64() + 1
+
+    let near_end = Client {
+        ready: true, next_id: 2147483647
+        support: ClientFeatures { text_document_content_refresh: true, folding_range_refresh: true }
+    }
+    assert near_end.folding_range_refresh()? == 2147483647
+    assert (try near_end.text_document_content_refresh("virtual:last")) is .Err(.IdExhausted)
+    assert (try near_end.folding_range_refresh()) is .Err(.IdExhausted)
+}
+
+test "client refresh replies correlate out of order, handle errors, cancellation and shutdown cleanup" {
+    let server = Server.new(move RefreshSessionLog {},
+        initialized: .Some(refresh_on_ready),
+        response: .Some(refresh_on_reply))
+    let _ = server.handle(INIT.replace("{}", REFRESH_CAPS_BOTH))?
+    let calls = server.handle(READY)?
+    assert calls.len() == 2 && server.service.ids == [1i64, 2i64] && server.pending_client_requests() == 2
+    assert std.json.Cursor.new(calls[0]).field("method")?.as_str()? == "workspace/textDocumentContent/refresh"
+    assert std.json.Cursor.new(calls[1]).field("method")?.as_str()? == "workspace/foldingRange/refresh"
+
+    // Wrong-type or unknown ID replies are ignored.
+    assert server.handle(r#"{"jsonrpc":"2.0","id":"1","result":null}"#)?.is_empty()
+    assert server.handle(r#"{"jsonrpc":"2.0","id":99,"result":null}"#)?.is_empty()
+    assert server.pending_client_requests() == 2 && server.service.events.is_empty()
+
+    // Out-of-order reply to id 2 triggers follow-up refresh id 3.
+    let follow = server.handle(client_result(2, "null"))?
+    assert follow.len() == 1
+    assert std.json.Cursor.new(follow[0]).field("id")?.as_i64()? == 3
+    assert std.json.Cursor.new(follow[0]).field("params")?.field("uri")?.as_str()? == "virtual:followup"
+
+    // Error reply with structured data on id 1; duplicate reply ignored.
+    let err_reply = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32803,"message":"Busy","data":{"n":9}}}"#
+    assert server.handle(err_reply)?.is_empty()
+    assert server.handle(err_reply)?.is_empty()
+    assert server.pending_client_requests() == 1
+
+    // Shutdown drops pending id 3 cleanly; late reply ignored.
+    let _ = server.handle(STOP)?
+    assert server.pending_client_requests() == 0
+    assert server.handle(client_result(3, "null"))?.is_empty()
+    assert server.service.events == [
+        "ok:workspace/foldingRange/refresh:2:null",
+        "err:workspace/textDocumentContent/refresh:1:-32803:Busy:9",
+    ]
+
+    // Cancellation removes pending refresh and ignores late response.
+    let c = refresh_session_server(REFRESH_CAPS_BOTH)?
+    assert c.client.cancel_request(1)?
+    let cancelled_out = drain_client(mut c.client)?
+    assert std.json.Cursor.new(cancelled_out[0]).field("method")?.as_str()? == "$$/cancelRequest"
+    assert std.json.Cursor.new(cancelled_out[0]).field("params")?.field("id")?.as_i64()? == 1
+    assert c.handle(client_result(1, "null"))?.is_empty()
+    assert c.service.events.is_empty()
+    assert c.handle(client_result(2, "null"))?.len() == 1
+    assert c.service.events == ["ok:workspace/foldingRange/refresh:2:null"]
+}
+
+@tag("native")
+test "client textDocumentContent refresh enforces MAX_MESSAGE_BYTES and stdio drops pending calls on EOF" {
+    let c = Client { ready: true, support: ClientFeatures { text_document_content_refresh: true } }
+    let huge = "virtual:${"x".repeat(MAX_MESSAGE_BYTES)}"
+    assert (try c.text_document_content_refresh(huge)) is .Err(.TooLarge)
+    assert c.pending_count() == 0 && c.messages.is_empty()
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed(frame(INIT.replace("{}", REFRESH_CAPS_BOTH)))
+        std.sys.Stdio.Capture.feed(frame(READY))
+        let server = Server.new(move RefreshSessionLog {},
+            initialized: .Some(refresh_on_ready),
+            response: .Some(refresh_on_reply))
+        assert server.serve_stdio()? == 1
+        assert server.service.ids == [1i64, 2i64]
+        assert server.pending_client_requests() == 0
+    }
+}

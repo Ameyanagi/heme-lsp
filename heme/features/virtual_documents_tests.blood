@@ -1,0 +1,330 @@
+namespace heme
+
+priv const VDOC_INIT: str = r#"{
+    "jsonrpc":"2.0","id":"vdoc-init","method":"initialize","params":{
+        "capabilities":{
+            "workspace":{
+                "workspaceFolders":true,
+                "workspaceEdit":{"documentChanges":true},
+                "fileOperations":{"didCreate":true},
+                "textDocumentContent":{"dynamicRegistration":true}
+            }
+        }
+    }
+}"#
+
+priv const VDOC_INIT_STATIC: str = r#"{
+    "jsonrpc":"2.0","id":"vdoc-init","method":"initialize","params":{
+        "capabilities":{"workspace":{"textDocumentContent":{}}}
+    }
+}"#
+
+priv const VDOC_INIT_NO_DYNAMIC: str = r#"{
+    "jsonrpc":"2.0","id":"vdoc-init","method":"initialize","params":{
+        "capabilities":{"workspace":{"textDocumentContent":{"dynamicRegistration":false}}}
+    }
+}"#
+
+@derive(Eq, Show, std.Json)
+priv struct VdocErrorDetail {
+    scheme: str
+    retry: bool
+}
+
+priv struct VdocState {
+    calls: Vec<str> = []
+    reject_first_init: bool = false
+    oversized: bool = false
+    escaped_oversized: bool = false
+    oversized_error: bool = false
+    bad_error_data: bool = false
+}
+
+priv fn vdoc_request(id_json: str, params: str) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"workspace/textDocumentContent","params":PARAMS}"#
+        .replace("ID", id_json).replace("PARAMS", params)
+}
+
+priv fn vdoc_note(params: str) -> str {
+    r#"{"jsonrpc":"2.0","method":"workspace/textDocumentContent","params":PARAMS}"#.replace("PARAMS", params)
+}
+
+priv fn vdoc_error_code(replies: Vec<std.bytes.Bytes>, expected_id: str) -> i64 fails { std.json.Bad, std.Malformed } {
+    if replies.len() != 1 { return 0 }
+    let root = std.json.Cursor.new(replies[0])
+    if root.field("jsonrpc")?.as_str()? != "2.0" || root.get_field("result")?.is_some() { return 0 }
+    if std.text.from_utf8_slice(root.field("id")?.raw()?)? != expected_id { return 0 }
+    root.field("error")?.field("code")?.as_i64()?
+}
+
+priv fn vdoc_result(replies: Vec<std.bytes.Bytes>, expected_id: str) -> TextDocumentContentResult fails { std.json.Bad, std.Malformed } {
+    if replies.len() != 1 {
+        fail std.json.Bad { at: 0, field: .Some("id"), expected: "one reply", found: .Missing }
+    }
+    let root = std.json.Cursor.new(replies[0])
+    if root.field("jsonrpc")?.as_str()? != "2.0" || root.get_field("error")?.is_some() ||
+        std.text.from_utf8_slice(root.field("id")?.raw()?)? != expected_id {
+        fail std.json.Bad { at: 0, field: .Some("id"), expected: "matching result", found: .Missing }
+    }
+    root.field("result")?.decode<TextDocumentContentResult>()?
+}
+
+priv fn vdoc_provide(mut state: VdocState, workspace: Workspace, params: TextDocumentContentParams)
+    -> Answer<TextDocumentContentResult> {
+    let scheme = params.scheme() ?? "none"
+    state.calls.push("$scheme:${params.uri}")
+    if state.oversized {
+        return .Value(TextDocumentContentResult { text: "a".repeat(MAX_MESSAGE_BYTES + 1) })
+    }
+    if state.escaped_oversized {
+        return .Value(TextDocumentContentResult { text: "\n".repeat(MAX_MESSAGE_BYTES / 2) })
+    }
+    if state.oversized_error {
+        return .Error { code: REQUEST_FAILED, message: "e".repeat(MAX_MESSAGE_BYTES + 1) }
+    }
+    if state.bad_error_data {
+        return .Error { code: REQUEST_FAILED, message: "broken", data: .Some(JsonValue { raw: "{" }) }
+    }
+    match params.uri {
+        "virtual:empty" => .Value(TextDocumentContentResult { text: "" }),
+        "virtual:missing" => .Empty,
+        "virtual:blank-error" => .Error { code: REQUEST_FAILED, message: "" },
+        "virtual:cancelled" => Answer.cancelled("Aborted 🛑"),
+        "virtual:detailed" => Answer.error_with_data(REQUEST_FAILED, "Unavailable 書類",
+            VdocErrorDetail { scheme: scheme.to_owned(), retry: true }),
+        "virtual:open-check" => {
+            let count = workspace.documents.len()
+            .Value(TextDocumentContentResult { text: "open=$count\r\n" })
+        },
+        _ => .Value(TextDocumentContentResult { text: "content(${params.uri})\r\n水🔬" }),
+    }
+}
+
+priv fn vdoc_server() -> Server<VdocState> {
+    Server.new(move VdocState {}, project: .{
+        text_document_content: .Some(.{
+            schemes: ["virtual", "doc+v1", "gen-2.0", "virtual", "", "  ", "1bad", "bad:colon", "bad/slash", " bad", "仮想"]
+            run: vdoc_provide
+        })
+    })
+}
+
+test "virtual document provider is opt-in and nests capabilities cleanly under workspace" {
+    let bare = Server.new(move VdocState {}, move Handlers<VdocState> {})
+    let bare_init = bare.handle(VDOC_INIT)?
+    let bare_caps = std.json.Cursor.new(bare_init[0]).field("result")?.field("capabilities")?
+    assert bare_caps.get_field("workspace")?.is_none()
+    let _ = bare.handle(READY)?
+    assert vdoc_error_code(bare.handle(vdoc_request("\"1\"", "{}"))?, "\"1\"")? == -32601
+    assert bare.handle(vdoc_note(r#"{"uri":"virtual:a"}"#))?.is_empty()
+
+    // Standalone textDocumentContent under workspace without workspaceFolders or fileOperations.
+    let solo = vdoc_server()
+    let solo_init = solo.handle(VDOC_INIT_STATIC)?
+    let solo_ws = std.json.Cursor.new(solo_init[0]).field("result")?.field("capabilities")?.field("workspace")?
+    assert solo_ws.get_field("workspaceFolders")?.is_none()
+    assert solo_ws.get_field("fileOperations")?.is_none()
+    let solo_opts = solo_ws.field("textDocumentContent")?.decode<TextDocumentContentOptions>()?
+    assert solo_opts.schemes == ["virtual", "doc+v1", "gen-2.0"]
+
+    // Combined with workspaceFolders and fileOperations under the same workspace capability object.
+    let combined = Server.new(move VdocState {}, project: .{
+        did_change_workspace_folders: .Some({ mut _s, _w, _e, mut _c => () })
+        did_create_files: .Some(FileNotification {
+            filters: [FileOperationFilter.files("**/*")], run: { mut _s, _w, _p, mut _c => () }
+        })
+        text_document_content: .Some(.{ schemes: ["virtual"], run: vdoc_provide })
+    })
+    let both_init = combined.handle(VDOC_INIT)?
+    let both_ws = std.json.Cursor.new(both_init[0]).field("result")?.field("capabilities")?.field("workspace")?
+    assert both_ws.field("workspaceFolders")?.field("supported")?.as_bool()?
+    assert both_ws.field("fileOperations")?.get_field("didCreate")?.is_some()
+    assert both_ws.field("textDocumentContent")?.decode<TextDocumentContentOptions>()?.schemes == ["virtual"]
+}
+
+test "virtual document request validates schemes, URIs, ids, Unicode, errors and never mutates open docs" {
+    let s = vdoc_server()
+    let _ = s.handle(VDOC_INIT_NO_DYNAMIC)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+
+    let unicode_uri = "doc+v1:日本語/🔬/条文?q=水#節"
+    let ok = s.handle(vdoc_request("\"vdoc-🔬\"", r#"{"uri":"URI"}"#.replace("URI", unicode_uri)))?
+    let res = vdoc_result(ok, "\"vdoc-🔬\"")?
+    assert res.text == "content($unicode_uri)\r\n水🔬"
+
+    // Empty string is a valid virtual document content result.
+    let empty = s.handle(vdoc_request("-2147483648", r#"{"uri":"virtual:empty"}"#))?
+    assert vdoc_result(empty, "-2147483648")?.text == ""
+
+    // Open document count is readable through Workspace and never mutated by virtual content reads.
+    let check = s.handle(vdoc_request("2147483647", r#"{"uri":"virtual:open-check"}"#))?
+    assert vdoc_result(check, "2147483647")?.text == "open=1\r\n"
+    assert s.documents().len() == 1 && s.documents().get("file:///a").get()?.text() == "hello"
+    assert s.documents().get(unicode_uri).is_none()
+
+    // Non-nullable LSP 3.18 result: Answer.Empty becomes REQUEST_FAILED (-32803), never null.
+    assert vdoc_error_code(s.handle(vdoc_request("10", r#"{"uri":"virtual:missing"}"#))?, "10")? == -32803
+
+    // Error propagation: cancelled, empty-message fallback, and structured JsonValue error data.
+    let cancelled = s.handle(vdoc_request("11", r#"{"uri":"virtual:cancelled"}"#))?
+    assert vdoc_error_code(cancelled, "11")? == REQUEST_CANCELLED.to_i64()
+    assert std.json.Cursor.new(cancelled[0]).field("error")?.field("message")?.as_str()? == "Aborted 🛑"
+
+    let blank_err = s.handle(vdoc_request("12", r#"{"uri":"virtual:blank-error"}"#))?
+    assert vdoc_error_code(blank_err, "12")? == REQUEST_FAILED.to_i64()
+    assert !std.json.Cursor.new(blank_err[0]).field("error")?.field("message")?.as_str()?.is_empty()
+
+    let detailed = s.handle(vdoc_request("13", r#"{"uri":"virtual:detailed"}"#))?
+    assert vdoc_error_code(detailed, "13")? == REQUEST_FAILED.to_i64()
+    let err_obj = std.json.Cursor.new(detailed[0]).field("error")?
+    assert err_obj.field("message")?.as_str()? == "Unavailable 書類"
+    assert err_obj.field("data")?.decode<VdocErrorDetail>()? == VdocErrorDetail { scheme: "virtual", retry: true }
+
+    // Invalid JsonValue error data becomes internal error (-32603).
+    s.service.bad_error_data = true
+    assert vdoc_error_code(s.handle(vdoc_request("14", r#"{"uri":"virtual:any"}"#))?, "14")? == -32603
+    s.service.bad_error_data = false
+
+    let count_before = s.service.calls.len()
+    // Undeclared schemes and malformed parameters fail with INVALID_PARAMS (-32602) without invoking provider.
+    for bad in [
+        "{}",
+        r#"{"uri":null}"#,
+        r#"{"uri":42}"#,
+        r#"{"uri":false}"#,
+        r#"{"uri":""}"#,
+        r#"{"uri":"relative/path"}"#,
+        r#"{"uri":"1bad:x"}"#,
+        r#"{"uri":"virtual:has space"}"#,
+        r#"{"uri":"virtual:has\nnewline"}"#,
+        r#"{"uri":"virtual:has\u0000nul"}"#,
+        r#"{"uri":"virtual:a","uri":"virtual:b"}"#,
+        r#"{"uri":"virtual:a","\u0075ri":"virtual:b"}"#,
+        r#"{"uri":"file:///etc/passwd"}"#,
+        r#"{"uri":"other:doc"}"#,
+        r#"{"uri":"VIRTUAL:doc"}"#,
+        r#"{"uri":"virtual2:doc"}"#,
+        r#"{"uri":"virt:doc"}"#,
+        r#"{"uri":"virtual:\ud800"}"#,
+    ] {
+        assert vdoc_error_code(s.handle(vdoc_request("99", bad))?, "99")? == -32602
+    }
+    // Omitted params also fails with -32602.
+    let no_params = r#"{"jsonrpc":"2.0","id":100,"method":"workspace/textDocumentContent"}"#
+    assert vdoc_error_code(s.handle(no_params)?, "100")? == -32602
+    // Notification without id stays silent and never calls provider.
+    assert s.handle(vdoc_note(r#"{"uri":"virtual:silent"}"#))?.is_empty()
+    assert s.service.calls.len() == count_before
+}
+
+test "virtual document negotiation rejects missing, malformed or duplicate client capabilities and empty schemes" {
+    for bad_caps in [
+        "{}",
+        r#"{"workspace":false}"#,
+        r#"{"workspace":{"textDocumentContent":null}}"#,
+        r#"{"workspace":{"textDocumentContent":true}}"#,
+        r#"{"workspace":{"textDocumentContent":false}}"#,
+        r#"{"workspace":{"textDocumentContent":1}}"#,
+        r#"{"workspace":{"textDocumentContent":"yes"}}"#,
+        r#"{"workspace":{"textDocumentContent":[]}}"#,
+        r#"{"workspace":{"textDocumentContent":{},"textDocumentContent":{}}}"#,
+        r#"{"workspace":{"textDocumentContent":{},"textDocumentConten\u0074":{}}}"#,
+        r#"{"workspace":{"textDocumentContent":{"dynamicRegistration":1}}}"#,
+        r#"{"workspace":{"textDocumentContent":{"dynamicRegistration":null}}}"#,
+        r#"{"workspace":{"textDocumentContent":{"dynamicRegistration":true,"dynamicRegistration":false}}}"#,
+    ] {
+        let s = vdoc_server()
+        let init = s.handle(INIT.replace("{}", bad_caps))?
+        assert !init[0].to_str()?.contains("textDocumentContent")
+        let _ = s.handle(READY)?
+        // Disabled method returns MethodNotFound even for malformed params.
+        assert vdoc_error_code(s.handle(vdoc_request("1", "{}"))?, "1")? == -32601
+        assert s.service.calls.is_empty()
+    }
+
+    // Broken textDocumentContent must not suppress unrelated workspace capabilities.
+    let mixed = Server.new(move VdocState {}, project: .{
+        did_change_workspace_folders: .Some({ mut _s, _w, _e, mut _c => () })
+        text_document_content: .Some(.{ schemes: ["virtual"], run: vdoc_provide })
+    })
+    let mixed_caps = r#"{"workspace":{"workspaceFolders":true,"textDocumentContent":false}}"#
+    let mixed_init = mixed.handle(INIT.replace("{}", mixed_caps))?
+    let ws = std.json.Cursor.new(mixed_init[0]).field("result")?.field("capabilities")?.field("workspace")?
+    assert ws.field("workspaceFolders")?.field("supported")?.as_bool()?
+    assert ws.get_field("textDocumentContent")?.is_none()
+
+    // Empty or all-invalid scheme lists disable the provider completely.
+    let bad_lists: Vec<Vec<str>> = [[], ["", "  ", "1bad", "bad:colon", "仮想"]]
+    for schemes in bad_lists {
+        let disabled = Server.new(move VdocState {}, project: .{
+            text_document_content: .Some(.{ schemes: schemes.clone(), run: vdoc_provide })
+        })
+        let reply = disabled.handle(VDOC_INIT)?
+        let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("workspace")?.is_none()
+        let _ = disabled.handle(READY)?
+        assert vdoc_error_code(disabled.handle(vdoc_request("2", r#"{"uri":"virtual:a"}"#))?, "2")? == -32601
+    }
+}
+
+priv fn reject_once_init(mut state: VdocState, _workspace: Workspace, mut _reply: InitializeReply)
+    -> Result<(), InitializeError> {
+    if state.reject_first_init {
+        state.reject_first_init = false
+        return .Err(InitializeError { message: "Retry with virtual docs", retry: .Some(true) })
+    }
+    .Ok(())
+}
+
+test "virtual document lifecycle enforces phases and preserves provider across rejected initialize" {
+    let s = Server.new(move VdocState { reject_first_init: true },
+        initialize: .Some(reject_once_init),
+        project: .{ text_document_content: .Some(.{ schemes: ["virtual"], run: vdoc_provide }) })
+
+    // Before initialize -> -32002.
+    assert vdoc_error_code(s.handle(vdoc_request("1", r#"{"uri":"virtual:a"}"#))?, "1")? == -32002
+
+    // First initialize without client capability is rejected by hook; original provider must survive!
+    let rejected = s.handle(INIT)?
+    assert std.json.Cursor.new(rejected[0]).field("error")?.field("code")?.as_i64()? == REQUEST_FAILED.to_i64()
+
+    // Second initialize with client capability succeeds and advertises virtual scheme.
+    let accepted = s.handle(VDOC_INIT_STATIC)?
+    let opts = std.json.Cursor.new(accepted[0]).field("result")?.field("capabilities")?
+        .field("workspace")?.field("textDocumentContent")?.decode<TextDocumentContentOptions>()?
+    assert opts.schemes == ["virtual"]
+
+    // Between initialize and initialized -> -32002.
+    assert vdoc_error_code(s.handle(vdoc_request("2", r#"{"uri":"virtual:a"}"#))?, "2")? == -32002
+
+    let _ = s.handle(READY)?
+    assert vdoc_result(s.handle(vdoc_request("3", r#"{"uri":"virtual:ok"}"#))?, "3")?.text == "content(virtual:ok)\r\n水🔬"
+
+    // After shutdown -> -32600; after exit -> silent.
+    let _ = s.handle(STOP)?
+    assert vdoc_error_code(s.handle(vdoc_request("4", r#"{"uri":"virtual:ok"}"#))?, "4")? == -32600
+    assert s.handle(EXIT)?.is_empty()
+    assert s.handle(vdoc_request("5", r#"{"uri":"virtual:ok"}"#))?.is_empty()
+}
+
+@tag("native")
+test "virtual document response and error validation enforce MAX_MESSAGE_BYTES" {
+    let s = vdoc_server()
+    let _ = s.handle(VDOC_INIT_STATIC)?
+    let _ = s.handle(READY)?
+
+    s.service.oversized = true
+    assert vdoc_error_code(s.handle(vdoc_request("1", r#"{"uri":"virtual:big"}"#))?, "1")? == -32603
+    s.service.oversized = false
+
+    s.service.escaped_oversized = true
+    assert vdoc_error_code(s.handle(vdoc_request("2", r#"{"uri":"virtual:escaped"}"#))?, "2")? == -32603
+    s.service.escaped_oversized = false
+
+    s.service.oversized_error = true
+    assert vdoc_error_code(s.handle(vdoc_request("3", r#"{"uri":"virtual:bigerr"}"#))?, "3")? == -32603
+    s.service.oversized_error = false
+
+    assert vdoc_result(s.handle(vdoc_request("4", r#"{"uri":"virtual:small"}"#))?, "4")?.text == "content(virtual:small)\r\n水🔬"
+}

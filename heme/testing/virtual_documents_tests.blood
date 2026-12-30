@@ -1,0 +1,153 @@
+namespace heme
+
+@derive(Copy, std.Json)
+priv struct VdocTestClientCaps {
+    workspace: VdocTestWorkspaceCaps
+}
+
+@derive(Copy, std.Json)
+priv struct VdocTestWorkspaceCaps {
+    @std.Json(rename: "textDocumentContent") text_document_content: VdocTestContentCap = VdocTestContentCap {}
+    @std.Json(rename: "foldingRange") folding_range: VdocTestFoldingCap = VdocTestFoldingCap {}
+}
+
+@derive(Copy, std.Json)
+priv struct VdocTestContentCap {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = false
+}
+
+@derive(Copy, std.Json)
+priv struct VdocTestFoldingCap {
+    @std.Json(rename: "refreshSupport") refresh_support: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct VdocTestRetry {
+    after_ms: u64
+}
+
+priv struct VirtualApp {
+    revision: u64 = 1
+    refresh_replies: Vec<str> = []
+    refresh_errors: Vec<str> = []
+}
+
+priv fn app_read_virtual(mut app: VirtualApp, _workspace: Workspace, params: TextDocumentContentParams)
+    -> Answer<TextDocumentContentResult> {
+    if params.uri == "virtual:missing" { return .Empty }
+    if params.uri == "virtual:retry" {
+        return Answer.error_with_data(REQUEST_FAILED, "Rebuilding", VdocTestRetry { after_ms: 50 })
+    }
+    let scheme = params.scheme() ?? ""
+    .Value(TextDocumentContentResult { text: "v${app.revision}:$scheme:${params.uri}\nline2" })
+}
+
+priv fn app_on_config(mut app: VirtualApp, workspace: Workspace, mut client: Client) {
+    let .Ok(.Some(rev)) = try workspace.settings.configuration<u64>() else { return }
+    app.revision = rev
+    if (try client.text_document_content_refresh("virtual:日本語/🔬")) is .Err(err) {
+        app.refresh_errors.push("content:$err")
+    }
+    if (try client.folding_range_refresh()) is .Err(err) {
+        app.refresh_errors.push("folding:$err")
+    }
+}
+
+priv fn app_on_reply(mut app: VirtualApp, _workspace: Workspace, reply: ClientResponse, mut _client: Client) {
+    if reply.error is .Some(err) {
+        app.refresh_replies.push("err:${reply.method}:${err.code}:${err.message}")
+    } else if reply.is_null() {
+        app.refresh_replies.push("ok:${reply.method}:${reply.id}")
+    }
+}
+
+priv fn app_folding(mut _app: VirtualApp, ctx: Context, _support: FoldingSupport) -> Answer<Vec<FoldingRange>> {
+    if ctx.document.line_count() < 2 { return .Value([]) }
+    .Value([FoldingRange.lines(0, 1)])
+}
+
+priv fn virtual_app_server() -> Server<VirtualApp> {
+    Server.new(move VirtualApp {},
+        response: .Some(app_on_reply),
+        project: .{
+            did_change_configuration: .Some(app_on_config)
+            text_document_content: .Some(.{ schemes: ["virtual", "doc+v1"], run: app_read_virtual })
+        },
+        structure: .{
+            folding_range: .Some(app_folding)
+        })
+}
+
+test "TestClient drives virtual document fetch, refresh, reply, refetch and folding end to end" {
+    let options = TestOptions {}
+    options.set_capabilities(VdocTestClientCaps { workspace: VdocTestWorkspaceCaps {} })
+    let c = TestClient.with_options(virtual_app_server(), move options)?
+    let .Some(ws_caps) = c.capabilities().workspace else { assert false; return }
+    assert ws_caps.text_document_content == .Some(TextDocumentContentOptions { schemes: ["virtual", "doc+v1"] })
+
+    let uri = "virtual:日本語/🔬"
+    let first = c.text_document_content(uri)?
+    assert first.text == "v1:virtual:$uri\nline2"
+    assert c.workspace().documents.get(uri).is_none()
+
+    // Editor opens the virtual document and asks for folding ranges.
+    c.open(uri, "notes", first.text)?
+    let folds = c.folding_range(uri)?.get()?
+    assert folds.len() == 1 && folds[0].start_line == 0 && folds[0].end_line == 1
+
+    // Configuration change bumps revision and asks editor to refresh virtual content and folding ranges.
+    c.did_change_configuration(2u64)?
+    assert c.state().refresh_errors.is_empty()
+    assert c.pending_client_requests() == 2
+    let content_refreshes = c.text_document_content_refreshes()?
+    let folding_refreshes = c.folding_range_refreshes()?
+    assert content_refreshes == [TextDocumentContentRefresh { id: 1, uri: uri.clone() }]
+    assert folding_refreshes == [2i64]
+
+    // Acknowledge content refresh and reject folding refresh; both correlate in Handlers.response.
+    c.respond_null(content_refreshes[0].id)?
+    c.respond_error(folding_refreshes[0], REQUEST_FAILED, "Busy folding")?
+    assert c.pending_client_requests() == 0
+    assert c.state().refresh_replies == [
+        "ok:workspace/textDocumentContent/refresh:1",
+        "err:workspace/foldingRange/refresh:-32803:Busy folding",
+    ]
+
+    // Re-fetch updated virtual content.
+    let second = c.text_document_content(uri)?
+    assert second.text == "v2:virtual:$uri\nline2"
+    c.shutdown()?
+    assert (try c.text_document_content(uri)) is .Err(.Unexpected)
+}
+
+test "TestClient default capabilities support virtual documents while minimal editors disable them" {
+    let c = TestClient.new(virtual_app_server())?
+    let .Some(ws_caps) = c.capabilities().workspace else { assert false; return }
+    assert ws_caps.text_document_content == .Some(TextDocumentContentOptions { schemes: ["virtual", "doc+v1"] })
+
+    assert c.text_document_content("doc+v1:a")?.text == "v1:doc+v1:doc+v1:a\nline2"
+    assert (try c.text_document_content("virtual:missing")) is .Err(.Rejected { code, .. }) && code == REQUEST_FAILED
+    assert (try c.text_document_content("file:///outside")) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+
+    let .Err(retry_err) = try c.text_document_content("virtual:retry") else { assert false; return }
+    assert retry_err is .Rejected { code, message, .. } && code == REQUEST_FAILED && message == "Rebuilding"
+    assert retry_err.data<VdocTestRetry>()? == .Some(VdocTestRetry { after_ms: 50 })
+
+    // Default TestClient supports workspace.textDocumentContent but not workspace.foldingRange.refreshSupport.
+    c.did_change_configuration(3u64)?
+    assert c.text_document_content_refreshes()?.len() == 1
+    assert c.folding_range_refreshes()?.is_empty()
+    assert c.state().refresh_errors == ["folding:ClientError.Unsupported"]
+    c.shutdown()?
+
+    // Minimal editor without workspace.textDocumentContent disables both provider and refreshes.
+    let minimal = TestOptions {}
+    minimal.set_capabilities(EmptyParams {})
+    let d = TestClient.with_options(virtual_app_server(), move minimal)?
+    assert d.capabilities().workspace.is_none()
+    assert (try d.text_document_content("virtual:a")) is .Err(.Rejected { code, .. }) && code == -32601
+    d.did_change_configuration(4u64)?
+    assert d.text_document_content_refreshes()?.is_empty() && d.folding_range_refreshes()?.is_empty()
+    assert d.state().refresh_errors == ["content:ClientError.Unsupported", "folding:ClientError.Unsupported"]
+    d.shutdown()?
+}
