@@ -41,6 +41,7 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 | [Work-done progress](work-done.md) | A repeated entry in `work_done_progress` or an entry without its corresponding provider. |
 | Notebooks | Blank, padded or duplicate entries in `notebooks.notebook_types`, combining `"*"` with specific notebook types in `notebooks.notebook_types` |
 | Rename and formatting | `prepare_rename` without `rename`, `ranges_formatting` without `range_formatting`, `on_type_formatting` without `formatting_triggers`, `formatting_triggers` without `on_type_formatting`, multi-scalar, empty or duplicate triggers |
+| [Symbols](symbols.md) | `document_symbol_label` or positive `document_symbol_batch_size` without `document_symbols`, a blank or multi-line `document_symbol_label`, positive `project.workspace_symbol_batch_size` without `project.workspace_symbols` |
 | Code actions | `code_action_kinds`, `legacy_code_actions: true`, or `resolve_code_action` without `code_actions`, malformed or duplicate entries in `code_action_kinds` |
 | Completion | `completion_triggers` or `resolve_completion` without `completion`, multi-scalar, empty or duplicate entries in `completion_triggers` |
 | Semantic features | `semantic.semantic_tokens_full_delta` without `semantic.semantic_tokens_full`, invalid `semantic.legend` when `semantic_tokens_full` or `semantic_tokens_range` is registered, non-empty `semantic.legend` or positive `semantic.partial_batch_size` without a semantic tokens provider, `semantic.inlay_hint_resolve` without `semantic.inlay_hint` |

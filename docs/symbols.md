@@ -1,0 +1,101 @@
+# Document and Workspace Symbols
+
+Providers describe symbols once. Heme adapts each answer to the editor's capabilities, including its tags, symbol kinds, result shape and partial results.
+
+```blood
+priv fn outline(mut _s: Index, ctx: heme.Context, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentSymbol>> {
+    let doc = ctx.document
+    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let .Some(name) = doc.line_range(0, 0, 1) else { return .Empty }
+    .Value([heme.DocumentSymbol {
+        name: "old_name", kind: .Struct, range: whole, selection_range: name
+        tags: [.Deprecated]
+    }])
+}
+
+let handlers = heme.Handlers<Index> {
+    document_symbols: .Some(outline)
+    document_symbol_label: .Some("Notes")
+    document_symbol_batch_size: 200
+}
+```
+
+Only `document_symbols` is required. The label and the batch size are optional.
+
+## Deprecated symbols
+
+Set `tags: [.Deprecated]` on a `DocumentSymbol`, including nested children, or on a `WorkspaceSymbol`. Heme sends one form of the marker.
+
+| Editor | Document symbols | Workspace symbols |
+| --- | --- | --- |
+| `tagSupport.valueSet` contains 1 | `tags: [1]` | `tags: [1]` |
+| No usable `tagSupport` | `deprecated: true` | `deprecated: true`, or no marker when the editor resolves ranges lazily |
+
+LSP has no capability for the older `deprecated` flag, so Heme sends it whenever tags are unavailable. The flag belongs to `DocumentSymbol` and `SymbolInformation`. `WorkspaceSymbol`, the type used for lazy resolution, does not have it.
+
+`textDocument.documentSymbol` and `workspace.symbol` each have their own `tagSupport`. One never enables the other.
+
+## Symbol kinds
+
+`symbolKind.valueSet` is also separate for each request. Heme sends a listed kind unchanged. Without a usable list, LSP allows only `File` through `Array`, so Heme replaces a newer kind.
+
+| Kind | Replacement |
+| --- | --- |
+| `Object`, `Struct` | `Class` |
+| `Key` | `Property` |
+| `Null`, `EnumMember` | `Constant` |
+| `Event`, `Operator` | `Function` |
+| `TypeParameter` | `Variable` |
+
+An unlisted newer kind gets the same replacement. An unlisted kind from the original range is sent as is, because an editor that supplies a list must handle other values.
+
+## Trees and lists
+
+Always return a tree. An editor without `hierarchicalDocumentSymbolSupport` receives `SymbolInformation[]` in depth-first order. Each location is the symbol's `selection_range`, and `containerName` is the parent's name. The flat form has no `detail`.
+
+## Label
+
+An editor may show several outlines for one document. `document_symbol_label` names yours. Heme advertises it only to an editor with `labelSupport`, and other editors see `documentSymbolProvider: true`. With [work-done progress](work-done.md), the options combine.
+
+```json
+{ "documentSymbolProvider": { "label": "Notes", "workDoneProgress": true } }
+```
+
+`Server.checked` rejects a blank or multi-line label. `Server.new` leaves it out.
+
+## Partial results
+
+Set `document_symbol_batch_size` or `project.workspace_symbol_batch_size` to split a large answer when the request carries a `partialResultToken`. Zero, the default, always sends one reply.
+
+- A batch counts top-level trees, flat entries or workspace symbols. A tree is never split.
+- Heme checks and adapts the whole answer first. An invalid symbol or a failed range produces only an error.
+- The reply after the batches is an empty array. A null or empty answer produces no batches.
+- Batches grow if small ones would exceed the message limit.
+
+The provider still returns the whole answer, so batching does not make the first symbols appear earlier. `client.send_partial_result` sends its value unchanged. If you use it for symbols, you must match the editor's shape, kinds and tags yourself.
+
+## Deferred workspace ranges
+
+Return `WorkspaceSymbol.deferred` and register `resolve_workspace_symbol` to postpone a range. [Workspace providers](project.md) describes the callbacks. An editor whose `resolveSupport.properties` includes `location.range` receives `WorkspaceSymbol[]` with your data. For any other editor, Heme resolves every range during the search and sends `SymbolInformation[]`.
+
+## Test it
+
+`TestClient` advertises tags, all 26 kinds, hierarchy and labels in the default and `Modern` profiles. Read the label from `client.capabilities().symbols`. The `Minimal` [profile](test-profiles.md) has none of these, so use `flat_symbols` with it.
+
+```sh
+blood test --frozen -k 'symbol'
+blood test --frozen --engine vm -k 'symbol'
+```
+
+The [capability matrix](../verification/symbols_tests.blood) compares every answer with values written from the specification.
+
+| Matrix | Requests | Axes |
+| --- | ---: | --- |
+| Document symbols | 288 | 3 hierarchy, 6 tag and 4 kind offers, batch size, token |
+| Workspace symbols | 576 | 3 resolve, 6 tag and 4 kind offers, resolver, batch size, token |
+| Provider options | 36 sessions | Label or resolve offer, registration, work-done progress |
+
+The offers include absent, empty, unrelated and malformed values. The matrix uses fixed symbols and one batch size, and it does not cover cancellation, dynamic registration or the concurrent runner.
+
+See the LSP 3.18 definitions of [document symbols](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_documentSymbol) and [workspace symbols](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_symbol).

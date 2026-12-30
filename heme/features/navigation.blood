@@ -8,6 +8,11 @@ pub struct DocumentSymbol {
     pub range: Range
     @std.Json(rename: "selectionRange") pub selection_range: Range
     @std.Json(omit_empty: true) pub detail: Option<str> = .None
+    /// Set [.Deprecated] to mark an obsolete symbol, usually with a strike-out.
+    @std.Json(omit_empty: true) pub tags: Vec<SymbolTag> = []
+    /// The older form of tags. Providers set tags, and Heme sends this field
+    /// instead to an editor without tag support.
+    @std.Json(omit_empty: true) pub deprecated: Option<bool> = .None
     @std.Json(omit_empty: true) pub children: Vec<DocumentSymbol> = []
 }
 
@@ -15,8 +20,40 @@ pub struct DocumentSymbol {
 pub struct SymbolInformation {
     pub name: str
     pub kind: SymbolKind
+    @std.Json(omit_empty: true) pub tags: Vec<SymbolTag> = []
+    /// Sent instead of tags to an editor without tag support.
+    @std.Json(omit_empty: true) pub deprecated: Option<bool> = .None
     pub location: Location
     @std.Json(rename: "containerName", omit_empty: true) pub container: Option<str> = .None
+}
+
+/// The documentSymbolProvider capability. It is plain true without a label.
+@derive(Eq, Show)
+pub struct DocumentSymbolProvider { pub label: Option<str> = .None }
+
+@derive(std.Json)
+priv struct DocumentSymbolOptions { label: str }
+
+impl std.Json for DocumentSymbolProvider {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.label is .Some(label) {
+            std.Json.to_json(DocumentSymbolOptions { label: label.clone() }, mut out, mut at)
+        } else { std.json.put(mut out, mut at, "true") }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let flag = try std.Json.from_json_at<bool>(bytes, mut at, depth)
+        if flag is .Ok(true) { return DocumentSymbolProvider {} }
+        at = start
+        let options: DocumentSymbolOptions = std.Json.from_json_at(bytes, mut at, depth)?
+        DocumentSymbolProvider { label: .Some(move options.label) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "document symbol support", found: .Missing }
+    }
 }
 
 @derive(std.Json)
@@ -40,6 +77,8 @@ priv struct Presentation {
     ranges_formatting: bool = false
     hierarchical: bool = false
     symbols: ValueSet = ValueSet {}
+    symbol_tags: bool = false
+    symbol_label: bool = false
     items: ValueSet = ValueSet {}
     completion: CompletionSupport = CompletionSupport {}
     diagnostics: DiagnosticSupport = DiagnosticSupport {}
@@ -72,6 +111,12 @@ priv fn presentation(raw: str) -> Presentation fails { std.json.Bad } {
         }
         if (options.opt_field("symbolKind") ?? .None) is .Some(kinds) {
             result.symbols = value_set(kinds) ?? ValueSet {}
+        }
+        if (options.opt_field("tagSupport") ?? .None) is .Some(tags) {
+            result.symbol_tags = has_kind(value_set(tags) ?? ValueSet {}, 1)
+        }
+        if (options.opt_field("labelSupport") ?? .None) is .Some(flag) {
+            result.symbol_label = flag.as_bool() ?? false
         }
     }
     if (text.opt_field("completion") ?? .None) is .Some(options) {
@@ -125,6 +170,7 @@ priv fn flatten(symbols: Vec<DocumentSymbol>, uri: str, container: str, mut out:
     for symbol in symbols {
         out.push(SymbolInformation {
             name: symbol.name.clone(), kind: symbol.kind
+            tags: symbol.tags.clone(), deprecated: symbol.deprecated
             location: Location { uri: uri.clone(), range: symbol.selection_range }
             container: if container.is_empty() { .None } else { .Some(container.clone()) }
         })
@@ -132,33 +178,60 @@ priv fn flatten(symbols: Vec<DocumentSymbol>, uri: str, container: str, mut out:
     }
 }
 
-priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, kinds: ValueSet, depth: u64) -> bool {
+// No capability covers the deprecated flag, which predates tags. Send only one
+// of the two, so an editor never sees contradictory or repeated markers.
+priv fn adapt_deprecation(mut symbol: DocumentSymbol, supported: bool) {
+    let obsolete = symbol.tags.contains(.Deprecated) || symbol.deprecated == .Some(true)
+    symbol.tags = if obsolete && supported { [.Deprecated] } else { [] }
+    symbol.deprecated = if obsolete && !supported { .Some(true) } else { .None }
+}
+
+priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, prefs: Presentation, depth: u64) -> bool {
     if symbols.is_empty() { return true }
     if depth >= 64 { return false }
     for i in 0..symbols.len() {
         let span = symbols[i].range
         let selected = symbols[i].selection_range
         if symbols[i].name.trim().is_empty() || !span.contains_range(selected) { return false }
-        if !has_kind(kinds, symbol_number(symbols[i].kind)) { symbols[i].kind = legacy_symbol(symbols[i].kind) }
-        if !adapt_symbols(mut symbols[i].children, kinds, depth + 1) { return false }
+        if !has_kind(prefs.symbols, symbol_number(symbols[i].kind)) { symbols[i].kind = legacy_symbol(symbols[i].kind) }
+        adapt_deprecation(mut symbols[i], prefs.symbol_tags)
+        if !adapt_symbols(mut symbols[i].children, prefs, depth + 1) { return false }
     }
     true
 }
 
-priv fn encode_symbols(id: jsonrpc.Id, mut answer: Answer<Vec<DocumentSymbol>>, uri: str, prefs: Presentation,
-    mut out: std.bytes.Bytes) {
-    let result = move answer
-    answer = .Empty
-    match move result {
+// The entries are already checked and adapted, so an error can never follow a
+// batch. Partial arrays append, and the reply after them must stay empty.
+priv fn send_symbols<T: std.Json + std.Storable>(id: jsonrpc.Id, move symbols: Vec<T>, preferred: u64,
+    mut out: std.bytes.Bytes, mut client: Client) {
+    let limit = partial_limit(client, preferred, symbols.len())
+    let token = client.partial_result_token()
+    if limit == 0 || token.is_none() {
+        jsonrpc.encode_result_into(id, symbols, mut out)
+        return
+    }
+    let .Some(stream) = token else { return }
+    let batch: Vec<T> = []
+    for symbol in move symbols {
+        batch.push(move symbol)
+        if batch.len() == limit { emit_partial(mut client, stream, std.mem.take(mut batch)) }
+    }
+    if !batch.is_empty() { emit_partial(mut client, stream, std.mem.take(mut batch)) }
+    jsonrpc.encode_result_into(id, batch, mut out)
+}
+
+priv fn encode_symbols(id: jsonrpc.Id, move answer: Answer<Vec<DocumentSymbol>>, uri: str, prefs: Presentation,
+    batch_size: u64, mut out: std.bytes.Bytes, mut client: Client) {
+    match move answer {
         .Value(symbols) => {
-            if !adapt_symbols(mut symbols, prefs.symbols, 0) {
+            if !adapt_symbols(mut symbols, prefs, 0) {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid document symbols", mut out)
             } else if prefs.hierarchical {
-                jsonrpc.encode_result_into(id, symbols, mut out)
+                send_symbols(id, move symbols, batch_size, mut out, mut client)
             } else {
                 let flat: Vec<SymbolInformation> = []
                 flatten(symbols, uri, "", mut flat)
-                jsonrpc.encode_result_into(id, flat, mut out)
+                send_symbols(id, move flat, batch_size, mut out, mut client)
             }
         },
         .Empty => jsonrpc.encode_result_null_into(id, mut out),

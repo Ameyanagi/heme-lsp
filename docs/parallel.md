@@ -97,6 +97,8 @@ Blood cannot stop a running thread. A provider that does not poll `ctx.is_cancel
 
 Only hover and document symbols can run in parallel. Diagnostics, queries across documents and handlers with state stay on the service thread.
 
+Parallel outlines follow the editor’s preferences for nesting, symbol kinds and deprecation tags. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches or a provider label](symbols.md).
+
 ## Other hosts
 
 A custom transport can create `heme.Execution.with_reads(limits, reads)`, call `register_reads` on the server and run `run_reads(reads)` on `read_workers()` threads next to the roles described in the [architecture](architecture.md#scheduling-boundary). Without those threads, reads never get a reply. `Execution.read_load()` reports the current load.

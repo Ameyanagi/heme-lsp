@@ -1,0 +1,247 @@
+namespace heme
+
+priv fn symbols_span(line: u64, end: u64) -> Range {
+    Range { start: Position { line, character: 0 }, end: Position { line, character: end } }
+}
+
+priv fn symbols_entry(name: str, tags: Vec<SymbolTag>) -> DocumentSymbol {
+    DocumentSymbol {
+        name: name.clone(), kind: .Struct, range: symbols_span(0, 5), selection_range: symbols_span(0, 1), tags: tags.clone()
+    }
+}
+
+priv fn symbols_outline(mut _s: Index, ctx: Context, mut client: Client) -> Answer<Vec<DocumentSymbol>> {
+    match ctx.document.text() {
+        "empty" => return .Value([]),
+        "null" => return .Empty,
+        "error" => return .Error { code: REQUEST_FAILED, message: "Busy" },
+        "blank" => return .Value([symbols_entry("a", []), symbols_entry("b", []), symbols_entry(" ", [])]),
+        "many" => return .Value([symbols_entry("n$i", []) for i in 0..600]),
+        "noisy" => for _ in 0..MAX_CLIENT_MESSAGES { client.log_message(.Info, "step") },
+        _ => (),
+    }
+    let old = symbols_entry("old", [.Deprecated, .Deprecated])
+    old.children = [symbols_entry("older", [.Deprecated]), symbols_entry("new", [])]
+    let flagged = symbols_entry("flagged", [])
+    flagged.deprecated = .Some(true)
+    let kept = symbols_entry("kept", [])
+    kept.deprecated = .Some(false)
+    .Value([move old, move flagged, move kept])
+}
+
+priv fn symbols_server(batch: u64, text: str, editor: str) -> Server<Index> fails { ProtocolError } {
+    let handlers = Handlers<Index> {
+        document_symbols: .Some(symbols_outline), document_symbol_batch_size: batch
+    }
+    let s = Server.new(move Index {}, move handlers)
+    let _ = s.handle(INIT.replace("{}", r#"{"textDocument":{"documentSymbol":EDITOR}}"#.replace("EDITOR", editor)))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", text))?
+    s
+}
+
+priv fn symbols_ask(batch: u64, text: str, editor: str, request: str) -> Vec<std.bytes.Bytes> from {}
+    fails { ProtocolError } {
+    let s = symbols_server(batch, text, editor)?
+    s.handle(request)?
+}
+
+priv const SYMBOLS_STREAM: str = r#"{"jsonrpc":"2.0","id":"sym","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"file:///a"},"partialResultToken":"p"}}"#
+
+priv fn symbols_batch(message: std.bytes.Bytes) -> std.json.Cursor from { message } fails { std.json.Bad } {
+    let root = std.json.Cursor.new(message)
+    if root.field("method")?.as_str()? != "$$/progress" || root.field("params")?.field("token")?.as_str()? != "p" {
+        fail std.json.Bad { at: 0, field: .None, expected: "a partial result", found: .Missing }
+    }
+    root.field("params")?.field("value")?
+}
+
+test "document symbols carry negotiated tags at every depth and never both forms" {
+    let tagged = symbols_server(0, "hello", r#"{"hierarchicalDocumentSymbolSupport":true,"tagSupport":{"valueSet":[1]}}"#)?
+    let reply = tagged.handle(SYMBOLS)?
+    assert !reply[0].to_str()?.contains("deprecated")
+    let tree = std.json.Cursor.new(reply[0]).field("result")?.decode<Vec<DocumentSymbol>>()?
+    assert tree[0].tags == [SymbolTag.Deprecated] && tree[0].children[0].tags == [SymbolTag.Deprecated]
+    assert tree[0].children[1].tags.is_empty()
+    assert tree[1].tags == [SymbolTag.Deprecated] && tree[2].tags.is_empty()
+
+    let flat = symbols_ask(0, "hello", r#"{"tagSupport":{"valueSet":[1,2]}}"#, SYMBOLS)?
+    assert !flat[0].to_str()?.contains("deprecated")
+    let list = std.json.Cursor.new(flat[0]).field("result")?.decode<Vec<SymbolInformation>>()?
+    assert [entry.name.clone() for entry in list if !entry.tags.is_empty()] == ["old", "older", "flagged"]
+}
+
+test "document symbols fall back to the deprecated flag without usable tag support" {
+    for support in ["", r#","tagSupport":{}"#, r#","tagSupport":{"valueSet":[]}"#, r#","tagSupport":{"valueSet":[2]}"#,
+        r#","tagSupport":{"valueSet":[1,"x"]}"#, r#","tagSupport":true"#] {
+        let editor = r#"{"hierarchicalDocumentSymbolSupport":trueMORE}"#.replace("MORE", support)
+        let reply = symbols_ask(0, "hello", editor, SYMBOLS)?
+        assert !reply[0].to_str()?.contains("tags") && !reply[0].to_str()?.contains("false")
+        let tree = std.json.Cursor.new(reply[0]).field("result")?.decode<Vec<DocumentSymbol>>()?
+        assert tree[0].deprecated == .Some(true) && tree[0].children[0].deprecated == .Some(true)
+        assert tree[0].children[1].deprecated.is_none()
+        assert tree[1].deprecated == .Some(true) && tree[2].deprecated.is_none()
+        let flat = symbols_ask(0, "hello", editor.replace(":true", ":false"), SYMBOLS)?
+        let list = std.json.Cursor.new(flat[0]).field("result")?.decode<Vec<SymbolInformation>>()?
+        assert [entry.name.clone() for entry in list if entry.deprecated == .Some(true)] == ["old", "older", "flagged"]
+    }
+}
+
+test "document symbol batches split top-level trees or flat entries and end with an empty array" {
+    let tree = symbols_ask(2, "hello", r#"{"hierarchicalDocumentSymbolSupport":true}"#, SYMBOLS_STREAM)?
+    assert tree.len() == 3
+    let first = symbols_batch(tree[0])?.decode<Vec<DocumentSymbol>>()?
+    assert first.len() == 2 && first[0].children.len() == 2 && first[0].children[0].deprecated == .Some(true)
+    assert symbols_batch(tree[1])?.decode<Vec<DocumentSymbol>>()?.len() == 1
+    assert std.json.Cursor.new(tree[2]).field("result")?.raw()?.to_str()? == "[]"
+    let flat = symbols_ask(2, "hello", "{}", SYMBOLS_STREAM)?
+    assert flat.len() == 4
+    let names: Vec<str> = []
+    for i in 0..3 {
+        for entry in symbols_batch(flat[i])?.decode<Vec<SymbolInformation>>()? { names.push(entry.name.clone()) }
+    }
+    assert names == ["old", "older", "new", "flagged", "kept"]
+    // Neither a token nor a batch size is enough alone.
+    assert symbols_ask(2, "hello", "{}", SYMBOLS)?.len() == 1
+    assert symbols_ask(0, "hello", "{}", SYMBOLS_STREAM)?.len() == 1
+}
+
+test "document symbol batches never precede an error or a null and respect the message budget" {
+    for text in ["blank", "error", "null", "empty"] {
+        let replies = symbols_ask(1, text, "{}", SYMBOLS_STREAM)?
+        assert replies.len() == 1
+        let failed = std.json.Cursor.new(replies[0]).get_field("error")?.is_some()
+        assert failed == (text == "blank" || text == "error")
+    }
+    let many = symbols_ask(1, "many", "{}", SYMBOLS_STREAM)?
+    assert many.len() == 201 && symbols_batch(many[0])?.decode<Vec<SymbolInformation>>()?.len() == 3
+    // No message slots remain, so the whole answer fits in the reply.
+    let noisy = symbols_ask(1, "noisy", "{}", SYMBOLS_STREAM)?
+    assert noisy.len() == MAX_CLIENT_MESSAGES + 1
+    assert std.json.Cursor.new(noisy[MAX_CLIENT_MESSAGES]).field("result")?.decode<Vec<SymbolInformation>>()?.len() == 5
+    let s = symbols_server(1, "hello", "{}")?
+    for token in ["true", "[]", "1.5", "2147483648"] {
+        assert error_code(s.handle(SYMBOLS_STREAM.replace("\"p\"", token))?)? == INVALID_PARAMS.to_i64()
+    }
+}
+
+priv fn symbols_provider(label: Option<str>, reports: bool, editor: str) -> str from {}
+    fails { ProtocolError, std.json.Bad, std.Malformed } {
+    let handlers = Handlers<Index> { document_symbols: .Some(symbols_outline), document_symbol_label: label.clone() }
+    if reports { handlers.work_done_progress = [.DocumentSymbols] }
+    let s = Server.new(move Index {}, move handlers)
+    let reply = s.handle(INIT.replace("{}", r#"{"textDocument":{"documentSymbol":EDITOR}}"#.replace("EDITOR", editor)))?
+    let caps = std.json.Cursor.new(reply[0]).field("result")?.field("capabilities")?
+    caps.field("documentSymbolProvider")?.raw()?.to_str()?.clone()
+}
+
+test "an outline label needs labelSupport and combines with work-done progress" {
+    let offers = r#"{"labelSupport":true}"#
+    assert symbols_provider(.Some("Notes 📓"), false, offers)? == r#"{"label":"Notes 📓"}"#
+    assert symbols_provider(.Some("Notes"), true, offers)? == r#"{"label":"Notes","workDoneProgress":true}"#
+    assert symbols_provider(.None, true, offers)? == r#"{"workDoneProgress":true}"#
+    assert symbols_provider(.None, false, offers)? == "true"
+    for editor in ["{}", r#"{"labelSupport":false}"#, r#"{"labelSupport":"yes"}"#, "null"] {
+        assert symbols_provider(.Some("Notes"), false, editor)? == "true"
+        assert symbols_provider(.Some("Notes"), true, editor)? == r#"{"workDoneProgress":true}"#
+    }
+    for label in ["", " ", "two\nlines"] { assert symbols_provider(.Some(label.clone()), false, offers)? == "true" }
+}
+
+test "the typed test client reads the outline label with and without work-done progress" {
+    for reports in [false, true] {
+        let handlers = Handlers<Index> { document_symbols: .Some(symbols_outline), document_symbol_label: .Some("Notes") }
+        if reports { handlers.work_done_progress = [.DocumentSymbols] }
+        let c = TestClient.new(Server.checked(move Index {}, move handlers)?)?
+        assert c.capabilities().symbols == .Some(DocumentSymbolProvider { label: .Some("Notes") })
+        assert c.reports_work_done(.DocumentSymbols) == reports
+        c.open("file:///a", "test", "hello")?
+        assert c.symbols("file:///a")?.get()?[0].tags == [SymbolTag.Deprecated]
+    }
+    let plain = Handlers<Index> { document_symbols: .Some(symbols_outline) }
+    let unnamed = TestClient.new(Server.new(move Index {}, move plain))?
+    assert unnamed.capabilities().symbols == .Some(DocumentSymbolProvider {})
+    assert (try std.json.Cursor.new("false").decode<DocumentSymbolProvider>()).is_err()
+}
+
+priv fn symbols_mistake(move handlers: Handlers<Index>) -> str from {} {
+    match try handlers.validate() { .Ok(_) => "", .Err(error) => error.field.clone() }
+}
+
+test "checked registration rejects symbol options without their provider or with a blank label" {
+    assert symbols_mistake(Handlers<Index> { document_symbol_label: .Some("A") }) == "document_symbol_label"
+    assert symbols_mistake(Handlers<Index> { document_symbol_batch_size: 1 }) == "document_symbol_batch_size"
+    assert symbols_mistake(Handlers<Index> { document_symbols: .Some(symbols_outline), document_symbol_label: .Some(" ") }) ==
+        "document_symbol_label"
+    assert symbols_mistake(Handlers<Index> { project: .{ workspace_symbol_batch_size: 1 } }) ==
+        "project.workspace_symbol_batch_size"
+    assert symbols_mistake(Handlers<Index> {
+        document_symbols: .Some(symbols_outline), document_symbol_label: .Some("A"), document_symbol_batch_size: 1
+    }) == ""
+}
+
+priv fn symbols_search(mut _s: Index, _w: Workspace, params: WorkspaceSymbolParams, mut _c: Client)
+    -> Answer<Vec<WorkspaceSymbol>> {
+    let old = WorkspaceSymbol.deferred("old", .Struct, "mem:old")
+    old.tags = [.Deprecated, .Deprecated]
+    old.container = .Some("m")
+    old.set_data(7u64)
+    let kept = WorkspaceSymbol.at("kept", .Event, move Location { uri: "mem:kept", range: symbols_span(1, 2) })
+    .Value([move kept, move old, WorkspaceSymbol.deferred(params.query.clone(), .Function, "mem:last")])
+}
+
+priv fn symbols_locate(mut s: Index, _w: Workspace, symbol: WorkspaceSymbol, mut _c: Client) -> Answer<Range> {
+    s.visited.push(symbol.name.clone())
+    if symbol.name == "lost" { return .Error { code: CONTENT_MODIFIED, message: "Reindexed" } }
+    .Value(symbols_span(0, 4))
+}
+
+priv fn symbols_index(batch: u64, editor: str) -> Server<Index> fails { ProtocolError } {
+    let handlers = Handlers<Index> { project: ProjectHandlers {
+        workspace_symbols: .Some(symbols_search), resolve_workspace_symbol: .Some(symbols_locate)
+        workspace_symbol_batch_size: batch
+    } }
+    let s = Server.new(move Index {}, move handlers)
+    let _ = s.handle(INIT.replace("{}", r#"{"workspace":{"symbol":EDITOR}}"#.replace("EDITOR", editor)))?
+    let _ = s.handle(READY)?
+    s
+}
+
+test "workspace symbols use the deprecated flag only in the original result type" {
+    let s = symbols_index(0, "{}")?
+    let flat = s.handle(project_test_request("workspace/symbol", r#"{"query":"q"}"#))?
+    let list = project_test_result(flat)?.decode<Vec<SymbolInformation>>()?
+    assert [entry.name.clone() for entry in list] == ["kept", "old", "q"]
+    assert [entry.kind for entry in list] == [SymbolKind.Function, .Class, .Function]
+    assert [entry.deprecated for entry in list] == [.None, .Some(true), .None]
+    assert list[1].container == .Some("m") && list[1].location.uri == "mem:old"
+    assert list[0].location.range == symbols_span(1, 2) && list[1].location.range == symbols_span(0, 4)
+    assert !flat[0].to_str()?.contains("tags") && !flat[0].to_str()?.contains("data")
+    assert s.service.visited == ["old", "q"]
+    let modern = symbols_index(0, r#"{"tagSupport":{"valueSet":[1]}}"#)?
+    let tagged = modern.handle(project_test_request("workspace/symbol", r#"{"query":"q"}"#))?
+    assert tagged[0].to_str()?.contains(r#""tags":[1]"#) && !tagged[0].to_str()?.contains("deprecated")
+    // WorkspaceSymbol never had the flag, so this editor gets no marker.
+    let lazy = symbols_index(0, r#"{"resolveSupport":{"properties":["location.range"]}}"#)?
+    let found = lazy.handle(project_test_request("workspace/symbol", r#"{"query":"q"}"#))?
+    assert lazy.service.visited.is_empty()
+    assert found[0].to_str()?.contains(r#""data":7"#)
+    assert !found[0].to_str()?.contains("deprecated") && !found[0].to_str()?.contains("tags")
+}
+
+test "workspace symbol batches follow every eager range and stay empty after an error" {
+    let params = r#"{"query":"q","partialResultToken":"p"}"#
+    for editor in ["{}", r#"{"resolveSupport":{"properties":["location.range"]}}"#] {
+        let s = symbols_index(2, editor)?
+        let replies = s.handle(project_test_request("workspace/symbol", params))?
+        assert replies.len() == 3
+        let first = symbols_batch(replies[0])?.decode<Vec<WorkspaceSymbol>>()?
+        assert [symbol.name.clone() for symbol in first] == ["kept", "old"]
+        assert symbols_batch(replies[1])?.decode<Vec<WorkspaceSymbol>>()?.len() == 1
+        assert std.json.Cursor.new(replies[2]).field("result")?.raw()?.to_str()? == "[]"
+    }
+    for query in ["lost", " "] {
+        let s = symbols_index(1, "{}")?
+        assert project_test_error(s.handle(project_test_request("workspace/symbol", params.replace("\"q\"", "\"$query\"")))?)? != 0
+    }
+}

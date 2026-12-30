@@ -1,0 +1,342 @@
+namespace conformance
+
+// A finite matrix of the symbol capabilities in LSP 3.18. The expected values
+// below come from the specification text and never read Heme's own tables.
+@derive(Copy)
+priv struct SymbolLog {}
+
+priv const SYMBOL_URI: str = "file:///s.txt"
+priv const SYMBOL_SPAN: heme.Range = heme.Range {
+    start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 4 }
+}
+priv const SYMBOL_SPAN_JSON: str = r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":4}}"#
+
+// Each axis offers one enabling value. The rest are absent or unusable.
+priv fn symbol_tags_offers() -> Vec<str> {
+    [
+        r#""tagSupport":{"valueSet":[1]},"#, "", r#""tagSupport":{"valueSet":[]},"#, r#""tagSupport":{"valueSet":[2]},"#,
+        r#""tagSupport":{"valueSet":[1,null]},"#, r#""tagSupport":[1],"#,
+    ]
+}
+
+priv fn symbol_kinds_offers() -> Vec<str> {
+    [
+        r#""symbolKind":{"valueSet":[23,24,26]},"#, "", r#""symbolKind":{"valueSet":[1,5,12]},"#, r#""symbolKind":{"valueSet":"all"},"#,
+    ]
+}
+
+priv fn symbol_trees_offers() -> Vec<str> {
+    [r#""hierarchicalDocumentSymbolSupport":true,"#, "", r#""hierarchicalDocumentSymbolSupport":false,"#]
+}
+
+priv fn symbol_labels_offers() -> Vec<str> {
+    [r#""labelSupport":true,"#, "", r#""labelSupport":false,"#, r#""labelSupport":1,"#]
+}
+
+priv fn symbol_resolve_offers() -> Vec<str> {
+    [
+        r#""resolveSupport":{"properties":["location.range"]},"#, "", r#""resolveSupport":{"properties":["tags"]},"#,
+    ]
+}
+
+priv fn symbol_node(name: str, kind: heme.SymbolKind, obsolete: bool) -> heme.DocumentSymbol {
+    heme.DocumentSymbol {
+        name: name.clone(), kind, range: SYMBOL_SPAN, selection_range: SYMBOL_SPAN
+        tags: if obsolete { [.Deprecated] } else { [] }
+    }
+}
+
+priv fn symbol_outline(mut _s: SymbolLog, _ctx: heme.Context, mut _c: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentSymbol>> {
+    let root = symbol_node("root", .Struct, true)
+    root.children = [symbol_node("leaf", .Event, true), symbol_node("plain", .Function, false)]
+    .Value([move root, symbol_node("tail", .TypeParameter, false), symbol_node("end", .Class, true)])
+}
+
+priv fn symbol_find(mut _s: SymbolLog, _w: heme.Workspace, params: heme.WorkspaceSymbolParams, mut _c: heme.Client)
+    -> heme.Answer<Vec<heme.WorkspaceSymbol>> {
+    let first = if params.query == "lazy" {
+        heme.WorkspaceSymbol.deferred("root", .Struct, SYMBOL_URI.clone())
+    } else { heme.WorkspaceSymbol.at("root", .Struct, heme.Location { uri: SYMBOL_URI.clone(), range: SYMBOL_SPAN }) }
+    first.tags = [.Deprecated]
+    first.container = .Some("m")
+    first.set_data(7u64)
+    let second = heme.WorkspaceSymbol.at("tail", .TypeParameter, heme.Location { uri: SYMBOL_URI.clone(), range: SYMBOL_SPAN })
+    let third = heme.WorkspaceSymbol.at("end", .Class, heme.Location { uri: SYMBOL_URI.clone(), range: SYMBOL_SPAN })
+    third.tags = [.Deprecated]
+    .Value([move first, move second, move third])
+}
+
+priv fn symbol_locate(mut _s: SymbolLog, _w: heme.Workspace, _symbol: heme.WorkspaceSymbol, mut _c: heme.Client)
+    -> heme.Answer<heme.Range> { .Value(SYMBOL_SPAN) }
+
+priv struct SymbolSession {
+    server: heme.Server<SymbolLog>
+    capabilities: std.json.Value
+}
+
+priv fn symbol_session(move handlers: heme.Handlers<SymbolLog>, area: str, offered: str) -> SymbolSession
+    fails { heme.ProtocolError, std.json.Bad } {
+    let server = heme.Server.new(SymbolLog {}, move handlers)
+    // Every fragment ends in a comma, so close the object with a neutral flag.
+    let editor = r#"{"AREA":{OFFERED"dynamicRegistration":false}}"#.replace("OFFERED", offered)
+        .replace("\"AREA\":", if area == "workspace" { r#""workspace":{"symbol":"# } else { r#""textDocument":{"documentSymbol":"# })
+    let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":EDITOR}}"#.replace("EDITOR", "$editor}")
+    let reply = std.json.Value.parse_bytes(server.handle(init)?[0])?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///s.txt","languageId":"t","version":1,"text":"text"}}}"#)?
+    SymbolSession { server, capabilities: tower_at(reply, "result.capabilities") ?? .Null }
+}
+
+priv fn symbol_call(method: str, params: str) -> str {
+    r#"{"jsonrpc":"2.0","id":9,"method":"METHOD","params":PARAMS}"#.replace("METHOD", method).replace("PARAMS", params)
+}
+
+// Collect the whole result. A stream must use the request's token, nonempty
+// batches within the bound and an empty final array.
+priv fn symbol_collect(mut reach: verify.ReachTracker, messages: Vec<std.bytes.Bytes>, streams: bool, total: u64)
+    -> str needs { std.test.Asserts } fails { std.json.Bad } {
+    let last = std.json.Value.parse_bytes(messages[messages.len() - 1])?
+    let result = tower_at(last, "result") ?? .Null
+    if !streams {
+        let _ = reach.always("one reply without both a token and a batch size", messages.len() == 1)
+        return result.encode()
+    }
+    reach.reachable("partial results")
+    let _ = reach.always("an empty reply ends a stream", result.encode() == "[]")
+    std.test.assert_eq("batches", messages.len(), (total + 1) / 2 + 1)
+    let items = ""
+    for i in 0..messages.len() - 1 {
+        let note = std.json.Value.parse_bytes(messages[i])?
+        let token = tower_at(note, "params.token") ?? .Null
+        let batch = tower_at(note, "params.value") ?? .Null
+        let _ = reach.always("batches stay within the bound", token.encode() == "\"part\"" && batch.len() > 0 && batch.len() <= 2)
+        let text = batch.encode()
+        if i > 0 { items.push(",") }
+        items.push(text[1..text.len() - 1])
+    }
+    "[$items]"
+}
+
+// The original protocol stops at Array (18). A client that lists the kinds
+// gets them unchanged, and any other client a kind from the original range.
+priv fn symbol_kind(kinds: u64, extended: u64, original: u64) -> u64 { if kinds == 0 { extended } else { original } }
+
+priv fn symbol_marker(tagged: bool, flag: bool) -> str {
+    if tagged { r#""tags":[1],"# } else if flag { r#""deprecated":true,"# } else { "" }
+}
+
+priv fn symbol_expected_tree(tagged: bool, kinds: u64) -> str {
+    let mark = symbol_marker(tagged, true)
+    let spans = r#""range":SPAN,"selectionRange":SPAN"#.replace("SPAN", SYMBOL_SPAN_JSON)
+    let leaf = "{$mark\"name\":\"leaf\",\"kind\":${symbol_kind(kinds, 24, 12)},$spans}"
+    let plain = "{\"name\":\"plain\",\"kind\":12,$spans}"
+    let root = "{$mark\"name\":\"root\",\"kind\":${symbol_kind(kinds, 23, 5)},$spans,\"children\":[$leaf,$plain]}"
+    let tail = "{\"name\":\"tail\",\"kind\":${symbol_kind(kinds, 26, 13)},$spans}"
+    "[$root,$tail,{$mark\"name\":\"end\",\"kind\":5,$spans}]"
+}
+
+priv fn symbol_expected_list(tagged: bool, kinds: u64) -> str {
+    let mark = symbol_marker(tagged, true)
+    let place = r#""location":{"uri":"file:///s.txt","range":SPAN}"#.replace("SPAN", SYMBOL_SPAN_JSON)
+    let entries: Vec<str> = [
+        "{$mark\"name\":\"root\",\"kind\":${symbol_kind(kinds, 23, 5)},$place}",
+        "{$mark\"name\":\"leaf\",\"kind\":${symbol_kind(kinds, 24, 12)},$place,\"containerName\":\"root\"}",
+        "{\"name\":\"plain\",\"kind\":12,$place,\"containerName\":\"root\"}",
+        "{\"name\":\"tail\",\"kind\":${symbol_kind(kinds, 26, 13)},$place}",
+        "{$mark\"name\":\"end\",\"kind\":5,$place}",
+    ]
+    "[${std.text.join(entries, ",")}]"
+}
+
+priv fn symbol_expected_found(tagged: bool, kinds: u64, lazy: bool, resolved: bool) -> Vec<str> {
+    let mark = symbol_marker(tagged, !lazy)
+    let place = r#""location":{"uri":"file:///s.txt","range":SPAN}"#.replace("SPAN", SYMBOL_SPAN_JSON)
+    let first = if lazy && !resolved { r#""location":{"uri":"file:///s.txt"}"# } else { place.clone() }
+    let data = if lazy { ",\"data\":7" } else { "" }
+    [
+        "{$mark\"name\":\"root\",\"kind\":${symbol_kind(kinds, 23, 5)},\"containerName\":\"m\",$first$data}",
+        "{\"name\":\"tail\",\"kind\":${symbol_kind(kinds, 26, 13)},$place}",
+        "{$mark\"name\":\"end\",\"kind\":5,$place}",
+    ]
+}
+
+// Object member order carries no meaning in JSON.
+priv fn symbol_sorted(value: std.json.Value) -> str {
+    match value {
+        .List(items) => {
+            let parts = [symbol_sorted(items[i]) for i in 0..items.len()]
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Object { keys, values } => {
+            let parts = ["\"${keys[i]}\":${symbol_sorted(values[i])}" for i in 0..keys.len()]
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        },
+        _ => value.encode(),
+    }
+}
+
+priv fn symbol_same(label: str, actual: str, expected: str) needs { std.test.Asserts } fails { std.json.Bad } {
+    std.test.assert_eq(label, symbol_sorted(std.json.Value.parse(actual)?), symbol_sorted(std.json.Value.parse(expected)?))
+}
+
+// Keep each shape in its own graph, inside the VM budget.
+priv fn symbol_document_matrix(offer: str, tree: bool) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad } {
+    let reach = verify.ReachTracker.new()
+    for site in ["partial results", "tags", "deprecated", "extended kinds", "original kinds"] { reach.expect(.Reachable, site) }
+    for site in ["one reply without both a token and a batch size", "an empty reply ends a stream",
+        "batches stay within the bound"] { reach.expect(.Always, site) }
+    let tags = symbol_tags_offers()
+    let kinds = symbol_kinds_offers()
+    let cases: u64 = 0
+    for tag in 0..tags.len() { for kind in 0..kinds.len() { for batch in [0u64, 2] {
+        let handlers = heme.Handlers<SymbolLog> { document_symbols: .Some(symbol_outline), document_symbol_batch_size: batch }
+        let s = symbol_session(move handlers, "textDocument", "$offer${tags[tag]}${kinds[kind]}")?
+        let expected = if tree { symbol_expected_tree(tag == 0, kind) } else { symbol_expected_list(tag == 0, kind) }
+        for token in ["", r#","partialResultToken":"part""#] {
+            cases += 1
+            let params = r#"{"textDocument":{"uri":"file:///s.txt"}TOKEN}"#.replace("TOKEN", token)
+            let messages = s.server.handle(symbol_call("textDocument/documentSymbol", params))?
+            let actual = symbol_collect(mut reach, messages, batch > 0 && !token.is_empty(), if tree { 3 } else { 5 })?
+            symbol_same("tags $tag kinds $kind batch $batch token $token", actual, expected)?
+            reach.reachable(if tag == 0 { "tags" } else { "deprecated" })
+            reach.reachable(if kind == 0 { "extended kinds" } else { "original kinds" })
+        }
+    } } }
+    std.test.assert_eq("cases", cases, 96)
+    reach.assert_all()
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "document symbol trees match every tag, kind and partial capability" {
+    symbol_document_matrix(symbol_trees_offers()[0], true)?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "document symbol lists match every capability of an editor that omits hierarchy" {
+    symbol_document_matrix(symbol_trees_offers()[1], false)?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "document symbol lists match every capability of an editor that declines hierarchy" {
+    symbol_document_matrix(symbol_trees_offers()[2], false)?
+}
+
+@tag("model")
+test "the outline label and work-done option appear exactly when each is available" {
+    let labels = symbol_labels_offers()
+    let reach = verify.ReachTracker.new()
+    for site in ["true", "label", "progress", "label and progress"] { reach.expect(.Reachable, site) }
+    for offer in 0..labels.len() { for label in ["", " ", "Notes"] { for reports in [false, true] {
+        let handlers = heme.Handlers<SymbolLog> { document_symbols: .Some(symbol_outline) }
+        if !label.is_empty() { handlers.document_symbol_label = .Some(label.clone()) }
+        if reports { handlers.work_done_progress = [.DocumentSymbols] }
+        let s = symbol_session(move handlers, "textDocument", labels[offer])?
+        let labelled = offer == 0 && label == "Notes"
+        let (site, expected) = match (labelled, reports) {
+            (false, false) => ("true", "true"),
+            (true, false) => ("label", r#"{"label":"Notes"}"#),
+            (false, true) => ("progress", r#"{"workDoneProgress":true}"#),
+            (true, true) => ("label and progress", r#"{"label":"Notes","workDoneProgress":true}"#),
+        }
+        reach.reachable(site)
+        let provider = tower_at(s.capabilities, "documentSymbolProvider") ?? .Null
+        std.test.assert_eq("label support $offer label '$label' progress $reports", provider.encode(), expected)
+    } } }
+    let off = heme.Handlers<SymbolLog> { document_symbol_label: .Some("Notes"), work_done_progress: [.DocumentSymbols] }
+    assert tower_at(symbol_session(move off, "textDocument", symbol_labels_offers()[0])?.capabilities, "documentSymbolProvider").is_none()
+    reach.assert_all()
+}
+
+@tag("model")
+test "workspace symbols advertise resolve and work-done options independently" {
+    let reach = verify.ReachTracker.new()
+    for site in ["{}", "resolve", "progress", "resolve and progress"] { reach.expect(.Reachable, site) }
+    let resolves = symbol_resolve_offers()
+    for offer in 0..resolves.len() { for resolver in [false, true] { for reports in [false, true] {
+        let handlers = symbol_index(resolver, 0)
+        if reports { handlers.work_done_progress = [.WorkspaceSymbols] }
+        let s = symbol_session(move handlers, "workspace", resolves[offer])?
+        let (site, expected) = match (resolver && offer == 0, reports) {
+            (false, false) => ("{}", "{}"),
+            (true, false) => ("resolve", r#"{"resolveProvider":true}"#),
+            (false, true) => ("progress", r#"{"workDoneProgress":true}"#),
+            (true, true) => ("resolve and progress", r#"{"resolveProvider":true,"workDoneProgress":true}"#),
+        }
+        reach.reachable(site)
+        let provider = tower_at(s.capabilities, "workspaceSymbolProvider") ?? .Null
+        std.test.assert_eq("resolve $offer/$resolver progress $reports", provider.encode(), expected)
+    } } }
+    reach.assert_all()
+}
+
+priv fn symbol_index(resolver: bool, batch: u64) -> heme.Handlers<SymbolLog> {
+    let handlers = heme.Handlers<SymbolLog> {}
+    handlers.project.workspace_symbols = .Some(symbol_find)
+    handlers.project.workspace_symbol_batch_size = batch
+    if resolver { handlers.project.resolve_workspace_symbol = .Some(symbol_locate) }
+    handlers
+}
+
+// One resolveSupport offer at a time keeps each graph inside the VM budget.
+priv fn symbol_workspace_matrix(offer: str, usable: bool) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad } {
+    let reach = verify.ReachTracker.new()
+    for site in ["partial results", "located", "tags", "deprecated"] { reach.expect(.Reachable, site) }
+    let shapes: Vec<str> = if usable { ["deferred", "no marker", "resolved"] } else { ["eager"] }
+    for site in shapes { reach.expect(.Reachable, site) }
+    for site in ["one reply without both a token and a batch size", "an empty reply ends a stream",
+        "batches stay within the bound"] { reach.expect(.Always, site) }
+    let tags = symbol_tags_offers()
+    let kinds = symbol_kinds_offers()
+    let cases: u64 = 0
+    for resolver in [false, true] { for tag in 0..tags.len() { for kind in 0..kinds.len() { for batch in [0u64, 2] {
+        let s = symbol_session(symbol_index(resolver, batch), "workspace", "$offer${tags[tag]}${kinds[kind]}")?
+        let lazy = resolver && usable
+        let label = "resolver $resolver tags $tag kinds $kind batch $batch"
+        let expected = symbol_expected_found(tag == 0, kind, lazy, false)
+        for token in ["", r#","partialResultToken":"part""#] {
+            cases += 1
+            let params = r#"{"query":"QUERY"TOKEN}"#.replace("QUERY", if resolver { "lazy" } else { "known" }).replace("TOKEN", token)
+            let messages = s.server.handle(symbol_call("workspace/symbol", params))?
+            let actual = symbol_collect(mut reach, messages, batch > 0 && !token.is_empty(), 3)?
+            symbol_same(label, actual, "[${std.text.join(expected, ",")}]")?
+            reach.reachable(if lazy { "deferred" } else if resolver { "eager" } else { "located" })
+            reach.reachable(if tag == 0 { "tags" } else if lazy { "no marker" } else { "deprecated" })
+        }
+        let replies = s.server.handle(symbol_call("workspaceSymbol/resolve", expected[0]))?
+        let reply = std.json.Value.parse_bytes(replies[0])?
+        if lazy {
+            reach.reachable("resolved")
+            let whole = symbol_expected_found(tag == 0, kind, true, true)
+            symbol_same(label, (tower_at(reply, "result") ?? .Null).encode(), whole[0])?
+        } else {
+            std.test.assert_eq(label, (tower_at(reply, "error.code") ?? .Null).encode(), "-32601")
+        }
+    } } } }
+    std.test.assert_eq("cases", cases, 192)
+    reach.assert_all()
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "workspace symbol results match every capability with range resolution" {
+    symbol_workspace_matrix(symbol_resolve_offers()[0], true)?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "workspace symbol results match every capability without resolve support" {
+    symbol_workspace_matrix(symbol_resolve_offers()[1], false)?
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "workspace symbol results match every capability when ranges cannot be resolved" {
+    symbol_workspace_matrix(symbol_resolve_offers()[2], false)?
+}
