@@ -1,0 +1,325 @@
+namespace heme
+
+priv struct CancelActionState {
+    mode: str = ""
+    // 0 = cancel inside code_actions; 1..N = cancel/error on that resolver call.
+    stop_at: u64 = 0
+    // "runtime_error", "runtime_value", "runtime_empty", "provider_cancel",
+    // "provider_cancel_data", "provider_cancel_bad_data", "request_failed",
+    // "server_cancelled", "content_modified", "empty", "unsupported"
+    behavior: str = ""
+    include_invalid_first: bool = false
+    include_immediate_first: bool = false
+    log_before: bool = false
+    send_progress: bool = false
+    parts: DeferredParts = .Edit
+    offered: u64 = 0
+    resolved: Vec<str> = []
+}
+
+priv fn cancel_action_flag(ctx: Context) {
+    if ctx.workspace.runtime is .Some(host) { host.flag.cancel() }
+}
+
+priv fn cancel_action_offer(mut s: CancelActionState, ctx: Context, range: Range, _why: CodeActionContext,
+    mut client: Client) -> Answer<Vec<CodeAction>> {
+    s.offered += 1
+    if s.log_before { client.log_message(.Info, "offer-log") }
+    if s.send_progress {
+        if client.work_done_token() is .Some(token) {
+            let _ = try client.progress(token, "Offering")
+        }
+        let _ = try client.send_partial_result(move 1u64)
+    }
+    let actions: Vec<CodeAction> = []
+    if s.include_invalid_first {
+        actions.push(CodeAction { title: "Bad\ntitle", edit: ctx.document.edit(range, "X") })
+    }
+    if s.include_immediate_first {
+        let ready = if s.parts == .Command {
+            CodeAction.command(Command { title: "Immediate", command: "cancel.imm" })
+        } else {
+            let fix = CodeAction.quick_fix("Immediate", ctx.document.edit(range, "I"))
+            fix.is_preferred = true
+            fix
+        }
+        actions.push(move ready)
+    }
+    for name in ["a", "b", "c"] {
+        let item = CodeAction.deferred("Act $name", name).deferring(s.parts)
+        item.is_preferred = true
+        actions.push(move item)
+    }
+    .Value(move actions)
+}
+
+priv fn cancel_action_resolve(mut s: CancelActionState, ctx: Context, action: DeferredAction,
+    mut client: Client) -> Answer<ActionResolution> {
+    let call = s.resolved.len() + 1
+    let name = (action.data<str>() ?? .None) ?? "?"
+    s.resolved.push(name.clone())
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    if call == s.stop_at {
+        if s.log_before { client.log_message(.Info, "resolve-log-$call") }
+        match s.behavior {
+            "provider_cancel" => return Answer.cancelled("Provider cancelled"),
+            "provider_cancel_data" => return Answer.error_with_data(REQUEST_CANCELLED, "Provider cancelled", 42u64),
+            "provider_cancel_bad_data" => return .Error {
+                code: REQUEST_CANCELLED, message: "Provider cancelled", data: .Some(JsonValue { raw: "{" })
+            },
+            "request_failed" => return .Error { code: REQUEST_FAILED, message: "Index busy" },
+            "server_cancelled" => return .Error { code: SERVER_CANCELLED, message: "Server busy" },
+            "content_modified" => return .Error { code: CONTENT_MODIFIED, message: "Stale index" },
+            "empty" => return .Empty,
+            "unsupported" => {
+                let edit = ctx.document.edit(span, "Z")
+                edit.create_file("file:///new")
+                return .Value(.Edit(move edit))
+            },
+            _ => (),
+        }
+    }
+    match s.parts {
+        .Edit => .Value(.Edit(ctx.document.edit(span, "E"))),
+        .Command => .Value(.Command(Command { title: "Run $name", command: "cancel.$name" })),
+        .EditOrCommand => .Value(.EditAndCommand {
+            edit: ctx.document.edit(span, "E"), command: Command { title: "Run $name", command: "cancel.$name" }
+        }),
+    }
+}
+
+priv fn native_cancel_action_offer(mut s: CancelActionState, ctx: Context, range: Range, why: CodeActionContext,
+    mut client: Client) -> Answer<Vec<CodeAction>> {
+    if s.stop_at == 0 && s.behavior.starts_with("runtime_") {
+        cancel_action_flag(ctx)
+    }
+    cancel_action_offer(mut s, ctx, range, why, mut client)
+}
+
+priv fn native_cancel_action_resolve(mut s: CancelActionState, ctx: Context, action: DeferredAction,
+    mut client: Client) -> Answer<ActionResolution> {
+    let call = s.resolved.len() + 1
+    if call == s.stop_at && s.behavior.starts_with("runtime_") {
+        let name = (action.data<str>() ?? .None) ?? "?"
+        s.resolved.push(name.clone())
+        if s.log_before { client.log_message(.Info, "resolve-log-$call") }
+        cancel_action_flag(ctx)
+        let span = Range { start: pos(0, 0), end: pos(0, 1) }
+        return match s.behavior {
+            "runtime_error" => .Error { code: REQUEST_FAILED, message: "Stopped" },
+            "runtime_value" => if s.parts == .Command {
+                .Value(.Command(Command { title: "Run $name", command: "cancel.$name" }))
+            } else { .Value(.Edit(ctx.document.edit(span, "Z"))) },
+            _ => .Empty,
+        }
+    }
+    cancel_action_resolve(mut s, ctx, action, mut client)
+}
+
+priv fn cancel_action_server(parts: DeferredParts, legacy: bool, caps: str) -> Server<CancelActionState>
+    fails { ProtocolError } {
+    let s = Server.new(move CancelActionState { parts }, move Handlers<CancelActionState> {
+        code_actions: .Some(cancel_action_offer)
+        resolve_code_action: .Some(cancel_action_resolve)
+        legacy_code_actions: legacy
+    })
+    let _ = s.handle(INIT.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+priv fn native_cancel_action_server(parts: DeferredParts, legacy: bool, caps: str) -> Server<CancelActionState>
+    fails { ProtocolError } {
+    let s = cancel_action_server(parts, legacy, caps)?
+    s.handlers.code_actions = .Some(native_cancel_action_offer)
+    s.handlers.resolve_code_action = .Some(native_cancel_action_resolve)
+    s
+}
+
+priv fn cancel_action_req(id_json: str, extra_params: str = "") -> str {
+    let base = r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/codeAction","params":{"textDocument":{"uri":"file:///a"},"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"context":{"diagnostics":[]}EXTRA}}"#
+    base.replace("ID", id_json).replace("EXTRA", extra_params)
+}
+
+test "provider REQUEST_CANCELLED stops eager action resolution without warnings or partial results" {
+    let eager_caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true}}}"#
+    for (parts, legacy, caps) in [
+        (DeferredParts.Edit, false, eager_caps.clone()),
+        (.Command, false, eager_caps.clone()),
+        (.EditOrCommand, false, eager_caps.clone()),
+        (.Command, true, "{}")
+    ] {
+        for stop in 1..4u64 {
+            let s = cancel_action_server(parts, legacy, caps)?
+            s.service.stop_at = stop
+            s.service.behavior = "provider_cancel"
+            s.service.include_immediate_first = true
+            s.service.log_before = true
+            let id_json = if stop == 2 { "42" } else { "\"act-$stop\"" }
+            let reply = s.handle(cancel_action_req(id_json))?
+            // Offer log + resolver log at stop + 1 error reply. No "Skipped ... invalid action" warning.
+            assert reply.len() == 3
+            assert std.json.Cursor.new(reply[0]).field("method")?.as_str()? == "window/logMessage"
+            assert std.json.Cursor.new(reply[0]).field("params")?.field("message")?.as_str()? == "offer-log"
+            assert std.json.Cursor.new(reply[1]).field("params")?.field("message")?.as_str()? == "resolve-log-$stop"
+            let err = std.json.Cursor.new(reply[2])
+            if stop == 2 { assert err.field("id")?.as_i64()? == 42 }
+            else { assert err.field("id")?.as_str()? == "act-$stop" }
+            assert err.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+            assert err.field("error")?.field("message")?.as_str()? == "Provider cancelled"
+            assert s.service.resolved.len() == stop
+            // Next non-cancelled request succeeds completely.
+            s.service.stop_at = 0
+            s.service.behavior = ""
+            s.service.log_before = false
+            s.service.resolved.clear()
+            let ok = s.handle(cancel_action_req("99"))?
+            assert ok.len() == 1 && s.service.resolved == ["a", "b", "c"]
+            assert std.json.Cursor.new(ok[0]).field("id")?.as_i64()? == 99
+            assert std.json.Cursor.new(ok[0]).field("result")?.kind()? is .Array
+        }
+    }
+    // Cancellation after an earlier invalid action still cancels instead of reporting the earlier error.
+    let after_bad = cancel_action_server(.Edit, false, eager_caps)?
+    after_bad.service.include_invalid_first = true
+    after_bad.service.stop_at = 1
+    after_bad.service.behavior = "provider_cancel_data"
+    let reply = after_bad.handle(cancel_action_req("\"after-bad\""))?
+    assert reply.len() == 1 && after_bad.service.resolved == ["a"]
+    let packet = std.json.Cursor.new(reply[0])
+    assert packet.field("id")?.as_str()? == "after-bad"
+    assert packet.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+    assert packet.field("error")?.field("data")?.as_u64()? == 42
+    // Invalid JSON in cancellation error data still falls back via reject_answer.
+    after_bad.service.behavior = "provider_cancel_bad_data"
+    after_bad.service.resolved.clear()
+    let bad_data = after_bad.handle(cancel_action_req("7"))?
+    assert bad_data.len() == 1 && after_bad.service.resolved == ["a"]
+    assert std.json.Cursor.new(bad_data[0]).field("id")?.as_i64()? == 7
+    assert std.json.Cursor.new(bad_data[0]).field("error")?.field("code")?.as_i64()? == -32603
+}
+
+test "non-cancellation action resolver errors keep existing fallback and warning policy" {
+    let eager_caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true}}}"#
+    for (behavior, expected_msg) in [
+        ("request_failed", "Index busy"), ("server_cancelled", "Server busy"), ("content_modified", "Stale index")
+    ] {
+        let s = cancel_action_server(.Edit, false, eager_caps)?
+        s.service.stop_at = 2
+        s.service.behavior = behavior.clone()
+        let reply = s.handle(cancel_action_req("11"))?
+        assert s.service.resolved == ["a", "b", "c"]
+        assert reply.len() == 2
+        let warn = std.json.Cursor.new(reply[0]).field("params")?.field("message")?.as_str()?
+        assert warn.contains("Skipped 1 invalid action") && warn.contains(expected_msg)
+        let items = std.json.Cursor.new(reply[1]).field("result")?.decode<Vec<CodeActionResult>>()?
+        assert items.len() == 2 && items[0].is_preferred.is_none() && items[1].is_preferred.is_none()
+    }
+    // Empty and unavailable resolutions keep resolving remaining choices without warning or stripping isPreferred.
+    for behavior in ["empty", "unsupported"] {
+        let s = cancel_action_server(.Edit, false, eager_caps)?
+        s.service.stop_at = 2
+        s.service.behavior = behavior.clone()
+        let reply = s.handle(cancel_action_req("12"))?
+        assert s.service.resolved == ["a", "b", "c"] && reply.len() == 1
+        let items = std.json.Cursor.new(reply[0]).field("result")?.decode<Vec<CodeActionResult>>()?
+        assert items.len() == 2 && items[0].is_preferred == .Some(true) && items[1].is_preferred == .Some(true)
+    }
+    // Notification stays silent and unregistered handler returns MethodNotFound.
+    let s = cancel_action_server(.Edit, false, eager_caps)?
+    assert s.handle(cancel_action_req("1").replace(r#""id":1,"#, ""))?.is_empty()
+    assert s.service.offered == 0 && s.service.resolved.is_empty()
+    let off = Server.new(move CancelActionState {}, move Handlers<CancelActionState> {})
+    let _ = off.handle(INIT.replace("{}", eager_caps))?
+    let _ = off.handle(READY)?
+    assert error_code(off.handle(cancel_action_req("5"))?)? == -32601
+}
+
+@tag("native")
+test "runtime cancellation stops eager action resolution before or during resolvers without warnings" {
+    let eager_caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true}}}"#
+    // Pre-cancelled before entering encode_actions (both flag set before call and set inside offer).
+    for pre_set in [true, false] {
+        let s = native_cancel_action_server(.Edit, false, eager_caps)?
+        s.service.stop_at = 0
+        s.service.behavior = if pre_set { "" } else { "runtime_error" }
+        s.service.send_progress = true
+        s.service.log_before = true
+        let flag = Cancellation.new()
+        if pre_set { flag.cancel() }
+        let req = cancel_action_req("\"pre-$pre_set\"", r#","workDoneToken":"w1","partialResultToken":9"#)
+        let reply = s.handle_cancellable(req, flag)?
+        assert s.service.resolved.is_empty()
+        // Independent log survives, scoped progress is dropped, one -32800 reply with actual ID.
+        assert reply.len() == 2
+        assert std.json.Cursor.new(reply[0]).field("method")?.as_str()? == "window/logMessage"
+        let err = std.json.Cursor.new(reply[1])
+        assert err.field("id")?.as_str()? == "pre-$pre_set"
+        assert err.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+    }
+    // Cancelled during resolver call 1, 2, or 3 with error, value, or empty return.
+    for behavior in ["runtime_error", "runtime_value", "runtime_empty"] {
+        for stop in 1..4u64 {
+            let s = native_cancel_action_server(.Edit, false, eager_caps)?
+            s.service.stop_at = stop
+            s.service.behavior = behavior.clone()
+            s.service.include_invalid_first = stop == 3
+            s.service.send_progress = true
+            let req = cancel_action_req("$stop", r#","workDoneToken":"w2","partialResultToken":10"#)
+            let reply = s.handle_cancellable(req, Cancellation.new())?
+            assert s.service.resolved.len() == stop
+            assert reply.len() == 1
+            let err = std.json.Cursor.new(reply[0])
+            assert err.field("id")?.as_u64()? == stop
+            assert err.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+            // Subsequent request succeeds.
+            s.service.stop_at = 0
+            s.service.behavior = ""
+            s.service.include_invalid_first = false
+            s.service.send_progress = false
+            s.service.resolved.clear()
+            let next = s.handle_cancellable(cancel_action_req("50"), Cancellation.new())?
+            assert next.len() == 1 && s.service.resolved == ["a", "b", "c"]
+            assert std.json.Cursor.new(next[0]).field("result")?.decode<Vec<CodeActionResult>>()?.len() == 3
+        }
+    }
+    // Legacy Command[] eager resolution also stops on cancellation.
+    let legacy = native_cancel_action_server(.Command, true, "{}")?
+    legacy.service.stop_at = 1
+    legacy.service.behavior = "runtime_value"
+    let leg_reply = legacy.handle_cancellable(cancel_action_req("\"leg\""), Cancellation.new())?
+    assert legacy.service.resolved == ["a"] && leg_reply.len() == 1
+    assert std.json.Cursor.new(leg_reply[0]).field("id")?.as_str()? == "leg"
+    assert std.json.Cursor.new(leg_reply[0]).field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+    // Pre-cancelled codeAction/resolve skips the resolver cleanly.
+    let lazy_caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"dataSupport":true,"resolveSupport":{"properties":["edit"]}}}}"#
+    let lazy = native_cancel_action_server(.Edit, false, lazy_caps)?
+    let offered = std.json.Cursor.new(lazy.handle(cancel_action_req("1"))?[0]).field("result")?.index(0)?.raw()?.to_str()?
+    assert lazy.service.resolved.is_empty()
+    let pre = Cancellation.new()
+    pre.cancel()
+    let res_reply = lazy.handle_cancellable(resolve_call("codeAction", offered), pre)?
+    assert lazy.service.resolved.is_empty() && res_reply.len() == 1
+    assert std.json.Cursor.new(res_reply[0]).field("id")?.as_str()? == "r-7"
+    assert std.json.Cursor.new(res_reply[0]).field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+}
+
+@tag("native")
+test "execution cancellation stops eager action resolution with one reply and keeps independent logs" {
+    let eager_caps = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"isPreferredSupport":true}}}"#
+    let s = native_cancel_action_server(.Edit, false, eager_caps)?
+    s.service.log_before = true
+    s.service.send_progress = true
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let req = cancel_action_req("77", r#","workDoneToken":"w-exec","partialResultToken":3"#)
+    assert accepted(x, req)
+    let .Run(job) = next_job(x) else { assert false; return }
+    // Cancel before perform_job runs, simulating $/cancelRequest arriving while running.
+    assert accepted(x, cancel_body("77"))
+    assert perform_job(x, mut s, move job)?
+    assert s.service.resolved.is_empty()
+    let out = sent(x)?
+    assert out == ["77 -32800", "window/logMessage"]
+}

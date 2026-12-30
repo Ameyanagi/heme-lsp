@@ -1,0 +1,149 @@
+namespace heme
+
+priv struct NbCtxState {
+    events: Vec<str> = []
+}
+
+priv fn nb_ctx_record(mut s: NbCtxState, tag: str, ctx: NotebookContext, mut client: Client) {
+    let c = ctx.is_cancelled()
+    let wc = ctx.workspace.is_cancelled()
+    let p = ctx.is_progress_cancelled(.String("nb-7"))
+    let wp = ctx.workspace.is_progress_cancelled(.String("nb-7"))
+    assert c == wc && p == wp
+    s.events.push("$tag:$c:$p")
+    client.log_message(.Info, "$tag-a")
+    ctx.flush(mut client)
+    client.log_message(.Info, "$tag-b")
+    ctx.workspace.flush(mut client)
+}
+
+priv fn nb_ctx_server() -> Server<NbCtxState> fails { ProtocolError } {
+    let handlers = Handlers<NbCtxState> {
+        notebooks: NotebookHandlers {
+            notebook_types: ["lab"]
+            did_open: .Some({ mut s, ctx, mut client => nb_ctx_record(mut s, "open", ctx, mut client) })
+            did_change: .Some({ mut s, ctx, _ev, mut client => nb_ctx_record(mut s, "change", ctx, mut client) })
+            did_save: .Some({ mut s, ctx, mut client => nb_ctx_record(mut s, "save", ctx, mut client) })
+            did_close: .Some({ mut s, ctx, mut client => nb_ctx_record(mut s, "close", ctx, mut client) })
+            did_invalidate: .Some({ mut s, ctx, mut client => nb_ctx_record(mut s, "invalidate", ctx, mut client) })
+        }
+    }
+    let s = Server.new(move NbCtxState {}, move handlers)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    s
+}
+
+test "portable notebook handlers can flush and check for cancellation in a VM session" {
+    let s = nb_ctx_server()?
+    for (body, tag) in [
+        (NOTEBOOK_OPEN.clone(), "open"),
+        (notebook_edit(5, r#"{"metadata":{"name":"v5"}}"#), "change"),
+        (NOTEBOOK_SAVE.clone(), "save"),
+        (NOTEBOOK_CLOSE.clone(), "close")
+    ] {
+        let out = s.handle(body)?
+        assert out.len() == 2
+        assert std.json.Cursor.new(out[0]).field("params")?.field("message")?.as_str()? == "$tag-a"
+        assert std.json.Cursor.new(out[1]).field("params")?.field("message")?.as_str()? == "$tag-b"
+    }
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let lost = s.handle(notebook_edit(5, "null"))?
+    // invalidate logs two messages plus the recovery warning.
+    assert lost.len() == 3
+    assert std.json.Cursor.new(lost[0]).field("params")?.field("message")?.as_str()? == "invalidate-a"
+    assert std.json.Cursor.new(lost[1]).field("params")?.field("message")?.as_str()? == "invalidate-b"
+    assert s.service.events == [
+        "open:false:false", "change:false:false", "save:false:false", "close:false:false",
+        "open:false:false", "invalidate:false:false"
+    ]
+}
+
+@tag("native")
+test "notebook context forwards runtime cancellation across every notebook lifecycle hook" {
+    let s = nb_ctx_server()?
+    let active = Cancellation.new()
+    let cancelled = Cancellation.new()
+    cancelled.cancel()
+    let _ = s.handle_cancellable(NOTEBOOK_OPEN, cancelled)?
+    let _ = s.handle_cancellable(notebook_edit(5, r#"{"metadata":{"name":"v5"}}"#), active)?
+    let _ = s.handle_cancellable(NOTEBOOK_SAVE, cancelled)?
+    let _ = s.handle_cancellable(NOTEBOOK_CLOSE, cancelled)?
+    let _ = s.handle_cancellable(NOTEBOOK_OPEN, active)?
+    let _ = s.handle_cancellable(notebook_edit(5, "null"), cancelled)?
+    assert s.service.events == [
+        "open:true:false", "change:false:false", "save:true:false", "close:true:false",
+        "open:false:false", "invalidate:true:false"
+    ]
+}
+
+priv const NB_CANCEL_PROGRESS: str = r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"nb-7"}}"#
+
+priv fn nb_cancel_stream(x: Execution) -> Vec<std.bytes.Bytes> {
+    let messages = x.next_output() ?? []
+    let _ = accepted(x, NB_CANCEL_PROGRESS)
+    x.end_input()
+    while x.next_output() is .Some(batch) {
+        for message in move batch { messages.push(move message) }
+    }
+    messages
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "notebook context flushes progress and observes server-created progress cancellation" {
+    provide { std.tasks.PoolTasks } {
+        let handlers = Handlers<NbCtxState> {
+            initialized: .Some({ mut _s, _w, mut client =>
+                let _ = try client.create_work_done_progress(.String("nb-7"))
+            })
+            work_done_progress_cancel: .Some({ mut s, _w, _token, mut _client =>
+                s.events.push("cleanup")
+            })
+            notebooks: NotebookHandlers {
+                notebook_types: ["lab"]
+                did_change: .Some({ mut s, ctx, _ev, mut client =>
+                    let token = ProgressToken.String("nb-7")
+                    let begin = WorkDoneProgressBegin { title: "Notebook sync", cancellable: true }
+                    if (try client.progress_begin(token, begin)).is_err() { return }
+                    ctx.flush(mut client)
+                    let start = std.perf.now_ns()
+                    while !ctx.is_progress_cancelled(token) && std.perf.now_ns() - start < 2000000000 {}
+                    if ctx.is_progress_cancelled(token) &&
+                        !ctx.is_progress_cancelled(.Integer(7)) &&
+                        !ctx.is_cancelled() {
+                        s.events.push("stopped")
+                    }
+                    client.log_message(.Info, "nb-after")
+                    ctx.flush(mut client)
+                })
+            }
+        }
+        let s = Server.new(move NbCtxState {}, move handlers)
+        let _ = s.handle(INIT.replace("{}", CLIENT_CAPS))?
+        assert s.handle(READY)?.len() == 1
+        let _ = s.handle(client_result(1, "null"))?
+        let _ = s.handle(NOTEBOOK_OPEN)?
+        let x = Execution.new(ExecutionLimits { output_messages: 4 })
+        defer Execution.close(move x)
+        assert accepted(x, notebook_edit(5, r#"{"metadata":{"name":"v5"}}"#))
+        let frames = scope {
+            let peer = fork { nb_cancel_stream(x) }
+            let _ = x.run(mut s) ?? 9u8
+            peer.join_ok()
+        }
+        assert s.service.events == ["stopped", "cleanup"]
+        assert frames.len() == 3
+        let first = std.json.Cursor.new(frames[0])
+        assert first.field("method")?.as_str()? == "$$/progress"
+        assert first.field("params")?.field("token")?.as_str()? == "nb-7"
+        assert first.field("params")?.field("value")?.field("kind")?.as_str()? == "begin"
+        let second = std.json.Cursor.new(frames[1])
+        assert second.field("method")?.as_str()? == "window/logMessage"
+        assert second.field("params")?.field("message")?.as_str()? == "nb-after"
+        let third = std.json.Cursor.new(frames[2])
+        assert third.field("method")?.as_str()? == "$$/progress"
+        assert third.field("params")?.field("token")?.as_str()? == "nb-7"
+        assert third.field("params")?.field("value")?.field("kind")?.as_str()? == "end"
+    }
+}

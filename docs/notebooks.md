@@ -96,7 +96,7 @@ priv fn selected_notebooks() -> Vec<heme.NotebookSelector> {
 
 Each `NotebookDocument` exposes `uri()`, `notebook_type()`, `version()`, `cells()`, `cell(uri)` and the zero-based `index_of(uri)`. A `NotebookCell` has a `document` URI, a `kind` of `.Markup` or `.Code`, and an optional `execution_summary` with an execution order and optional success flag. Both the notebook and the cell have a `metadata<T>()` method for application-defined `std.Json` records. Absence yields `.None`. A present object that cannot decode as `T` raises `std.json.Bad`.
 
-The service receives its mutable state, a `NotebookContext` and a mutable `Client`. The change hook also receives a `NotebookChange` before the client argument. Keep owned values in the service. The workspace and notebook views last only for the callback.
+The service receives its mutable state, a `NotebookContext` and a mutable `Client`. The change hook also receives a `NotebookChange` before the client argument. Keep owned values in the service. The workspace and notebook views last only for the callback. Like `Context`, `NotebookContext` forwards `is_cancelled()`, `is_progress_cancelled(token)` and `flush(mut client)` to `ctx.workspace`.
 
 | Hook | Snapshot and event |
 | --- | --- |

@@ -1,0 +1,259 @@
+namespace heme
+
+priv struct CancelSymbolState {
+    // 0 = cancel inside workspace_symbols; 1..N = cancel/error on that resolver call.
+    stop_at: u64 = 0
+    // "runtime_error", "runtime_value", "runtime_empty", "provider_cancel",
+    // "provider_cancel_data", "provider_cancel_bad_data", "content_modified",
+    // "request_failed", "empty", "invalid_range"
+    behavior: str = ""
+    log_before: bool = false
+    send_progress: bool = false
+    searched: u64 = 0
+    resolved: Vec<str> = []
+}
+
+priv fn cancel_symbol_flag(workspace: Workspace) {
+    if workspace.runtime is .Some(host) { host.flag.cancel() }
+}
+
+priv fn cancel_symbol_search(mut s: CancelSymbolState, _workspace: Workspace, _params: WorkspaceSymbolParams,
+    mut client: Client) -> Answer<Vec<WorkspaceSymbol>> {
+    s.searched += 1
+    if s.log_before { client.log_message(.Info, "search-log") }
+    if s.send_progress {
+        if client.work_done_token() is .Some(token) {
+            let _ = try client.progress(token, "Searching")
+        }
+    }
+    let items: Vec<WorkspaceSymbol> = []
+    for name in ["alpha", "beta", "gamma"] {
+        let sym = WorkspaceSymbol.deferred(name.clone(), .Function, "mem:$name")
+        sym.set_data(name)
+        items.push(move sym)
+    }
+    .Value(move items)
+}
+
+priv fn cancel_symbol_resolve(mut s: CancelSymbolState, _workspace: Workspace, symbol: WorkspaceSymbol,
+    mut client: Client) -> Answer<Range> {
+    let call = s.resolved.len() + 1
+    s.resolved.push(symbol.name.clone())
+    if call == s.stop_at {
+        if s.log_before { client.log_message(.Info, "sym-resolve-$call") }
+        match s.behavior {
+            "provider_cancel" => return Answer.cancelled("Search cancelled"),
+            "provider_cancel_data" => return Answer.error_with_data(REQUEST_CANCELLED, "Search cancelled", 9u64),
+            "provider_cancel_bad_data" => return .Error {
+                code: REQUEST_CANCELLED, message: "Search cancelled", data: .Some(JsonValue { raw: "[" })
+            },
+            "content_modified" => return .Error { code: CONTENT_MODIFIED, message: "Reindexed" },
+            "request_failed" => return .Error { code: REQUEST_FAILED, message: "Index busy" },
+            "empty" => return .Empty,
+            "invalid_range" => return .Value(Range { start: pos(2, 0), end: pos(1, 0) }),
+            _ => (),
+        }
+    }
+    .Value(Range { start: pos(0, 0), end: pos(0, 1) })
+}
+
+priv fn native_cancel_symbol_search(mut s: CancelSymbolState, workspace: Workspace, params: WorkspaceSymbolParams,
+    mut client: Client) -> Answer<Vec<WorkspaceSymbol>> {
+    if s.stop_at == 0 && s.behavior.starts_with("runtime_") {
+        cancel_symbol_flag(workspace)
+    }
+    cancel_symbol_search(mut s, workspace, params, mut client)
+}
+
+priv fn native_cancel_symbol_resolve(mut s: CancelSymbolState, workspace: Workspace, symbol: WorkspaceSymbol,
+    mut client: Client) -> Answer<Range> {
+    let call = s.resolved.len() + 1
+    if call == s.stop_at && s.behavior.starts_with("runtime_") {
+        s.resolved.push(symbol.name.clone())
+        if s.log_before { client.log_message(.Info, "sym-resolve-$call") }
+        cancel_symbol_flag(workspace)
+        return match s.behavior {
+            "runtime_error" => .Error { code: REQUEST_FAILED, message: "Stopped" },
+            "runtime_value" => .Value(Range { start: pos(1, 0), end: pos(1, 2) }),
+            _ => .Empty,
+        }
+    }
+    cancel_symbol_resolve(mut s, workspace, symbol, mut client)
+}
+
+priv fn cancel_symbol_server(init: str, batch_size: u64 = 1) -> Server<CancelSymbolState> fails { ProtocolError } {
+    let s = Server.new(move CancelSymbolState {}, move Handlers<CancelSymbolState> {
+        project: ProjectHandlers {
+            workspace_symbols: .Some(cancel_symbol_search)
+            resolve_workspace_symbol: .Some(cancel_symbol_resolve)
+            workspace_symbol_batch_size: batch_size
+        }
+    })
+    let _ = s.handle(init)?
+    let _ = s.handle(READY)?
+    s
+}
+
+priv fn native_cancel_symbol_server(init: str, batch_size: u64 = 1) -> Server<CancelSymbolState> fails { ProtocolError } {
+    let s = cancel_symbol_server(init, batch_size)?
+    s.handlers.project.workspace_symbols = .Some(native_cancel_symbol_search)
+    s.handlers.project.resolve_workspace_symbol = .Some(native_cancel_symbol_resolve)
+    s
+}
+
+priv fn cancel_symbol_req(id_json: str, extra: str = "") -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"workspace/symbol","params":{"query":""EXTRA}}"#
+        .replace("ID", id_json).replace("EXTRA", extra)
+}
+
+test "provider REQUEST_CANCELLED stops eager workspace symbol resolution without partial batches" {
+    for stop in 1..4u64 {
+        let s = cancel_symbol_server(INIT, 1)?
+        s.service.stop_at = stop
+        s.service.behavior = "provider_cancel"
+        s.service.log_before = true
+        let id_json = if stop == 2 { "88" } else { "\"sym-$stop\"" }
+        let reply = s.handle(cancel_symbol_req(id_json, r#","partialResultToken":"p1""#))?
+        // Search log + resolver log at stop + 1 error reply. Zero $/progress partial batches.
+        assert reply.len() == 3
+        assert std.json.Cursor.new(reply[0]).field("method")?.as_str()? == "window/logMessage"
+        assert std.json.Cursor.new(reply[0]).field("params")?.field("message")?.as_str()? == "search-log"
+        assert std.json.Cursor.new(reply[1]).field("params")?.field("message")?.as_str()? == "sym-resolve-$stop"
+        let err = std.json.Cursor.new(reply[2])
+        if stop == 2 { assert err.field("id")?.as_i64()? == 88 }
+        else { assert err.field("id")?.as_str()? == "sym-$stop" }
+        assert err.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+        assert err.field("error")?.field("message")?.as_str()? == "Search cancelled"
+        assert s.service.resolved.len() == stop
+        // Next non-cancelled request succeeds and streams all 3 symbols.
+        s.service.stop_at = 0
+        s.service.behavior = ""
+        s.service.log_before = false
+        s.service.resolved.clear()
+        let ok = s.handle(cancel_symbol_req("99", r#","partialResultToken":"p2""#))?
+        assert s.service.resolved == ["alpha", "beta", "gamma"]
+        assert ok.len() == 4
+        assert std.json.Cursor.new(ok[3]).field("id")?.as_i64()? == 99
+        assert std.json.Cursor.new(ok[3]).field("result")?.decode<Vec<SymbolInformation>>()?.is_empty()
+    }
+    // Preserve typed error data and reject malformed error data via reject_answer.
+    let s = cancel_symbol_server(INIT, 0)?
+    s.service.stop_at = 1
+    s.service.behavior = "provider_cancel_data"
+    let with_data = s.handle(cancel_symbol_req("\"d1\""))?
+    assert with_data.len() == 1 && s.service.resolved == ["alpha"]
+    assert std.json.Cursor.new(with_data[0]).field("id")?.as_str()? == "d1"
+    assert std.json.Cursor.new(with_data[0]).field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+    assert std.json.Cursor.new(with_data[0]).field("error")?.field("data")?.as_u64()? == 9
+    s.service.behavior = "provider_cancel_bad_data"
+    s.service.resolved.clear()
+    let bad_data = s.handle(cancel_symbol_req("5"))?
+    assert bad_data.len() == 1 && s.service.resolved == ["alpha"]
+    assert std.json.Cursor.new(bad_data[0]).field("error")?.field("code")?.as_i64()? == -32603
+}
+
+test "non-cancellation workspace symbol errors and protocol guards keep prior behavior" {
+    for (behavior, code) in [
+        ("content_modified", CONTENT_MODIFIED.to_i64()),
+        ("request_failed", REQUEST_FAILED.to_i64()),
+        ("empty", REQUEST_FAILED.to_i64()),
+        ("invalid_range", -32603i64)
+    ] {
+        let s = cancel_symbol_server(INIT, 0)?
+        s.service.stop_at = 2
+        s.service.behavior = behavior.clone()
+        let reply = s.handle(cancel_symbol_req("21"))?
+        assert reply.len() == 1 && s.service.resolved == ["alpha", "beta"]
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_i64()? == 21
+        assert std.json.Cursor.new(reply[0]).field("error")?.field("code")?.as_i64()? == code
+    }
+    // Direct workspaceSymbol/resolve also preserves provider REQUEST_CANCELLED.
+    let lazy = cancel_symbol_server(PROJECT_INIT, 0)?
+    lazy.service.stop_at = 1
+    lazy.service.behavior = "provider_cancel"
+    let resolve_req = r#"{"jsonrpc":"2.0","id":"rs-1","method":"workspaceSymbol/resolve","params":{"name":"alpha","kind":12,"location":{"uri":"mem:alpha"}}}"#
+    let res = lazy.handle(resolve_req)?
+    assert res.len() == 1 && lazy.service.resolved == ["alpha"]
+    assert std.json.Cursor.new(res[0]).field("id")?.as_str()? == "rs-1"
+    assert std.json.Cursor.new(res[0]).field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+    // Notification stays silent and unregistered method returns MethodNotFound.
+    assert lazy.handle(cancel_symbol_req("1").replace(r#""id":1,"#, ""))?.is_empty()
+    assert lazy.service.searched == 0
+    let off = Server.new(move CancelSymbolState {}, move Handlers<CancelSymbolState> {})
+    let _ = off.handle(INIT)?
+    let _ = off.handle(READY)?
+    assert error_code(off.handle(cancel_symbol_req("2"))?)? == -32601
+}
+
+@tag("native")
+test "runtime cancellation stops eager workspace symbol resolution before or during resolvers" {
+    // Pre-cancelled before entering project_symbols (both before call and inside search provider).
+    for pre_set in [true, false] {
+        let s = native_cancel_symbol_server(INIT, 1)?
+        s.service.stop_at = 0
+        s.service.behavior = if pre_set { "" } else { "runtime_error" }
+        s.service.log_before = true
+        s.service.send_progress = true
+        let flag = Cancellation.new()
+        if pre_set { flag.cancel() }
+        let req = cancel_symbol_req("\"pre-$pre_set\"", r#","workDoneToken":"sw1","partialResultToken":"sp1""#)
+        let reply = s.handle_cancellable(req, flag)?
+        assert s.service.resolved.is_empty()
+        // Independent log survives, request progress dropped, single -32800 reply with actual ID.
+        assert reply.len() == 2
+        assert std.json.Cursor.new(reply[0]).field("method")?.as_str()? == "window/logMessage"
+        let err = std.json.Cursor.new(reply[1])
+        assert err.field("id")?.as_str()? == "pre-$pre_set"
+        assert err.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+    }
+    // Cancelled during resolver call 1, 2, or 3 with error, value, or empty return.
+    for behavior in ["runtime_error", "runtime_value", "runtime_empty"] {
+        for stop in 1..4u64 {
+            let s = native_cancel_symbol_server(INIT, 1)?
+            s.service.stop_at = stop
+            s.service.behavior = behavior.clone()
+            s.service.send_progress = true
+            let req = cancel_symbol_req("$stop", r#","workDoneToken":"sw2","partialResultToken":"sp2""#)
+            let reply = s.handle_cancellable(req, Cancellation.new())?
+            assert s.service.resolved.len() == stop
+            assert reply.len() == 1
+            let err = std.json.Cursor.new(reply[0])
+            assert err.field("id")?.as_u64()? == stop
+            assert err.field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+            // Next non-cancelled request succeeds.
+            s.service.stop_at = 0
+            s.service.behavior = ""
+            s.service.send_progress = false
+            s.service.resolved.clear()
+            let next = s.handle_cancellable(cancel_symbol_req("60"), Cancellation.new())?
+            assert next.len() == 1 && s.service.resolved == ["alpha", "beta", "gamma"]
+            assert std.json.Cursor.new(next[0]).field("result")?.decode<Vec<SymbolInformation>>()?.len() == 3
+        }
+    }
+    // Pre-cancelled direct workspaceSymbol/resolve skips the resolver.
+    let lazy = native_cancel_symbol_server(PROJECT_INIT, 0)?
+    let pre = Cancellation.new()
+    pre.cancel()
+    let resolve_req = r#"{"jsonrpc":"2.0","id":"rs-pre","method":"workspaceSymbol/resolve","params":{"name":"alpha","kind":12,"location":{"uri":"mem:alpha"}}}"#
+    let res = lazy.handle_cancellable(resolve_req, pre)?
+    assert lazy.service.resolved.is_empty() && res.len() == 1
+    assert std.json.Cursor.new(res[0]).field("id")?.as_str()? == "rs-pre"
+    assert std.json.Cursor.new(res[0]).field("error")?.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64()
+}
+
+@tag("native")
+test "execution cancellation stops eager workspace symbol resolution with one reply and keeps independent logs" {
+    let s = native_cancel_symbol_server(INIT, 1)?
+    s.service.log_before = true
+    s.service.send_progress = true
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let req = cancel_symbol_req("91", r#","workDoneToken":"sw-exec","partialResultToken":"sp-exec""#)
+    assert accepted(x, req)
+    let .Run(job) = next_job(x) else { assert false; return }
+    assert accepted(x, cancel_body("91"))
+    assert perform_job(x, mut s, move job)?
+    assert s.service.resolved.is_empty()
+    let out = sent(x)?
+    assert out == ["91 -32800", "window/logMessage"]
+}
