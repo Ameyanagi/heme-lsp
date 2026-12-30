@@ -1,0 +1,148 @@
+namespace heme
+
+priv struct StreamProbe {
+    tokens: Vec<ProgressToken> = []
+    payloads: Vec<str> = []
+}
+
+priv fn receive_stream(mut state: StreamProbe, _workspace: Workspace, progress: ProgressParams<JsonValue>,
+    mut client: Client) {
+    state.tokens.push(progress.token.clone())
+    state.payloads.push(progress.value.raw.clone())
+    if progress.value.is_null() { client.log_message(.Info, "Received null") }
+}
+
+priv const STREAM_EVENT: str = r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":7,"value":null}}"#
+
+test "incoming progress is opt in, requires a unique token and value and never steals an editor reply" {
+    let s = Server.new(move StreamProbe {}, progress: .Some(receive_stream))
+    assert s.handle(STREAM_EVENT)?.is_empty()
+    let _ = s.handle(START)?
+    assert s.handle(STREAM_EVENT)?.is_empty()
+    let _ = s.handle(READY)?
+    let id = s.client.send_request_no_params("test/index")?
+    let _ = drain_client(mut s.client)?
+    let out = s.handle(STREAM_EVENT.replace(":7", ":1"))?
+    assert out.len() == 1 && s.client.is_pending(id)
+    assert s.service.tokens == [ProgressToken.Integer(1)] && s.service.payloads == ["null"]
+    for invalid in [
+        r#""token":7"#, r#""value":true"#, r#""token":true,"value":null"#,
+        r#""token":2147483648,"value":"hi""#, r#""token":7,"to\u006ben":"twice","value":null"#,
+        r#""token":7,"value":0,"value":1"#, r#""token":null,"value":0"#
+    ] {
+        assert s.handle(STREAM_EVENT.replace(r#""token":7,"value":null"#, invalid))?.is_empty()
+    }
+    assert s.service.payloads == ["null"]
+    let request = STREAM_EVENT.replace(r#""method""#, r#""id":4,"method""#)
+    assert error_code(s.handle(request)?)? == -32601
+    let _ = s.handle(STOP_NAMED)?
+    assert s.handle(STREAM_EVENT)?.is_empty() && s.service.tokens.len() == 1
+    let plain = editor_server("{}")?
+    assert plain.handle(STREAM_EVENT)?.is_empty()
+}
+
+@derive(std.Json)
+priv struct StreamRequest {
+    @std.Json(rename: "partialResultToken") token: ProgressToken
+}
+
+priv fn produce_stream(mut _state: StreamProbe, _workspace: Workspace, _params: CustomParams,
+    mut client: Client) -> CustomReply {
+    if client.partial_result_token().is_none() { return CustomReply.value("full") }
+    let names: Vec<str> = ["one", "二"]
+    if (try client.send_partial_result(move names)).is_err() { return CustomReply.error(-32803, "Busy") }
+    CustomReply.null()
+}
+
+test "test editor exchanges typed progress and custom partial results in both directions" {
+    let handlers = Handlers<StreamProbe> { progress: .Some(receive_stream) }
+    handlers.custom.request("test/stream", produce_stream)?
+    let c = TestClient.new(move Server.new(move StreamProbe {}, move handlers))?
+    let batch: Vec<i32> = [3, 1]
+    c.send_progress(.String("7"), move batch)?
+    assert c.state().tokens == [ProgressToken.String("7")] && c.state().payloads == ["[3,1]"]
+    let args = StreamRequest { token: .Integer(7) }
+    let _ = c.request("test/stream", args)?
+    let notes = c.messages()
+    assert notes.len() == 1 && notes[0].method == "$$/progress"
+    let progress = notes[0].params<ProgressParams<Vec<str>>>()?
+    assert progress.token == ProgressToken.Integer(7) && progress.value == ["one", "二"]
+    let result = c.request("test/stream", EmptyParams {})?
+    assert result.decode<str>()? == "full" && c.messages().is_empty()
+}
+
+test "request partial tokens expire, respect backpressure and never alias independent work" {
+    let s = editor_server(r#"{"window":{"workDoneProgress":true}}"#)?
+    let before = try s.client.send_partial_result(move "late")
+    assert before is .Err(.InvalidProgress)
+    let params = r#"{"workDoneToken":"7","partialResult\u0054oken":7}"#
+    let req = jsonrpc.Request { id: .Int(42), method: "textDocument/references", params: .Some(params) }
+    request_progress(req, mut s.client)
+    assert s.client.partial_result_token() == .Some(.Integer(7))
+    assert s.client.work_done_token() == .Some(.String("7"))
+    assert (try s.client.create_work_done_progress(.Integer(7))) is .Err(.InvalidProgress)
+    for _ in 0..MAX_CLIENT_MESSAGES { s.client.send_partial_result(move 1i32)? }
+    assert (try s.client.send_partial_result(move 2i32)) is .Err(.QueueFull)
+    assert s.client.request_progress.len() == MAX_CLIENT_MESSAGES
+    finish_request_progress(mut s.client)
+    assert s.client.partial_result_token().is_none()
+    assert drain_client(mut s.client)?.len() == MAX_CLIENT_MESSAGES
+    assert s.client.request_progress.is_empty()
+    let _ = s.client.create_work_done_progress(.Integer(7))?
+    request_progress(req, mut s.client)
+    assert s.client.partial_result_token().is_none()
+    finish_request_progress(mut s.client)
+    for invalid in ["2147483648", "1.5", "null", "true", r#"1,"partialResultToken":"duplicate""#] {
+        let raw = r#"{"partialResultToken":X}"#.replace("X", invalid)
+        let bad = jsonrpc.Request { id: .Int(1), method: "textDocument/references", params: .Some(move raw) }
+        request_progress(bad, mut s.client)
+        assert s.client.partial_result_token().is_none()
+        finish_request_progress(mut s.client)
+    }
+}
+
+test "generic progress API tags current tokens and ignores an independent token" {
+    let server = editor_server("{}")?
+    let params = r#"{"partialResultToken":"page","workDoneToken":7}"#
+    let request = jsonrpc.Request { id: .Int(5), method: "test/data", params: .Some(params) }
+    request_progress(request, mut server.client)
+    for token in [ProgressToken.String("page"), ProgressToken.String("7"), ProgressToken.Integer(7)] {
+        server.client.send_notification("$$/progress", ProgressParams<i32> { token: token.clone(), value: 1 })?
+    }
+    assert server.client.request_progress == [0u64, 2u64]
+}
+
+test "a request never hijacks server progress for automatic partial results" {
+    let handlers = pull_fixture()
+    handlers.pull.partial_batch_size = 1
+    let s = pull_ready(move handlers)?
+    s.client.work.insert(.String("shared"), .Ready)
+    let page = pull_more(PULL_ALL, r#""partialResultToken":"shared""#)
+    let single = s.handle(page)?
+    assert single.len() == 1 && s.client.work.contains(.String("shared"))
+    let report = std.json.Cursor.new(single[0]).field("result")?.decode<PullWorkspace>()?
+    assert report.items.len() > 0
+    let duplicate = pull_more(PULL_ALL, r#""workDoneToken":9,"partialResultToken":9"#)
+    assert s.handle(duplicate)?.len() == 1
+}
+
+test "automatic partial results respect the remaining message budget without losing items" {
+    let s = editor_server("{}")?
+    let params = r#"{"partialResultToken":7}"#
+    let req = jsonrpc.Request { id: .Int(1), method: "textDocument/semanticTokens/full", params: .Some(params) }
+    request_progress(req, mut s.client)
+    for _ in 0..MAX_CLIENT_MESSAGES - 3 { s.client.send_notification_no_params("test/busy")? }
+    let values = SemanticTokens { data: [] }
+    for _ in 0..10 { for v in [0u64, 1u64, 1u64, 0u64, 0u64] { values.data.push(v) } }
+    let stream = SemanticStream { limit: 1, token: .Some(.Integer(7)) }
+    let out = std.bytes.Bytes.new()
+    semantic_send_tokens(.Int(1), values, stream, mut out, mut s.client)
+    let notes = drain_client(mut s.client)?
+    assert notes.len() == MAX_CLIENT_MESSAGES
+    let count: u64 = 0
+    for i in MAX_CLIENT_MESSAGES - 3..MAX_CLIENT_MESSAGES {
+        let partial = std.json.Cursor.new(notes[i]).field("params")?.decode<ProgressParams<SemanticTokens>>()?
+        count += partial.value.data.len()
+    }
+    assert count == values.data.len()
+}

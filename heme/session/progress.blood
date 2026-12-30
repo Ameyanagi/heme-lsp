@@ -1,0 +1,76 @@
+namespace heme
+
+/// The wire shape of a progress notification. Each method specifies its own
+/// value type. Incoming progress preserves the payload as a single JsonValue.
+@derive(std.Json)
+pub struct ProgressParams<T> {
+    pub token: ProgressToken
+    pub value: T
+}
+
+priv fn progress_token(params: std.json.Cursor, name: str) -> Option<ProgressToken> from {} fails { std.json.Bad } {
+    let .Some(value) = unique_member(params, name)? else { return .None }
+    .Some(value.decode<ProgressToken>()?)
+}
+
+priv fn available_token(client: Client, fields: std.json.Cursor, name: str) -> Option<ProgressToken> from {} {
+    let .Some(token) = progress_token(fields, name) ?? .None else { return .None }
+    if token is .String(text) && text.len() > MAX_CLIENT_NAME_BYTES { return .None }
+    if client.work.contains(token) { return .None }
+    .Some(move token)
+}
+
+priv fn request_scoped(client: Client, token: ProgressToken) -> bool {
+    (client.request_token is .Some(work) && work == token) ||
+        (client.partial_token is .Some(partial) && partial == token)
+}
+
+/// A partial result is optional. With no token return the entire result in
+/// the ordinary reply. The token expires when the provider returns.
+pub fn Client.partial_result_token(client: Client) -> Option<ProgressToken> { client.partial_token.clone() }
+
+/// Queue one method-specific partial result. Once streaming, send every item
+/// this way and return an empty result of the method's required type.
+pub fn Client.send_partial_result<T: std.Json>(mut client: Client, move value: T) fails { ClientError } {
+    let .Some(token) = client.partial_result_token() else { fail .InvalidProgress }
+    let params = ProgressParams<T> { token: move token, value }
+    queue_progress(mut client, params)?
+}
+
+priv fn queue_progress<T: std.Json>(mut client: Client, params: ProgressParams<T>) fails { ClientError } {
+    let raw = client_value(client, params)?
+    let index = client.messages.len()
+    enqueue_client(mut client, "$$/progress", .Some(move raw), .None)?
+    if request_scoped(client, params.token) { client.request_progress.push(index) }
+}
+
+// A tiny preferred batch must not allocate one envelope per result. Coalesce
+// only as much as the remaining message budget requires, or send a single
+// ordinary reply if the token is unavailable or collides with existing work.
+priv fn partial_limit(client: Client, preferred: u64, items: u64, reserved: u64 = 0) -> u64 {
+    if preferred == 0 || items == 0 || client.partial_token.is_none() { return 0 }
+    let used = client.messages.len() + reserved
+    if used >= MAX_CLIENT_MESSAGES { return 0 }
+    let room = MAX_CLIENT_MESSAGES - used
+    std.num.max(preferred, 1 + (items - 1) / room)
+}
+
+// Automatic partial replies are already validated, including their token.
+// They are subject to the same cancellation rule as explicit provider output.
+priv fn emit_partial<T: std.Json>(mut client: Client, token: ProgressToken, move value: T) {
+    let params = ProgressParams<T> { token: token.clone(), value }
+    client.request_progress.push(client.messages.len())
+    emit_client(mut client, "$$/progress", params)
+}
+
+priv fn receive_progress<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    let .Some(callback) = server.handlers.progress else { return }
+    let .Some(raw) = note.params else { return }
+    let fields = std.json.Cursor.new(raw)
+    let .Some(token) = progress_token(fields, "token") ?? .None else { return }
+    let .Ok(payload) = try required_member(fields, "value") else { return }
+    let .Ok(value) = try payload.decode<JsonValue>() else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
+    callback(mut server.service, workspace, ProgressParams<JsonValue> { token: move token, value: move value }, mut client)
+}
