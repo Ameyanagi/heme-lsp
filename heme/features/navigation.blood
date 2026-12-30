@@ -78,15 +78,56 @@ pub struct CompletionItemOptions {
     @std.Json(rename: "labelDetailsSupport", omit_empty: true) pub label_details: Option<bool> = .None
 }
 
-@derive(Copy)
+/// The presentation choices available to both ordinary providers and read
+/// workers. These describe the editor, independently of which methods the
+/// server offers. Heme adapts results even when a provider ignores them.
+@derive(Copy, Eq, Show)
+pub struct ReadSupport {
+    pub hover_markdown: bool = false
+    pub hierarchical_symbols: bool = false
+    pub symbol_tags: bool = false
+    pub symbol_label: bool = false
+    pub definition_links: bool = false
+    pub declaration_links: bool = false
+    pub type_definition_links: bool = false
+    pub implementation_links: bool = false
+    priv symbols: ValueSet = ValueSet {}
+}
+
+/// The kind Heme sends for this outline entry, including the fallback
+/// for editors that do not recognize a newer symbol kind.
+pub fn ReadSupport.symbol_kind(support: ReadSupport, kind: SymbolKind) -> SymbolKind {
+    if has_kind(support.symbols, symbol_number(kind)) { kind } else { legacy_symbol(kind) }
+}
+
+priv fn read_support(text: std.json.Cursor) -> ReadSupport {
+    let result = ReadSupport {
+        definition_links: feature_flag(text, "definition", "linkSupport")
+        declaration_links: feature_flag(text, "declaration", "linkSupport")
+        type_definition_links: feature_flag(text, "typeDefinition", "linkSupport")
+        implementation_links: feature_flag(text, "implementation", "linkSupport")
+    }
+    if (optional_member(text, "hover") ?? .None) is .Some(hover) {
+        result.hover_markdown = prefers_markdown(hover, "contentFormat") ?? false
+    }
+    if (optional_member(text, "documentSymbol") ?? .None) is .Some(options) {
+        result.hierarchical_symbols = client_flag(options, "hierarchicalDocumentSymbolSupport")
+        result.symbol_label = client_flag(options, "labelSupport")
+        if (optional_member(options, "symbolKind") ?? .None) is .Some(kinds) {
+            result.symbols = value_set(kinds) ?? ValueSet {}
+        }
+        if (optional_member(options, "tagSupport") ?? .None) is .Some(tags) {
+            result.symbol_tags = has_kind(value_set(tags) ?? ValueSet {}, 1)
+        }
+    }
+    result
+}
+
 priv struct Presentation {
     document_changes: bool = false
     prepare_rename: bool = false
     ranges_formatting: bool = false
-    hierarchical: bool = false
-    symbols: ValueSet = ValueSet {}
-    symbol_tags: bool = false
-    symbol_label: bool = false
+    reads: ReadSupport = ReadSupport {}
     items: ValueSet = ValueSet {}
     completion: CompletionSupport = CompletionSupport {}
     diagnostics: DiagnosticSupport = DiagnosticSupport {}
@@ -105,25 +146,12 @@ priv fn presentation(raw: [u8]) -> Presentation fails { std.json.Bad } {
     result.prepare_rename = rename_support(caps).prepare
     let .Some(text) = optional_member(caps, "textDocument") ?? .None else { return result }
     result.ranges_formatting = feature_flag(text, "rangeFormatting", "rangesSupport")
+    result.reads = read_support(text)
     if (text.opt_field("publishDiagnostics") ?? .None) is .Some(options) {
         result.diagnostics = diagnostic_support(options)
     }
     result.diagnostics.markdown = diagnostic_markdown(caps)
     result.pull = pull_support(result.diagnostics, text.opt_field("diagnostic") ?? .None)
-    if (text.opt_field("documentSymbol") ?? .None) is .Some(options) {
-        if (options.opt_field("hierarchicalDocumentSymbolSupport") ?? .None) is .Some(flag) {
-            result.hierarchical = flag.as_bool() ?? false
-        }
-        if (options.opt_field("symbolKind") ?? .None) is .Some(kinds) {
-            result.symbols = value_set(kinds) ?? ValueSet {}
-        }
-        if (options.opt_field("tagSupport") ?? .None) is .Some(tags) {
-            result.symbol_tags = has_kind(value_set(tags) ?? ValueSet {}, 1)
-        }
-        if (options.opt_field("labelSupport") ?? .None) is .Some(flag) {
-            result.symbol_label = flag.as_bool() ?? false
-        }
-    }
     if (optional_member(text, "completion") ?? .None) is .Some(options) {
         result.completion = completion_support(options)
         if (optional_member(options, "completionItemKind") ?? .None) is .Some(kinds) {
@@ -191,14 +219,14 @@ priv fn adapt_deprecation(mut symbol: DocumentSymbol, supported: bool) {
     symbol.deprecated = if obsolete && !supported { .Some(true) } else { .None }
 }
 
-priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, prefs: Presentation, depth: u64) -> bool {
+priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, prefs: ReadSupport, depth: u64) -> bool {
     if symbols.is_empty() { return true }
     if depth >= 64 { return false }
     for i in 0..symbols.len() {
         let span = symbols[i].range
         let selected = symbols[i].selection_range
         if symbols[i].name.trim().is_empty() || !span.contains_range(selected) { return false }
-        if !has_kind(prefs.symbols, symbol_number(symbols[i].kind)) { symbols[i].kind = legacy_symbol(symbols[i].kind) }
+        symbols[i].kind = prefs.symbol_kind(symbols[i].kind)
         adapt_deprecation(mut symbols[i], prefs.symbol_tags)
         if !adapt_symbols(mut symbols[i].children, prefs, depth + 1) { return false }
     }
@@ -291,13 +319,13 @@ priv fn send_symbols<T: std.Json + std.Storable>(id: jsonrpc.Id, move symbols: V
     jsonrpc.encode_result_into(id, batch, mut out)
 }
 
-priv fn encode_symbols(id: jsonrpc.Id, move answer: Answer<Vec<DocumentSymbol>>, doc: Document, prefs: Presentation,
+priv fn encode_symbols(id: jsonrpc.Id, move answer: Answer<Vec<DocumentSymbol>>, doc: Document, prefs: ReadSupport,
     batch_size: u64, mut out: std.bytes.Bytes, mut client: Client) {
     match move answer {
         .Value(symbols) => {
             if !adapt_symbols(mut symbols, prefs, 0) || !valid_symbol_ranges(doc, symbols) {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid document symbols", mut out)
-            } else if prefs.hierarchical {
+            } else if prefs.hierarchical_symbols {
                 send_symbols(id, move symbols, batch_size, mut out, mut client)
             } else {
                 let flat: Vec<SymbolInformation> = []

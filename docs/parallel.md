@@ -1,6 +1,6 @@
 # Parallel reads
 
-By default every callback runs on one thread, in arrival order. A slow hover then delays the next edit. `heme_concurrent.serve_registered` moves hovers and document symbols to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
+By default every callback runs on one thread, in arrival order. A slow hover or navigation query then delays the next edit. `heme_concurrent.serve_registered` moves read-only document queries (`hover`, `document_symbols`, `definition`, `references`, `document_highlight`, `declaration`, `type_definition` and `implementation`) to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
 
 Use it when an answer needs only the text of one document and can take more than a few milliseconds. For answers that need a provider's index, see [indexed reads](indexed-reads.md). For fast providers `heme_concurrent.serve_stdio` is simpler.
 
@@ -21,7 +21,15 @@ fn hover(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.Hover> {
     .Value(heme.Hover { text: "${before.char_count()} characters before the cursor" })
 }
 
-fn reads() -> heme.Reads { heme.Reads { hover: .Some(hover) } }
+fn highlights(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    let .Some(line) = ctx.document.line(at.line) else { return .Value([]) }
+    let .Some(span) = ctx.document.line_range(at.line, 0, line.len()) else { return .Value([]) }
+    .Value([heme.DocumentHighlight { range: span, kind: .Some(.Read) }])
+}
+
+fn reads() -> heme.Reads {
+    heme.Reads { hover: .Some(hover), document_highlight: .Some(highlights) }
+}
 
 // Shared by main and the tests.
 fn server() -> heme.Server<State> fails { heme.RegistrationError } {
@@ -78,6 +86,8 @@ test "hover counts the characters before the cursor" {
     let at = editor.open_at("untitled:a", "text", "水🔬|unit")?
     let hover = editor.hover("untitled:a", at)?.get()?
     assert hover.contents.value == "2 characters before the cursor"
+    let marks = editor.document_highlight("untitled:a", at)?.get()?
+    assert marks.len() == 1 && marks[0].kind == .Some(.Read)
 }
 ```
 
@@ -111,9 +121,28 @@ Blood cannot stop a running thread. A provider that does not poll `ctx.is_cancel
 
 ## Choosing a provider
 
-Hover and document symbols can run in parallel. For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics and handlers that change service state stay on the service thread.
+These eight read-only providers can run on worker threads via `heme.Reads` (or with a shared index via [`heme.SnapshotReads<I>`](indexed-reads.md)):
 
-Parallel outlines follow the editor’s preferences for nesting, symbol kinds and deprecation tags. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches](symbols.md) or progress. A provider label works with either.
+| Field in `Reads` | LSP method | Callback arguments after `ReadContext` | Result |
+| --- | --- | --- | --- |
+| `hover` | `textDocument/hover` | `Position` | `Answer<Hover>` |
+| `document_symbols` | `textDocument/documentSymbol` | *(none)* | `Answer<Vec<DocumentSymbol>>` |
+| `definition` | `textDocument/definition` | `Position` | `Answer<GotoResult>` |
+| `references` | `textDocument/references` | `ReferenceParams` | `Answer<Vec<Location>>` |
+| `document_highlight` | `textDocument/documentHighlight` | `Position` | `Answer<Vec<DocumentHighlight>>` |
+| `declaration` | `textDocument/declaration` | `Position` | `Answer<GotoResult>` |
+| `type_definition` | `textDocument/typeDefinition` | `Position` | `Answer<GotoResult>` |
+| `implementation` | `textDocument/implementation` | `Position` | `Answer<GotoResult>` |
+
+For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics, edits and handlers that change service state stay on the service thread.
+
+`ctx.support` holds the same `heme.ReadSupport` as `client.support().reads` in ordinary callbacks. Use `ctx.support.hover_markdown` to skip expensive Markdown formatting or `ctx.support.definition_links` to decide whether to compute an origin range. Heme still adapts the result if you always supply both forms. The worker gets these choices with its snapshot, without parsing capability JSON.
+
+Parallel outlines follow the editor's preferences for nesting, symbol kinds and deprecation tags. Check `ctx.support.hierarchical_symbols` or ask `ctx.support.symbol_kind(.Struct)` which kind the editor will see. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches](symbols.md) or progress. A provider label works with either.
+
+Parallel goto methods (`definition`, `declaration`, `type_definition` and `implementation`) negotiate each method's `linkSupport` independently and downgrade `.Links` to selection locations when unsupported, just like `Handlers` and `Handlers.structure`. Dynamic registration in `Handlers.dynamic_providers` works with all eight providers.
+
+Heme validates `origin_selection_range`, document highlights, document symbols and any target in `ctx.document` against `ctx.document`'s exact scalar boundaries. Because workers intentionally do not copy `Documents`, targets pointing to other URIs are checked structurally (non-blank URI, valid range ordering and `target_range` containing `target_selection_range`), matching closed-file targets in `Handlers`. Inline hosts (`TestClient`, `Server.handle` and `Server.serve_stdio`) apply the same validation rules so tests and workers agree.
 
 ## Other hosts
 

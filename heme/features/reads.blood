@@ -5,6 +5,8 @@ namespace heme
 @derive(Copy)
 pub struct ReadContext {
     pub document: view Document
+    /// The editor preferences captured when this request was admitted.
+    pub support: ReadSupport = ReadSupport {}
     priv runtime: Option<view CallbackRuntime> = .None
 }
 
@@ -19,10 +21,15 @@ pub fn ReadContext.is_cancelled(ctx: ReadContext) -> bool {
 /// Providers that need nothing but one document. The parallel entry points of
 /// heme_concurrent compute them on worker threads. Every other host runs them
 /// inline.
-@derive(Copy)
 pub struct Reads {
     pub hover: Option<fn(ReadContext, Position) -> Answer<Hover>> = .None
     pub document_symbols: Option<fn(ReadContext) -> Answer<Vec<DocumentSymbol>>> = .None
+    pub definition: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub references: Option<fn(ReadContext, ReferenceParams) -> Answer<Vec<Location>>> = .None
+    pub document_highlight: Option<fn(ReadContext, Position) -> Answer<Vec<DocumentHighlight>>> = .None
+    pub declaration: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub type_definition: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub implementation: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
 }
 
 // Validation, capability negotiation and routing need only the methods.
@@ -31,10 +38,30 @@ pub struct Reads {
 priv struct ReadMethods {
     hover: bool = false
     document_symbols: bool = false
+    definition: bool = false
+    references: bool = false
+    document_highlight: bool = false
+    declaration: bool = false
+    type_definition: bool = false
+    implementation: bool = false
+}
+
+priv fn has_any_read(methods: ReadMethods) -> bool {
+    methods.hover || methods.document_symbols || methods.definition || methods.references ||
+        methods.document_highlight || methods.declaration || methods.type_definition || methods.implementation
 }
 
 priv fn read_methods(reads: Reads) -> ReadMethods {
-    ReadMethods { hover: reads.hover.is_some(), document_symbols: reads.document_symbols.is_some() }
+    ReadMethods {
+        hover: reads.hover.is_some()
+        document_symbols: reads.document_symbols.is_some()
+        definition: reads.definition.is_some()
+        references: reads.references.is_some()
+        document_highlight: reads.document_highlight.is_some()
+        declaration: reads.declaration.is_some()
+        type_definition: reads.type_definition.is_some()
+        implementation: reads.implementation.is_some()
+    }
 }
 
 priv fn effective_reads<S: std.Storable>(server: Server<S>) -> ReadMethods {
@@ -62,17 +89,31 @@ pub enum ReadsError {
 pub fn Server.register_reads<S: std.Storable>(mut server: Server<S>, reads: fn() -> Reads) fails { ReadsError } {
     if !(server.phase is .New) { fail .Started }
     let current = effective_reads(server)
-    if current.hover || current.document_symbols { fail .AlreadyRegistered }
+    if has_any_read(current) { fail .AlreadyRegistered }
     let table = reads()
     check_read_methods(server.handlers, read_methods(table))?
-    server.reads = table
+    server.reads = move table
 }
 
 priv fn check_read_methods<S>(handlers: Handlers<S>, methods: ReadMethods) fails { ReadsError } {
-    if !methods.hover && !methods.document_symbols { fail .Empty }
+    if !has_any_read(methods) { fail .Empty }
     if methods.hover && handlers.hover.is_some() { fail .Duplicate("textDocument/hover") }
     if methods.document_symbols && handlers.document_symbols.is_some() {
         fail .Duplicate("textDocument/documentSymbol")
+    }
+    if methods.definition && handlers.definition.is_some() { fail .Duplicate("textDocument/definition") }
+    if methods.references && handlers.references.is_some() { fail .Duplicate("textDocument/references") }
+    if methods.document_highlight && handlers.structure.document_highlight.is_some() {
+        fail .Duplicate("textDocument/documentHighlight")
+    }
+    if methods.declaration && handlers.structure.declaration.is_some() {
+        fail .Duplicate("textDocument/declaration")
+    }
+    if methods.type_definition && handlers.structure.type_definition.is_some() {
+        fail .Duplicate("textDocument/typeDefinition")
+    }
+    if methods.implementation && handlers.structure.implementation.is_some() {
+        fail .Duplicate("textDocument/implementation")
     }
 }
 
@@ -81,15 +122,33 @@ priv fn check_read_methods<S>(handlers: Handlers<S>, methods: ReadMethods) fails
 /// supplied the reads.
 pub fn Server.require_reads<S: std.Storable>(server: Server<S>) fails { ReadsError } {
     if !(server.phase is .New) { fail .Started }
-    if server.reads.hover.is_none() && server.reads.document_symbols.is_none() { fail .Empty }
+    if !has_any_read(read_methods(server.reads)) { fail .Empty }
 }
 
 @derive(Copy)
-priv enum ReadMethod { Hover, Symbols }
+priv enum ReadMethod {
+    Hover
+    Symbols
+    Definition
+    References
+    DocumentHighlight
+    Declaration
+    TypeDefinition
+    Implementation
+}
 
 // A validated request, without the function that answers it.
 @derive(Copy)
-priv enum ReadCall { Hover { at: Position }, Symbols }
+priv enum ReadCall {
+    Hover { at: Position }
+    Symbols
+    Definition { at: Position }
+    References { params: ReferenceParams }
+    DocumentHighlight { at: Position }
+    Declaration { at: Position }
+    TypeDefinition { at: Position }
+    Implementation { at: Position }
+}
 
 @derive(Copy)
 priv struct ReadPlan { document: view Document, call: ReadCall }
@@ -98,6 +157,12 @@ priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
     match method {
         "textDocument/hover" => if reads.hover { .Some(.Hover) } else { .None },
         "textDocument/documentSymbol" => if reads.document_symbols { .Some(.Symbols) } else { .None },
+        "textDocument/definition" => if reads.definition { .Some(.Definition) } else { .None },
+        "textDocument/references" => if reads.references { .Some(.References) } else { .None },
+        "textDocument/documentHighlight" => if reads.document_highlight { .Some(.DocumentHighlight) } else { .None },
+        "textDocument/declaration" => if reads.declaration { .Some(.Declaration) } else { .None },
+        "textDocument/typeDefinition" => if reads.type_definition { .Some(.TypeDefinition) } else { .None },
+        "textDocument/implementation" => if reads.implementation { .Some(.Implementation) } else { .None },
         _ => .None,
     }
 }
@@ -107,32 +172,68 @@ priv fn plan_read(documents: Documents, method: ReadMethod, req: jsonrpc.Request
     -> Option<ReadPlan> from { documents } fails { std.json.Bad } {
     let params = std.json.Cursor.new(raw_params(req.params))
     let .Some(uri) = query_uri(params, req.id, mut out)? else { return .None }
-    match method {
-        .Symbols => {
-            let .Some(document) = query_target(documents, uri, req.id, mut out) else { return .None }
-            .Some(ReadPlan { document, call: .Symbols })
-        },
-        .Hover => {
-            let at = required_member(params, "position")?.decode<Position>()?
-            let .Some(target) = query_point(documents, uri, at, req.id, mut out) else { return .None }
-            .Some(ReadPlan { document: target.document, call: .Hover(target.point.position) })
-        },
+    if method is .Symbols {
+        let .Some(document) = query_target(documents, uri, req.id, mut out) else { return .None }
+        return .Some(ReadPlan { document, call: .Symbols })
     }
+    let at = required_member(params, "position")?.decode<Position>()?
+    let include = if method is .References { reference_include(params)? } else { false }
+    let .Some(target) = query_point(documents, uri, at, req.id, mut out) else { return .None }
+    let point = target.point.position
+    let call: ReadCall = match method {
+        .Hover => .Hover(point),
+        .Definition => .Definition(point),
+        .References => .References(ReferenceParams { position: point, include_declaration: include }),
+        .DocumentHighlight => .DocumentHighlight(point),
+        .Declaration => .Declaration(point),
+        .TypeDefinition => .TypeDefinition(point),
+        .Implementation => .Implementation(point),
+        .Symbols => .Symbols,
+    }
+    .Some(ReadPlan { document: target.document, call })
 }
 
 // Inline hosts and workers share this. It always writes exactly one response.
-priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadContext, markdown: bool,
-    prefs: Presentation, mut out: std.bytes.Bytes) {
+priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadContext, mut out: std.bytes.Bytes) {
+    let targets = TargetDocs.Single(ctx.document)
     match call {
         .Hover(at) => if reads.hover is .Some(run) {
-            encode_hover(id, run(ctx, at), ctx.document, markdown, mut out)
+            encode_hover(id, run(ctx, at), ctx.document, ctx.support.hover_markdown, mut out)
             return
         },
         .Symbols => if reads.document_symbols is .Some(run) {
             // A read returns a single response and has no session for partial notifications.
             let answer = run(ctx)
             let symbols = std.mem.replace(mut answer, .Empty)
-            encode_symbols(id, move symbols, ctx.document, prefs, 0, mut out, mut Client {})
+            encode_symbols(id, move symbols, ctx.document, ctx.support, 0, mut out, mut Client {})
+            return
+        },
+        .Definition(at) => if reads.definition is .Some(run) {
+            let answer = run(ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.definition_links, mut out)
+            return
+        },
+        .References(params) => if reads.references is .Some(run) {
+            encode_references(id, run(ctx, params), targets, mut out)
+            return
+        },
+        .DocumentHighlight(at) => if reads.document_highlight is .Some(run) {
+            encode_highlights(id, run(ctx, at), ctx.document, mut out)
+            return
+        },
+        .Declaration(at) => if reads.declaration is .Some(run) {
+            let answer = run(ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.declaration_links, mut out)
+            return
+        },
+        .TypeDefinition(at) => if reads.type_definition is .Some(run) {
+            let answer = run(ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.type_definition_links, mut out)
+            return
+        },
+        .Implementation(at) => if reads.implementation is .Some(run) {
+            let answer = run(ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.implementation_links, mut out)
             return
         },
     }
@@ -145,10 +246,10 @@ priv fn inline_read<S: std.Storable>(server: Server<S>, method: ReadMethod, req:
     let .Some(plan) = plan_read(server.documents, method, req, mut out)? else { return }
     if server.snapshot_reads.inline is .Some(run) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
-        run(server.service, workspace, plan.call, req.id, plan.document, server.markdown, server.presentation,
+        run(server.service, workspace, plan.call, req.id, plan.document, server.presentation.reads,
             runtime, mut out)
         return
     }
-    let ctx = ReadContext { document: plan.document, runtime }
-    answer_read(server.reads, plan.call, req.id, ctx, server.markdown, server.presentation, mut out)
+    let ctx = ReadContext { document: plan.document, runtime, support: server.presentation.reads }
+    answer_read(server.reads, plan.call, req.id, ctx, mut out)
 }

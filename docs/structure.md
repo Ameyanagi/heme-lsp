@@ -6,6 +6,8 @@ The top-level `definition` handler uses the same `Answer<GotoResult>` as declara
 
 `references` takes `ReferenceParams` after the document context. The `position` is resolved against the current document. `include_declaration` defaults to false in the test editor. A call such as `client.references(uri, position: point, include_declaration: true)?` requests both uses and declarations.
 
+Read-only navigation providers (`definition`, `references`, `document_highlight`, `declaration`, `type_definition` and `implementation`) can also run on worker threads via [parallel reads](parallel.md) or [indexed reads](indexed-reads.md) when they do not mutate service state or talk to `Client`.
+
 ## Expand a selection
 
 This example offers the caret, then its line and then the document. The callback receives all requested positions in the original order, including duplicate carets. Heme resolves the positions before calling the service.

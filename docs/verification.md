@@ -96,6 +96,8 @@ on every input. For all 17 valid combinations it inspects the initialization
 reply and exercises the registered providers through a serial test client.
 The [cross-file model](../heme/execution/snapshot_model_tests.blood) checks 105 states and 325 transitions. Two hovers can share an index or straddle an edit to a dependency. The model compares the exact dependency observed, build count, live and cached indexes, cancellation and late returns. It rejects using the latest index on an older request and dropping a cancelled worker's pin before return.
 
+The [parallel navigation matrix](../verification/checked_reads_tests.blood) exercises 144 combinations across `definition`, `references`, `document_highlight`, `declaration`, `type_definition` and `implementation`, covering `Handlers`, `Reads`, `SnapshotReads<I>`, duplicate conflicts, work-done refusal, dynamic registration, `linkSupport` negotiation and `include_declaration`. The [parallel indexed navigation model](../heme/execution/navigation_model_tests.blood) explores 577 states and 2,205 transitions with dynamically registered `definition` (`linkSupport: true`), static `references` (`includeDeclaration` false/true), a target-file edit, shared snapshot reuse, cancellation and dynamic unregistration. Its negative controls reject dropping `linkSupport`, ignoring `includeDeclaration` and observing a newer target revision.
+
 The [parallel fixture](../tests/cancellation/parallel.blood) exercises actual workers.
 
 The [action tag and help matrix](../verification/action_presentation_tests.blood)
@@ -131,6 +133,8 @@ The [direct round-trip model](../heme/features/roundtrip_model_tests.blood) chec
 The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks the actual queue with a controlled clock. Two requests share a queue of two replies. The first expires at tick two and the second can wait indefinitely. A reply that enters before the deadline wins even if the service runs late. The graph has 608 states and 1,792 transitions. A separate liveness proof requires both the clock and service to keep advancing. Removing either assumption produces a counterexample.
 
 The [progress matrix](../verification/work_done_tests.blood) requires all 30 eligible providers to be advertised when requested, verifies both ways of attaching options and checks that editors restricted to a boolean keep their boolean. These 33 obligations and the diagnostic format matrix run with the model suite but remain separate from the graph totals.
+
+The [read preferences matrix](../verification/read_support_tests.blood) crosses all 16 combinations of location link support with four hover, outline and completion profiles. It compares the initialization callback with a read provider and the actual encoded hover, including escaped duplicate keys and malformed options.
 
 ## Testing a language service
 

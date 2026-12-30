@@ -1,0 +1,368 @@
+namespace heme
+
+// Bounded state-transition model for parallel indexed navigation:
+// - `definition` is dynamically registered (Pending -> Active -> Removed) and
+//   the editor advertises `definition.linkSupport = true`.
+// - `references` is statically active and exercised with both
+//   `includeDeclaration: false` and `includeDeclaration: true`.
+// - Target file `file:///defs` edits once (v1 -> v2) while reads may be
+//   waiting, running, draining after cancellation, or finishing after
+//   dynamic unregistration.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum NavReg { Pending, Active, Removed }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum NavPhase { Absent, Waiting, Running, Draining, Cancelled, Answered }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct NavSlot {
+    phase: NavPhase = .Absent
+    version: u8 = 0
+    // For definition: true when wire response kept LocationLink.
+    // For references: true when includeDeclaration was true (2 locations vs 1).
+    detail: bool = false
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct NavView {
+    reg: NavReg = .Pending
+    version: u8 = 1
+    rejected_inactive: bool = false
+    def_req: NavSlot = NavSlot {}
+    ref_req: NavSlot = NavSlot {}
+    builds: u8 = 0
+    active: u8 = 0
+    cached: u8 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum NavTurn {
+    AckInstall
+    Unregister
+    ProbeInactive
+    AskDef
+    AskRef { include_decl: bool }
+    Edit
+    Start
+    Cancel { id: u64 }
+    Return { id: u64 }
+    Observe
+}
+
+priv fn nav_slot(s: NavView, id: u64) -> NavSlot {
+    if id == 1 { s.def_req } else { s.ref_req }
+}
+
+priv fn nav_set_slot(mut s: NavView, id: u64, slot: NavSlot) {
+    if id == 1 { s.def_req = slot } else { s.ref_req = slot }
+}
+
+@derive(Copy)
+priv struct NavModel {}
+
+impl verify.Named<NavTurn> for NavModel {
+    fn action_name(_m: Self, turn: NavTurn) -> str { "$turn" }
+}
+
+impl verify.Model<NavView, NavTurn> for NavModel {
+    fn init(_m: Self, mut out: Vec<NavView>) { out.push(NavView {}) }
+
+    fn actions(_m: Self, s: NavView, mut out: Vec<NavTurn>) {
+        if s.reg is .Pending {
+            if !s.rejected_inactive { out.push(.ProbeInactive) }
+            out.push(.AckInstall)
+            return
+        }
+        if s.reg is .Active && s.def_req.phase is .Absent { out.push(.AskDef) }
+        if s.reg is .Active && !(s.def_req.phase is .Absent) { out.push(.Unregister) }
+        if s.reg is .Removed && !s.rejected_inactive { out.push(.ProbeInactive) }
+        if !(s.def_req.phase is .Absent) && s.ref_req.phase is .Absent {
+            out.push(.AskRef(false))
+            out.push(.AskRef(true))
+        }
+        if s.version == 1 { out.push(.Edit) }
+        if s.def_req.phase is .Waiting || s.ref_req.phase is .Waiting { out.push(.Start) }
+        for id in [1u64, 2] {
+            let slot = nav_slot(s, id)
+            if slot.phase is .Waiting | .Running { out.push(.Cancel(id)) }
+            if slot.phase is .Running | .Draining { out.push(.Return(id)) }
+        }
+        out.push(.Observe)
+    }
+
+    fn step(_m: Self, s: NavView, action: NavTurn) -> Option<NavView> {
+        let next = s
+        match action {
+            .AckInstall => {
+                next.reg = .Active
+                next.rejected_inactive = false
+            },
+            .Unregister => {
+                next.reg = .Removed
+                next.rejected_inactive = false
+            },
+            .ProbeInactive => {
+                next.rejected_inactive = true
+            },
+            .AskDef => {
+                next.def_req = NavSlot { phase: .Waiting, version: s.version, detail: true }
+            },
+            .AskRef(include_decl) => {
+                next.ref_req = NavSlot { phase: .Waiting, version: s.version, detail: include_decl }
+            },
+            .Edit => { next.version = 2 },
+            .Start => {
+                if s.def_req.phase is .Waiting { next.def_req.phase = .Running }
+                else { next.ref_req.phase = .Running }
+            },
+            .Cancel(id) => {
+                let slot = nav_slot(s, id)
+                slot.phase = if slot.phase is .Waiting { NavPhase.Cancelled } else { NavPhase.Draining }
+                nav_set_slot(mut next, id, slot)
+            },
+            .Return(id) => {
+                let slot = nav_slot(s, id)
+                slot.phase = if slot.phase is .Draining { NavPhase.Cancelled } else { NavPhase.Answered }
+                nav_set_slot(mut next, id, slot)
+            },
+            .Observe => (),
+        }
+        next.builds = 0
+        next.active = 0
+        next.cached = 0
+        let newest = std.num.max(next.def_req.version, next.ref_req.version)
+        for version in [1u8, 2] {
+            if next.def_req.version != version && next.ref_req.version != version { continue }
+            next.builds += 1
+            let held = false
+            for slot in [next.def_req, next.ref_req] {
+                if slot.version == version && slot.phase is .Waiting | .Running | .Draining { held = true }
+            }
+            if held { next.active += 1 } else if version == newest { next.cached = 1 }
+        }
+        .Some(next)
+    }
+}
+
+priv struct NavHistory {
+    turns: Vec<NavTurn> = []
+    drop_link_support: bool = false
+    ignore_include_decl: bool = false
+    read_latest: bool = false
+}
+
+priv fn observe_nav(history: NavHistory) -> NavView fails { ProtocolError, RegistrationError, ClientError, std.json.Bad } {
+    let caps = r#"{"textDocument":{"definition":{"dynamicRegistration":true,"linkSupport":true}}}"#
+    let s = Server.checked_with_snapshot(
+        move SnapNavProbe { fixed_bytes: .Some(100) },
+        analyze: .Some(snap_nav_analyze),
+        removed: .Some(snap_nav_removed),
+        dynamic_providers: [.Definition],
+    )?
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("file:///defs", "old"))?
+    let _ = s.handle(open_msg("file:///use", "file:///defs"))?
+    // Queue dynamic registration for definition (id 1); editor has not acked yet.
+    if s.client.register_provider("dyn.def", .Definition)? != 1 { return NavView { version: 0 } }
+    let _ = drain_client(mut s.client)?
+
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2, waiting: 2 })
+    defer close_snap_rig(move rig)
+    let seen = NavView {}
+    let wrong = NavView { version: 0 }
+
+    for turn in history.turns {
+        match turn {
+            .AckInstall => {
+                if !snap_accept(rig, ALLOW_FIRST) || settle_snap_nav(mut rig, mut s)? != 1 { return wrong }
+                if !s.client.registration_active("dyn.def") { return wrong }
+                seen.reg = .Active
+                seen.rejected_inactive = false
+            },
+            .Unregister => {
+                if s.client.unregister_provider("dyn.def")? != 2 { return wrong }
+                let _ = drain_client(mut s.client)?
+                if !snap_accept(rig, r#"{"jsonrpc":"2.0","id":2,"result":null}"#) ||
+                    settle_snap_nav(mut rig, mut s)? != 1 { return wrong }
+                if s.client.registration_active("dyn.def") { return wrong }
+                seen.reg = .Removed
+                seen.rejected_inactive = false
+            },
+            .ProbeInactive => {
+                let req = snap_nav_msg("99", "textDocument/definition", "file:///use")
+                if !snap_accept(rig, req) || settle_snap_nav(mut rig, mut s)? != 1 { return wrong }
+                if sent(rig.x.execution)? != ["99 -32601"] { return wrong }
+                seen.rejected_inactive = true
+            },
+            .AskDef => {
+                let req = snap_nav_msg("1", "textDocument/definition", "file:///use")
+                if !snap_accept(rig, req) || settle_snap_nav(mut rig, mut s)? != 1 { return wrong }
+                let epoch = rig.x.execution.traffic.with { mut t => {
+                    for job in t.reads.waiting {
+                        if job.id != jsonrpc.Id.Int(1) { continue }
+                        for entry in t.reads.indexes {
+                            if job.index_handle == .Some(entry.handle) { return entry.revision }
+                        }
+                    }
+                    0u64
+                } }
+                if epoch < 2 { return wrong }
+                seen.def_req = NavSlot { phase: .Waiting, version: (epoch - 1).to_u8(), detail: true }
+            },
+            .AskRef(include_decl) => {
+                let flag = if include_decl { "true" } else { "false" }
+                let req = snap_nav_msg("2", "textDocument/references", "file:///use",
+                    r#","context":{"includeDeclaration":FLAG}"#.replace("FLAG", flag))
+                if !snap_accept(rig, req) || settle_snap_nav(mut rig, mut s)? != 1 { return wrong }
+                let epoch = rig.x.execution.traffic.with { mut t => {
+                    for job in t.reads.waiting {
+                        if job.id != jsonrpc.Id.Int(2) { continue }
+                        for entry in t.reads.indexes {
+                            if job.index_handle == .Some(entry.handle) { return entry.revision }
+                        }
+                    }
+                    0u64
+                } }
+                if epoch < 2 { return wrong }
+                seen.ref_req = NavSlot { phase: .Waiting, version: (epoch - 1).to_u8(), detail: include_decl }
+            },
+            .Edit => {
+                if !snap_accept(rig, change_msg("file:///defs", 2, "longer")) ||
+                    settle_snap_nav(mut rig, mut s)? != 1 { return wrong }
+                if s.documents.version("file:///defs") != .Some(2) { return wrong }
+                seen.version = 2
+            },
+            .Start => {
+                if !begin_snap(mut rig) { return wrong }
+                let i = rig.taken.len_linear() - 1
+                let .Int(id) = rig.taken[i].job.id else { return wrong }
+                let .Some(index) = rig.taken[i].snapshot else { return wrong }
+                let epoch = index.with { snapshot => snapshot.epoch }
+                if epoch < 2 { return wrong }
+                let slot = nav_slot(seen, id.to_u64())
+                slot.phase = .Running
+                slot.version = (epoch - 1).to_u8()
+                nav_set_slot(mut seen, id.to_u64(), slot)
+            },
+            .Cancel(id) => {
+                if !snap_accept(rig, cancel_body("$id")) || sent(rig.x.execution)? != ["$id -32800"] { return wrong }
+                let slot = nav_slot(seen, id)
+                slot.phase = .Cancelled
+                if taken_index(rig, id) is .Some(i) {
+                    if !rig.x.execution.read_flags[rig.taken[i].slot].is_cancelled() { return wrong }
+                    slot.phase = .Draining
+                }
+                nav_set_slot(mut seen, id, slot)
+            },
+            .Return(id) => {
+                let .Some(i) = taken_index(rig, id) else { return wrong }
+                let slot = nav_slot(seen, id)
+                finish_snap_nav(mut rig, i)
+                let replies = snap_bodies(rig)
+                if slot.phase is .Draining {
+                    if !replies.is_empty() { return wrong }
+                    slot.phase = .Cancelled
+                } else {
+                    if replies.len() != 1 { return wrong }
+                    let reply = std.json.Cursor.new(replies[0])
+                    if reply.field("id")?.as_u64()? != id { return wrong }
+                    if id == 1 {
+                        let first = reply.field("result")?.index(0)?
+                        let is_link = first.get_field("targetUri")?.is_some()
+                        let target = if is_link { first.field("targetUri")?.as_str()? }
+                            else { first.field("uri")?.as_str()? }
+                        slot.version = match target { "file:///defs#e2" => 1u8, "file:///defs#e3" => 2u8, _ => 0u8 }
+                        slot.detail = is_link && !history.drop_link_support
+                        if history.read_latest { slot.version = seen.version }
+                    } else {
+                        let locations = reply.field("result")?.decode<Vec<Location>>()?
+                        if locations.len() == 2 {
+                            slot.version = match locations[0].uri {
+                                "file:///defs#e2" => 1u8, "file:///defs#e3" => 2u8, _ => 0u8
+                            }
+                            slot.detail = !history.ignore_include_decl
+                        } else if locations.len() == 1 && locations[0].uri == "file:///use" {
+                            slot.detail = false
+                        } else {
+                            return wrong
+                        }
+                        if history.read_latest { slot.version = seen.version }
+                    }
+                    slot.phase = .Answered
+                }
+                nav_set_slot(mut seen, id, slot)
+            },
+            .Observe => (),
+        }
+        if rig.x.execution.load().output_messages != 0 { return wrong }
+    }
+    let load = rig.x.snapshot_load()
+    if load.active_bytes != load.active * 100 || load.cached_bytes != load.cached * 100 { return wrong }
+    let reads = rig.x.execution.read_load()
+    if reads.snapshots != (if load.active == 0 { 0u64 } else { 1u64 }) { return wrong }
+    seen.active = load.active.to_u8()
+    seen.cached = load.cached.to_u8()
+    seen.builds = s.service.builds.load(.Relaxed).to_u8()
+    seen
+}
+
+impl verify.Sut<NavView, NavTurn> for NavHistory {
+    fn reset(mut h: Self) { h.turns.clear() }
+    fn apply(mut h: Self, turn: NavTurn) fails { verify.Refused } { h.turns.push(turn) }
+    fn observe(h: Self) -> NavView {
+        let result: Option<NavView> = try observe_nav(h)
+        result ?? NavView { version: 0 }
+    }
+}
+
+pub fn parallel_navigation_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<NavModel, NavView, NavTurn>(NavModel {})
+    let space = spec.explore(.{ name: "parallel indexed navigation", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 577 && space.generated_edges() == 2205
+    let h = NavHistory {}
+    let report = heme_verify.replay_graph("parallel indexed navigation", spec, space, mut h, [
+        ("inactive definition rejected before registration without building", { s, a, t =>
+            s.reg is .Pending && a is .ProbeInactive && t.rejected_inactive && t.builds == 0 }),
+        ("definition and references share one snapshot build", { s, a, t =>
+            s.def_req.phase is .Running && a is .AskRef(_) && t.builds == 1 }),
+        ("idle snapshot reused across definition and references", { s, a, t =>
+            s.def_req.phase is .Answered && a is .AskRef(_) && t.builds == 1 }),
+        ("definition returns LocationLink from old revision after edit", { s, a, t =>
+            a == .Return(1) && s.version == 2 && t.def_req.phase is .Answered && t.def_req.version == 1 && t.def_req.detail }),
+        ("admitted definition finishes after dynamic unregistration", { s, a, t =>
+            a == .Return(1) && s.reg is .Removed && t.def_req.phase is .Answered && t.def_req.detail }),
+        ("unregistered definition rejected while admitted read runs", { s, a, t =>
+            s.reg is .Removed && s.def_req.phase is .Running && a is .ProbeInactive && t.rejected_inactive }),
+        ("references honors includeDeclaration false on worker", { _s, a, t =>
+            a == .Return(2) && t.ref_req.phase is .Answered && !t.ref_req.detail }),
+        ("references honors includeDeclaration true on worker", { _s, a, t =>
+            a == .Return(2) && t.ref_req.phase is .Answered && t.ref_req.detail }),
+        ("two revisions coexist across definition and references", { _s, a, t =>
+            a is .AskRef(_) && t.active == 2 }),
+        ("cancelled running definition keeps pin until late return", { _s, a, t =>
+            a == .Cancel(1) && t.def_req.phase is .Draining && t.active >= 1 }),
+        ("cancelled waiting navigation read releases pin", { s, a, t =>
+            (a == .Cancel(1) && s.def_req.phase is .Waiting && t.active == 0) ||
+            (a == .Cancel(2) && s.ref_req.phase is .Waiting && t.active < s.active) }),
+    ])
+    // Negative controls: dropping linkSupport, ignoring includeDeclaration, or reading latest version.
+    h.drop_link_support = true
+    let bad_link = spec.try_conform(space, mut h, .{ name: "drop definition linkSupport" })
+    verify.breaks("drop definition linkSupport", bad_link, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    h.drop_link_support = false
+    h.ignore_include_decl = true
+    let bad_refs = spec.try_conform(space, mut h, .{ name: "ignore references includeDeclaration" })
+    verify.breaks("ignore references includeDeclaration", bad_refs, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    h.ignore_include_decl = false
+    h.read_latest = true
+    let bad_rev = spec.try_conform(space, mut h, .{ name: "navigation worker reads latest revision" })
+    verify.breaks("navigation worker reads latest revision", bad_rev, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "parallel indexed navigation preserves dynamic gating, linkSupport, includeDeclaration and revisions" {
+    let _ = parallel_navigation_coverage()
+}

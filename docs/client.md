@@ -70,6 +70,8 @@ priv fn hover(mut _state: Notes, ctx: heme.Context, at: heme.Position, mut clien
 
 `client.support()` returns the negotiated [ClientFeatures](../heme/session/client_support.blood). The named helpers also check support when called. Missing, malformed and ambiguous flags grant no support. Each request returns `i64 fails { heme.ClientError }`.
 
+For presentation choices, check `client.support().reads`. Its `hover_markdown` flag follows the editor's preferred hover format. The four location methods use separate `definition_links`, `declaration_links`, `type_definition_links` and `implementation_links` flags. Outlines expose `hierarchical_symbols`, `symbol_tags`, `symbol_label` and `symbol_kind(kind)`. [Read providers](parallel.md#choosing-a-provider) get the same choices through `ctx.support`. Completion documentation and snippet insertion have independent `client.support().completion_markdown` and `client.support().completion_snippets` flags.
+
 | Request on `client` | Editor capability | Success on `reply` |
 | --- | --- | --- |
 | `configuration(move items)` | `workspace.configuration` | `configuration<T>(index)?` decodes the requested setting. A null item returns `.None` |

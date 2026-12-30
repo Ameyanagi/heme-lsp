@@ -210,7 +210,7 @@ test "a cancellation while the snapshot is copied drops the read" {
         let .Run(_) = next_job(rig.x) else { assert false; return }
         if cancelled { assert accepted(rig.x, cancel_body("1")) }
         let job = ReadJob {
-            id: .Int(1), call: .Symbols, revision: doc.revision, markdown: false, prefs: Presentation {}
+            id: .Int(1), call: .Symbols, revision: doc.revision, support: ReadSupport {}
         }
         submit_read(rig.x, move job, Shared.new(doc.to_owned()), snapshot_size(doc))
         assert !rig.x.load().running && rig.x.read_load().waiting == (if cancelled { 0u64 } else { 1u64 })
@@ -690,4 +690,200 @@ test "document symbol range validation uses the provider revision across serial,
             }
         }
     }
+}
+
+priv fn rich_nav_goto(ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    let text = ctx.document.text()
+    if text == "error" { return Answer.error_with_data(-32001, "No nav", "retry") }
+    if text == "bad range" {
+        return .Value(.Location(ctx.document.location(Range { start: pos(0, 0), end: pos(0, 99) })))
+    }
+    if text == "bad split" {
+        return .Value(.Location(ctx.document.location(Range { start: pos(0, 0), end: pos(0, 1) })))
+    }
+    let .Some(whole) = ctx.document.range(0, text.len()) else { return .Empty }
+    let sel = Range { start: at, end: at }
+    let link = ctx.document.location_link(whole, sel)
+    link.origin_selection_range = .Some(sel)
+    .Value(.Links([move link]))
+}
+
+priv fn rich_nav_references(ctx: ReadContext, params: ReferenceParams) -> Answer<Vec<Location>> {
+    let text = ctx.document.text()
+    if text == "error" { return Answer.error_with_data(-32001, "No refs", "retry") }
+    if text == "bad range" {
+        return .Value([ctx.document.location(Range { start: pos(0, 0), end: pos(0, 99) })])
+    }
+    let found: Vec<Location> = [ctx.document.location(Range { start: params.position, end: params.position })]
+    if params.include_declaration {
+        if ctx.document.range(0, text.len()) is .Some(whole) { found.push(ctx.document.location(whole)) }
+    }
+    .Value(move found)
+}
+
+priv fn rich_nav_highlights(ctx: ReadContext, at: Position) -> Answer<Vec<DocumentHighlight>> {
+    let text = ctx.document.text()
+    if text == "error" { return Answer.error_with_data(-32001, "No marks", "retry") }
+    if text == "bad range" {
+        return .Value([DocumentHighlight { range: Range { start: pos(0, 0), end: pos(0, 99) } }])
+    }
+    let .Some(whole) = ctx.document.range(0, text.len()) else { return .Value([]) }
+    .Value([
+        DocumentHighlight { range: whole, kind: .Some(.Write) },
+        DocumentHighlight { range: Range { start: at, end: at }, kind: .Some(.Read) },
+    ])
+}
+
+priv fn rich_nav_reads() -> Reads {
+    Reads {
+        definition: .Some(rich_nav_goto)
+        references: .Some(rich_nav_references)
+        document_highlight: .Some(rich_nav_highlights)
+        declaration: .Some(rich_nav_goto)
+        type_definition: .Some(rich_nav_goto)
+        implementation: .Some(rich_nav_goto)
+    }
+}
+
+priv fn nav_req(id: str, method: str, extra: str = "") -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"METHOD","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}EXTRA}}"#
+        .replace("ID", id).replace("METHOD", method).replace("EXTRA", extra)
+}
+
+priv fn nav_requests() -> Vec<str> {
+    let ref_false = r#","context":{"includeDeclaration":false}"#
+    let ref_true = r#","context":{"includeDeclaration":true}"#
+    [
+        nav_req("1", "textDocument/definition"),
+        nav_req("2", "textDocument/references", ref_false),
+        nav_req("3", "textDocument/references", ref_true),
+        nav_req("4", "textDocument/documentHighlight"),
+        nav_req("5", "textDocument/declaration"),
+        nav_req("6", "textDocument/typeDefinition"),
+        nav_req("7", "textDocument/implementation"),
+        // Invalid parameters, unopened, malformed context, bad tokens.
+        nav_req("8", "textDocument/references"),
+        nav_req("9", "textDocument/references", r#","context":{"includeDeclaration":"yes"}"#),
+        nav_req("10", "textDocument/references", r#","context":{"includeDeclaration":true,"include\u0044eclaration":false}"#),
+        nav_req("11", "textDocument/definition").replace("untitled:a", "untitled:missing"),
+        nav_req("12", "textDocument/definition").replace(r#""line":0"#, r#""line":9"#),
+        nav_req("13", "textDocument/documentHighlight").replace(r#""textDocument":"#, r#""workDoneToken":false,"textDocument":"#),
+        nav_req("14", "textDocument/implementation").replace(r#""position":{"#, r#""pos\u0069tion":{"line":0,"character":0},"position":{"#),
+    ]
+}
+
+priv fn nav_replies_to(mut rig: Rig, mut server: Server<Probe>, body: str) -> Vec<str> fails { ProtocolError } {
+    let _ = accepted(rig.x, body)
+    let _ = settle_service(mut rig, mut server)?
+    while begin(mut rig) { finish(mut rig, 0, 0, rich_nav_reads()) }
+    bodies(rig.x)
+}
+
+@tag("native")
+test "workers, inline reads and ordinary handlers send identical navigation replies" {
+    let partial = r#"{"textDocument":{"definition":{"linkSupport":true},"typeDefinition":{"linkSupport":true}}}"#
+    let full = r#"{"textDocument":{"definition":{"linkSupport":true},"declaration":{"linkSupport":true},"typeDefinition":{"linkSupport":true},"implementation":{"linkSupport":true}}}"#
+    for offered in ["{}", partial, full] {
+        let handlers = Handlers<Probe> {
+            definition: .Some({ mut _s, ctx, at, mut _c => rich_nav_goto(ReadContext { document: ctx.document }, at) })
+            references: .Some({ mut _s, ctx, p, mut _c => rich_nav_references(ReadContext { document: ctx.document }, p) })
+            structure: .{
+                document_highlight: .Some({ mut _s, ctx, at, mut _c => rich_nav_highlights(ReadContext { document: ctx.document }, at) })
+                declaration: .Some({ mut _s, ctx, at, mut _c => rich_nav_goto(ReadContext { document: ctx.document }, at) })
+                type_definition: .Some({ mut _s, ctx, at, mut _c => rich_nav_goto(ReadContext { document: ctx.document }, at) })
+                implementation: .Some({ mut _s, ctx, at, mut _c => rich_nav_goto(ReadContext { document: ctx.document }, at) })
+            }
+        }
+        let ordinary = Server.new(move Probe {}, move handlers)
+        let inline = Server.checked_with_reads(move Probe {}, rich_nav_reads, move Handlers<Probe> {})?
+        let pooled = Server.checked_with_reads(move Probe {}, rich_nav_reads, move Handlers<Probe> {})?
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+
+        let script: Vec<str> = [START.replace("{}", offered), READY.clone()]
+        for text in ["one", "🔬 two", "bad range", "", "error"] {
+            let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"TEXT"}}}"#
+            script.push(open.replace("TEXT", text))
+            for req in nav_requests() { script.push(req.clone()) }
+            script.push(r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:a"}}}"#)
+        }
+        // Invalidated document awaiting full update.
+        script.push(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"x"}}}"#)
+        script.push(change_body(2, "y").replace(r#"{"text":"y"}"#, "7"))
+        for req in nav_requests() { script.push(req.clone()) }
+
+        let checked = 0u64
+        for body in script {
+            let want = [bytes.to_str() ?? "" for bytes in ordinary.handle(body)?]
+            let direct = [bytes.to_str() ?? "" for bytes in inline.handle(body)?]
+            assert direct == want
+            assert nav_replies_to(mut rig, mut pooled, body)? == want
+            checked += want.len()
+        }
+        assert checked > 70 && rig.x.read_load().snapshots == 0
+    }
+}
+
+@tag("native")
+test "navigation workers validate against captured revision, report missing providers and honor dynamic gating" {
+    // Missing providers on the worker thread answer -32603 for every new ReadCall variant.
+    let s0 = Server.checked_with_reads(move Probe {}, rich_nav_reads, move Handlers<Probe> {})?
+    let _ = s0.handle(START)?
+    let _ = s0.handle(READY)?
+    let _ = s0.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"abc"}}}"#)?
+    let rig0 = new_rig(ReadLimits {})
+    defer close_rig(move rig0)
+    for req in [
+        nav_req("1", "textDocument/definition"),
+        nav_req("2", "textDocument/references", r#","context":{"includeDeclaration":false}"#),
+        nav_req("3", "textDocument/documentHighlight"),
+        nav_req("4", "textDocument/declaration"),
+        nav_req("5", "textDocument/typeDefinition"),
+        nav_req("6", "textDocument/implementation"),
+    ] { assert accepted(rig0.x, req) }
+    assert settle_service(mut rig0, mut s0)? == 6
+    while begin(mut rig0) { finish(mut rig0, 0, 0, Reads {}) }
+    assert sent(rig0.x)? == ["1 -32603", "2 -32603", "3 -32603", "4 -32603", "5 -32603", "6 -32603"]
+
+    // Admitted navigation read validates against revision 1 ("ab") even after revision 2 ("🔬") commits.
+    let s1 = Server.checked_with_reads(move Probe {}, rich_nav_reads, move Handlers<Probe> {})?
+    let _ = s1.handle(START)?
+    let _ = s1.handle(READY)?
+    let _ = s1.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"ab"}}}"#)?
+    let rig1 = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig1)
+    assert accepted(rig1.x, nav_req("1", "textDocument/documentHighlight"))
+    assert accepted(rig1.x, change_body(2, "🔬"))
+    assert settle_service(mut rig1, mut s1)? == 2 && begin(mut rig1)
+    // Highlight spans 0..2 from rev 1 ("ab"), which is still valid on rev 1.
+    finish(mut rig1, 0, 0, rich_nav_reads())
+    let out1 = bodies(rig1.x)
+    assert out1.len() == 1 && std.json.Cursor.new(out1[0]).get_field("error")?.is_none()
+
+    // Dynamic gating on a navigation worker read.
+    let dyn_caps = r#"{"textDocument":{"definition":{"dynamicRegistration":true,"linkSupport":true}}}"#
+    let s2 = Server.checked_with_reads(move Probe {}, rich_nav_reads, dynamic_providers: [.Definition])?
+    let _ = s2.handle(START.replace("{}", dyn_caps))?
+    let _ = s2.handle(READY)?
+    let _ = s2.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"hello"}}}"#)?
+    let rig2 = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig2)
+    assert s2.client.register_provider("dyn-def", .Definition)? == 1
+    let _ = drain_client(mut s2.client)?
+    assert accepted(rig2.x, nav_req("10", "textDocument/definition"))
+    assert settle_service(mut rig2, mut s2)? == 1 && !begin(mut rig2)
+    assert sent(rig2.x)? == ["10 -32601"]
+    assert accepted(rig2.x, ALLOW_FIRST) && accepted(rig2.x, nav_req("11", "textDocument/definition"))
+    assert settle_service(mut rig2, mut s2)? == 2 && begin(mut rig2)
+    assert s2.client.unregister_provider("dyn-def")? == 2
+    let _ = drain_client(mut s2.client)?
+    assert accepted(rig2.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#) && accepted(rig2.x, nav_req("12", "textDocument/definition"))
+    assert settle_service(mut rig2, mut s2)? == 2 && rig2.x.read_load().waiting == 0
+    finish(mut rig2, 0, 0, rich_nav_reads())
+    let replies = bodies(rig2.x)
+    assert replies.len() == 2
+    assert std.json.Cursor.new(replies[0]).field("error")?.field("code")?.as_i64()? == -32601
+    let ok_res = std.json.Cursor.new(replies[1]).field("result")?.index(0)?
+    assert ok_res.field("targetUri")?.as_str()? == "untitled:a"
+    assert rig2.x.read_load().snapshot_bytes == 0
 }

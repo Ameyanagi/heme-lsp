@@ -1,23 +1,32 @@
 # Share a provider index with parallel reads
 
-Use `Server.checked_with_snapshot` for an expensive hover or outline that depends on
-an analysis index. The service thread chooses the index at the request's turn,
+Use `Server.checked_with_snapshot` for an expensive hover, outline or read-only
+navigation query (`definition`, `references`, `document_highlight`,
+`declaration`, `type_definition` and `implementation`) that depends on an
+analysis index. The service thread chooses the index at the request's turn,
 after all preceding edits. A later edit can update the service while a worker
-still reads the earlier index. Two requests for the same revision can share it.
+still reads the earlier index. Two requests for the same revision—even for
+different methods—can share it.
 
 For a read that only needs the current document, use [ordinary parallel reads](parallel.md).
 Keep a callback that changes the service or talks to the editor in `Handlers`.
 
-## A hover that refers to another file
+## Cross-file hover, definition and references
 
 Each line of the example document names an open file. Hovering over a line
-shows the line count in that file. The lookup here is deliberately cheap so
-the example can focus on when to share and replace the index.
+shows the line count in that file, jumping to definition follows the link,
+and finding references lists every open document that points to it. The lookup
+here is deliberately cheap so the example can focus on when to share and
+replace the index.
 
 ```blood
 namespace catalog
 
-struct Counts { lines: Map<str, u64> = Map.new<str, u64>() }
+struct Counts {
+    lines: Map<str, u64> = Map.new<str, u64>()
+    first_lines: Map<str, heme.Range> = Map.new<str, heme.Range>()
+    links: Map<str, (str, heme.Range)> = Map.new<str, (str, heme.Range)>()
+}
 
 struct State {
     index: Counts = Counts {}
@@ -27,14 +36,25 @@ struct State {
 
 fn remember(mut s: State, ctx: heme.Context, mut _client: heme.Client) {
     let uri = ctx.document.uri().to_owned()
-    if !s.index.lines.contains(uri) { s.bytes += uri.len() + 128 }
-    s.index.lines.insert(move uri, ctx.document.line_count())
+    if !s.index.lines.contains(uri) { s.bytes += uri.len() + 256 }
+    s.index.lines.insert(uri.clone(), ctx.document.line_count())
+    if ctx.document.line(0) is .Some(first) &&
+        ctx.document.line_range(0, 0, first.len()) is .Some(span) {
+        s.index.first_lines.insert(uri.clone(), span)
+        if first.starts_with("file:///") {
+            s.index.links.insert(move uri, (first.to_owned(), span))
+        } else {
+            let _ = s.index.links.remove(uri)
+        }
+    }
     s.revision += 1
 }
 
 fn forget(mut s: State, _workspace: heme.Workspace, uri: str, _reason: heme.Removal, mut _client: heme.Client) {
     if s.index.lines.remove(uri).is_some() {
-        s.bytes -= uri.len() + 128
+        let _ = s.index.first_lines.remove(uri)
+        let _ = s.index.links.remove(uri)
+        s.bytes -= uri.len() + 256
         s.revision += 1
     }
 }
@@ -43,6 +63,37 @@ fn lookup(counts: Counts, ctx: heme.ReadContext, at: heme.Position) -> heme.Answ
     let .Some(uri) = ctx.document.line(at.line) else { return .Empty }
     let .Some(lines) = counts.lines.lookup(uri) else { return .Empty }
     .Value(heme.Hover { text: "$lines lines" })
+}
+
+fn jump(counts: Counts, ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.GotoResult> {
+    let .Some(uri) = ctx.document.line(at.line) else { return .Empty }
+    let .Some(target) = counts.first_lines.lookup(uri) else { return .Empty }
+    let origin = ctx.document.line_range(at.line, 0, uri.len())
+    .Value(.Links([heme.LocationLink {
+        origin_selection_range: origin
+        target_uri: uri.to_owned()
+        target_range: target
+        target_selection_range: target
+    }]))
+}
+
+fn find_refs(counts: Counts, ctx: heme.ReadContext, params: heme.ReferenceParams)
+    -> heme.Answer<Vec<heme.Location>> {
+    let .Some(target) = ctx.document.line(params.position.line) else { return .Value([]) }
+    let found: Vec<heme.Location> = []
+    if params.include_declaration {
+        if counts.first_lines.lookup(target) is .Some(span) {
+            found.push(heme.Location { uri: target.to_owned(), range: span })
+        }
+    }
+    let sources = counts.links.keys_view()
+    let targets = counts.links.values_view()
+    for i in 0..sources.len() {
+        if targets[i].0 == target {
+            found.push(heme.Location { uri: sources[i].clone(), range: targets[i].1 })
+        }
+    }
+    .Value(move found)
 }
 
 impl heme.ReadSnapshot<Counts> for State {
@@ -58,7 +109,13 @@ impl heme.ReadSnapshot<Counts> for State {
         visit(s.index)
     }
 
-    fn reads() -> heme.SnapshotReads<Counts> { heme.SnapshotReads { hover: .Some(lookup) } }
+    fn reads() -> heme.SnapshotReads<Counts> {
+        heme.SnapshotReads {
+            hover: .Some(lookup)
+            definition: .Some(jump)
+            references: .Some(find_refs)
+        }
+    }
 }
 
 fn server() -> heme.Server<State> fails { heme.RegistrationError } {
@@ -89,24 +146,50 @@ at most once. Its default implementation calls `build_snapshot`.
 ```blood
 namespace catalog
 
-test "an edit to the referenced document changes hover in the original one" {
+test "an edit to the referenced document changes hover, definition and references" {
     let app = server()?
     app.require_snapshot_reads()?
-    let editor = heme.TestClient.new(move app)?
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true}}}"#
+    let editor = heme.TestClient.with_options(move app, capabilities_json: .Some(caps))?
     let uri = "file:///links"
     let target = "file:///chapter"
     let at = heme.Position { line: 0, character: 0 }
     editor.open(uri, "links", target)?
     assert editor.hover(uri, at)?.is_none()
+    assert editor.definition(uri, at)?.is_none()
     editor.open(target, "text", "one\ntwo")?
     assert editor.hover(uri, at)?.get()?.contents.value == "2 lines"
-    editor.replace(target, "one\ntwo\nthree")?
+    let jump = editor.definition(uri, at)?.get()?
+    assert jump is .Links(items) && items.len() == 1 && items[0].target_uri == target &&
+        items[0].target_range.end.character == 3
+    assert editor.references(uri, position: at)?.get()?.len() == 1
+    assert editor.references(uri, position: at, include_declaration: true)?.get()?.len() == 2
+    editor.replace(target, "chapter one\ntwo\nthree")?
     assert editor.hover(uri, at)?.get()?.contents.value == "3 lines"
+    let moved = editor.definition(uri, at)?.get()?
+    assert moved is .Links(items) && items[0].target_range.end.character == 11
     editor.close(target)?
     assert editor.hover(uri, at)?.is_none()
+    assert editor.definition(uri, at)?.is_none()
     editor.shutdown()?
 }
 ```
+
+## Supported providers and validation boundary
+
+`SnapshotReads<I>` accepts the same eight read-only providers as
+[`Reads`](parallel.md#choosing-a-provider): `hover`, `document_symbols`,
+`definition`, `references`, `document_highlight`, `declaration`,
+`type_definition` and `implementation`. Each callback receives the borrowed
+snapshot `I` before `ReadContext` and its method parameters.
+
+Because workers never copy `Documents`, Heme checks `origin_selection_range`,
+highlights, document symbols and any location targeting `ctx.document` against
+`ctx.document`'s exact scalar boundaries. Targets in other URIs are checked
+for non-blank URIs, valid range bounds and `target_range` containing
+`target_selection_range`, matching closed-file targets in `Handlers`. Derive
+stored target ranges from `Document` helpers during `analyze` and drop entries
+in `removed` on both `.Closed` and `.Invalidated`.
 
 ## Choose a key
 

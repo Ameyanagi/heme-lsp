@@ -310,3 +310,144 @@ test "a duplex snapshot host reads each dependency at the requesting hover's tur
         assert by_id.lookup("second") == .Some("notes:e3:new#b2")
     }
 }
+
+// Indexed parallel navigation over real threads and Duplex transport.
+priv struct NavConnService {
+    epoch: u64 = 0
+    defs: Map<str, str> = Map.new<str, str>()
+    builds: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+}
+
+priv fn nav_conn_analyze(mut s: NavConnService, ctx: heme.Context, mut _client: heme.Client) {
+    s.epoch += 1
+    s.defs.insert(ctx.document.uri().to_owned(), ctx.document.text().to_owned())
+}
+
+priv fn nav_conn_goto(index: ConnIndex, ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.GotoResult> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let target = ctx.document.text()
+    let .Some(body) = index.defs.get_view(target) else { return .Empty }
+    let full = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: body.len() } }
+    let sel = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: std.num.min(body.len(), 2) } }
+    .Value(.Links([heme.LocationLink {
+        origin_selection_range: .Some(heme.Range { start: at, end: at })
+        target_uri: "$target#e${index.epoch}:$body#b${index.build_id}"
+        target_range: full
+        target_selection_range: sel
+    }]))
+}
+
+priv fn nav_conn_refs(index: ConnIndex, ctx: heme.ReadContext, params: heme.ReferenceParams) -> heme.Answer<Vec<heme.Location>> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let target = ctx.document.text()
+    let .Some(body) = index.defs.get_view(target) else { return .Value([]) }
+    let out: Vec<heme.Location> = []
+    if params.include_declaration {
+        out.push(heme.Location {
+            uri: "$target#e${index.epoch}:$body#b${index.build_id}"
+            range: heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: body.len() } }
+        })
+    }
+    out.push(ctx.document.location(heme.Range { start: params.position, end: params.position }))
+    .Value(move out)
+}
+
+priv fn nav_conn_marks(index: ConnIndex, ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let .Some(body) = index.defs.get_view(ctx.document.text()) else { return .Value([]) }
+    let len = std.num.min(body.len(), ctx.document.text().len())
+    let .Some(span) = ctx.document.range(0, len) else { return .Value([]) }
+    .Value([
+        heme.DocumentHighlight { range: span, kind: .Some(.Read) },
+        heme.DocumentHighlight { range: heme.Range { start: at, end: at }, kind: .Some(.Text) },
+    ])
+}
+
+impl heme.ReadSnapshot<ConnIndex> for NavConnService {
+    fn snapshot_key(s: Self, _doc: heme.Document, _w: heme.Workspace) -> Option<heme.SnapshotKey> {
+        let bytes = 64u64
+        for v in s.defs.values_view() { bytes += v.len() }
+        .Some(heme.SnapshotKey { scope: 0, revision: s.epoch, bytes })
+    }
+
+    fn build_snapshot(s: Self, _doc: heme.Document, _w: heme.Workspace) -> Option<ConnIndex> {
+        let build_id = s.builds.fetch_add(1, .Relaxed) + 1
+        .Some(ConnIndex { conn: "nav", epoch: s.epoch, build_id, defs: s.defs.clone() })
+    }
+
+    fn reads() -> heme.SnapshotReads<ConnIndex> {
+        heme.SnapshotReads {
+            definition: .Some(nav_conn_goto)
+            references: .Some(nav_conn_refs)
+            document_highlight: .Some(nav_conn_marks)
+            declaration: .Some(nav_conn_goto)
+            type_definition: .Some(nav_conn_goto)
+            implementation: .Some(nav_conn_goto)
+        }
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "a duplex snapshot host shares builds across navigation methods and isolates cross-file edits" {
+    provide { std.tasks.PoolTasks } {
+        let (host, editor) = Duplex.pair(53)
+        defer Duplex.close(move host)
+        defer Duplex.close(move editor)
+        let s = heme.Server.checked_with_snapshot(move NavConnService {}, analyze: .Some(nav_conn_analyze))?
+        let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"textDocument":{"definition":{"linkSupport":true},"typeDefinition":{"linkSupport":true}}}}}"#
+        let (code, answers) = scope {
+            let peer = fork {
+                defer editor.close_write()
+                let buf = std.bytes.Bytes.new()
+                editor.write_all(heme.frame(init))?
+                let _ = duplex_recv_frame(editor, mut buf, 4000 * MS)?
+                editor.write_all(heme.frame(INITIALIZED))?
+                for (uri, text) in [("file:///def", "old"), ("file:///use", "file:///def")] {
+                    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"URI","languageId":"notes","text":"TEXT","version":1}}}"#
+                    editor.write_all(heme.frame(open.replace("URI", uri).replace("TEXT", text)))?
+                }
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":"def1","method":"textDocument/definition","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0}}}"#))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":"ref1","method":"textDocument/references","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}}}"#))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":"mark1","method":"textDocument/documentHighlight","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0}}}"#))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":"decl1","method":"textDocument/declaration","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0}}}"#))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///def","version":2},"contentChanges":[{"text":"newer"}]}}"#))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":"tdef2","method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0}}}"#))?
+                editor.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":"imp2","method":"textDocument/implementation","params":{"textDocument":{"uri":"file:///use"},"position":{"line":0,"character":0}}}"#))?
+                let replies: Vec<str> = []
+                for _ in 0..6 {
+                    let .Some(msg) = duplex_recv_frame(editor, mut buf, 4000 * MS)? else {
+                        fail std.sys.io(.TimedOut, "snapshot navigation")
+                    }
+                    replies.push(move msg)
+                }
+                editor.write_all(heme.frame(SHUTDOWN_TWO))?
+                let _ = duplex_recv_frame(editor, mut buf, 4000 * MS)?
+                editor.write_all(heme.frame(EXIT))?
+                replies
+            }
+            let status = provide { Transport.Duplex(host) } {
+                serve_transport_snapshot(mut s, ParallelOptions { reads: heme.ReadLimits { workers: 2 } }) ?? 9u8
+            }
+            (status, peer.join())
+        }
+        assert code == 0
+        let by_id = Map.new<str, str>()
+        for answer in answers? {
+            let msg = std.json.Cursor.new(answer)
+            by_id.insert(msg.field("id")?.as_str()?, answer.clone())
+        }
+        // Epoch 2 reads all share build #1.
+        assert std.json.Cursor.new(by_id.lookup("def1") ?? "").field("result")?.index(0)?.field("targetUri")?.as_str()? == "file:///def#e2:old#b1"
+        let ref1 = std.json.Cursor.new(by_id.lookup("ref1") ?? "").field("result")?
+        assert ref1.index(0)?.field("uri")?.as_str()? == "file:///def#e2:old#b1"
+        assert ref1.index(1)?.field("uri")?.as_str()? == "file:///use"
+        assert std.json.Cursor.new(by_id.lookup("mark1") ?? "").field("result")?.index(0)?.field("range")?.field("end")?.field("character")?.as_u64()? == 3
+        let decl1 = std.json.Cursor.new(by_id.lookup("decl1") ?? "").field("result")?.index(0)?
+        assert decl1.field("uri")?.as_str()? == "file:///def#e2:old#b1" && decl1.get_field("targetUri")?.is_none()
+        // Epoch 3 reads share build #2.
+        assert std.json.Cursor.new(by_id.lookup("tdef2") ?? "").field("result")?.index(0)?.field("targetUri")?.as_str()? == "file:///def#e3:newer#b2"
+        let imp2 = std.json.Cursor.new(by_id.lookup("imp2") ?? "").field("result")?.index(0)?
+        assert imp2.field("uri")?.as_str()? == "file:///def#e3:newer#b2" && imp2.get_field("targetUri")?.is_none()
+    }
+}

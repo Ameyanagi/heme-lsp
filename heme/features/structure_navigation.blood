@@ -78,10 +78,33 @@ priv fn structure_range(doc: Document, range: Range) -> bool {
         advance_endpoint(mut cursor, doc, range.end).is_some()
 }
 
-priv fn structure_target(docs: Documents, uri: str, range: Range, selection: Option<Range>) -> bool {
-    if uri.trim_view().is_empty() || docs.needs_refresh(uri) || !range.valid() { return false }
+// Target document views shared by service-thread handlers (which have the full
+// open overlay) and isolated/indexed read providers (which have only the
+// requesting document snapshot and intentionally never copy Documents).
+@derive(Copy)
+priv enum TargetDocs {
+    Workspace { docs: view Documents }
+    Single { doc: view Document }
+}
+
+priv fn target_needs_refresh(targets: TargetDocs, uri: str) -> bool {
+    match targets {
+        .Workspace(docs) => docs.needs_refresh(uri),
+        .Single(_) => false,
+    }
+}
+
+priv fn target_document(targets: TargetDocs, uri: str) -> Option<view Document> from { targets } {
+    match targets {
+        .Workspace(docs) => docs.get(uri),
+        .Single(doc) => if doc.uri == uri { .Some(doc) } else { .None },
+    }
+}
+
+priv fn structure_target_in(targets: TargetDocs, uri: str, range: Range, selection: Option<Range>) -> bool {
+    if uri.trim_view().is_empty() || target_needs_refresh(targets, uri) || !range.valid() { return false }
     if selection is .Some(inner) && !range.contains_range(inner) { return false }
-    let .Some(doc) = docs.get(uri) else { return true }
+    let .Some(doc) = target_document(targets, uri) else { return true }
     let cursor = EditCursor {}
     if advance_endpoint(mut cursor, doc, range.start).is_none() { return false }
     if selection is .Some(inner) {
@@ -91,18 +114,22 @@ priv fn structure_target(docs: Documents, uri: str, range: Range, selection: Opt
     advance_endpoint(mut cursor, doc, range.end).is_some()
 }
 
+priv fn structure_target(docs: Documents, uri: str, range: Range, selection: Option<Range>) -> bool {
+    structure_target_in(.Workspace(docs), uri, range, selection)
+}
+
 // Most providers list references in document order. Validate every run
 // against one snapshot and reuse the previous position while scanning.
-priv fn valid_locations(docs: Documents, locations: [Location]) -> bool {
+priv fn valid_locations_in(targets: TargetDocs, locations: [Location]) -> bool {
     let i: u64 = 0
     while i < locations.len() {
         let uri = locations[i].uri
-        if uri.trim_view().is_empty() || docs.needs_refresh(uri) { return false }
+        if uri.trim_view().is_empty() || target_needs_refresh(targets, uri) { return false }
         let start = i
         i += 1
         while i < locations.len() && locations[i].uri == uri { i += 1 }
         let group = locations[start..i]
-        if docs.get(uri) is .Some(doc) {
+        if target_document(targets, uri) is .Some(doc) {
             if !structure_ranges(doc, group, { loc => loc.range }) { return false }
         } else {
             for loc in group { if !loc.range.valid() { return false } }
@@ -111,15 +138,14 @@ priv fn valid_locations(docs: Documents, locations: [Location]) -> bool {
     true
 }
 
-priv fn structure_navigation_valid(ctx: Context, value: GotoResult) -> bool {
-    let docs = ctx.workspace.documents
+priv fn goto_valid(origin_doc: Document, targets: TargetDocs, value: GotoResult) -> bool {
     match value {
-        .Location(loc) => return structure_target(docs, loc.uri, loc.range, .None),
-        .Locations(locations) => return valid_locations(docs, locations),
+        .Location(loc) => return structure_target_in(targets, loc.uri, loc.range, .None),
+        .Locations(locations) => return valid_locations_in(targets, locations),
         .Links(links) => {
             for link in links {
-                if link.origin_selection_range is .Some(origin) && !structure_range(ctx.document, origin) { return false }
-                if !structure_target(docs, link.target_uri, link.target_range, .Some(link.target_selection_range)) {
+                if link.origin_selection_range is .Some(origin) && !structure_range(origin_doc, origin) { return false }
+                if !structure_target_in(targets, link.target_uri, link.target_range, .Some(link.target_selection_range)) {
                     return false
                 }
             }
@@ -128,8 +154,9 @@ priv fn structure_navigation_valid(ctx: Context, value: GotoResult) -> bool {
     true
 }
 
-priv fn structure_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context, key: str, mut out: std.bytes.Bytes) {
-    if answer is .Value(value) && !structure_navigation_valid(ctx, value) {
+priv fn encode_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, origin_doc: Document, targets: TargetDocs,
+    link_support: bool, mut out: std.bytes.Bytes) {
+    if answer is .Value(value) && !goto_valid(origin_doc, targets, value) {
         structure_invalid(id, mut out)
         return
     }
@@ -142,8 +169,7 @@ priv fn structure_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Cont
     }
     match move value {
         .Links(links) => {
-            let supported = structure_options(ctx.workspace.settings, key) { settings => structure_flag(settings, "linkSupport") }
-            if supported ?? false {
+            if link_support {
                 jsonrpc.encode_result_into(id, links, mut out)
                 return
             }
@@ -152,6 +178,19 @@ priv fn structure_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Cont
         },
         other => jsonrpc.encode_result_into(id, other, mut out),
     }
+}
+
+priv fn encode_references(id: jsonrpc.Id, answer: Answer<Vec<Location>>, targets: TargetDocs, mut out: std.bytes.Bytes) {
+    if answer is .Value(locations) && !valid_locations_in(targets, locations) {
+        structure_invalid(id, mut out)
+        return
+    }
+    encode_answer(id, answer, mut out)
+}
+
+priv fn encode_highlights(id: jsonrpc.Id, answer: Answer<Vec<DocumentHighlight>>, doc: Document,
+    mut out: std.bytes.Bytes) {
+    structure_answer(id, answer, mut out) { values => structure_highlights(doc, values) }
 }
 
 @derive(Copy, Eq, Show)

@@ -24,10 +24,15 @@ pub fn SnapshotKey.for_document(document: Document, bytes: u64, scope: u64 = 0) 
 
 /// Parallel read providers that receive an immutable snapshot `I` alongside
 /// `ReadContext`. Every field defaults to `.None`.
-@derive(Copy)
 pub struct SnapshotReads<I> {
     pub hover: Option<fn(I, ReadContext, Position) -> Answer<Hover>> = .None
     pub document_symbols: Option<fn(I, ReadContext) -> Answer<Vec<DocumentSymbol>>> = .None
+    pub definition: Option<fn(I, ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub references: Option<fn(I, ReadContext, ReferenceParams) -> Answer<Vec<Location>>> = .None
+    pub document_highlight: Option<fn(I, ReadContext, Position) -> Answer<Vec<DocumentHighlight>>> = .None
+    pub declaration: Option<fn(I, ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub type_definition: Option<fn(I, ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub implementation: Option<fn(I, ReadContext, Position) -> Answer<GotoResult>> = .None
 }
 
 /// Supplies connection-local immutable snapshots of type `I` for parallel reads.
@@ -63,14 +68,23 @@ pub trait ReadSnapshot<I> {
 @derive(Copy)
 priv struct SnapshotReadBinding<S> {
     methods: ReadMethods = ReadMethods {}
-    inline: Option<fn(S, Workspace, ReadCall, jsonrpc.Id, Document, bool, Presentation, Option<view CallbackRuntime>,
+    inline: Option<fn(S, Workspace, ReadCall, jsonrpc.Id, Document, ReadSupport, Option<view CallbackRuntime>,
         mut std.bytes.Bytes) -> ()> = .None
 }
 
 priv fn snapshot_binding_empty<S: ?Discard>() -> SnapshotReadBinding<S> { SnapshotReadBinding {} }
 
 priv fn snapshot_methods<I>(reads: SnapshotReads<I>) -> ReadMethods {
-    ReadMethods { hover: reads.hover.is_some(), document_symbols: reads.document_symbols.is_some() }
+    ReadMethods {
+        hover: reads.hover.is_some()
+        document_symbols: reads.document_symbols.is_some()
+        definition: reads.definition.is_some()
+        references: reads.references.is_some()
+        document_highlight: reads.document_highlight.is_some()
+        declaration: reads.declaration.is_some()
+        type_definition: reads.type_definition.is_some()
+        implementation: reads.implementation.is_some()
+    }
 }
 
 /// Check handlers together with snapshot read providers.
@@ -98,7 +112,7 @@ pub fn Server.register_snapshot_reads<S: std.Storable + ReadSnapshot<I>, I>(mut 
     fails { ReadsError } {
     if !(server.phase is .New) { fail .Started }
     let current = effective_reads(server)
-    if current.hover || current.document_symbols { fail .AlreadyRegistered }
+    if has_any_read(current) { fail .AlreadyRegistered }
     let table = ReadSnapshot.reads<S>()
     check_read_methods(server.handlers, snapshot_methods(table))?
     server.snapshot_reads = make_snapshot_binding<S, I>(table)
@@ -117,24 +131,53 @@ pub fn Server.require_snapshot_reads<S: std.Storable + ReadSnapshot<I>, I>(serve
 priv fn make_snapshot_binding<S: std.Storable + ReadSnapshot<I>, I>(table: SnapshotReads<I>) -> SnapshotReadBinding<S> {
     SnapshotReadBinding {
         methods: snapshot_methods(table)
-        inline: .Some({ service, workspace, call, id, document, markdown, prefs, runtime, mut out =>
-            dispatch_inline_snapshot<S, I>(service, workspace, call, id, document, markdown, prefs, runtime, mut out)
+        inline: .Some({ service, workspace, call, id, document, support, runtime, mut out =>
+            dispatch_inline_snapshot<S, I>(service, workspace, call, id, document, support, runtime, mut out)
         })
     }
 }
 
 // Inline hosts and workers share this. It always writes exactly one response.
 priv fn answer_snapshot_read<I>(reads: SnapshotReads<I>, snapshot: I, call: ReadCall, id: jsonrpc.Id,
-    ctx: ReadContext, markdown: bool, prefs: Presentation, mut out: std.bytes.Bytes) {
+    ctx: ReadContext, mut out: std.bytes.Bytes) {
+    let targets = TargetDocs.Single(ctx.document)
     match call {
         .Hover(at) => if reads.hover is .Some(run) {
-            encode_hover(id, run(snapshot, ctx, at), ctx.document, markdown, mut out)
+            encode_hover(id, run(snapshot, ctx, at), ctx.document, ctx.support.hover_markdown, mut out)
             return
         },
         .Symbols => if reads.document_symbols is .Some(run) {
             let answer = run(snapshot, ctx)
             let symbols = std.mem.replace(mut answer, .Empty)
-            encode_symbols(id, move symbols, ctx.document, prefs, 0, mut out, mut Client {})
+            encode_symbols(id, move symbols, ctx.document, ctx.support, 0, mut out, mut Client {})
+            return
+        },
+        .Definition(at) => if reads.definition is .Some(run) {
+            let answer = run(snapshot, ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.definition_links, mut out)
+            return
+        },
+        .References(params) => if reads.references is .Some(run) {
+            encode_references(id, run(snapshot, ctx, params), targets, mut out)
+            return
+        },
+        .DocumentHighlight(at) => if reads.document_highlight is .Some(run) {
+            encode_highlights(id, run(snapshot, ctx, at), ctx.document, mut out)
+            return
+        },
+        .Declaration(at) => if reads.declaration is .Some(run) {
+            let answer = run(snapshot, ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.declaration_links, mut out)
+            return
+        },
+        .TypeDefinition(at) => if reads.type_definition is .Some(run) {
+            let answer = run(snapshot, ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.type_definition_links, mut out)
+            return
+        },
+        .Implementation(at) => if reads.implementation is .Some(run) {
+            let answer = run(snapshot, ctx, at)
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.implementation_links, mut out)
             return
         },
     }
@@ -142,19 +185,19 @@ priv fn answer_snapshot_read<I>(reads: SnapshotReads<I>, snapshot: I, call: Read
 }
 
 priv fn dispatch_inline_snapshot<S: std.Storable + ReadSnapshot<I>, I>(service: S, workspace: Workspace,
-    call: ReadCall, id: jsonrpc.Id, document: Document, markdown: bool, prefs: Presentation,
+    call: ReadCall, id: jsonrpc.Id, document: Document, support: ReadSupport,
     runtime: Option<view CallbackRuntime>, mut out: std.bytes.Bytes) {
     if ReadSnapshot.snapshot_key<S>(service, document, workspace).is_none() {
         jsonrpc.encode_result_null_into(id, mut out)
         return
     }
     let table = ReadSnapshot.reads<S>()
-    let ctx = ReadContext { document, runtime }
+    let ctx = ReadContext { document, runtime, support }
     let answered = false
     ReadSnapshot.with_snapshot<S>(service, document, workspace) { snapshot => {
         if answered { return }
         answered = true
-        answer_snapshot_read(table, snapshot, call, id, ctx, markdown, prefs, mut out)
+        answer_snapshot_read(table, snapshot, call, id, ctx, mut out)
     } }
     if !answered { jsonrpc.encode_result_null_into(id, mut out) }
 }

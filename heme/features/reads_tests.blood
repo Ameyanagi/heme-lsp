@@ -68,3 +68,229 @@ test "a parallel host needs reads on a server that has not started" {
     let _ = server.handle(INIT)?
     assert (try server.require_reads()) is .Err(.Started)
 }
+
+priv fn nav_link(ctx: ReadContext, at: Position, target_uri: str) -> Answer<GotoResult> {
+    let .Some(whole) = ctx.document.range(0, ctx.document.text().len()) else { return .Empty }
+    let .Some(sel) = ctx.document.range(0, 1) else { return .Empty }
+    let link = LocationLink {
+        origin_selection_range: .Some(Range { start: at, end: at })
+        target_uri: target_uri.clone()
+        target_range: whole
+        target_selection_range: sel
+    }
+    .Value(.Links([move link]))
+}
+
+priv fn nav_read_definition(ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    nav_link(ctx, at, ctx.document.uri().to_owned())
+}
+
+priv fn nav_read_declaration(ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    nav_link(ctx, at, ctx.document.uri().to_owned())
+}
+
+priv fn nav_read_type_definition(ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    nav_link(ctx, at, "file:///types.ext")
+}
+
+priv fn nav_read_implementation(ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    nav_link(ctx, at, ctx.document.uri().to_owned())
+}
+
+priv fn nav_read_references(ctx: ReadContext, params: ReferenceParams) -> Answer<Vec<Location>> {
+    let .Some(first) = ctx.document.range(0, 1) else { return .Value([]) }
+    let found: Vec<Location> = [ctx.document.location(Range { start: params.position, end: params.position })]
+    if params.include_declaration { found.push(ctx.document.location(first)) }
+    .Value(move found)
+}
+
+priv fn nav_read_highlights(ctx: ReadContext, at: Position) -> Answer<Vec<DocumentHighlight>> {
+    let .Some(first) = ctx.document.range(0, 1) else { return .Value([]) }
+    .Value([
+        DocumentHighlight { range: first, kind: .Some(.Write) },
+        DocumentHighlight { range: Range { start: at, end: at }, kind: .Some(.Read) },
+    ])
+}
+
+priv fn nav_only_reads() -> Reads {
+    Reads {
+        definition: .Some(nav_read_definition)
+        references: .Some(nav_read_references)
+        document_highlight: .Some(nav_read_highlights)
+        declaration: .Some(nav_read_declaration)
+        type_definition: .Some(nav_read_type_definition)
+        implementation: .Some(nav_read_implementation)
+    }
+}
+
+test "parallel navigation reads negotiate capabilities, linkSupport, include_declaration and reject bad inputs" {
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true},"declaration":{"linkSupport":false},"typeDefinition":{"linkSupport":true},"implementation":{"linkSupport":1}}}"#
+    let server = Server.new(move Echo {}, move Handlers<Echo> {})
+    server.register_reads(nav_only_reads)?
+    server.require_reads()?
+    let client = TestClient.with_options(move server, capabilities_json: .Some(caps.clone()))?
+    let offered = client.capabilities()
+    assert offered.hover.is_none() && offered.symbols.is_none()
+    assert offered.definition == .Some(true) && offered.references == .Some(true)
+    assert offered.document_highlight == .Some(true) && offered.declaration == .Some(true)
+    assert offered.type_definition == .Some(true) && offered.implementation == .Some(true)
+
+    let uri = "untitled:nav"
+    // Unopened document answers null for every registered navigation read.
+    assert client.definition(uri, pos(0, 0))?.is_none()
+    assert client.references(uri, position: pos(0, 0), include_declaration: true)?.is_none()
+    assert client.document_highlight(uri, pos(0, 0))?.is_none()
+    assert client.declaration(uri, pos(0, 0))?.is_none()
+    assert client.type_definition(uri, pos(0, 0))?.is_none()
+    assert client.implementation(uri, pos(0, 0))?.is_none()
+
+    client.open(uri, "x", "a水🔬x")?
+    // Unregistered methods stay -32601.
+    assert (try client.hover(uri, pos(0, 0))) is .Err(.Rejected { code: -32601, .. })
+    assert (try client.symbols(uri)) is .Err(.Rejected { code: -32601, .. })
+
+    // Per-method linkSupport isolation: definition and typeDefinition keep Links; declaration and malformed implementation downgrade.
+    let at = pos(0, 4)
+    let def = client.definition(uri, at)?.get()?
+    assert def is .Links(links) && links.len() == 1 && links[0].origin_selection_range == .Some(Range { start: at, end: at })
+    let decl = client.declaration(uri, at)?.get()?
+    assert decl is .Locations(locs) && locs.len() == 1 && locs[0].range.end == pos(0, 1)
+    let typedef = client.type_definition(uri, at)?.get()?
+    assert typedef is .Links(links) && links.len() == 1 && links[0].target_uri == "file:///types.ext"
+    let imp = client.implementation(uri, at)?.get()?
+    assert imp is .Locations(locs) && locs.len() == 1 && locs[0].range.end == pos(0, 1)
+
+    // Overlong column clamps to line end (5 UTF-16 units for "a水🔬x").
+    let clamped = client.definition(uri, pos(0, 99))?.get()?
+    assert clamped is .Links(links) && links[0].origin_selection_range == .Some(Range { start: pos(0, 5), end: pos(0, 5) })
+
+    // References honor include_declaration.
+    let uses = client.references(uri, position: at)?.get()?
+    assert uses.len() == 1 && uses[0].range.start == at
+    let with_decl = client.references(uri, position: at, include_declaration: true)?.get()?
+    assert with_decl.len() == 2 && with_decl[1].range.end == pos(0, 1)
+
+    // Document highlights preserve kind and ranges.
+    let marks = client.document_highlight(uri, at)?.get()?
+    assert marks.len() == 2 && marks[0].kind == .Some(.Write) && marks[1].kind == .Some(.Read) && marks[1].range.start == at
+    client.shutdown()?
+
+    // Raw wire checks: exact numeric and string IDs, notification silence, malformed inputs, needs_refresh.
+    let raw = Server.new(move Echo {}, move Handlers<Echo> {})
+    raw.register_reads(nav_only_reads)?
+    let _ = raw.handle(INIT.replace("{}", caps))?
+    let _ = raw.handle(READY)?
+    // Missing references context on an unopened document still returns -32602 (not null).
+    let missing_ctx = r#"{"jsonrpc":"2.0","id":"ref-1","method":"textDocument/references","params":{"textDocument":{"uri":"file:///missing"},"position":{"line":0,"character":0}}}"#
+    let bad_ref = raw.handle(missing_ctx)?
+    assert bad_ref.len() == 1 && error_code(bad_ref)? == -32602
+    assert std.json.Cursor.new(bad_ref[0]).field("id")?.as_str()? == "ref-1"
+
+    let _ = raw.handle(OPEN)?
+    for method in ["textDocument/definition", "textDocument/references", "textDocument/documentHighlight",
+        "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation"] {
+        // Notifications for request methods stay silent.
+        let note = r#"{"jsonrpc":"2.0","method":"METHOD","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":false}}}"#
+            .replace("METHOD", method)
+        assert raw.handle(note)?.is_empty()
+        // Invalid position returns -32602 with exact ID.
+        let bad_pos = r#"{"jsonrpc":"2.0","id":42,"method":"METHOD","params":{"textDocument":{"uri":"file:///a"},"position":{"line":9,"character":0},"context":{"includeDeclaration":false}}}"#
+            .replace("METHOD", method)
+        let out = raw.handle(bad_pos)?
+        assert out.len() == 1 && error_code(out)? == -32602
+        assert std.json.Cursor.new(out[0]).field("id")?.as_i64()? == 42
+    }
+    // Duplicate escaped includeDeclaration is rejected.
+    let dup_inc = r#"{"jsonrpc":"2.0","id":"dup","method":"textDocument/references","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true,"include\u0044eclaration":false}}}"#
+    let dup_out = raw.handle(dup_inc)?
+    assert dup_out.len() == 1 && error_code(dup_out)? == -32602
+    assert std.json.Cursor.new(dup_out[0]).field("id")?.as_str()? == "dup"
+
+    // Invalidated document returns CONTENT_MODIFIED (-32801) for every navigation read.
+    let _ = raw.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":7}}"#)?
+    for method in ["textDocument/definition", "textDocument/references", "textDocument/documentHighlight",
+        "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation"] {
+        let req = r#"{"jsonrpc":"2.0","id":"stale","method":"METHOD","params":{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}}}"#
+            .replace("METHOD", method)
+        let out = raw.handle(req)?
+        assert out.len() == 1 && error_code(out)? == CONTENT_MODIFIED.to_i64()
+        assert std.json.Cursor.new(out[0]).field("id")?.as_str()? == "stale"
+    }
+}
+
+priv fn bad_nav_reads() -> Reads {
+    Reads {
+        definition: .Some({ ctx, at =>
+            let valid = Range { start: pos(0, 0), end: pos(0, 1) }
+            let split = Range { start: pos(0, 0), end: pos(0, 2) }
+            let outside = Range { start: pos(0, 1), end: pos(0, 3) }
+            if at.character == 0 { return Answer.Value(.Location(ctx.document.location(split))) }
+            if at.character == 1 { return Answer.Value(.Links([ctx.document.location_link(valid, outside)])) }
+            if at.character == 3 {
+                let link = ctx.document.location_link(valid, valid)
+                link.origin_selection_range = .Some(split)
+                return Answer.Value(.Links([move link]))
+            }
+            Answer.Value(.Location(Location { uri: " ", range: valid }))
+        })
+        references: .Some({ ctx, params =>
+            if !params.include_declaration {
+                return Answer.Value([Location { uri: "file:///ext", range: Range { start: pos(1, 0), end: pos(0, 0) } }])
+            }
+            Answer.Value([ctx.document.location(Range { start: pos(0, 1), end: pos(0, 2) })])
+        })
+        document_highlight: .Some({ _ctx, at =>
+            if at.character == 0 { return Answer.Error { code: REQUEST_FAILED, message: "busy" } }
+            Answer.Value([DocumentHighlight { range: Range { start: pos(0, 1), end: pos(0, 2) } }])
+        })
+        declaration: .Some({ _ctx, _at => Answer.Empty })
+    }
+}
+
+test "navigation reads validate scalar boundaries, containment, blank URIs and application errors" {
+    let server = Server.new(move Echo {}, move Handlers<Echo> {})
+    server.register_reads(bad_nav_reads)?
+    let client = TestClient.new(move server)?
+    let uri = "untitled:u"
+    client.open(uri, "x", "水🔬x")?
+    for col in [0u64, 1, 3, 4] {
+        assert (try client.definition(uri, pos(0, col))) is .Err(.Rejected { code: -32603, .. })
+    }
+    assert (try client.references(uri, position: pos(0, 0), include_declaration: false)) is .Err(.Rejected { code: -32603, .. })
+    assert (try client.references(uri, position: pos(0, 0), include_declaration: true)) is .Err(.Rejected { code: -32603, .. })
+    assert (try client.document_highlight(uri, pos(0, 0))) is .Err(.Rejected { code, message }) &&
+        code == REQUEST_FAILED && message == "busy"
+    assert (try client.document_highlight(uri, pos(0, 3))) is .Err(.Rejected { code: -32603, .. })
+    assert client.declaration(uri, pos(0, 0))?.is_none()
+    client.shutdown()?
+}
+
+test "navigation read conflicts, mixed handlers and work-done suppression match hover and symbols" {
+    let conflicts: Vec<(Handlers<Echo>, str)> = [
+        (Handlers<Echo> { definition: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) }, "textDocument/definition"),
+        (Handlers<Echo> { references: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) }, "textDocument/references"),
+        (Handlers<Echo> { structure: .{ document_highlight: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) } }, "textDocument/documentHighlight"),
+        (Handlers<Echo> { structure: .{ declaration: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) } }, "textDocument/declaration"),
+        (Handlers<Echo> { structure: .{ type_definition: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) } }, "textDocument/typeDefinition"),
+        (Handlers<Echo> { structure: .{ implementation: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) } }, "textDocument/implementation"),
+    ]
+    for (handlers, method) in move conflicts {
+        let server = Server.new(move Echo {}, move handlers)
+        assert (try server.register_reads(nav_only_reads)) is .Err(e) && e == ReadsError.Duplicate(method)
+        assert !has_any_read(read_methods(server.reads))
+    }
+
+    let already = Server.new(move Echo {}, move Handlers<Echo> {})
+    already.register_reads(nav_only_reads)?
+    assert (try already.register_reads(line_reads)) is .Err(.AlreadyRegistered)
+
+    let progress = Server.new(move Echo {}, work_done_progress: [
+        .Definition, .References, .DocumentHighlight, .Declaration, .TypeDefinition, .Implementation
+    ])
+    progress.register_reads(nav_only_reads)?
+    let client = TestClient.new(move progress)?
+    for provider in [WorkDoneProvider.Definition, .References, .DocumentHighlight, .Declaration, .TypeDefinition, .Implementation] {
+        assert !client.reports_work_done(provider)
+    }
+    client.shutdown()?
+}

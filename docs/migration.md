@@ -127,6 +127,10 @@ for the fallback rules.
 
 Providers can keep returning full items. Heme now [shares repeated item fields](completion.md) with editors that accept list defaults. The `Modern` profile advertises these capabilities. Tests that inspect the raw response may now find `itemDefaults` and `applyKind`. `TestClient` applies them before handing you each item.
 
+## Reuse a read provider table
+
+`Reads` and `SnapshotReads<I>` now hold up to eight callbacks. Both tables follow `Handlers` and move on assignment. Passing a table to a function that borrows it is unchanged. If you used an implicit copy to supply two owners, call the named factory twice, for example `let first = reads()` and `let second = reads()`. The worker entry points already take this factory.
+
 ## Optional changes
 
 - `heme.Server.new(move state, hover: .Some(hover))` is a shorter way to write the constructor. Passing a `Handlers` value still works.

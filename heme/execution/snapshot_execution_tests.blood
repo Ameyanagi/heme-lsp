@@ -778,3 +778,305 @@ priv fn time_indexed_hover(mut b: std.perf.Bencher, limit: u64) -> u64 {
 
 pub fn bench_snapshot_index_rebuild(mut b: std.perf.Bencher) -> u64 { time_indexed_hover(mut b, 0) }
 pub fn bench_snapshot_index_cached(mut b: std.perf.Bencher) -> u64 { time_indexed_hover(mut b, 1024 * 1024) }
+
+// Indexed parallel navigation tests (definition, references, highlights, declaration, typeDefinition, implementation).
+priv struct SnapNavProbe {
+    epoch: u64 = 0
+    defs: Map<str, str> = Map.new<str, str>()
+    builds: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fixed_bytes: Option<u64> = .None
+    hook_log: Vec<str> = []
+}
+
+priv fn snap_nav_analyze(mut s: SnapNavProbe, ctx: Context, mut _client: Client) {
+    s.epoch += 1
+    s.defs.insert(ctx.document.uri().to_owned(), ctx.document.text().to_owned())
+}
+
+priv fn snap_nav_removed(mut s: SnapNavProbe, _w: Workspace, uri: str, _reason: Removal, mut _client: Client) {
+    s.epoch += 1
+    let _ = s.defs.remove(uri)
+}
+
+priv fn snap_nav_goto(snap: ProjectSnap, ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    if ctx.is_cancelled() { return .Empty }
+    let target = ctx.document.text()
+    let .Some(body) = snap.defs.get_view(target) else { return .Empty }
+    let full = Range { start: pos(0, 0), end: pos(0, body.len()) }
+    let sel = Range { start: pos(0, 0), end: pos(0, std.num.min(body.len(), 2)) }
+    let origin = Range { start: at, end: at }
+    .Value(.Links([LocationLink {
+        origin_selection_range: .Some(origin)
+        target_uri: "$target#e${snap.epoch}"
+        target_range: full
+        target_selection_range: sel
+    }]))
+}
+
+priv fn snap_nav_references(snap: ProjectSnap, ctx: ReadContext, params: ReferenceParams) -> Answer<Vec<Location>> {
+    if ctx.is_cancelled() { return .Empty }
+    let target = ctx.document.text()
+    let .Some(body) = snap.defs.get_view(target) else { return .Value([]) }
+    let out: Vec<Location> = []
+    if params.include_declaration {
+        out.push(Location { uri: "$target#e${snap.epoch}", range: Range { start: pos(0, 0), end: pos(0, body.len()) } })
+    }
+    out.push(ctx.document.location(Range { start: params.position, end: params.position }))
+    .Value(move out)
+}
+
+priv fn snap_nav_highlights(snap: ProjectSnap, ctx: ReadContext, at: Position) -> Answer<Vec<DocumentHighlight>> {
+    if ctx.is_cancelled() { return .Empty }
+    let .Some(body) = snap.defs.get_view(ctx.document.text()) else { return .Value([]) }
+    let end = std.num.min(body.len(), ctx.document.text().len())
+    let .Some(span) = ctx.document.range(0, end) else { return .Value([]) }
+    .Value([
+        DocumentHighlight { range: span, kind: .Some(.Read) },
+        DocumentHighlight { range: Range { start: at, end: at }, kind: .Some(.Text) },
+    ])
+}
+
+impl ReadSnapshot<ProjectSnap> for SnapNavProbe {
+    fn snapshot_key(s: Self, _doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        let bytes = if s.fixed_bytes is .Some(n) { n } else {
+            let total: u64 = 64
+            for v in s.defs.values_view() { total += v.len() }
+            total
+        }
+        .Some(SnapshotKey { scope: 0, revision: s.epoch, bytes })
+    }
+
+    fn build_snapshot(s: Self, _doc: Document, _w: Workspace) -> Option<ProjectSnap> {
+        let _ = s.builds.fetch_add(1, .Relaxed)
+        .Some(ProjectSnap { epoch: s.epoch, defs: s.defs.clone() })
+    }
+
+    fn reads() -> SnapshotReads<ProjectSnap> {
+        SnapshotReads {
+            definition: .Some(snap_nav_goto)
+            references: .Some(snap_nav_references)
+            document_highlight: .Some(snap_nav_highlights)
+            declaration: .Some(snap_nav_goto)
+            type_definition: .Some(snap_nav_goto)
+            implementation: .Some(snap_nav_goto)
+        }
+    }
+}
+
+priv fn settle_snap_nav(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapNavProbe>) -> u64 fails { ProtocolError } {
+    let turns: u64 = 0
+    let x: view SnapshotExecution<ProjectSnap> = rig.x
+    loop {
+        let step = advance_with(x.execution, mut server, mut rig.held, .None, 0) { mut session, job =>
+            route_snapshot_read(x, mut session, job)
+        }?
+        if !(step is .Ran) { break }
+        turns += 1
+    }
+    turns
+}
+
+priv fn finish_snap_nav(mut rig: SnapRig<ProjectSnap>, index: u64, now: u64 = 0) {
+    let next = rig.taken.try_remove(index)
+    if move next is .Some(item) {
+        let TakenSnapRead { slot, job, document, snapshot } = move item
+        let table = ReadSnapshot.reads<SnapNavProbe>()
+        let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
+        finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, now, job.observe)
+    }
+}
+
+priv fn snap_nav_msg(id: str, method: str, uri: str, extra: str = "") -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"METHOD","params":{"textDocument":{"uri":"URI"},"position":{"line":0,"character":0}EXTRA}}"#
+        .replace("ID", id).replace("METHOD", method).replace("URI", uri).replace("EXTRA", extra)
+}
+
+@tag("native")
+test "indexed navigation shares one snapshot across mixed methods and isolates cross-file edits and linkSupport" {
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true},"declaration":{"linkSupport":false},"typeDefinition":{"linkSupport":true},"implementation":{"linkSupport":false}}}"#
+    let s = Server.checked_with_snapshot(
+        move SnapNavProbe {},
+        analyze: .Some(snap_nav_analyze),
+        removed: .Some(snap_nav_removed),
+    )?
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("file:///defs", "old_fn"))?
+    let _ = s.handle(open_msg("file:///use", "file:///defs"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 4, waiting: 10 })
+    defer close_snap_rig(move rig)
+
+    // Admit all six navigation methods on epoch 2, then edit file:///defs, then admit definition + references on epoch 3.
+    assert snap_accept(rig, snap_nav_msg("1", "textDocument/definition", "file:///use"))
+    assert snap_accept(rig, snap_nav_msg("2", "textDocument/references", "file:///use", r#","context":{"includeDeclaration":true}"#))
+    assert snap_accept(rig, snap_nav_msg("3", "textDocument/references", "file:///use", r#","context":{"includeDeclaration":false}"#))
+    assert snap_accept(rig, snap_nav_msg("4", "textDocument/documentHighlight", "file:///use"))
+    assert snap_accept(rig, snap_nav_msg("5", "textDocument/declaration", "file:///use"))
+    assert snap_accept(rig, snap_nav_msg("6", "textDocument/typeDefinition", "file:///use"))
+    assert snap_accept(rig, snap_nav_msg("7", "textDocument/implementation", "file:///use"))
+    assert snap_accept(rig, change_msg("file:///defs", 2, "new_longer_fn"))
+    assert snap_accept(rig, snap_nav_msg("8", "textDocument/definition", "file:///use"))
+    assert snap_accept(rig, snap_nav_msg("9", "textDocument/references", "file:///use", r#","context":{"includeDeclaration":true}"#))
+    assert settle_snap_nav(mut rig, mut s)? == 10
+
+    // Seven reads on epoch 2 share build #1; two reads on epoch 3 share build #2.
+    assert s.service.builds.load(.Relaxed) == 2
+    assert rig.x.snapshot_load().active == 2
+
+    while begin_snap(mut rig) { finish_snap_nav(mut rig, 0) }
+    let replies = snap_bodies(rig)
+    assert replies.len() == 9
+
+    let by_id = Map.new<i64, str>()
+    for body in replies {
+        let id = std.json.Cursor.new(body).field("id")?.as_i64()?
+        by_id.insert(id, body.clone())
+    }
+    // ID 1 (definition, epoch 2, linkSupport: true) -> LocationLink targeting file:///defs#e2 with end col 6.
+    let r1 = std.json.Cursor.new(by_id.lookup(1) ?? "").field("result")?.index(0)?
+    assert r1.field("targetUri")?.as_str()? == "file:///defs#e2" && r1.field("targetRange")?.decode<Range>()?.end == pos(0, 6)
+    // ID 2 (references, includeDeclaration: true, epoch 2) -> 2 locations.
+    let r2 = std.json.Cursor.new(by_id.lookup(2) ?? "").field("result")?.decode<Vec<Location>>()?
+    assert r2.len() == 2 && r2[0].uri == "file:///defs#e2" && r2[0].range.end == pos(0, 6)
+    // ID 3 (references, includeDeclaration: false, epoch 2) -> 1 location.
+    let r3 = std.json.Cursor.new(by_id.lookup(3) ?? "").field("result")?.decode<Vec<Location>>()?
+    assert r3.len() == 1 && r3[0].uri == "file:///use"
+    // ID 4 (documentHighlight, epoch 2) -> 2 highlights, first ending at min(6, 12) = 6.
+    let r4 = std.json.Cursor.new(by_id.lookup(4) ?? "").field("result")?.decode<Vec<DocumentHighlight>>()?
+    assert r4.len() == 2 && r4[0].range.end == pos(0, 6) && r4[0].kind == .Some(.Read)
+    // ID 5 (declaration, linkSupport: false) -> downgraded Location with selection end 2.
+    let r5 = std.json.Cursor.new(by_id.lookup(5) ?? "").field("result")?.index(0)?
+    assert r5.field("uri")?.as_str()? == "file:///defs#e2" && r5.get_field("targetUri")?.is_none()
+    assert r5.field("range")?.decode<Range>()?.end == pos(0, 2)
+    // ID 6 (typeDefinition, linkSupport: true) -> LocationLink.
+    let r6 = std.json.Cursor.new(by_id.lookup(6) ?? "").field("result")?.index(0)?
+    assert r6.field("targetUri")?.as_str()? == "file:///defs#e2"
+    // ID 7 (implementation, linkSupport: false) -> downgraded Location.
+    let r7 = std.json.Cursor.new(by_id.lookup(7) ?? "").field("result")?.index(0)?
+    assert r7.field("uri")?.as_str()? == "file:///defs#e2" && r7.get_field("targetUri")?.is_none()
+    // ID 8 (definition, epoch 3) -> LocationLink targeting file:///defs#e3 with end col 13.
+    let r8 = std.json.Cursor.new(by_id.lookup(8) ?? "").field("result")?.index(0)?
+    assert r8.field("targetUri")?.as_str()? == "file:///defs#e3" && r8.field("targetRange")?.decode<Range>()?.end == pos(0, 13)
+    // ID 9 (references, epoch 3) -> 2 locations with end col 13.
+    let r9 = std.json.Cursor.new(by_id.lookup(9) ?? "").field("result")?.decode<Vec<Location>>()?
+    assert r9.len() == 2 && r9[0].uri == "file:///defs#e3" && r9[0].range.end == pos(0, 13)
+
+    assert rig.x.snapshot_load().active == 0 && rig.x.snapshot_load().cached == 1
+}
+
+@tag("native")
+test "indexed navigation dynamic gating and hook inline fallback preserve linkSupport and budget bounds" {
+    let caps = r#"{"textDocument":{"definition":{"dynamicRegistration":true,"linkSupport":true},"references":{"dynamicRegistration":true}}}"#
+    let s = Server.checked_with_snapshot(
+        move SnapNavProbe { fixed_bytes: .Some(128) },
+        analyze: .Some(snap_nav_analyze),
+        dynamic_providers: [.Definition, .References],
+    )?
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("file:///defs", "abcde"))?
+    let _ = s.handle(open_msg("file:///use", "file:///defs"))?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 2, snapshot_bytes: 256 })
+    defer close_snap_rig(move rig)
+
+    assert s.client.register_provider("idx.def", .Definition)? == 1
+    let _ = drain_client(mut s.client)?
+    // Before editor acknowledgement: rejected with -32601 and zero builds.
+    assert snap_accept(rig, snap_nav_msg("1", "textDocument/definition", "file:///use"))
+    assert settle_snap_nav(mut rig, mut s)? == 1
+    assert sent(rig.x.execution)? == ["1 -32601"] && s.service.builds.load(.Relaxed) == 0
+
+    // Acknowledge registration, admit definition #2 to a worker, then trigger hook fallback on #3.
+    assert snap_accept(rig, ALLOW_FIRST)
+    assert snap_accept(rig, snap_nav_msg("2", "textDocument/definition", "file:///use"))
+    assert settle_snap_nav(mut rig, mut s)? == 2 && begin_snap(mut rig)
+    assert s.service.builds.load(.Relaxed) == 1
+
+    // A before hook bumps epoch and size beyond remaining budget -> answers inline with LocationLink!
+    s.handlers.requests = RequestHooks {
+        before: .Some({ mut state, _w, info => {
+            state.hook_log.push("before:${info.method}")
+            state.epoch += 1
+            state.fixed_bytes = .Some(1024)
+            .Ok(())
+        } })
+        after: .Some({ mut state, _w, _info, outcome => state.hook_log.push(outcome_name(outcome)) })
+    }
+    assert snap_accept(rig, snap_nav_msg("3", "textDocument/definition", "file:///use"))
+    assert settle_snap_nav(mut rig, mut s)? == 1
+    assert s.service.hook_log == ["before:textDocument/definition", "ok"]
+    assert rig.x.snapshot_load().active_bytes == 128
+    let inline_reply = snap_bodies(rig)
+    assert inline_reply.len() == 1
+    let link = std.json.Cursor.new(inline_reply[0]).field("result")?.index(0)?
+    assert link.field("targetUri")?.as_str()? == "file:///defs#e3"
+
+    // Unregister while #2 is still running; new #4 gets -32601, #2 finishes cleanly.
+    s.handlers.requests = RequestHooks.new<SnapNavProbe>()
+    assert s.client.unregister_provider("idx.def")? == 2
+    let _ = drain_client(mut s.client)?
+    assert snap_accept(rig, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+    assert snap_accept(rig, snap_nav_msg("4", "textDocument/definition", "file:///use"))
+    assert settle_snap_nav(mut rig, mut s)? == 2
+    assert sent(rig.x.execution)? == ["4 -32601"]
+    finish_snap_nav(mut rig, 0)
+    let worker_reply = snap_bodies(rig)
+    assert worker_reply.len() == 1
+    assert std.json.Cursor.new(worker_reply[0]).field("result")?.index(0)?.field("targetUri")?.as_str()? == "file:///defs#e2"
+}
+
+priv fn indexed_nav_project() -> Server<SnapNavProbe> fails { ProtocolError, RegistrationError } {
+    let state = SnapNavProbe { fixed_bytes: .Some(256 * 1024) }
+    for i in 0..1024 { state.defs.insert("file:///unit-$i", "target_symbol_$i") }
+    let s = Server.checked_with_snapshot(
+        move state,
+        analyze: .Some(snap_nav_analyze),
+        removed: .Some(snap_nav_removed),
+    )?
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true}}}"#
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("file:///use", "file:///unit-512"))?
+    s
+}
+
+priv fn project_nav(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapNavProbe>, request: str) -> u64 {
+    if !snap_accept(rig, request) { return 0 }
+    let .Ok(1) = try settle_snap_nav(mut rig, mut server) else { return 0 }
+    if !begin_snap(mut rig) { return 0 }
+    finish_snap_nav(mut rig, 0)
+    let replies = snap_bodies(rig)
+    if replies.len() != 1 || !replies[0].contains("file:///unit-512#e1") { return 0 }
+    replies[0].len()
+}
+
+@tag("native")
+test "cached cross-file definition and references have a bounded allocation cost on a thousand-entry index" {
+    let s = indexed_nav_project()?
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    let def_req = snap_nav_msg("22", "textDocument/definition", "file:///use")
+    let ref_req = snap_nav_msg("23", "textDocument/references", "file:///use", r#","context":{"includeDeclaration":true}"#)
+    assert project_nav(mut rig, mut s, def_req) > 0
+    assert s.service.builds.load(.Relaxed) == 1
+    let before = std.perf.heap_bytes()
+    assert project_nav(mut rig, mut s, def_req) > 0
+    assert project_nav(mut rig, mut s, ref_req) > 0
+    let bytes = std.perf.heap_bytes() - before
+    assert s.service.builds.load(.Relaxed) == 1
+    assert bytes < 32 * 1024
+}
+
+priv fn time_indexed_nav(mut b: std.perf.Bencher, limit: u64) -> u64 {
+    let prepared: Option<Server<SnapNavProbe>> = try { indexed_nav_project()? }
+    let .Some(server) = move prepared else { return 0 }
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { snapshot_bytes: limit })
+    defer close_snap_rig(move rig)
+    let request = snap_nav_msg("22", "textDocument/definition", "file:///use")
+    let total = 0u64
+    while b.step() { total += project_nav(mut rig, mut server, request) }
+    total
+}
+
+pub fn bench_snapshot_navigation_rebuild(mut b: std.perf.Bencher) -> u64 { time_indexed_nav(mut b, 0) }
+pub fn bench_snapshot_navigation_cached(mut b: std.perf.Bencher) -> u64 { time_indexed_nav(mut b, 1024 * 1024) }

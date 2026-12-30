@@ -269,3 +269,131 @@ test "parallel hosts refuse a badly prepared server before reading input" {
         assert setup_refusal(mut checked, false)? == .Some(.Started)
     }
 }
+
+priv fn nav_worker_goto(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.GotoResult> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let .Some(whole) = ctx.document.range(0, ctx.document.text().len()) else { return .Empty }
+    let sel = heme.Range { start: at, end: at }
+    .Value(.Links([heme.LocationLink {
+        origin_selection_range: .Some(sel)
+        target_uri: "file:///v/${ctx.document.text()}"
+        target_range: whole
+        target_selection_range: sel
+    }]))
+}
+
+priv fn nav_worker_refs(ctx: heme.ReadContext, params: heme.ReferenceParams) -> heme.Answer<Vec<heme.Location>> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let out: Vec<heme.Location> = [heme.Location {
+        uri: "file:///v/${ctx.document.text()}"
+        range: heme.Range { start: params.position, end: params.position }
+    }]
+    if params.include_declaration {
+        if ctx.document.range(0, ctx.document.text().len()) is .Some(whole) { out.push(ctx.document.location(whole)) }
+    }
+    .Value(move out)
+}
+
+priv fn nav_worker_marks(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    for _ in 0..100 { if ctx.is_cancelled() { return .Empty } }
+    let .Some(whole) = ctx.document.range(0, ctx.document.text().len()) else { return .Value([]) }
+    .Value([
+        heme.DocumentHighlight { range: whole, kind: .Some(.Write) },
+        heme.DocumentHighlight { range: heme.Range { start: at, end: at }, kind: .Some(.Read) },
+    ])
+}
+
+priv fn nav_worker_reads() -> heme.Reads {
+    heme.Reads {
+        definition: .Some(nav_worker_goto)
+        references: .Some(nav_worker_refs)
+        document_highlight: .Some(nav_worker_marks)
+        declaration: .Some(nav_worker_goto)
+        type_definition: .Some(nav_worker_goto)
+        implementation: .Some(nav_worker_goto)
+    }
+}
+
+priv fn feed_nav_reads(execution: heme.Execution, count: u64) {
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true},"typeDefinition":{"linkSupport":true}}}"#
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":CAPS}}"#.replace("CAPS", caps))
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":0,"text":"v0"}}}"#)
+    for i in 0..count {
+        if i % 2 == 1 {
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":"vVER"}]}}"#
+                .replace("VER", "$i"))
+        }
+        let req = match i % 6 {
+            0 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/definition","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            1 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/references","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0},"context":{"includeDeclaration":true}}}"#,
+            2 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/documentHighlight","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            3 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/declaration","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            4 => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/typeDefinition","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+            _ => r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/implementation","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#,
+        }
+        deliver(execution, req.replace("ID", "$i"))
+        if i % 5 == 0 {
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$i"))
+        }
+    }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "parallel navigation reads racing with edits preserve revisions, linkSupport and clean release" {
+    let count: u64 = 600
+    provide { std.tasks.PoolTasks } {
+        let execution = heme.Execution.with_reads(
+            heme.ExecutionLimits { messages: 6, output_messages: 4 },
+            heme.ReadLimits { workers: 4, waiting: 4, snapshot_bytes: 512 },
+        )
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.checked_with_reads(move Counter {}, nav_worker_reads, move heme.Handlers<Counter> {})?
+        let messages = scope {
+            let output = fork { collect(execution) }
+            let input = fork { feed_nav_reads(execution, count) }
+            let code = run_with_readers(execution, mut server, 4, nav_worker_reads) ?? 9u8
+            assert code == 0
+            input.join_ok()
+            output.join_ok()
+        }
+        assert messages.len() == count + 2
+        assert std.json.Cursor.new(messages[count + 1]).field("id")?.as_i64()? == -2
+        let seen = Vec.filled(count, 0u64)
+        for text in messages {
+            let message = std.json.Cursor.new(text)
+            let id = message.field("id")?.as_i64()?
+            if id < 0 { continue }
+            let n = id.to_u64()
+            seen[n] += 1
+            if message.get_field("error")? is .Some(error) {
+                assert error.field("code")?.as_i64()? == -32800 && n % 5 == 0
+                continue
+            }
+            let latest = if n % 2 == 1 { n } else if n == 0 { 0u64 } else { n - 1 }
+            let expected_uri = "file:///v/v$latest"
+            let first = message.field("result")?.index(0)?
+            match n % 6 {
+                0 | 4 => assert first.field("targetUri")?.as_str()? == expected_uri,
+                1 => {
+                    assert first.field("uri")?.as_str()? == expected_uri
+                    assert message.field("result")?.index(1)?.field("uri")?.as_str()? == "untitled:a"
+                },
+                2 => {
+                    let expected_len = "v$latest".len()
+                    assert first.field("range")?.field("end")?.field("character")?.as_u64()? == expected_len
+                },
+                _ => {
+                    assert first.field("uri")?.as_str()? == expected_uri
+                    assert first.get_field("targetUri")?.is_none()
+                },
+            }
+        }
+        for c in seen { assert c == 1 }
+        let load = execution.read_load()
+        assert load.waiting == 0 && load.running == 0 && load.snapshot_bytes == 0
+    }
+}

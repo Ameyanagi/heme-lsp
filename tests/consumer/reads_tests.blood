@@ -44,3 +44,192 @@ test "a downstream package sees which option its reads cannot honor" {
     let .Err(progress) = try handlers.validate_with_reads(outline_reads()) else { assert false; return }
     assert progress.field == "work_done_progress[0]"
 }
+
+priv fn read_goto(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.GotoResult> {
+    let prefs: heme.ReadSupport = ctx.support
+    if !prefs.definition_links || !prefs.type_definition_links ||
+        prefs.implementation_links || prefs.declaration_links { return .Empty }
+    let .Some(whole) = ctx.document.range(0, ctx.document.text().len()) else { return .Empty }
+    let .Some(sel) = ctx.document.range(0, 1) else { return .Empty }
+    let link = ctx.document.location_link(whole, sel)
+    link.origin_selection_range = .Some(heme.Range { start: at, end: at })
+    .Value(.Links([move link]))
+}
+
+priv fn read_refs(ctx: heme.ReadContext, params: heme.ReferenceParams) -> heme.Answer<Vec<heme.Location>> {
+    let out: Vec<heme.Location> = [ctx.document.location(heme.Range { start: params.position, end: params.position })]
+    if params.include_declaration {
+        if ctx.document.range(0, 1) is .Some(first) { out.push(ctx.document.location(first)) }
+    }
+    .Value(move out)
+}
+
+priv fn read_marks(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    let .Some(first) = ctx.document.range(0, 1) else { return .Value([]) }
+    .Value([
+        heme.DocumentHighlight { range: first, kind: .Some(.Write) },
+        heme.DocumentHighlight { range: heme.Range { start: at, end: at }, kind: .Some(.Read) },
+    ])
+}
+
+priv fn navigation_reads() -> heme.Reads {
+    heme.Reads {
+        definition: .Some(read_goto)
+        references: .Some(read_refs)
+        document_highlight: .Some(read_marks)
+        declaration: .Some(read_goto)
+        type_definition: .Some(read_goto)
+        implementation: .Some(read_goto)
+    }
+}
+
+test "a downstream package runs parallel navigation reads with linkSupport, references and dynamic checks" {
+    let server = heme.Server.checked_with_reads(
+        move Outline {},
+        navigation_reads,
+        dynamic_providers: [.Definition],
+        initialized: .Some({ mut _s, _ws, mut c => {
+            let prefs = c.support().reads
+            if c.uses_dynamic_registration(.Definition) && prefs.definition_links && prefs.symbol_kind(.Struct) == .Class {
+                let _ = try c.register_provider("nav.def", .Definition)
+            }
+        } }),
+    )?
+    server.require_reads()?
+    let caps = r#"{"textDocument":{"definition":{"dynamicRegistration":true,"linkSupport":true},"typeDefinition":{"linkSupport":true}}}"#
+    let editor = heme.TestClient.with_options(move server, capabilities_json: .Some(caps))?
+    assert editor.capabilities().definition.is_none()
+    assert editor.capabilities().references == .Some(true) && editor.capabilities().document_highlight == .Some(true)
+    assert editor.capabilities().declaration == .Some(true) && editor.capabilities().type_definition == .Some(true)
+    assert editor.capabilities().implementation == .Some(true)
+    let reg_id = editor.messages()[0].id.get()?
+    let uri = "untitled:nav"
+    let at = heme.Position { line: 0, character: 2 }
+    editor.open(uri, "sample", "ready")?
+    assert (try editor.definition(uri, at)) is .Err(.Rejected { code: -32601, .. })
+    editor.respond_null(reg_id)?
+    assert editor.definition(uri, at)?.get()? is .Links(links) && links.len() == 1
+    assert editor.declaration(uri, at)?.get()? is .Locations(locs) && locs.len() == 1
+    assert editor.type_definition(uri, at)?.get()? is .Links(links) && links.len() == 1
+    assert editor.implementation(uri, at)?.get()? is .Locations(locs) && locs.len() == 1
+    assert editor.references(uri, position: at)?.get()?.len() == 1
+    assert editor.references(uri, position: at, include_declaration: true)?.get()?.len() == 2
+    assert editor.document_highlight(uri, at)?.get()?.len() == 2
+    editor.shutdown()?
+
+    let conflict = try heme.Server.checked_with_reads(
+        move Outline {},
+        navigation_reads,
+        structure: .{ document_highlight: .Some({ mut _s, _c, _p, mut _cl => heme.Answer.Empty }) },
+    )
+    assert conflict is .Err(err) && err.field == "reads.document_highlight"
+
+    let progress = try heme.Server.checked_with_reads(move Outline {}, navigation_reads, work_done_progress: [.Declaration])
+    assert progress is .Err(err) && err.field == "work_done_progress[0]"
+}
+
+// Cross-file indexed navigation example through the public ReadSnapshot<I> API.
+priv struct NavCatalog {
+    defs: Map<str, heme.Range> = Map.new<str, heme.Range>()
+    uses: Map<str, Vec<heme.Location>> = Map.new<str, Vec<heme.Location>>()
+}
+
+priv struct NavProject {
+    index: NavCatalog = NavCatalog {}
+    revision: u64 = 0
+}
+
+priv fn nav_analyze(mut s: NavProject, ctx: heme.Context, mut _client: heme.Client) {
+    let uri = ctx.document.uri().to_owned()
+    if ctx.document.range(0, ctx.document.text().len()) is .Some(span) {
+        s.index.defs.insert(uri.clone(), span)
+        let target = ctx.document.text().to_owned()
+        let list = s.index.uses.lookup(target) ?? Vec<heme.Location>.new()
+        let kept: Vec<heme.Location> = [loc.clone() for loc in list if loc.uri != uri]
+        kept.push(ctx.document.location(span))
+        s.index.uses.insert(move target, move kept)
+    }
+    s.revision += 1
+}
+
+priv fn nav_removed(mut s: NavProject, _w: heme.Workspace, uri: str, _reason: heme.Removal, mut _client: heme.Client) {
+    let _ = s.index.defs.remove(uri)
+    s.revision += 1
+}
+
+priv fn nav_snap_def(catalog: NavCatalog, ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.GotoResult> {
+    let target = ctx.document.text()
+    let .Some(span) = catalog.defs.lookup(target) else { return .Empty }
+    let sel = heme.Range { start: span.start, end: heme.Position { line: span.start.line, character: std.num.min(span.end.character, 2) } }
+    .Value(.Links([heme.LocationLink {
+        origin_selection_range: .Some(heme.Range { start: at, end: at })
+        target_uri: target.to_owned()
+        target_range: span
+        target_selection_range: sel
+    }]))
+}
+
+priv fn nav_snap_refs(catalog: NavCatalog, ctx: heme.ReadContext, params: heme.ReferenceParams)
+    -> heme.Answer<Vec<heme.Location>> {
+    let target = ctx.document.text()
+    let out: Vec<heme.Location> = []
+    if params.include_declaration {
+        if catalog.defs.lookup(target) is .Some(span) {
+            out.push(heme.Location { uri: target.to_owned(), range: span })
+        }
+    }
+    for loc in catalog.uses.lookup(target) ?? Vec<heme.Location>.new() { out.push(loc.clone()) }
+    .Value(move out)
+}
+
+priv fn nav_snap_marks(catalog: NavCatalog, ctx: heme.ReadContext, at: heme.Position)
+    -> heme.Answer<Vec<heme.DocumentHighlight>> {
+    if !catalog.defs.contains(ctx.document.text()) { return .Value([]) }
+    read_marks(ctx, at)
+}
+
+impl heme.ReadSnapshot<NavCatalog> for NavProject {
+    fn snapshot_key(s: Self, _d: heme.Document, _w: heme.Workspace) -> Option<heme.SnapshotKey> {
+        .Some(heme.SnapshotKey { revision: s.revision, bytes: 128 + 64 * s.index.defs.len() })
+    }
+    fn build_snapshot(s: Self, _d: heme.Document, _w: heme.Workspace) -> Option<NavCatalog> {
+        .Some(s.index.clone())
+    }
+    fn with_snapshot(s: Self, _d: heme.Document, _w: heme.Workspace, visit: |NavCatalog| -> ()) {
+        visit(s.index)
+    }
+    fn reads() -> heme.SnapshotReads<NavCatalog> {
+        heme.SnapshotReads {
+            definition: .Some(nav_snap_def)
+            references: .Some(nav_snap_refs)
+            document_highlight: .Some(nav_snap_marks)
+        }
+    }
+}
+
+test "a downstream package shares an analysis index across cross-file definition and references" {
+    let server = heme.Server.checked_with_snapshot(
+        move NavProject {},
+        analyze: .Some(nav_analyze),
+        removed: .Some(nav_removed),
+    )?
+    server.require_snapshot_reads()?
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true}}}"#
+    let editor = heme.TestClient.with_options(move server, capabilities_json: .Some(caps))?
+    let def_uri = "file:///defs"
+    let use_uri = "file:///use"
+    let at = heme.Position { line: 0, character: 0 }
+    editor.open(def_uri, "sample", "target")?
+    editor.open(use_uri, "sample", def_uri)?
+    let def = editor.definition(use_uri, at)?.get()?
+    assert def is .Links(links) && links.len() == 1 && links[0].target_uri == def_uri &&
+        links[0].target_range.end.character == 6
+    assert editor.references(use_uri, position: at)?.get()?.len() == 1
+    assert editor.references(use_uri, position: at, include_declaration: true)?.get()?.len() == 2
+    editor.replace(def_uri, "target_v2")?
+    let updated = editor.definition(use_uri, at)?.get()?
+    assert updated is .Links(links) && links[0].target_range.end.character == 9
+    editor.close(def_uri)?
+    assert editor.definition(use_uri, at)?.is_none()
+    editor.shutdown()?
+}

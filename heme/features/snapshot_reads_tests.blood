@@ -167,3 +167,200 @@ test "snapshot read registration enforces the same static and lifecycle checks a
     assert (try started.register_snapshot_reads()) is .Err(.Started)
     assert (try started.require_snapshot_reads()) is .Err(.Started)
 }
+
+// Cross-file navigation index for portable VM + native snapshot read tests.
+priv struct NavIndex {
+    epoch: u64 = 0
+    files: Map<str, str> = Map.new<str, str>()
+}
+
+priv struct NavService {
+    index: NavIndex = NavIndex {}
+    ready: bool = true
+}
+
+priv fn nav_snap_analyze(mut s: NavService, ctx: Context, mut _client: Client) {
+    s.index.epoch += 1
+    s.index.files.insert(ctx.document.uri().to_owned(), ctx.document.text().to_owned())
+}
+
+priv fn nav_snap_removed(mut s: NavService, _w: Workspace, uri: str, _reason: Removal, mut _client: Client) {
+    s.index.epoch += 1
+    let _ = s.index.files.remove(uri)
+}
+
+priv fn nav_snap_link(index: NavIndex, ctx: ReadContext, at: Position) -> Answer<GotoResult> {
+    let target = ctx.document.text()
+    let .Some(body) = index.files.get_view(target) else { return .Empty }
+    let full = Range { start: pos(0, 0), end: pos(0, body.len()) }
+    let sel = Range { start: pos(0, 0), end: pos(0, std.num.min(body.len(), 2)) }
+    let origin = ctx.document.range(0, ctx.document.text().len())
+    .Value(.Links([LocationLink {
+        origin_selection_range: origin
+        target_uri: target.to_owned()
+        target_range: full
+        target_selection_range: sel
+    }]))
+}
+
+priv fn nav_snap_references(index: NavIndex, ctx: ReadContext, params: ReferenceParams) -> Answer<Vec<Location>> {
+    let target = ctx.document.text()
+    let .Some(body) = index.files.get_view(target) else { return .Value([]) }
+    let locations: Vec<Location> = []
+    if params.include_declaration {
+        locations.push(Location { uri: target.to_owned(), range: Range { start: pos(0, 0), end: pos(0, body.len()) } })
+    }
+    locations.push(ctx.document.location(Range { start: params.position, end: params.position }))
+    .Value(move locations)
+}
+
+priv fn nav_snap_highlights(index: NavIndex, ctx: ReadContext, at: Position) -> Answer<Vec<DocumentHighlight>> {
+    if !index.files.contains(ctx.document.text()) { return .Value([]) }
+    let .Some(whole) = ctx.document.range(0, ctx.document.text().len()) else { return .Value([]) }
+    .Value([
+        DocumentHighlight { range: whole, kind: .Some(.Read) },
+        DocumentHighlight { range: Range { start: at, end: at }, kind: .Some(.Text) },
+    ])
+}
+
+impl ReadSnapshot<NavIndex> for NavService {
+    fn snapshot_key(service: Self, _doc: Document, _workspace: Workspace) -> Option<SnapshotKey> {
+        if !service.ready { return .None }
+        let bytes = 64u64
+        for value in service.index.files.values_view() { bytes += value.len() }
+        .Some(SnapshotKey { scope: 0, revision: service.index.epoch, bytes })
+    }
+
+    fn build_snapshot(service: Self, _doc: Document, _workspace: Workspace) -> Option<NavIndex> {
+        if !service.ready { return .None }
+        .Some(service.index.clone())
+    }
+
+    fn with_snapshot(service: Self, _doc: Document, _workspace: Workspace, visit: |NavIndex| -> ()) {
+        if service.ready { visit(service.index) }
+    }
+
+    fn reads() -> SnapshotReads<NavIndex> {
+        SnapshotReads {
+            definition: .Some(nav_snap_link)
+            references: .Some(nav_snap_references)
+            document_highlight: .Some(nav_snap_highlights)
+            declaration: .Some(nav_snap_link)
+            type_definition: .Some(nav_snap_link)
+            implementation: .Some(nav_snap_link)
+        }
+    }
+}
+
+test "snapshot navigation reads work across files in TestClient on VM and native" {
+    let caps = r#"{"textDocument":{"definition":{"linkSupport":true},"declaration":{"linkSupport":false},"typeDefinition":{"linkSupport":true},"implementation":{"linkSupport":false}}}"#
+    let server = Server.checked_with_snapshot(
+        move NavService {},
+        analyze: .Some(nav_snap_analyze),
+        removed: .Some(nav_snap_removed),
+    )?
+    server.require_snapshot_reads()?
+    assert (try server.require_reads()) is .Err(.Empty)
+
+    let client = TestClient.with_options(move server, capabilities_json: .Some(caps))?
+    let offered = client.capabilities()
+    assert offered.hover.is_none() && offered.symbols.is_none()
+    assert offered.definition == .Some(true) && offered.references == .Some(true)
+    assert offered.document_highlight == .Some(true) && offered.declaration == .Some(true)
+    assert offered.type_definition == .Some(true) && offered.implementation == .Some(true)
+
+    let defs = "file:///defs"
+    let use_uri = "file:///use"
+    let at = pos(0, 1)
+    client.open(defs, "x", "fn_v1")?
+    client.open(use_uri, "x", defs)?
+
+    let def = client.definition(use_uri, at)?.get()?
+    assert def is .Links(links) && links.len() == 1 && links[0].target_uri == defs &&
+        links[0].target_range.end == pos(0, 5) && links[0].target_selection_range.end == pos(0, 2)
+    let decl = client.declaration(use_uri, at)?.get()?
+    assert decl is .Locations(locs) && locs.len() == 1 && locs[0].uri == defs && locs[0].range.end == pos(0, 2)
+    let typedef = client.type_definition(use_uri, at)?.get()?
+    assert typedef is .Links(links) && links[0].target_range.end == pos(0, 5)
+    let imp = client.implementation(use_uri, at)?.get()?
+    assert imp is .Locations(locs) && locs[0].uri == defs && locs[0].range.end == pos(0, 2)
+
+    let refs_only = client.references(use_uri, position: at)?.get()?
+    assert refs_only.len() == 1 && refs_only[0].uri == use_uri && refs_only[0].range.start == at
+    let refs_all = client.references(use_uri, position: at, include_declaration: true)?.get()?
+    assert refs_all.len() == 2 && refs_all[0].uri == defs && refs_all[0].range.end == pos(0, 5) && refs_all[1].uri == use_uri
+
+    let marks = client.document_highlight(use_uri, at)?.get()?
+    assert marks.len() == 2 && marks[0].kind == .Some(.Read) && marks[1].kind == .Some(.Text)
+
+    // Cross-file edit updates every navigation answer on file:///use.
+    client.replace(defs, "fn_version_two")?
+    let updated_def = client.definition(use_uri, at)?.get()?
+    assert updated_def is .Links(links) && links[0].target_range.end == pos(0, 14)
+    let updated_refs = client.references(use_uri, position: at, include_declaration: true)?.get()?
+    assert updated_refs.len() == 2 && updated_refs[0].range.end == pos(0, 14)
+
+    // Closing the referenced file updates the index so definition returns null and highlights empty.
+    client.close(defs)?
+    assert client.definition(use_uri, at)?.is_none()
+    assert client.declaration(use_uri, at)?.is_none()
+    assert client.references(use_uri, position: at, include_declaration: true)?.get()?.is_empty()
+    assert client.document_highlight(use_uri, at)?.get()?.is_empty()
+    client.shutdown()?
+}
+
+test "snapshot navigation reads enforce conflicts, work-done, dynamic registration and None keys" {
+    let not_ready = Server.checked_with_snapshot(move NavService { ready: false }, analyze: .Some(nav_snap_analyze))?
+    let client = TestClient.new(move not_ready)?
+    client.open("file:///a", "x", "file:///a")?
+    assert client.definition("file:///a", pos(0, 0))?.is_none()
+    assert client.references("file:///a", position: pos(0, 0), include_declaration: true)?.is_none()
+    assert client.document_highlight("file:///a", pos(0, 0))?.is_none()
+    assert client.declaration("file:///a", pos(0, 0))?.is_none()
+    assert client.type_definition("file:///a", pos(0, 0))?.is_none()
+    assert client.implementation("file:///a", pos(0, 0))?.is_none()
+    client.shutdown()?
+
+    assert (try Server.checked_with_snapshot(move NavService {},
+        definition: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }))) is .Err(e) && e.field == "reads.definition"
+    assert (try Server.checked_with_snapshot(move NavService {},
+        references: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }))) is .Err(e) && e.field == "reads.references"
+    assert (try Server.checked_with_snapshot(move NavService {},
+        structure: .{ document_highlight: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) })) is .Err(e) &&
+        e.field == "reads.document_highlight"
+    assert (try Server.checked_with_snapshot(move NavService {},
+        structure: .{ declaration: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) })) is .Err(e) &&
+        e.field == "reads.declaration"
+    assert (try Server.checked_with_snapshot(move NavService {},
+        structure: .{ type_definition: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) })) is .Err(e) &&
+        e.field == "reads.type_definition"
+    assert (try Server.checked_with_snapshot(move NavService {},
+        structure: .{ implementation: .Some({ mut _s, _c, _p, mut _cl => Answer.Empty }) })) is .Err(e) &&
+        e.field == "reads.implementation"
+
+    for provider in [WorkDoneProvider.Definition, .References, .DocumentHighlight, .Declaration, .TypeDefinition, .Implementation] {
+        assert (try Server.checked_with_snapshot(move NavService {}, work_done_progress: [provider])) is .Err(e) &&
+            e.field == "work_done_progress[0]"
+    }
+
+    let dyn_server = Server.checked_with_snapshot(
+        move NavService {},
+        analyze: .Some(nav_snap_analyze),
+        dynamic_providers: [.Definition, .References, .DocumentHighlight, .Declaration, .TypeDefinition, .Implementation],
+        initialized: .Some({ mut _s, _ws, mut c => {
+            if c.uses_dynamic_registration(.References) {
+                let _ = try c.register_provider("snap.refs", .References)
+            }
+        } }),
+    )?
+    let modern = TestClient.with_options(move dyn_server, profile: .Modern)?
+    assert modern.capabilities().definition.is_none() && modern.capabilities().references.is_none()
+    assert modern.capabilities().document_highlight.is_none() && modern.capabilities().declaration.is_none()
+    assert modern.capabilities().type_definition.is_none() && modern.capabilities().implementation.is_none()
+    let reg_id = modern.messages()[0].id.get()?
+    modern.open("file:///a", "x", "file:///a")?
+    assert (try modern.references("file:///a", position: pos(0, 0))) is .Err(.Rejected { code: -32601, .. })
+    modern.respond_null(reg_id)?
+    assert modern.references("file:///a", position: pos(0, 0), include_declaration: true)?.get()?.len() == 2
+    modern.shutdown()?
+}
