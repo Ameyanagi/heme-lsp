@@ -1,0 +1,363 @@
+namespace conformance
+
+// An editor offering every optional capability used by the 67 methods.
+priv const TOWER_EDITOR: str = r#"{
+    "workspace":{
+        "workspaceEdit":{"documentChanges":true},"workspaceFolders":true,
+        "fileOperations":{"willCreate":true,"didCreate":true,"willRename":true,"didRename":true,"willDelete":true,"didDelete":true},
+        "symbol":{"resolveSupport":{"properties":["location.range"]}}
+    },
+    "textDocument":{
+        "synchronization":{"willSave":true,"willSaveWaitUntil":true,"didSave":true},
+        "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
+        "completion":{"completionItem":{"resolveSupport":{"properties":["detail"]}}},
+        "codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},
+            "dataSupport":true,"resolveSupport":{"properties":["edit"]}},
+        "rename":{"prepareSupport":true},
+        "inlineValue":{},
+        "inlayHint":{"resolveSupport":{"properties":["tooltip"]}},
+        "semanticTokens":{"formats":["relative"],"tokenTypes":["keyword","variable"],"tokenModifiers":[],
+            "requests":{"full":{"delta":true},"range":true}}
+    }
+}"#
+
+priv struct TowerSession {
+    server: heme.Server<TowerLog>
+    capabilities: std.json.Value = .Null
+    results: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
+    sent: i64 = 0
+}
+
+@derive(Eq)
+priv enum TowerReply { Result { value: std.json.Value }, Error { code: i64 }, Malformed }
+
+// All members of wanted appear in got. Arrays and scalars match exactly.
+priv fn tower_covers(got: std.json.Value, wanted: std.json.Value) -> bool {
+    match wanted {
+        .Object { keys, values } => {
+            if !got.is_object() { return false }
+            for i in 0..keys.len() {
+                let .Some(value) = got.get_view(keys[i]) else { return false }
+                if !tower_covers(value, values[i]) { return false }
+            }
+            true
+        },
+        .List { items } => {
+            if !got.is_array() || got.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let .Some(value) = got.at_view(i) else { return false }
+                if !tower_covers(value, items[i]) { return false }
+            }
+            true
+        },
+        _ => got == wanted,
+    }
+}
+
+// Follow a dotted path of member names and array indices.
+priv fn tower_at(root: std.json.Value, path: str) -> Option<std.json.Value> from {} {
+    let value = root.clone()
+    for name in path.split(".") {
+        let next: std.json.Value = if value.is_array() {
+            value.at_view((try name.parse_u64()).ok()?)?.to_owned()
+        } else { value.get_view(name)?.to_owned() }
+        value = move next
+    }
+    .Some(value)
+}
+
+priv fn TowerSession.advertises(s: TowerSession, capability: str) -> bool {
+    let .Some(value) = tower_at(s.capabilities, capability) else { return false }
+    !value.is_null() && value.as_bool() != .Some(false)
+}
+
+// Omit empty params, and omit an empty id to send a notification.
+priv fn TowerSession.send(mut s: TowerSession, id: str, method: str, params: str) -> Vec<std.bytes.Bytes> from {}
+    fails { heme.ProtocolError } {
+    let wire = r#"{"jsonrpc":"2.0","#
+    if !id.is_empty() { wire.push(r#""id":ID,"#.replace("ID", id)) }
+    wire.push(r#""method":"NAME""#.replace("NAME", method))
+    if !params.is_empty() { wire.push(r#","params":PARAMS"#.replace("PARAMS", params)) }
+    wire.push("}")
+    s.server.handle(wire)?
+}
+
+// The method names Heme sends on receiving a notification. Anything with an
+// id is a response or an editor request, and neither belongs here.
+priv fn TowerSession.notify(mut s: TowerSession, method: str, params: str) -> Vec<str> from {}
+    fails { heme.ProtocolError, std.json.Bad } {
+    let sent: Vec<str> = []
+    for body in s.send("", method, params)? {
+        let message = std.json.Value.parse_bytes(body)?
+        let name: Option<str> = if message.get_view("method") is .Some(value) { value.as_str() } else { .None }
+        sent.push(if message.get_view("id").is_some() { "a message with an id" } else { name ?? "an invalid message" })
+    }
+    sent
+}
+
+// Alternate integer and string IDs and require exactly one strict response.
+priv fn TowerSession.ask(mut s: TowerSession, method: str, params: str) -> TowerReply from {}
+    fails { heme.ProtocolError, std.json.Bad } {
+    s.sent += 1
+    let id = if s.sent % 2 == 0 { "${s.sent}" } else { "\"tower/${s.sent}\"" }
+    let messages = s.send(id, method, params)?
+    if messages.len() != 1 { return .Malformed }
+    tower_response(messages[0], id)?
+}
+
+priv fn tower_response(body: [u8], id: str) -> TowerReply from {} fails { std.json.Bad } {
+    let reply = std.json.Value.parse_bytes(body)?
+    let envelope = std.json.Value.parse(r#"{"jsonrpc":"2.0","id":ID}"#.replace("ID", id))?
+    if reply.len() != 3 || !tower_covers(reply, envelope) { return .Malformed }
+    if reply.get_view("result") is .Some(value) { return .Result(value.to_owned()) }
+    let .Some(code) = tower_at(reply, "error.code") else { return .Malformed }
+    let .Some(message) = tower_at(reply, "error.message") else { return .Malformed }
+    if (message.as_str() ?? "").is_empty() { return .Malformed }
+    .Error(code.as_i64() ?? 0)
+}
+
+priv fn TowerSession.calls(mut s: TowerSession) -> Vec<str> from {} fails { heme.ProtocolError, std.json.Bad } {
+    let .Result(value) = s.ask("conformance/calls", "")? else { return ["log unavailable"] }
+    std.json.decode<Vec<str>>(value.encode())?
+}
+
+priv fn tower_params(s: TowerSession, route: TowerRoute) -> Option<str> from {} {
+    if route.offer.is_empty() { return .Some(route.params.clone()) }
+    let result = s.results.get_view(route.offer)?
+    .Some(route.params.replace("OFFER", tower_at(result, route.offer_path)?.encode()))
+}
+
+// Send one valid message and require its own callback to run exactly once.
+priv fn TowerSession.deliver(mut s: TowerSession, route: TowerRoute) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad } {
+    let .Some(params) = tower_params(s, route) else {
+        std.test.fail_msg("${route.method} has no offer to follow")
+        return
+    }
+    if route.kind is .Notification {
+        // Closing a document also clears the diagnostics of an analyzer.
+        let sent: Vec<str> = if route.method == "textDocument/didClose" { ["textDocument/publishDiagnostics"] } else { [] }
+        std.test.assert_eq("${route.method} output", s.notify(route.method, params)?, sent)
+        std.test.assert_eq(route.method, s.calls()?, [route.expected.clone()])
+        return
+    }
+    let reply = s.ask(route.method, params)?
+    std.test.assert_eq(route.method, s.calls()?, [route.method.clone()])
+    let .Result(value) = reply else {
+        std.test.fail_msg("${route.method} did not return a result")
+        return
+    }
+    if !tower_covers(value, std.json.Value.parse(route.expected)?) {
+        std.test.fail_msg("${route.method} returned ${value.encode()}")
+    }
+    s.results.insert(route.method.clone(), value.clone())
+}
+
+priv fn tower_session(move handlers: heme.Handlers<TowerLog>, editor: str) -> TowerSession from {}
+    needs { std.test.Asserts } fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    handlers.custom_request("conformance/calls", tower_calls)?
+    let s = TowerSession { server: heme.Server.new(move TowerLog {}, move handlers) }
+    let reply = s.ask("initialize", r#"{"capabilities":EDITOR}"#.replace("EDITOR", editor))?
+    if reply is .Result(value) { s.capabilities = tower_at(value, "capabilities") ?? .Null }
+    if !s.capabilities.is_object() { std.test.fail_msg("initialize did not return capabilities") }
+    if !s.notify("initialized", "{}")?.is_empty() { std.test.fail_msg("initialized sent a message") }
+    s
+}
+
+// Drop the hook entries of the handshake, then open the shared document.
+priv fn tower_ready(editor: str) -> TowerSession from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let s = tower_session(tower_complete(), editor)?
+    std.test.assert_eq("handshake", s.calls()?, ["initialize", "initialized"])
+    s.deliver(tower_documents()[0])?
+    s
+}
+
+priv fn tower_deliver_all(routes: Vec<TowerRoute>) needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let s = tower_ready(TOWER_EDITOR)?
+    for route in routes { s.deliver(route)? }
+}
+
+test "Tower lifecycle requests run their hooks and shutdown answers with null" {
+    let s = tower_session(tower_complete(), TOWER_EDITOR)?
+    assert s.calls()? == ["initialize", "initialized"]
+    let messages = s.send("\"stop\"", "shutdown", "")?
+    assert messages.len() == 2
+    let log = std.json.Value.parse_bytes(messages[0])?
+    assert tower_at(log, "method").get()?.as_str() == .Some("window/logMessage")
+    assert tower_at(log, "params.message").get()?.as_str() == .Some("shutdown")
+    assert tower_response(messages[1], "\"stop\"")? == .Result(.Null)
+    assert s.ask("shutdown", "")? == .Error(-32600)
+}
+
+test "Tower document notifications and save requests reach their callbacks" {
+    let s = tower_session(tower_complete(), TOWER_EDITOR)?
+    let _ = s.calls()?
+    for route in tower_documents() { s.deliver(route)? }
+}
+
+test "Tower notebook notifications reach their callbacks" { tower_deliver_all(tower_notebooks())? }
+
+test "Tower navigation requests reach their callbacks" { tower_deliver_all(tower_navigation())? }
+
+test "Tower structure requests reach their callbacks" { tower_deliver_all(tower_structure())? }
+
+test "Tower hierarchy requests follow a prepared item" { tower_deliver_all(tower_hierarchies())? }
+
+test "Tower assist requests resolve offered links, lenses and colors" { tower_deliver_all(tower_assists())? }
+
+test "Tower semantic requests follow offered tokens and hints" { tower_deliver_all(tower_semantic())? }
+
+test "Tower diagnostic pulls reach their callbacks" { tower_deliver_all(tower_diagnostics())? }
+
+test "Tower editing requests resolve offered completions and actions" { tower_deliver_all(tower_editing())? }
+
+test "Tower workspace messages reach their callbacks and resolve an offered symbol" {
+    tower_deliver_all(tower_workspace())?
+}
+
+priv fn tower_expect_capabilities(s: TowerSession, expected: str) needs { std.test.Asserts } fails { std.json.Bad } {
+    let wanted = std.json.Value.parse(expected)?
+    if !tower_covers(s.capabilities, wanted) || !tower_covers(wanted, s.capabilities) {
+        std.test.fail_msg("advertised ${s.capabilities.encode()}")
+    }
+}
+
+test "a complete Tower service advertises exactly its registered capabilities" {
+    let s = tower_session(tower_complete(), TOWER_EDITOR)?
+    let filters = r#"{"filters":[{"scheme":"file","pattern":{"glob":"**/*.txt","matches":"file"}}]}"#
+    tower_expect_capabilities(s, r#"{
+        "positionEncoding":"utf-16",
+        "textDocumentSync":{"openClose":true,"change":2,"willSave":true,"willSaveWaitUntil":true,"save":{"includeText":false}},
+        "notebookDocumentSync":{"notebookSelector":[{"notebook":"*"}],"save":true},
+        "declarationProvider":true,"definitionProvider":true,"typeDefinitionProvider":true,"implementationProvider":true,
+        "referencesProvider":true,"documentHighlightProvider":true,"hoverProvider":true,"monikerProvider":true,
+        "documentSymbolProvider":true,"foldingRangeProvider":true,"selectionRangeProvider":true,
+        "linkedEditingRangeProvider":true,"callHierarchyProvider":true,"typeHierarchyProvider":true,
+        "documentLinkProvider":{"resolveProvider":true},"codeLensProvider":{"resolveProvider":true},
+        "signatureHelpProvider":{},"colorProvider":true,
+        "semanticTokensProvider":{"legend":{"tokenTypes":["keyword","variable"],"tokenModifiers":[]},"range":true,"full":{"delta":true}},
+        "inlineValueProvider":{},"inlayHintProvider":{"resolveProvider":true},
+        "diagnosticProvider":{"interFileDependencies":false,"workspaceDiagnostics":true},
+        "completionProvider":{"resolveProvider":true},
+        "codeActionProvider":{"codeActionKinds":["quickfix"],"resolveProvider":true},
+        "documentFormattingProvider":true,"documentRangeFormattingProvider":true,
+        "documentOnTypeFormattingProvider":{"firstTriggerCharacter":";"},"renameProvider":{"prepareProvider":true},
+        "workspaceSymbolProvider":{"resolveProvider":true},"executeCommandProvider":{"commands":["test.run"]},
+        "workspace":{"workspaceFolders":{"supported":true,"changeNotifications":true},"fileOperations":{
+            "willCreate":FILTERS,"didCreate":FILTERS,"willRename":FILTERS,"didRename":FILTERS,"willDelete":FILTERS,"didDelete":FILTERS}}
+    }"#.replace("FILTERS", filters))?
+    // The table and the advertisement must agree on every capability path.
+    for route in tower_routes() {
+        if !route.capability.is_empty() && !s.advertises(route.capability) { std.test.fail_msg(route.method) }
+    }
+}
+
+test "a Tower service without providers advertises only text synchronization" {
+    for handlers in [heme.Handlers<TowerLog> {}, tower_dependents()] {
+        let s = tower_session(handlers.clone(), TOWER_EDITOR)?
+        tower_expect_capabilities(s, r#"{"positionEncoding":"utf-16","textDocumentSync":{"openClose":true,"change":2}}"#)?
+    }
+}
+
+// Missing, empty and wrongly typed params. No feature request accepts any.
+priv const TOWER_BROKEN_PARAMS: [str; 4] = ["", "{}", "[]", r#"{"textDocument":7,"item":7,"label":7}"#]
+
+// Require the same rejection for every kind of broken params, and that no
+// callback ran. Unavailable methods must not reach the parameter parser.
+priv fn TowerSession.reject_broken(mut s: TowerSession, method: str, code: i64) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad } {
+    for params in TOWER_BROKEN_PARAMS {
+        if s.ask(method, params)? != .Error(code) { std.test.fail_msg("$method with params '$params' did not return $code") }
+    }
+}
+
+test "registered Tower requests reject broken params before calling a provider" {
+    let s = tower_ready(TOWER_EDITOR)?
+    for route in tower_feature_requests() { s.reject_broken(route.method, -32602)? }
+    assert s.calls()?.is_empty()
+}
+
+test "unregistered and incomplete Tower providers return MethodNotFound before parsing" {
+    for handlers in [heme.Handlers<TowerLog> {}, tower_dependents()] {
+        let s = tower_session(handlers.clone(), TOWER_EDITOR)?
+        for route in tower_feature_requests() {
+            s.reject_broken(route.method, -32601)?
+            if route.offer.is_empty() && s.ask(route.method, route.params)? != .Error(-32601) {
+                std.test.fail_msg("${route.method} with valid params")
+            }
+        }
+        assert s.calls()?.is_empty()
+    }
+}
+
+// The requests a complete service withholds from an editor offering nothing.
+priv const TOWER_NEGOTIATED: [str; 15] = [
+    "textDocument/willSaveWaitUntil", "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta",
+    "textDocument/semanticTokens/range", "textDocument/inlineValue", "textDocument/inlayHint", "inlayHint/resolve",
+    "completionItem/resolve", "textDocument/codeAction", "codeAction/resolve", "textDocument/prepareRename",
+    "workspaceSymbol/resolve", "workspace/willCreateFiles", "workspace/willRenameFiles", "workspace/willDeleteFiles"
+]
+
+test "Tower requests disabled by negotiation are neither advertised nor parsed" {
+    let s = tower_ready("{}")?
+    let negotiated = TOWER_NEGOTIATED[..].to_vec()
+    for route in tower_feature_requests() {
+        let disabled = negotiated.contains(route.method)
+        std.test.assert_eq(route.method, s.advertises(route.capability), !disabled)
+        s.reject_broken(route.method, if disabled { -32601 } else { -32602 })?
+    }
+    assert s.calls()?.is_empty()
+}
+
+test "Tower notifications disabled by negotiation do not reach their callbacks" {
+    let s = tower_ready("{}")?
+    let disabled: u64 = 0
+    for route in tower_routes() {
+        if route.kind is .Request || route.method == "initialized" || route.method == "textDocument/didOpen" { continue }
+        if route.capability.is_empty() || s.advertises(route.capability) {
+            s.deliver(route)?
+            continue
+        }
+        disabled += 1
+        if !s.notify(route.method, route.params)?.is_empty() { std.test.fail_msg("${route.method} sent a message") }
+        std.test.assert_eq(route.method, s.calls()?.len(), 0)
+    }
+    // Two save events, three file events and workspace folders.
+    assert disabled == 6
+}
+
+test "broken Tower notifications are silent and never reach a callback" {
+    let s = tower_session(tower_complete(), TOWER_EDITOR)?
+    let _ = s.calls()?
+    for route in tower_routes() {
+        if route.kind is .Request { continue }
+        for params in TOWER_BROKEN_PARAMS {
+            if !s.notify(route.method, params)?.is_empty() { std.test.fail_msg("${route.method} sent a message") }
+        }
+    }
+    assert s.calls()?.is_empty()
+}
+
+test "unregistered Tower notifications are silent" {
+    let s = tower_session(move heme.Handlers<TowerLog> {}, TOWER_EDITOR)?
+    for route in tower_routes() {
+        if route.kind is .Request { continue }
+        if !s.notify(route.method, route.params)?.is_empty() { std.test.fail_msg("${route.method} sent a message") }
+    }
+    assert s.calls()?.is_empty()
+}
+
+test "Tower methods sent as the other message kind never reach a callback" {
+    let s = tower_ready(TOWER_EDITOR)?
+    for route in tower_routes() {
+        if route.kind is .Notification {
+            if s.ask(route.method, route.params)? != .Error(-32601) { std.test.fail_msg("${route.method} as a request") }
+        } else if !s.notify(route.method, route.params.replace("OFFER", "{}"))?.is_empty() {
+            std.test.fail_msg("${route.method} as a notification")
+        }
+    }
+    // An id-less shutdown must not have ended the session either.
+    assert s.calls()?.is_empty()
+}
