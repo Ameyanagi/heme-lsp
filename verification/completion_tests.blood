@@ -1,0 +1,716 @@
+namespace conformance
+
+// Public wire conformance model for textDocument/completion and
+// completionItem/resolve over live, edited, closed and reopened documents,
+// stale offers and tampering. Finite bounds and exclusions are recorded in
+// docs/completion-verification.md.
+priv const COMPLETION_DOC: str = "untitled:doc"
+priv const COMPLETION_OTHER: str = "untitled:other"
+priv const COMPLETION_FOREIGN: str = "untitled:foreign"
+priv const COMPLETION_TEXT: str = "\nma🔬p"
+priv const COMPLETION_TOKEN_ID: u64 = 9007199254740993
+priv const COMPLETION_IMMEDIATE: str = r#"{"label":"now","kind":1,"detail":"eager"}"#
+priv const COMPLETION_MODERN_CAPS: str = r#"{"general":{"positionEncodings":["utf-16"]},"textDocument":{"completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":true,"labelDetailsSupport":true,"commitCharactersSupport":true,"preselectSupport":true,"deprecatedSupport":true,"tagSupport":{"valueSet":[1]},"documentationFormat":["markdown","plaintext"],"resolveSupport":{"properties":["detail","documentation","additionalTextEdits","command"]}},"completionItemKind":{"valueSet":[1,3,7]}}}}"#
+priv const COMPLETION_OPEN_DOC: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:doc","languageId":"test","version":1,"text":"\nma🔬p"}}}"#
+priv const COMPLETION_CLOSE_DOC: str = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:doc"}}}"#
+priv const COMPLETION_REQ_DOC: str = r#"{"jsonrpc":"2.0","id":11,"method":"textDocument/completion","params":{"textDocument":{"uri":"untitled:doc"},"position":{"line":1,"character":2}}}"#
+priv const COMPLETION_EDIT_ADD: str = r#"[{"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":5}},"text":"!"}]"#
+priv const COMPLETION_EDIT_DEL: str = r#"[{"range":{"start":{"line":1,"character":5},"end":{"line":1,"character":6}},"text":""}]"#
+
+@derive(Copy, Eq, std.Hash)
+priv enum CompletionDoc { Closed, Live, Unrecognized }
+
+@derive(Copy, Eq, std.Hash)
+priv enum CompletionOffer { None, Fresh, Stale, Reopened }
+
+@derive(Copy, Eq, std.Hash)
+priv enum CompletionOutcome {
+    Silent,
+    Offered,
+    NullCompletion,
+    Resolved,
+    Echoed,
+    ContentModified,
+    InvalidParams,
+    Unexpected,
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct CompletionState {
+    doc: CompletionDoc = .Live
+    offer: CompletionOffer = .None
+    last: CompletionOutcome = .Silent
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum CompletionEvent {
+    Open,
+    Edit,
+    EditOther,
+    Close,
+    Complete,
+    Resolve,
+    ResolveRebuilt,
+    ResolveTampered,
+    ResolveBadEdits,
+    ResolveForeignSeal,
+}
+
+@derive(Copy)
+priv struct CompletionModel {}
+
+impl verify.Named<CompletionEvent> for CompletionModel {
+    fn action_name(_m: Self, event: CompletionEvent) -> str { "$event" }
+}
+
+impl verify.Model<CompletionState, CompletionEvent> for CompletionModel {
+    fn init(_m: Self, mut out: Vec<CompletionState>) { out.push(CompletionState {}) }
+
+    fn actions(_m: Self, s: CompletionState, mut out: Vec<CompletionEvent>) {
+        for event in [CompletionEvent.Open, CompletionEvent.Edit, CompletionEvent.EditOther,
+            CompletionEvent.Close, CompletionEvent.Complete] {
+            out.push(event)
+        }
+        if !(s.offer is .None) {
+            for event in [CompletionEvent.Resolve, CompletionEvent.ResolveRebuilt, CompletionEvent.ResolveTampered,
+                CompletionEvent.ResolveBadEdits, CompletionEvent.ResolveForeignSeal] {
+                out.push(event)
+            }
+        }
+    }
+
+    fn step(_m: Self, s: CompletionState, event: CompletionEvent) -> Option<CompletionState> {
+        let same = CompletionState { doc: s.doc, offer: s.offer }
+        let stale: CompletionOffer = if s.offer is .None { .None } else { .Stale }
+        match event {
+            .Open => {
+                if s.doc is .Closed {
+                    let reopened: CompletionOffer = if s.offer is .None { .None } else { .Reopened }
+                    return .Some(CompletionState { doc: .Live, offer: reopened })
+                }
+                .Some(same)
+            },
+            .Edit => {
+                if s.doc is .Live { return .Some(CompletionState { doc: .Live, offer: stale }) }
+                .Some(same)
+            },
+            .EditOther => .Some(same),
+            .Close => .Some(CompletionState { doc: .Closed, offer: stale }),
+            .Complete => match s.doc {
+                .Live => .Some(CompletionState { doc: .Live, offer: .Fresh, last: .Offered }),
+                _ => .Some(CompletionState { doc: s.doc, offer: s.offer, last: .NullCompletion }),
+            },
+            .Resolve | .ResolveRebuilt => {
+                let last: CompletionOutcome = if s.offer is .Fresh { .Resolved } else { .ContentModified }
+                .Some(CompletionState { doc: s.doc, offer: s.offer, last })
+            },
+            .ResolveTampered | .ResolveBadEdits => {
+                // Live document lookup precedes checksum and additional-edit validation.
+                let last: CompletionOutcome = if s.offer is .Fresh { .InvalidParams } else { .ContentModified }
+                .Some(CompletionState { doc: s.doc, offer: s.offer, last })
+            },
+            .ResolveForeignSeal => .Some(CompletionState { doc: s.doc, offer: s.offer, last: .InvalidParams }),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct CompletionPayload {
+    id: u64
+    uri: str
+    version: i32
+}
+
+priv fn completion_word(end: u64) -> heme.Range {
+    heme.Range { start: heme.Position { line: 1, character: 0 }, end: heme.Position { line: 1, character: end } }
+}
+
+priv fn completion_offer(mut _s: Empty, ctx: heme.Context, point: heme.Position, _trigger: heme.CompletionTrigger,
+    mut _client: heme.Client) -> heme.Answer<heme.CompletionList> {
+    if !ctx.can_defer(.Detail) || !ctx.can_defer(.Documentation) ||
+        !ctx.can_defer(.AdditionalEdits) || !ctx.can_defer(.Command) {
+        return .Error { code: heme.REQUEST_FAILED, message: "Missing modern resolve capabilities" }
+    }
+    let foreign = ctx.document.uri() == COMPLETION_FOREIGN
+    let name = if foreign { "other_fn" } else { "map" }
+    let snippet = if foreign { r#"other_fn(${1:x})"# } else { r#"map(${1:x})"# }
+    let item = heme.CompletionItem {
+        label: name.clone(), kind: .Function, filter_text: .Some(name.clone()), sort_text: .Some("01")
+        text_edit: .Some(heme.TextEdit {
+            range: heme.Range { start: heme.Position { line: 1, character: 0 }, end: point }
+            new_text: "$name(x)"
+        })
+        replace_range: .Some(completion_word(5))
+        snippet: .Some(snippet)
+        documentation: .Some("Plain"), markdown: .Some("**Rich**")
+    }
+    item.set_data(CompletionPayload {
+        id: COMPLETION_TOKEN_ID, uri: ctx.document.uri().to_owned(), version: ctx.document.version()
+    })
+    .Value(heme.CompletionList { items: [move item] })
+}
+
+priv fn completion_resolve(mut _s: Empty, ctx: heme.Context, item: heme.CompletionItem, mut client: heme.Client)
+    -> heme.Answer<heme.CompletionResolution> {
+    client.log_message(.Info, "resolved")
+    let .Ok(.Some(data)) = try item.data<CompletionPayload>() else {
+        return .Error { code: heme.REQUEST_FAILED, message: "Missing payload" }
+    }
+    let matches = data.id == COMPLETION_TOKEN_ID && data.uri == ctx.document.uri() &&
+        data.version == ctx.document.version() && item.label == "map" &&
+        item.snippet == .Some(r#"map(${1:x})"#) && item.replace_range == .Some(completion_word(5))
+    if !matches { return .Error { code: heme.REQUEST_FAILED, message: "Mismatched resolver context" } }
+    let cmd = heme.Command { title: "Hints", command: "editor.action.triggerParameterHints" }
+    cmd.add_argument(COMPLETION_TOKEN_ID)
+    .Value(heme.CompletionResolution {
+        detail: .Some("fn map(x)")
+        documentation: .Some("Plain later")
+        markdown: .Some("_Resolved_")
+        additional_edits: [heme.TextEdit {
+            range: heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 0 } }
+            new_text: "import map\n"
+        }]
+        command: .Some(move cmd)
+    })
+}
+
+priv fn completion_open_msg(uri: str, version: i32, text: str) -> str {
+    let u = std.json.encode(uri)
+    let t = std.json.encode(text)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":$u,\"languageId\":\"test\",\"version\":$version,\"text\":$t}}}"
+}
+
+priv fn completion_change_msg(uri: str, version: i32, changes: str) -> str {
+    let u = std.json.encode(uri)
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":$u,\"version\":$version},\"contentChanges\":$changes}}"
+}
+
+priv fn completion_req(uri: str) -> str {
+    let u = std.json.encode(uri)
+    "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/completion\",\"params\":{\"textDocument\":{\"uri\":$u},\"position\":{\"line\":1,\"character\":2}}}"
+}
+
+priv fn completion_resolve_req(item: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":\"res-1\",\"method\":\"completionItem/resolve\",\"params\":$item}"
+}
+
+priv fn completion_check_offer(raw: std.bytes.Bytes) -> (CompletionOutcome, Option<str>)
+    fails { std.json.Bad, std.Malformed } {
+    let root = std.json.Cursor.new(raw)
+    let jsonrpc_ok = false
+    let id_ok = false
+    let has_result = false
+    let is_null = false
+    let error_code: Option<i64> = .None
+    let offered: Option<str> = .None
+    while root.next_field()? is .Some(member) {
+        if member.key_eq("jsonrpc") {
+            jsonrpc_ok = member.value.as_str()? == "2.0"
+        } else if member.key_eq("method") {
+            return (.Unexpected, .None)
+        } else if member.key_eq("id") {
+            id_ok = member.value.as_i64()? == 11
+        } else if member.key_eq("error") {
+            let err = member.value
+            let msg = err.field("message")?.as_str()?
+            if msg.is_empty() { return (.Unexpected, .None) }
+            error_code = .Some(err.field("code")?.as_i64()?)
+        } else if member.key_eq("result") {
+            has_result = true
+            if member.value.kind()? is .Null {
+                is_null = true
+            } else {
+                let items = member.value.field("items")?
+                let first = items.index(0)?
+                if (try items.index(1)).is_ok() { return (.Unexpected, .None) }
+                let item_raw = first.raw()?.to_str()?
+                let ok = item_raw.contains(r#""label":"map""#) &&
+                    item_raw.contains(r#""insert":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}}"#) &&
+                    item_raw.contains(r#""replace":{"start":{"line":1,"character":0},"end":{"line":1,"character":5}}"#) &&
+                    item_raw.contains(r#""newText":"map(${1:x})""#) &&
+                    item_raw.contains(r#""insertTextFormat":2"#) &&
+                    item_raw.contains(r#""documentation":{"kind":"markdown","value":"**Rich**"}"#) &&
+                    item_raw.contains(r#""data":{"#) &&
+                    item_raw.contains("9007199254740993")
+                if !ok { return (.Unexpected, .None) }
+                offered = .Some(item_raw)
+            }
+        }
+    }
+    if !jsonrpc_ok || !id_ok { return (.Unexpected, .None) }
+    if error_code is .Some(code) {
+        if has_result { return (.Unexpected, .None) }
+        return if code == heme.CONTENT_MODIFIED.to_i64() { (.ContentModified, .None) } else { (.Unexpected, .None) }
+    }
+    if is_null { return (.NullCompletion, .None) }
+    if offered is .Some(raw_item) { return (.Offered, .Some(raw_item)) }
+    (.Unexpected, .None)
+}
+
+priv fn completion_check_resolve(messages: Vec<std.bytes.Bytes>, sent: str, expect_future: bool)
+    -> CompletionOutcome fails { std.json.Bad, std.Malformed } {
+    if messages.is_empty() || messages.len() > 2 { return .Unexpected }
+    if messages.len() == 2 {
+        let log_raw = messages[0].to_str()?
+        if !log_raw.contains(r#""jsonrpc":"2.0""#) || log_raw.contains(r#""id":"#) ||
+            !log_raw.contains(r#""method":"window/logMessage""#) || !log_raw.contains(r#""message":"resolved""#) {
+            return .Unexpected
+        }
+        let reply = std.json.Cursor.new(messages[1])
+        let jsonrpc_ok = false
+        let id_ok = false
+        let result_raw = ""
+        while reply.next_field()? is .Some(member) {
+            if member.key_eq("jsonrpc") { jsonrpc_ok = member.value.as_str()? == "2.0" }
+            else if member.key_eq("method") || member.key_eq("error") { return .Unexpected }
+            else if member.key_eq("id") { id_ok = member.value.as_str()? == "res-1" }
+            else if member.key_eq("result") { result_raw = member.value.raw()?.to_str()? }
+        }
+        if !jsonrpc_ok || !id_ok || result_raw.is_empty() { return .Unexpected }
+        let ok = result_raw.contains(r#""label":"map""#) &&
+            result_raw.contains(r#""newText":"map(${1:x})""#) &&
+            result_raw.contains(r#""insertTextFormat":2"#) &&
+            result_raw.contains(r#""detail":"fn map(x)""#) &&
+            std.text.count(result_raw, r#""detail""#) == 1 &&
+            result_raw.contains(r#""documentation":{"kind":"markdown","value":"_Resolved_"}"#) &&
+            result_raw.contains(r#""additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"import map\n"}]"#) &&
+            result_raw.contains(r#""command":{"title":"Hints","command":"editor.action.triggerParameterHints","arguments":[9007199254740993]}"#) &&
+            result_raw.contains("9007199254740993")
+        if !ok { return .Unexpected }
+        if expect_future && (!result_raw.contains(r#""future":[1]"#) || result_raw.contains("// keep")) {
+            return .Unexpected
+        }
+        let sent_data = std.json.Cursor.new(sent).field("data")?.raw()?
+        let got_data = std.json.Cursor.new(result_raw).field("data")?.raw()?
+        return if sent_data == got_data { .Resolved } else { .Unexpected }
+    }
+    // One wire message guarantees the resolver callback did not run.
+    let reply = std.json.Cursor.new(messages[0])
+    let jsonrpc_ok = false
+    let id_ok = false
+    let error_code: Option<i64> = .None
+    let echoed = false
+    while reply.next_field()? is .Some(member) {
+        if member.key_eq("jsonrpc") { jsonrpc_ok = member.value.as_str()? == "2.0" }
+        else if member.key_eq("method") { return .Unexpected }
+        else if member.key_eq("id") { id_ok = member.value.as_str()? == "res-1" }
+        else if member.key_eq("error") {
+            let err = member.value
+            let msg = err.field("message")?.as_str()?
+            if msg.is_empty() { return .Unexpected }
+            let code = err.field("code")?.as_i64()?
+            if code == heme.CONTENT_MODIFIED.to_i64() && (msg.contains("untitled:") || msg.contains("file:")) {
+                return .Unexpected
+            }
+            error_code = .Some(code)
+        } else if member.key_eq("result") {
+            echoed = member.value.raw()?.to_str()? == sent
+        }
+    }
+    if !jsonrpc_ok || !id_ok { return .Unexpected }
+    if error_code is .Some(code) {
+        if code == heme.CONTENT_MODIFIED.to_i64() { return .ContentModified }
+        if code == heme.INVALID_PARAMS.to_i64() { return .InvalidParams }
+        return .Unexpected
+    }
+    if echoed { .Echoed } else { .Unexpected }
+}
+
+priv fn completion_probe_offer(mut probe: heme.Server<Empty>, raw: str) -> CompletionOutcome fails { std.json.Bad } {
+    let .Ok(out) = try probe.handle(completion_resolve_req(raw)) else { return .Unexpected }
+    if out.len() == 2 { return .Resolved }
+    if out.len() != 1 { return .Unexpected }
+    let err = std.json.Cursor.new(out[0]).field("error")?
+    if err.field("code")?.as_i64()? == heme.CONTENT_MODIFIED.to_i64() { .ContentModified } else { .Unexpected }
+}
+
+priv fn completion_rebuilt(raw: str) -> str {
+    raw.replace(r#"{"label":"map""#,
+        r#"{"future":[1],"detail":"client","additionalTextEdits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"// keep\n"}],"label":"map""#)
+}
+
+priv fn completion_tampered_field(raw: str) -> str {
+    raw.replace(r#""label":"map""#, r#""label":"mop""#)
+}
+
+priv fn completion_tampered_edits(raw: str) -> str {
+    raw.replace(r#"{"label":"map""#,
+        r#"{"additionalTextEdits":[{"range":{"start":{"line":1,"character":4},"end":{"line":1,"character":5}},"newText":""}],"label":"map""#)
+}
+
+priv fn completion_foreign_item(foreign_data: str) -> str {
+    let head = r#"{"label":"map","kind":3,"filterText":"map","sortText":"01","textEdit":{"insert":{"start":{"line":1,"character":0},"end":{"line":1,"character":2}},"replace":{"start":{"line":1,"character":0},"end":{"line":1,"character":5}},"newText":"map(${1:x})"},"insertTextFormat":2,"data":"#
+    "${head}${foreign_data}}"
+}
+
+priv fn completion_start() -> (heme.Server<Empty>, str) fails { heme.ProtocolError, std.json.Bad } {
+    let handlers = heme.Handlers<Empty> {
+        completion: .Some(completion_offer), resolve_completion: .Some(completion_resolve)
+    }
+    let server = heme.Server.new(move Empty {}, move handlers)
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\",\"params\":{\"capabilities\":$COMPLETION_MODERN_CAPS}}"
+    let hello = server.handle(init)?
+    assert hello.len() == 1
+    assert std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        .field("completionProvider")?.bool_or("resolveProvider", false)?
+    assert server.handle(payload(.Initialized))?.is_empty()
+    assert server.handle(COMPLETION_OPEN_DOC)?.is_empty()
+    assert server.handle(completion_open_msg(COMPLETION_OTHER, 1, "other"))?.is_empty()
+    assert server.handle(completion_open_msg(COMPLETION_FOREIGN, 1, COMPLETION_TEXT))?.is_empty()
+    let foreign_reply = server.handle(completion_req(COMPLETION_FOREIGN))?
+    assert foreign_reply.len() == 1
+    let foreign_data = std.json.Cursor.new(foreign_reply[0]).field("result")?.field("items")?
+        .index(0)?.field("data")?.raw()?.to_str() ?? ""
+    assert !foreign_data.is_empty()
+    (server, completion_foreign_item(foreign_data))
+}
+
+@derive(Copy, Eq)
+priv enum CompletionFault { None, ReopenMatchesVersion, SkipIntegrityCheck, AcceptStaleAfterEdit }
+
+priv struct CompletionSut {
+    initial: heme.Server<Empty>
+    server: heme.Server<Empty>
+    foreign_item: str
+    saved: Option<str> = .None
+    doc_ver: i32 = 1
+    other_ver: i32 = 1
+    alt_text: bool = false
+    reopened_stale: bool = false
+    edited_stale: bool = false
+    last: CompletionOutcome = .Silent
+    fault: CompletionFault = .None
+}
+
+priv fn completion_observe_doc(docs: heme.Documents) -> (CompletionDoc, bool) {
+    let .Some(doc) = docs.get(COMPLETION_DOC) else {
+        return if docs.version(COMPLETION_DOC).is_none() { (.Closed, false) } else { (.Unrecognized, false) }
+    }
+    (.Live, doc.version() == 1)
+}
+
+impl verify.Sut<CompletionState, CompletionEvent> for CompletionSut {
+    fn reset(mut s: Self) {
+        s.server = s.initial.clone()
+        s.saved = .None
+        s.doc_ver = 1
+        s.other_ver = 1
+        s.alt_text = false
+        s.reopened_stale = false
+        s.edited_stale = false
+        s.last = .Silent
+    }
+
+    fn apply(mut s: Self, event: CompletionEvent) fails { verify.Refused } {
+        match event {
+            .Open => {
+                let was_closed = s.doc_ver == 0
+                let .Ok(out) = try s.server.handle(COMPLETION_OPEN_DOC) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if was_closed {
+                    s.doc_ver = 1
+                    s.alt_text = false
+                    s.reopened_stale = s.saved.is_some()
+                    s.edited_stale = false
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .Edit => {
+                let version = if s.doc_ver == 0 { 2i32 } else { s.doc_ver + 1 }
+                let patch = if s.alt_text { COMPLETION_EDIT_DEL } else { COMPLETION_EDIT_ADD }
+                let .Ok(out) = try s.server.handle(completion_change_msg(COMPLETION_DOC, version, patch)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if s.doc_ver > 0 {
+                    s.doc_ver = version
+                    s.alt_text = !s.alt_text
+                    if s.saved.is_some() { s.edited_stale = true }
+                    s.reopened_stale = false
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .EditOther => {
+                s.other_ver += 1
+                let patch = "[{\"text\":\"other-${s.other_ver}\"}]"
+                let .Ok(out) = try s.server.handle(completion_change_msg(COMPLETION_OTHER, s.other_ver, patch)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .Close => {
+                let .Ok(out) = try s.server.handle(COMPLETION_CLOSE_DOC) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.doc_ver = 0
+                s.alt_text = false
+                s.reopened_stale = false
+                s.edited_stale = false
+                s.last = if out.is_empty() { .Silent } else { .Unexpected }
+            },
+            .Complete => {
+                let .Ok(out) = try s.server.handle(COMPLETION_REQ_DOC) else {
+                    s.last = .Unexpected
+                    return
+                }
+                if out.len() != 1 { s.last = .Unexpected; return }
+                let (outcome, offered) = completion_check_offer(out[0]) ??
+                    (CompletionOutcome.Unexpected, Option.None)
+                s.last = outcome
+                if offered is .Some(raw) {
+                    s.saved = .Some(raw)
+                    s.reopened_stale = false
+                    s.edited_stale = false
+                }
+            },
+            .Resolve | .ResolveRebuilt | .ResolveTampered | .ResolveBadEdits => {
+                let .Some(base) = s.saved else { fail verify.Refused {} }
+                let sent = match event {
+                    .Resolve => base.clone(),
+                    .ResolveRebuilt => completion_rebuilt(base),
+                    .ResolveTampered => completion_tampered_field(base),
+                    _ => completion_tampered_edits(base),
+                }
+                let .Ok(out) = try s.server.handle(completion_resolve_req(sent)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = completion_check_resolve(out, sent, event is .ResolveRebuilt) ?? .Unexpected
+                // Planted negative-control faults.
+                if s.fault is .ReopenMatchesVersion && event is .Resolve && s.reopened_stale && s.last is .ContentModified {
+                    s.last = .Resolved
+                }
+                if s.fault is .SkipIntegrityCheck && event is .ResolveTampered && s.last is .InvalidParams {
+                    s.last = .Resolved
+                }
+                if s.fault is .AcceptStaleAfterEdit && event is .Resolve && s.edited_stale && s.last is .ContentModified {
+                    s.last = .Resolved
+                }
+            },
+            .ResolveForeignSeal => {
+                let .Ok(out) = try s.server.handle(completion_resolve_req(s.foreign_item)) else {
+                    s.last = .Unexpected
+                    return
+                }
+                s.last = completion_check_resolve(out, s.foreign_item, false) ?? .Unexpected
+            },
+        }
+    }
+
+    // Derive document status from the public overlay view and offer freshness
+    // from a disposable wire probe, never Heme's internal revision counter.
+    fn observe(s: Self) -> CompletionState {
+        if s.last is .Unexpected {
+            return CompletionState { doc: .Unrecognized, offer: .None, last: .Unexpected }
+        }
+        let (doc, is_v1) = completion_observe_doc(s.server.documents())
+        let .Some(raw) = s.saved else {
+            return CompletionState { doc, offer: .None, last: s.last }
+        }
+        if doc is .Closed {
+            return CompletionState { doc, offer: .Stale, last: s.last }
+        }
+        if s.last is .Offered | .Resolved {
+            return CompletionState { doc, offer: .Fresh, last: s.last }
+        }
+        let probe = s.server.clone()
+        let offer = match completion_probe_offer(mut probe, raw) ?? .Unexpected {
+            .Resolved => CompletionOffer.Fresh,
+            .ContentModified => if doc is .Live && is_v1 { CompletionOffer.Reopened } else { CompletionOffer.Stale },
+            _ => return CompletionState { doc: .Unrecognized, offer: .None, last: .Unexpected },
+        }
+        CompletionState { doc, offer, last: s.last }
+    }
+}
+
+// Conformance and each negative control are separate tests so every run stays
+// well within the Blood VM's per-test step budget.
+@tag("model")
+test "completion and resolve conform across live, edited, closed, reopened and tampered flows" {
+    let spec = verify.spec<CompletionModel, CompletionState, CompletionEvent>(CompletionModel {})
+    let space = spec.explore(.{ name: "completion", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() == 17
+    assert space.generated_edges() == 155
+    let (server, foreign_item) = completion_start()?
+    let sut = CompletionSut { initial: server.clone(), server, foreign_item }
+    spec.conform(space, mut sut, .{ name: "completion" })
+}
+
+@tag("model")
+test "completion fault for same-version reopen produces exact shortest counterexample" {
+    let spec = verify.spec<CompletionModel, CompletionState, CompletionEvent>(CompletionModel {})
+    let space = spec.explore(.{ name: "completion", deadlock: true })
+    let (server, foreign_item) = completion_start()?
+    let reopen = CompletionSut {
+        initial: server.clone(), server, foreign_item, fault: .ReopenMatchesVersion
+    }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut reopen, .{ name: "same-version reopen accepts stale offer" }) else {
+        std.test.fail_msg("Expected a same-version reopen counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [CompletionEvent.Complete, CompletionEvent.Close, CompletionEvent.Open, CompletionEvent.Resolve]
+}
+
+@tag("model")
+test "completion fault for tampered field produces exact shortest counterexample" {
+    let spec = verify.spec<CompletionModel, CompletionState, CompletionEvent>(CompletionModel {})
+    let space = spec.explore(.{ name: "completion", deadlock: true })
+    let (server, foreign_item) = completion_start()?
+    let tampered = CompletionSut {
+        initial: server.clone(), server, foreign_item, fault: .SkipIntegrityCheck
+    }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut tampered, .{ name: "tampered field bypasses seal" }) else {
+        std.test.fail_msg("Expected a tampered field counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [CompletionEvent.Complete, CompletionEvent.ResolveTampered]
+}
+
+@tag("model")
+test "completion fault for stale edit produces exact shortest counterexample" {
+    let spec = verify.spec<CompletionModel, CompletionState, CompletionEvent>(CompletionModel {})
+    let space = spec.explore(.{ name: "completion", deadlock: true })
+    let (server, foreign_item) = completion_start()?
+    let stale = CompletionSut {
+        initial: server.clone(), server, foreign_item, fault: .AcceptStaleAfterEdit
+    }
+    let .Violated { id, witness: verify.Witness.Edge { steps, .. }, .. } =
+        spec.try_conform(space, mut stale, .{ name: "edited document accepts stale offer" }) else {
+        std.test.fail_msg("Expected a stale edit counterexample")
+        return
+    }
+    assert id.kind == verify.FailureKind.ConformDrift
+    assert steps == [CompletionEvent.Complete, CompletionEvent.Edit, CompletionEvent.Resolve]
+}
+
+priv fn completion_eager_offer(mut _s: Empty, ctx: heme.Context, _point: heme.Position,
+    _trigger: heme.CompletionTrigger, mut _client: heme.Client) -> heme.Answer<heme.CompletionList> {
+    let item = heme.CompletionItem { label: "map", kind: .Function }
+    item.set_data(CompletionPayload {
+        id: COMPLETION_TOKEN_ID, uri: ctx.document.uri().to_owned(), version: ctx.document.version()
+    })
+    .Value(heme.CompletionList { items: [move item] })
+}
+
+@tag("model")
+test "completion resolve regression covers immediate echo, invalidation, empty changes, stale versions and tamper variants" {
+    let (server, _) = completion_start()?
+    let first = server.handle(COMPLETION_REQ_DOC)?
+    assert first.len() == 1
+    let (outcome, offered_opt) = completion_check_offer(first[0])?
+    assert outcome is .Offered
+    let offered = offered_opt.get()?
+
+    // Immediate item without data echoes unchanged across live, edited and closed documents.
+    assert completion_check_resolve(server.handle(completion_resolve_req(COMPLETION_IMMEDIATE))?,
+        COMPLETION_IMMEDIATE, false)? is .Echoed
+
+    // Re-resolving an already-resolved item succeeds while the snapshot is live.
+    let resolved_batch = server.handle(completion_resolve_req(offered))?
+    assert completion_check_resolve(resolved_batch, offered, false)? is .Resolved
+    let resolved_raw = std.json.Cursor.new(resolved_batch[1]).field("result")?.raw()?.to_str() ?? ""
+    let again_batch = server.handle(completion_resolve_req(resolved_raw))?
+    assert completion_check_resolve(again_batch, resolved_raw, false)? is .Resolved
+
+    // Stale-version didChange is ignored and keeps the offer fresh.
+    assert server.handle(completion_change_msg(COMPLETION_DOC, 1, r#"[{"text":"ignored"}]"#))?.is_empty()
+    assert completion_check_resolve(server.handle(completion_resolve_req(offered))?, offered, false)? is .Resolved
+
+    // Tampered sealed fields, duplicate keys, malformed data, invalid additionalTextEdits
+    // and cross-document revision swaps all fail with -32602 without calling the resolver.
+    let other_offer = server.handle(completion_req(COMPLETION_FOREIGN))?
+    let other_data = std.json.Cursor.new(other_offer[0]).field("result")?.field("items")?.index(0)?.field("data")?
+    let other_rev = other_data.field("revision")?.as_u64()?
+    let own_rev = std.json.Cursor.new(offered).field("data")?.field("revision")?.as_u64()?
+    assert other_rev != own_rev
+    let swapped_rev = offered.replace("\"revision\":$own_rev", "\"revision\":$other_rev")
+
+    let bad_variants = [
+        offered.replace(r#""label":"map""#, r#""label":"mop""#),
+        offered.replace(r#""kind":3"#, r#""kind":7"#),
+        offered.replace(r#""filterText":"map""#, r#""filterText":"x""#),
+        offered.replace(r#""sortText":"01""#, r#""sortText":"02""#),
+        offered.replace(r#""character":2"#, r#""character":1"#),
+        offered.replace(r#""character":5"#, r#""character":2"#),
+        offered.replace(":x})", ":y})"),
+        offered.replace(r#""insertTextFormat":2"#, r#""insertTextFormat":1"#),
+        offered.replace(r#","insertTextFormat":2"#, ""),
+        offered.replace(r#""insertTextFormat":2"#, r#""insertTextFormat":3"#),
+        offered.replace("9007199254740993", "9007199254740992"),
+        offered.replace(r#""check":""#, r#""check":"0"#),
+        offered.replace(r#""label":"map""#, r#""label":"map","label":"map""#),
+        offered.replace(r#"{"label":"map""#,
+            r#"{"additionalTextEdits":[{"range":{"start":{"line":9,"character":0},"end":{"line":9,"character":0}},"newText":"x"}],"label":"map""#),
+        swapped_rev,
+        r#"{"label":"map","data":7}"#,
+        r#"{"label":"map","data":{}}"#,
+    ]
+    for bad in bad_variants {
+        assert bad != offered
+        let reply = server.handle(completion_resolve_req(bad))?
+        assert completion_check_resolve(reply, bad, false)? is .InvalidParams
+    }
+
+    // Empty didChange with a newer version retires both original and resolved items.
+    assert server.handle(completion_change_msg(COMPLETION_DOC, 2, "[]"))?.is_empty()
+    assert completion_check_resolve(server.handle(completion_resolve_req(offered))?, offered, false)? is .ContentModified
+    assert completion_check_resolve(server.handle(completion_resolve_req(resolved_raw))?, resolved_raw, false)? is .ContentModified
+    assert completion_check_resolve(server.handle(completion_resolve_req(COMPLETION_IMMEDIATE))?,
+        COMPLETION_IMMEDIATE, false)? is .Echoed
+
+    // A bad incremental edit invalidates the document; completion and resolve both return
+    // CONTENT_MODIFIED, and full-text recovery still keeps earlier offers stale.
+    let fresh_after_empty = server.handle(COMPLETION_REQ_DOC)?
+    let (_, fresh_opt) = completion_check_offer(fresh_after_empty[0])?
+    let fresh = fresh_opt.get()?
+    let bad_edit = server.handle(completion_change_msg(COMPLETION_DOC, 3,
+        r#"[{"range":{"start":{"line":1,"character":3},"end":{"line":1,"character":4}},"text":"X"}]"#))?
+    assert bad_edit.len() == 1
+    assert std.json.Cursor.new(bad_edit[0]).field("method")?.as_str()? == "window/showMessage"
+    let blocked = server.handle(COMPLETION_REQ_DOC)?
+    assert blocked.len() == 1
+    let (blocked_outcome, _) = completion_check_offer(blocked[0])?
+    assert blocked_outcome is .ContentModified
+    assert completion_check_resolve(server.handle(completion_resolve_req(fresh))?, fresh, false)? is .ContentModified
+    assert server.handle(completion_change_msg(COMPLETION_DOC, 4,
+        "[{\"text\":${std.json.encode(COMPLETION_TEXT)}}]"))?.is_empty()
+    assert completion_check_resolve(server.handle(completion_resolve_req(fresh))?, fresh, false)? is .ContentModified
+    let recovered = server.handle(COMPLETION_REQ_DOC)?
+    let (rec_outcome, rec_opt) = completion_check_offer(recovered[0])?
+    assert rec_outcome is .Offered
+    let rec_item = rec_opt.get()?
+    assert completion_check_resolve(server.handle(completion_resolve_req(rec_item))?, rec_item, false)? is .Resolved
+
+    // Structurally malformed data still fails with -32602 even after the document closes.
+    assert server.handle(COMPLETION_CLOSE_DOC)?.is_empty()
+    assert completion_check_resolve(server.handle(completion_resolve_req(COMPLETION_IMMEDIATE))?,
+        COMPLETION_IMMEDIATE, false)? is .Echoed
+    assert completion_check_resolve(server.handle(completion_resolve_req(r#"{"label":"map","data":7}"#))?,
+        r#"{"label":"map","data":7}"#, false)? is .InvalidParams
+
+    // Without a registered resolver, resolveProvider is not advertised, data is omitted,
+    // and completionItem/resolve returns MethodNotFound (-32601).
+    let eager = heme.Server.new(move Empty {}, move heme.Handlers<Empty> { completion: .Some(completion_eager_offer) })
+    let init = "{\"jsonrpc\":\"2.0\",\"id\":\"init-1\",\"method\":\"initialize\",\"params\":{\"capabilities\":$COMPLETION_MODERN_CAPS}}"
+    let hello = eager.handle(init)?
+    assert !std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        .field("completionProvider")?.bool_or("resolveProvider", false)?
+    assert eager.handle(payload(.Initialized))?.is_empty()
+    assert eager.handle(COMPLETION_OPEN_DOC)?.is_empty()
+    let offered_eager = eager.handle(COMPLETION_REQ_DOC)?
+    assert offered_eager.len() == 1
+    assert std.json.Cursor.new(offered_eager[0]).field("result")?.field("items")?
+        .index(0)?.get_field("data")?.is_none()
+    let denied = eager.handle(completion_resolve_req(COMPLETION_IMMEDIATE))?
+    assert denied.len() == 1
+    assert std.json.Cursor.new(denied[0]).field("error")?.field("code")?.as_i64()? == -32601
+}
