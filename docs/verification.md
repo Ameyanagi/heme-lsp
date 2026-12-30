@@ -130,6 +130,13 @@ resolution data, and the result after one item is selected. The editor's
 support and the provider's promises determine the expected answer
 independently of Heme's data stamp.
 
+The [completion scheduling matrix](../heme/execution/completion_read_tests.blood)
+compares both read signatures against an ordinary handler. Its 1,024 inputs
+cross the default resolver and all 15 explicit field declarations with the
+16 editor property sets, with and without Neovim's restrictions. Each case
+checks where the list ran, the provider's view of the editor, the advertised
+capability, both wire replies and the exact fields passed to the resolver.
+
 The [completion model](completion-verification.md) exercises eight required behaviors, including resolving an item after its document closes and reopens at the same version. The [diagnostic format matrix](../verification/diagnostic_markup_tests.blood) independently checks 25 combinations of push and pull capabilities against 20 required behaviors. It is a parameterized test and contributes no states to the graph totals.
 
 The [pull diagnostics model](pull-verification.md) checks document and workspace results as text changes, becomes unreadable, or is closed and reopened. It exercises both cached replies and new results. The provider owns the result IDs.

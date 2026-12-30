@@ -160,7 +160,7 @@ For queries that depend on other files, use [indexed reads](indexed-reads.md). D
 
 `ctx.support` holds the same `heme.ReadSupport` as `client.support().reads` in ordinary callbacks. Use `ctx.support.hover_markdown` to skip expensive Markdown formatting or `ctx.support.definition_links` to decide whether to compute an origin range. Heme still adapts the result if you always supply both forms. The worker gets these choices with its snapshot, without parsing capability JSON.
 
-A [completion read](completion.md#run-on-a-worker) gets the validated trigger and a cached cursor offset. Register triggers, commit characters and a resolver on `Handlers`. When the editor may need the resolver before receiving its list, Heme runs that read inline on the service thread.
+A [completion read](completion.md#run-on-a-worker) gets the validated trigger and a cached cursor offset. Register triggers, commit characters and a resolver on `Handlers`. When the editor may need the resolver before receiving its list, Heme runs that read inline on the service thread. A resolver limited to text can declare `completion_resolve_fields: .Some(.{ detail: true, documentation: true })` to keep the list on a worker for editors that resolve both.
 
 Parallel outlines follow the editor's preferences for nesting, symbol kinds and deprecation tags. Check `ctx.support.hierarchical_symbols` or ask `ctx.support.symbol_kind(.Struct)` which kind the editor will see. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches](symbols.md) or progress. A provider label works with either.
 

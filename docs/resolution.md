@@ -39,6 +39,8 @@ Set `completion: .Some(complete)` and `resolve_completion: .Some(finish)` in `Ha
 
 The last call decides. `set_data` after `resolve_with` withdraws the earlier promises. To compute the promises, pass them as one value, for example `.{ additional_edits: needs_import }`. Do not set `item.defers` yourself in a provider. Promises without data reject the list with `-32603` in every editor, and the message names `resolve_with`. If the resolver needs no key, pass any value, such as the label.
 
+Use [`Handlers.completion_resolve_fields`](completion.md#run-on-a-worker) to limit what any item can defer. Choose at least one field and register `resolve_completion`. The declaration restricts both `ctx.can_defer` and the properties the resolver receives. `set_data` keeps only the declared text fields the editor can request. A promise outside the declaration rejects the list even when the item already has a fallback.
+
 `documentation` also covers `markdown`. In the resolver, `item.defers` holds the properties that this call can deliver, so check it before expensive work. Heme ignores the other promised properties and any text that was not promised.
 
 A resolver that returns additional edits or a command that the item did not promise is an error, unless they equal those in the offer. Otherwise they would be lost in some editors. The message names `resolve_with`.

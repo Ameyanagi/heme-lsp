@@ -40,8 +40,11 @@ priv fn later_finish(mut s: Later, _ctx: Context, item: CompletionItem, mut _cli
     .Value(move resolved)
 }
 
-priv fn later_server(properties: str, move items: Vec<CompletionItem>) -> Server<Later> fails { ProtocolError } {
-    let s = Server.new(move Later { items }, move Handlers<Later> { completion: .Some(later_list), resolve_completion: .Some(later_finish) })
+priv fn later_server(properties: str, move items: Vec<CompletionItem>, limit: Option<DeferredCompletion> = .None)
+    -> Server<Later> fails { ProtocolError } {
+    let s = Server.new(move Later { items }, move Handlers<Later> {
+        completion: .Some(later_list), resolve_completion: .Some(later_finish), completion_resolve_fields: limit
+    })
     let caps = r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":NAMES}},"completionList":LIST}}}"#
     let _ = s.handle(INIT.replace("{}", caps.replace("NAMES", properties).replace("LIST", ALL_DEFAULTS)))?
     let _ = s.handle(READY)?
@@ -331,4 +334,60 @@ test "a seal for a property this editor cannot resolve never reaches the resolve
     let reply = s.handle(resolve_call("completionItem", std.json.encode(forged)))?
     assert error_code(reply)? == -32602 && error_message(reply)?.contains("not offered")
     assert s.service.asked.is_empty()
+}
+
+test "completion_resolve_fields needs a resolver and at least one field" {
+    let text = DeferredCompletion { documentation: true }
+    assert (try Server.checked(move Later { items: [] }, completion: .Some(later_list),
+        completion_resolve_fields: .Some(text))) is .Err(err) && err.field == "completion_resolve_fields" &&
+        err.message.contains("resolve_completion")
+    assert (try Server.checked_with_snapshot(move MenuService {}, resolve_completion: .Some(finish_menu),
+        completion_resolve_fields: .Some(DeferredCompletion {}))) is .Err(err) &&
+        err.field == "completion_resolve_fields" && err.message.contains("at least one")
+}
+
+test "a field limit rejects an undeclared promise before the first eager resolver call" {
+    for offered in ["[]", r#"["documentation","command"]"#] {
+        let docs = DeferredCompletion { documentation: true }
+        let items: Vec<CompletionItem> = [later_item("doc", docs), later_item("unsafe", .{ command: true })]
+        let s = later_server(offered, move items, .Some(docs))?
+        let answer = s.handle(ITEMS)?
+        assert error_code(answer)? == -32603 && error_message(answer)?.contains("completion_resolve_fields")
+        assert s.service.asked.is_empty()
+    }
+}
+
+test "set_data keeps only the declared optional text and never forces early work" {
+    for bits in [1u64, 2, 3, 4, 8] {
+        let item = CompletionItem { label: "sample" }
+        item.set_data("source")
+        let s = later_server(r#"["detail","documentation","additionalTextEdits","command"]"#,
+            [move item], .Some(expected_fields(bits)))?
+        s.service.mode = "text"
+        let offered = later_offer(mut s)?
+        assert s.service.asked.is_empty() && offered.len() == 1 && held_bits(offered[0]) == 0
+        if (bits & 3) == 0 {
+            assert offered[0].data_json.is_empty()
+            continue
+        }
+        let reply = s.handle(resolve_call("completionItem", std.json.encode(offered[0])))?
+        assert held_bits(std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionItem>()?) == bits
+        assert s.service.fields == [expected_fields(bits)]
+    }
+    let item = CompletionItem { label: "optional" }
+    item.set_data("source")
+    let s = later_server("[]", [move item], .Some(.{ detail: true }))?
+    assert later_offer(mut s)?[0].data_json.is_empty() && s.service.fields.is_empty()
+}
+
+test "resolution refuses a well formed offer with an extra undeclared field" {
+    let docs = DeferredCompletion { documentation: true }
+    let s = later_server(r#"["documentation","command"]"#, [later_item("a", docs)], .Some(docs))?
+    let _ = s.handle(ITEMS)?
+    let doc = s.documents.get("file:///a").get()?
+    let forged = later_item("a", .{ documentation: true, command: true })
+    let check = item_check(doc, forged, forged.data_json)
+    forged.data_json = sealed_data(doc, move check, forged)
+    let reply = s.handle(resolve_call("completionItem", std.json.encode(forged)))?
+    assert error_code(reply)? == -32602 && s.service.asked.is_empty()
 }

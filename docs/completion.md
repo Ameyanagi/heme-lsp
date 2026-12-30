@@ -150,20 +150,38 @@ the validated cursor offset. Check `ctx.support.completion_snippets` or
 `ctx.support.completion_markdown` before doing expensive optional work.
 
 Keep `resolve_completion` on `Handlers`. It has access to mutable service
-state and the client. The editor's advertised properties determine the
-scheduling of the list.
+state and the client. By default Heme assumes an item might need detail,
+documentation, additional edits or a command. If your resolver supplies only
+documentation, tell Heme which fields the list can promise.
+
+```blood
+let server = heme.Server.checked_with_snapshot(move MethodIndex {},
+    resolve_completion: .Some(method_docs),
+    completion_resolve_fields: .Some(.{ documentation: true }))?
+```
+
+With that declaration, an editor that can resolve documentation gets a
+worker even when it needs commands and edits immediately. The same option
+works with `checked_with_reads`. It applies to the entire provider, across
+all triggers and documents.
 
 | Server and editor | Where Heme builds the list on a parallel host |
 | --- | --- |
 | No resolver | Worker |
-| Resolver and the editor can defer detail, documentation, additional edits and commands | Worker |
-| Resolver and any of those fields might be needed immediately | Service thread |
+| The editor can defer every declared field | Worker |
+| Any declared field might be needed immediately | Service thread |
 
 Heme chooses before calling the provider. Each request builds one list, even
 if it needs eager fields. `ctx.can_defer(.Documentation)` and its counterparts
 report which properties can wait for selection. A later `completionItem/resolve`
 always runs on the service thread. If the original document changed or closed,
 the editor gets `ContentModified` and the resolver does not run.
+
+Use `resolve_with` to promise a subset of the declared fields for each
+item. An undeclared promise rejects the entire list with `-32603` before
+any eager resolver runs. `set_data` still offers optional text. With the
+example above only documentation can be requested at selection time.
+See [deferred completion properties](resolution.md#defer-completion-properties).
 
 The [installed package tests](../tests/consumer/completion_reads_tests.blood)
 exercise both signatures with `TestClient`. Like other reads, they run inline

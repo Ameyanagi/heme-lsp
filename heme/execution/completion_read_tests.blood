@@ -131,7 +131,7 @@ priv fn ordinary_menu(mut s: MenuService, ctx: Context, at: Position, _why: Comp
     let item = CompletionItem {
         label: "${s.index}/$prefix/${ctx.can_defer(.Documentation)}/${ctx.can_defer(.Command)}"
     }
-    item.resolve_with("from-${s.index}", ALL_FIELDS)
+    item.resolve_with("from-${s.index}", menu_promises(ctx.document))
     .Value(CompletionList { items: [move item] })
 }
 
@@ -149,28 +149,34 @@ priv fn menu_handshake(bits: u64, neovim: bool) -> str {
 pub fn completion_read_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
     fails { ProtocolError, RegistrationError, std.json.Bad, std.Malformed } {
     let matrix = heme_verify.Matrix.new()
-    for goal in ["advertisement identical", "worker only for complete lazy support", "initial answer identical",
-        "resolver receives exactly the missing fields", "selection identical", "all four fields delivered"] {
+    for goal in ["advertisement identical", "worker when every promise can wait", "initial answer identical",
+        "resolver receives exactly the missing fields", "selection identical", "all promised fields delivered",
+        "provider sees the intersection"] {
         matrix.expect_each(goal)
     }
-    for goal in ["local worker", "indexed worker", "editor needs all properties early", "Neovim needs import now"] {
+    for goal in ["local worker", "indexed worker", "editor needs all properties early", "Neovim needs import now",
+        "Neovim text on worker", "worker without command support"] {
         matrix.expect(.Reachable, goal)
     }
-    for bits in 0u64..16 { for neovim in [false, true] { for indexed in [false, true] {
+    // Zero is the original, unconstrained resolver. The other fifteen
+    // declarations are crossed with every subset of editor properties.
+    for declared in 0u64..16 { for bits in 0u64..16 { for neovim in [false, true] { for indexed in [false, true] {
+        let promises = if declared == 0 { 15u64 } else { declared }
+        let limit: Option<DeferredCompletion> = if declared == 0 { .None } else { .Some(expected_fields(promises)) }
         let init = menu_handshake(bits, neovim)
         let index = if indexed { "Symbols" } else { "Local" }
         let serial = Server.checked(move MenuService { index }, completion: .Some(ordinary_menu),
-            resolve_completion: .Some(finish_menu))?
-        let s = menu_read_server(indexed)?
+            resolve_completion: .Some(finish_menu), completion_resolve_fields: limit)?
+        let s = menu_read_server(indexed, limit)?
         let a = serial.handle(init)?
         let b = s.handle(init)?
-        let lazy = if neovim { bits & 3 } else { bits }
-        let eager = 15 - lazy
+        let lazy = promises & (if neovim { bits & 3 } else { bits })
+        let eager = promises - lazy
         assert a.len() == 1 && b.len() == 1
         let options = std.json.Cursor.new(b[0]).field("result")?.field("capabilities")?.field("completionProvider")?
         assert matrix.always("advertisement identical", a[0].to_str()? == b[0].to_str()? &&
             options.decode<CompletionOptions>()?.resolve == (if lazy == 0 { .None } else { .Some(true) }))
-        let open = open_msg("untitled:a", "one")
+        let open = open_msg("untitled:a", "$promises")
         for note in [READY.clone(), open] {
             assert s.handle(note)?.is_empty() && serial.handle(note)?.is_empty()
         }
@@ -180,17 +186,22 @@ pub fn completion_read_matrix() -> heme_verify.MatrixCoverage needs { std.test.A
         let expected = serial.handle(req)?
         assert menu_turn(mut rig, mut s, indexed, req)?
         let queued = rig.x.execution.read_load().waiting == 1
-        assert matrix.always("worker only for complete lazy support", queued == (lazy == 15) &&
+        assert matrix.always("worker when every promise can wait", queued == (eager == 0) &&
             (rig.x.snapshot_load().active == 1) == (queued && indexed))
         if queued {
             assert begin_snap(mut rig) && finish_menu_read(mut rig, indexed)
             matrix.reachable(if indexed { "indexed worker" } else { "local worker" })
+            if neovim && promises == 3 { matrix.reachable("Neovim text on worker") }
+            if bits == 7 && promises == 7 { matrix.reachable("worker without command support") }
         }
         let got = bodies(rig.x.execution)
         assert got.len() == 1 && expected.len() == 1
         assert matrix.always("initial answer identical", got[0] == expected[0].to_str()?)
         let list = std.json.Cursor.new(got[0]).field("result")?.decode<CompletionList>()?
         assert list.items.len() == 1 && held_bits(list.items[0]) == eager
+        let documentation = (lazy & 2) != 0
+        let command = (lazy & 8) != 0
+        assert matrix.always("provider sees the intersection", list.items[0].label.ends_with("/$documentation/$command"))
         if lazy == 0 { matrix.reachable("editor needs all properties early") }
         if neovim && (bits & 4) != 0 && (eager & 4) != 0 { matrix.reachable("Neovim needs import now") }
         let select = resolve_call("completionItem", std.json.encode(list.items[0]))
@@ -205,15 +216,36 @@ pub fn completion_read_matrix() -> heme_verify.MatrixCoverage needs { std.test.A
         assert matrix.always("resolver receives exactly the missing fields", calls == s.service.asked)
         let done = std.json.Cursor.new(actual[0])
         let complete = if lazy == 0 {
-            done.field("error")?.field("code")?.as_i64()? == -32601 && held_bits(list.items[0]) == 15
-        } else { held_bits(done.field("result")?.decode<CompletionItem>()?) == 15 }
-        assert matrix.always("all four fields delivered", complete)
+            done.field("error")?.field("code")?.as_i64()? == -32601 && held_bits(list.items[0]) == promises
+        } else { held_bits(done.field("result")?.decode<CompletionItem>()?) == promises }
+        assert matrix.always("all promised fields delivered", complete)
         matrix.case_checked()
-    } } }
-    matrix.finish("Completion scheduling", 64)
+    } } } }
+    matrix.finish("Completion scheduling", 1024)
 }
 
 @tag("native")
 test "completion read routing matches ordinary responses for every subset of lazy fields" {
     let _ = completion_read_matrix()?
+}
+
+@tag("native")
+test "a worker refuses a list outside its resolver declaration without losing the request id" {
+    for indexed in [false, true] {
+        let server = menu_read_server(indexed, .Some(.{ documentation: true }))?
+        let _ = server.handle(menu_handshake(2, false))?
+        let _ = server.handle(READY)?
+        let _ = server.handle(open_msg("untitled:a", "offer all fields"))?
+        let rig = new_snap_rig<str>(ReadLimits { workers: 1 })
+        defer close_snap_rig(move rig)
+        let call = menu_wire(r#""menu/1""#, r#"{"triggerKind":1}"#)
+        assert menu_turn(mut rig, mut server, indexed, call)?
+        assert begin_snap(mut rig) && finish_menu_read(mut rig, indexed)
+        let got = bodies(rig.x.execution)
+        assert got.len() == 1 && server.service.asked.is_empty()
+        let packet = std.json.Cursor.new(got[0])
+        assert packet.field("id")?.as_str()? == "menu/1"
+        assert packet.field("error")?.field("code")?.as_i64()? == -32603
+        assert rig.x.execution.read_load().snapshots == 0
+    }
 }
