@@ -28,7 +28,7 @@ priv enum HiddenStep {
     Initialized
     OpenText, CloseText, OpenFirst, CloseFirst, OpenSecond, CloseSecond
     // Change the cells of the first notebook. An old change arrives late.
-    AddExtra, DropShared, LateDrop
+    AddExtra, DropShared, LateDrop, LateAdd, OrphanChange
     // The same, in a message whose envelope or metadata is damaged.
     TornCloseText, TornOpenFirst, TornCloseFirst, TornAddExtra
     // Closes that do not name exactly one document, and opens that name none.
@@ -70,20 +70,26 @@ impl verify.Model<HiddenState, HiddenStep> for HiddenModel {
         if cells {
             for op in [HiddenStep.TornCloseFirst, HiddenStep.NamelessText, HiddenStep.NamelessCell] { out.push(op) }
         }
-        let .Known { text, first, second } = s.buffers else { return }
-        if holders && !text { out.push(.OpenText) }
-        if holders && !second { out.push(.OpenSecond) }
+        let .Known { first, .. } = s.buffers else { return }
+        // Retrying an open must keep the same holds and the same edit.
+        if holders {
+            out.push(.OpenText)
+            out.push(.OpenSecond)
+        }
         if first is .Closed { out.push(.OpenFirst) }
         if !cells { return }
-        if first is .Closed { out.push(.TornOpenFirst) }
+        if first is .Closed {
+            out.push(.TornOpenFirst)
+            out.push(.OrphanChange)
+        }
         if first is .Vacant | .Shared {
             out.push(.AddExtra)
             out.push(.TornAddExtra)
+            out.push(.LateAdd)
         }
         if first is .Shared | .Both {
             out.push(.DropShared)
-            // Heme may retire an edit for a late change, but need not.
-            if !s.fresh { out.push(.LateDrop) }
+            out.push(.LateDrop)
         }
     }
 
@@ -184,6 +190,7 @@ priv enum HiddenServer {
 @derive(Copy, Eq)
 priv enum HiddenFault {
     None, IgnoredNotebook, LostEarlyClose, CloseFreesOthers, IgnoredTornChange, LateChangeApplied
+    ReopenText, LateAddition, OrphanHolder
     GuessedClose, IgnoredNameless
 }
 
@@ -302,6 +309,8 @@ priv fn hidden_input(mut s: HiddenSession, op: HiddenStep) -> Vec<str> {
         .AddExtra => [hidden_change(s.version, HIDDEN_ADD)],
         .TornAddExtra => [torn(hidden_change(s.version, HIDDEN_ADD)).replace(r#""change":{"#, r#""change":{"metadata":7,"#)],
         .DropShared => [hidden_change(s.version, hidden_drop(s.server))],
+        .OrphanChange => [hidden_change(s.version + 1, HIDDEN_ADD)],
+        .LateAdd => [hidden_change(s.version - 1, HIDDEN_ADD), hidden_change(s.version, HIDDEN_ADD)],
         .LateDrop => {
             let drop = hidden_drop(s.server)
             [hidden_change(s.version - 1, drop), hidden_change(s.version, drop)]
@@ -327,6 +336,11 @@ priv fn hidden_misread(mut s: HiddenSession, op: HiddenStep, move sent: Vec<str>
         .LateChangeApplied => if op is .LateDrop {
             s.version += 1
             return hidden_input(mut s, .DropShared)
+        },
+        .ReopenText => if op is .OpenText { return [HIDDEN_TEXT_CLOSE, HIDDEN_TEXT_OPEN] },
+        .LateAddition => if op is .LateAdd { return hidden_input(mut s, .AddExtra) },
+        .OrphanHolder => if op is .OrphanChange {
+            return [hidden_open(HIDDEN_FIRST, 1).replace(HIDDEN_SHARED, HIDDEN_EXTRA)]
         },
         .GuessedClose => if op is .VagueClose { sent.push(HIDDEN_TEXT_CLOSE.clone()) },
         .IgnoredNameless => if op is .NamelessText | .NamelessCell { return [] },
@@ -383,6 +397,11 @@ priv fn hidden_buffer_coverage(kind: HiddenServer) -> heme_verify.ReplayCoverage
         ("a close releases cells it does not list", { s, e, t => e is .CloseFirst && s.buffers is .Known { first: .Both, .. } && t.buffers is .Known { first: .Closed, .. } }),
         ("a removed cell stays open elsewhere", { _s, e, t => e is .DropShared && hidden_shared(t) }),
         ("a late change releases nothing", { s, e, t => e is .LateDrop && hidden_shared(s) && t == s }),
+        ("a late removal preserves a pending edit", { s, e, t => s.fresh && e is .LateDrop && t == s }),
+        ("a late addition keeps the extra file closed", { s, e, t => s.fresh && e is .LateAdd && t == s }),
+        ("a change without an open adds no holder", { s, e, t => s.fresh && e is .OrphanChange && t == s }),
+        ("an identical text open preserves an edit", { s, e, t => s.fresh && e is .OpenText && s.buffers is .Known { text: true, .. } && t == s }),
+        ("an identical notebook open preserves an edit", { s, e, t => s.fresh && e is .OpenSecond && s.buffers is .Known { second: true, .. } && t == s }),
         ("release before initialized", { s, e, t => !s.ready && e is .CloseText | .CloseFirst | .CloseSecond && hidden_shared(s) && !hidden_shared(t) }),
         ("carry an early open past initialized", { s, e, t => e is .Initialized && hidden_shared(s) && hidden_shared(t) }),
         ("a damaged close still releases its own document", { s, e, t => e is .TornCloseText | .TornCloseFirst && hidden_shared(s) && !hidden_shared(t) }),
@@ -399,7 +418,7 @@ priv fn hidden_buffer_coverage(kind: HiddenServer) -> heme_verify.ReplayCoverage
 test "every hidden buffer holds its file until its own close" {
     for kind in [HiddenServer.Disabled, HiddenServer.Filtered] {
         let result = hidden_buffer_coverage(kind)?
-        assert result.states == 82 && result.edges == 1003 && result.depth == 7 && result.goals.len() == 16
+        assert result.states == 82 && result.edges == 1147 && result.depth == 7 && result.goals.len() == 21
     }
 }
 
@@ -416,19 +435,19 @@ priv fn hidden_part(kind: HiddenServer, scope: HiddenScope, states: u64, edges: 
 
 @tag("model")
 @timeout(ms: 120000)
-test "hidden holders conform without notebook support" { hidden_part(.Disabled, .Holders, 32, 256)? }
+test "hidden holders conform without notebook support" { hidden_part(.Disabled, .Holders, 32, 288)? }
 
 @tag("model")
 @timeout(ms: 120000)
-test "hidden holders conform with filtered notebooks" { hidden_part(.Filtered, .Holders, 32, 256)? }
+test "hidden holders conform with filtered notebooks" { hidden_part(.Filtered, .Holders, 32, 288)? }
 
 @tag("model")
 @timeout(ms: 120000)
-test "hidden cells conform without notebook support" { hidden_part(.Disabled, .Cells, 22, 179)? }
+test "hidden cells conform without notebook support" { hidden_part(.Disabled, .Cells, 22, 195)? }
 
 @tag("model")
 @timeout(ms: 120000)
-test "hidden cells conform with filtered notebooks" { hidden_part(.Filtered, .Cells, 22, 179)? }
+test "hidden cells conform with filtered notebooks" { hidden_part(.Filtered, .Cells, 22, 195)? }
 
 priv fn hidden_counterexample(fault: HiddenFault, scope: HiddenScope, name: str, path: Vec<HiddenStep>)
     needs { std.test.Asserts } fails { heme.ProtocolError, heme.EditError } {
@@ -455,4 +474,11 @@ test "hidden cell faults produce exact shortest counterexamples" {
     hidden_counterexample(.IgnoredTornChange, .Cells, "ignored damaged change", [.OpenFirst, .TornAddExtra])?
     hidden_counterexample(.LateChangeApplied, .Cells, "applied late change", [.OpenFirst, .LateDrop])?
     hidden_counterexample(.IgnoredNameless, .Cells, "ignored nameless open", [.NamelessText])?
+}
+
+@tag("model")
+test "hidden holder retries produce exact shortest counterexamples" {
+    hidden_counterexample(.OrphanHolder, .Cells, "unopened notebook acquired a cell", [.OrphanChange])?
+    hidden_counterexample(.LateAddition, .Cells, "late cell was held", [.OpenFirst, .LateAdd])?
+    hidden_counterexample(.ReopenText, .Holders, "retry retired edit", [.OpenText, .Propose, .OpenText])?
 }

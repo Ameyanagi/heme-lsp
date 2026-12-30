@@ -18,7 +18,9 @@ A text document and two notebooks share one file. The first notebook can also ho
 | --- | --- |
 | Open or close the text document or a notebook | Only that holder changes. A close of something that is not open does nothing |
 | Add the extra cell, or remove the shared one | Only the first notebook changes |
-| Remove the shared cell with the current or an older version | Nothing is released |
+| Add or remove a cell with the current or an older version | Nothing is acquired or released. A pending edit stays usable |
+| Send a change for a closed notebook | Its cells stay available for closed-file edits |
+| Retry an identical text or notebook open | The retry keeps the same holders and preserves a pending edit |
 | Close or change without `jsonrpc`, or with damaged metadata | The same as the intact message |
 | Close with a repeated or missing target, method or parameters, or of the wrong kind | Nothing is released |
 | Open a document or a cell without a readable URI | Every file is refused for the rest of the connection |
@@ -30,16 +32,16 @@ The model has no hold counts, versions or revisions. To test one holder, the tes
 
 ## Result
 
-82 states and 1003 transitions, with depth 7 and 16 named goals. The same graph is replayed twice, for a server without notebook support and for one that filters out this notebook type. These take different paths through Heme.
+82 states and 1,147 transitions, with depth 7 and 21 named goals. The same graph is replayed twice, for a server without notebook support and for one that filters out this notebook type. These take different paths through Heme.
 
 The whole graph runs natively. The Blood VM has a step budget for each test, so it replays two parts of the same model, each explored completely.
 
 | Part | States | Transitions |
 | --- | ---: | ---: |
-| All three holders of the shared file, without cell changes | 32 | 256 |
-| The first notebook with both cells and its damaged messages | 22 | 179 |
+| All three holders of the shared file, without cell changes | 32 | 288 |
+| The first notebook with both cells and its damaged messages | 22 | 195 |
 
-Two more tests plant seven tracking defects in the messages, for both servers, and require the shortest counterexample for each.
+Three more tests plant ten tracking defects in the messages, for both servers, and require the shortest counterexample for each.
 
 | Defect | Counterexample |
 | --- | --- |
@@ -48,6 +50,9 @@ Two more tests plant seven tracking defects in the messages, for both servers, a
 | A text close also releases notebooks | `OpenSecond`, `CloseText` |
 | A damaged change is dropped with its new cell | `OpenFirst`, `TornAddExtra` |
 | A late change releases a cell | `OpenFirst`, `LateDrop` |
+| A change for an unopened notebook acquires a cell | `OrphanChange` |
+| A late addition acquires a cell | `OpenFirst`, `LateAdd` |
+| An identical open retires the edit | `OpenText`, `Propose`, `OpenText` |
 | An ambiguous close is guessed | `OpenText`, `VagueClose` |
 | An open without a name is dropped | `NamelessText` |
 
