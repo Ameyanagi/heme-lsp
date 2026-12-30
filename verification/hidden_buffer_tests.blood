@@ -1,0 +1,458 @@
+namespace conformance
+
+// Which open buffers hold two files that Heme never synchronizes. A text
+// document and two notebooks share one file, and the first notebook can also
+// hold an extra one. The model knows no holds, counts or revisions.
+@derive(Copy, Eq, std.Hash)
+priv enum HiddenBuffers {
+    Known { text: bool, first: HiddenCells, second: bool }
+    // Some open named no file, so any file could be open until a reconnect.
+    Unknown
+    Unexpected
+}
+
+// The cells of the first notebook.
+@derive(Copy, Eq, std.Hash)
+priv enum HiddenCells { Closed, Vacant, Shared, Extra, Both }
+
+@derive(Copy, Eq, std.Hash)
+priv struct HiddenState {
+    ready: bool = false
+    buffers: HiddenBuffers = .Known { text: false, first: .Closed, second: false }
+    // An edit of every file that was closed when it was made is still usable.
+    fresh: bool = true
+}
+
+@derive(Copy, Eq, Show)
+priv enum HiddenStep {
+    Initialized
+    OpenText, CloseText, OpenFirst, CloseFirst, OpenSecond, CloseSecond
+    // Change the cells of the first notebook. An old change arrives late.
+    AddExtra, DropShared, LateDrop
+    // The same, in a message whose envelope or metadata is damaged.
+    TornCloseText, TornOpenFirst, TornCloseFirst, TornAddExtra
+    // Closes that do not name exactly one document, and opens that name none.
+    VagueClose, NamelessText, NamelessCell
+    // Read every closed file again and make a new edit.
+    Propose
+}
+
+// The Blood VM has a step budget for each test that the whole graph exceeds.
+// It replays two parts of the same model, each complete in itself.
+@derive(Copy, Eq)
+priv enum HiddenScope {
+    All
+    // All three holders of the shared file.
+    Holders
+    // One notebook with both cells, and every damaged message about it.
+    Cells
+}
+
+@derive(Copy)
+priv struct HiddenModel { scope: HiddenScope = .All }
+
+impl verify.Named<HiddenStep> for HiddenModel {
+    fn action_name(_m: Self, op: HiddenStep) -> str { "$op" }
+}
+
+impl verify.Model<HiddenState, HiddenStep> for HiddenModel {
+    fn init(_m: Self, mut out: Vec<HiddenState>) { out.push(HiddenState {}) }
+
+    // A close is always possible, also for a document that is not open.
+    fn actions(m: Self, s: HiddenState, mut out: Vec<HiddenStep>) {
+        let holders = !(m.scope is .Cells)
+        let cells = !(m.scope is .Holders)
+        if !s.ready { out.push(.Initialized) }
+        for op in [HiddenStep.CloseFirst, HiddenStep.VagueClose, HiddenStep.Propose] { out.push(op) }
+        if holders {
+            for op in [HiddenStep.CloseText, HiddenStep.CloseSecond, HiddenStep.TornCloseText] { out.push(op) }
+        }
+        if cells {
+            for op in [HiddenStep.TornCloseFirst, HiddenStep.NamelessText, HiddenStep.NamelessCell] { out.push(op) }
+        }
+        let .Known { text, first, second } = s.buffers else { return }
+        if holders && !text { out.push(.OpenText) }
+        if holders && !second { out.push(.OpenSecond) }
+        if first is .Closed { out.push(.OpenFirst) }
+        if !cells { return }
+        if first is .Closed { out.push(.TornOpenFirst) }
+        if first is .Vacant | .Shared {
+            out.push(.AddExtra)
+            out.push(.TornAddExtra)
+        }
+        if first is .Shared | .Both {
+            out.push(.DropShared)
+            // Heme may retire an edit for a late change, but need not.
+            if !s.fresh { out.push(.LateDrop) }
+        }
+    }
+
+    fn step(_m: Self, s: HiddenState, op: HiddenStep) -> Option<HiddenState> {
+        let next = s
+        if op is .Initialized {
+            next.ready = true
+            return .Some(next)
+        }
+        if op is .NamelessText | .NamelessCell { return .Some(HiddenState { ready: s.ready, buffers: .Unknown, fresh: false }) }
+        let .Known { text, first, second } = s.buffers else { return .Some(next) }
+        match op {
+            .OpenText => { text = true },
+            .CloseText | .TornCloseText => { text = false },
+            .OpenFirst | .TornOpenFirst => { first = .Shared },
+            .CloseFirst | .TornCloseFirst => { first = .Closed },
+            .OpenSecond => { second = true },
+            .CloseSecond => { second = false },
+            .AddExtra | .TornAddExtra => { first = if first is .Shared { .Both } else { .Extra } },
+            .DropShared => { first = if first is .Both { .Extra } else { .Vacant } },
+            _ => (),
+        }
+        next.buffers = .Known { text, first, second }
+        // Only a message that changed something retires the edit.
+        next.fresh = op is .Propose || (s.fresh && next.buffers == s.buffers)
+        .Some(next)
+    }
+}
+
+priv const HIDDEN_SHARED: str = "file:///work/shared"
+priv const HIDDEN_ALIAS: str = "file://localhost/Work/%73hared"
+priv const HIDDEN_EXTRA: str = "file:///work/extra"
+priv const HIDDEN_FREE: str = "file:///work/free"
+priv const HIDDEN_FIRST: str = "file:///work/first.book"
+priv const HIDDEN_SECOND: str = "file:///work/second.book"
+
+priv const HIDDEN_INIT: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,
+    "capabilities":{"workspace":{"workspaceEdit":{"documentChanges":true}}}}}"#
+priv const HIDDEN_READY: str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+priv const HIDDEN_TEXT_OPEN: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{
+    "textDocument":{"uri":"file:///work/shared","languageId":"filtered","version":1,"text":"unsaved"}}}"#
+priv const HIDDEN_TEXT_CLOSE: str = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{
+    "textDocument":{"uri":"file:///work/shared"}}}"#
+priv const HIDDEN_BOOK_OPEN: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didOpen","params":{
+    "notebookDocument":{"uri":"BOOK","notebookType":"filtered","version":VERSION,
+        "cells":[{"kind":2,"document":"file:///work/shared"}]},
+    "cellTextDocuments":[{"uri":"file:///work/shared","languageId":"test","version":1,"text":"unsaved"}]}}"#
+// Always lists the shared cell, whatever the notebook holds by now.
+priv const HIDDEN_BOOK_CLOSE: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didClose","params":{
+    "notebookDocument":{"uri":"BOOK"},"cellTextDocuments":[{"uri":"file:///work/shared"}]}}"#
+priv const HIDDEN_BOOK_CHANGE: str = r#"{"jsonrpc":"2.0","method":"notebookDocument/didChange","params":{
+    "notebookDocument":{"uri":"file:///work/first.book","version":VERSION},"change":{"cells":{"structure":CELLS}}}}"#
+priv const HIDDEN_ADD: str = r#"{"array":{"start":0,"deleteCount":0,"cells":[{"kind":2,"document":"file:///work/extra"}]},
+    "didOpen":[{"uri":"file:///work/extra","languageId":"test","version":1,"text":"unsaved"}]}"#
+// The extra cell is always inserted first, so the shared cell is the last.
+priv const HIDDEN_DROP: str = r#"{"array":{"start":START,"deleteCount":1},"didClose":[{"uri":"file:///work/shared"}]}"#
+
+priv fn hidden_open(book: str, version: i32) -> str { HIDDEN_BOOK_OPEN.replace("BOOK", book).replace("VERSION", "$version") }
+
+priv fn hidden_close(book: str) -> str { HIDDEN_BOOK_CLOSE.replace("BOOK", book) }
+
+priv fn hidden_change(version: i32, cells: str) -> str {
+    HIDDEN_BOOK_CHANGE.replace("VERSION", "$version").replace("CELLS", cells)
+}
+
+priv fn hidden_drop(server: heme.Server<Empty>) -> str {
+    HIDDEN_DROP.replace("START", if hidden_held(server, HIDDEN_EXTRA) { "1" } else { "0" })
+}
+
+// Valid JSON that is not a valid JSON-RPC notification.
+priv fn torn(body: str) -> str { body.replace(r#""jsonrpc":"2.0","#, "") }
+
+// Every way to spoil the target of a close without spoiling the JSON.
+priv fn vague_closes() -> Vec<str> {
+    let out: Vec<str> = []
+    for close in [HIDDEN_TEXT_CLOSE, hidden_close(HIDDEN_FIRST), hidden_close(HIDDEN_SECOND)] {
+        out.push(close.replace(r#"Document":{"uri":"#, r#"Document":{"uri":"file:///work/free","uri":"#))
+        out.push(close.replace(r#"Document":{"uri":"#, r#"Document":{"url":"#))
+        out.push(close.replace(r#""params":{"#, r#""params":{"textDocument":{},"notebookDocument":{},"#))
+        out.push(close.replace(r#""params":"#, r#""params":{},"params":"#))
+        out.push(close.replace(r#""method":"#, r#""method":"$/other","method":"#))
+    }
+    // The right file under the wrong kind of document.
+    out.push(HIDDEN_TEXT_CLOSE.replace(HIDDEN_SHARED, HIDDEN_FIRST))
+    out.push(hidden_close(HIDDEN_SHARED))
+    out
+}
+
+@derive(Copy, Eq)
+priv enum HiddenServer {
+    // The server registers no notebook support at all.
+    Disabled
+    // The server takes notebooks, but not of this type.
+    Filtered
+}
+
+// Each fault makes the session behave like a server with one tracking defect.
+@derive(Copy, Eq)
+priv enum HiddenFault {
+    None, IgnoredNotebook, LostEarlyClose, CloseFreesOthers, IgnoredTornChange, LateChangeApplied
+    GuessedClose, IgnoredNameless
+}
+
+priv struct HiddenSession {
+    initial: heme.Server<Empty>
+    server: heme.Server<Empty>
+    first_edit: heme.WorkspaceEdit
+    edit: heme.WorkspaceEdit
+    // Each notebook message has a newer version, except a late one.
+    version: i32 = 1
+    ready: bool = false
+    fault: HiddenFault = .None
+    vague: Vec<str> = vague_closes()
+    // The replay repeats every prefix of a path. All messages are sent again,
+    // but each distinct history is observed once.
+    history: str = ""
+    observed: Map<str, HiddenState> = Map.new<str, HiddenState>()
+}
+
+priv fn hidden_session(kind: HiddenServer, fault: HiddenFault = .None) -> HiddenSession fails { heme.ProtocolError, heme.EditError } {
+    let handlers = heme.Handlers<Empty> { language_ids: ["test"] }
+    if kind is .Filtered { handlers.notebooks = heme.NotebookHandlers<Empty> { notebook_types: ["lab"] } }
+    let initial = heme.Server.new(move Empty {}, move handlers)
+    let _ = initial.handle(HIDDEN_INIT)?
+    let edit = hidden_edit(initial)?
+    let s = HiddenSession { server: initial.clone(), initial, first_edit: edit.clone(), edit, fault }
+    hidden_record(mut s)
+    s
+}
+
+// One edit of every file that can be read as closed now.
+priv fn hidden_edit(server: heme.Server<Empty>) -> heme.WorkspaceEdit from {} fails { heme.EditError } {
+    let edit = heme.WorkspaceEdit.new()
+    let start = heme.Position { line: 0, character: 0 }
+    for uri in [HIDDEN_FREE, HIDDEN_SHARED, HIDDEN_EXTRA] {
+        if uri != HIDDEN_FREE && hidden_held(server, uri) { continue }
+        let closed = server.workspace().closed_document(uri, "text")?
+        edit.add_closed(closed, move [heme.TextEdit { range: heme.Range { start, end: start }, new_text: "new " }])
+    }
+    edit
+}
+
+priv fn hidden_held(server: heme.Server<Empty>, uri: str) -> bool {
+    (try server.workspace().closed_document(uri, "text")) is .Err(.DocumentOpen)
+}
+
+// Close other buffers in a copy of the connection. What is still open then
+// shows who holds a file, and that later closes still work.
+priv fn hidden_after(server: heme.Server<Empty>, closes: Vec<str>) -> heme.Server<Empty> {
+    let probe = server.clone()
+    for close in closes { let _ = try probe.handle(close) }
+    probe
+}
+
+priv fn hidden_open_in(files: heme.ClosedFiles, uri: str) -> bool { (try files.document(uri, "text")) is .Err(.DocumentOpen) }
+
+priv fn hidden_buffers(server: heme.Server<Empty>) -> HiddenBuffers {
+    let files = server.workspace().closed_files()
+    let shared = hidden_open_in(files, HIDDEN_SHARED)
+    let extra = hidden_open_in(files, HIDDEN_EXTRA)
+    let opened = hidden_open_in(files, HIDDEN_FIRST)
+    let second = hidden_open_in(files, HIDDEN_SECOND)
+    // Nothing synchronized, and a second spelling is the same file.
+    if server.documents().len() != 0 || server.notebooks().len() != 0 ||
+        hidden_open_in(files, HIDDEN_ALIAS) != shared { return .Unexpected }
+    let close_first = hidden_close(HIDDEN_FIRST)
+    let close_second = hidden_close(HIDDEN_SECOND)
+    let probe = hidden_after(server, [HIDDEN_TEXT_CLOSE.clone(), close_second.clone()])
+    let cell = hidden_held(probe, HIDDEN_SHARED)
+    let rest = hidden_after(probe, [close_first.clone()]).workspace().closed_files()
+    if hidden_open_in(files, HIDDEN_FREE) {
+        // No close can tell which file the nameless open meant.
+        return if shared && extra && opened && second && hidden_open_in(rest, HIDDEN_FREE) { .Unknown } else { .Unexpected }
+    }
+    for uri in [HIDDEN_SHARED, HIDDEN_EXTRA, HIDDEN_FIRST, HIDDEN_SECOND] {
+        if hidden_open_in(rest, uri) { return .Unexpected }
+    }
+    let text = false
+    let peer = false
+    if shared {
+        text = hidden_held(hidden_after(server, [close_first.clone(), close_second.clone()]), HIDDEN_SHARED)
+        peer = hidden_held(hidden_after(server, [HIDDEN_TEXT_CLOSE.clone(), close_first.clone()]), HIDDEN_SHARED)
+    }
+    if peer != second || shared != (text || cell || peer) || (!opened && (cell || extra)) { return .Unexpected }
+    let first: HiddenCells = if !opened { .Closed } else if cell && extra { .Both } else if cell { .Shared }
+        else if extra { .Extra } else { .Vacant }
+    .Known { text, first, second }
+}
+
+priv fn hidden_state(s: HiddenSession) -> HiddenState {
+    let fresh = match try s.server.workspace().prepare_edit(move s.edit.clone()) {
+        .Ok(_) => true,
+        .Err(.Stale) => false,
+        .Err(_) => return HiddenState { buffers: .Unexpected },
+    }
+    HiddenState { ready: s.ready, buffers: hidden_buffers(s.server), fresh }
+}
+
+priv fn hidden_record(mut s: HiddenSession) {
+    if !s.observed.contains(s.history) { s.observed.insert(s.history.clone(), hidden_state(s)) }
+}
+
+priv fn hidden_input(mut s: HiddenSession, op: HiddenStep) -> Vec<str> {
+    if op is .OpenFirst | .TornOpenFirst | .AddExtra | .TornAddExtra | .DropShared { s.version += 1 }
+    match op {
+        .Initialized => [HIDDEN_READY],
+        .OpenText => [HIDDEN_TEXT_OPEN],
+        .CloseText => [HIDDEN_TEXT_CLOSE],
+        .TornCloseText => [torn(HIDDEN_TEXT_CLOSE)],
+        .OpenFirst => [hidden_open(HIDDEN_FIRST, s.version)],
+        .TornOpenFirst => [torn(hidden_open(HIDDEN_FIRST, s.version))],
+        .CloseFirst => [hidden_close(HIDDEN_FIRST)],
+        .TornCloseFirst => [torn(hidden_close(HIDDEN_FIRST))],
+        .OpenSecond => [hidden_open(HIDDEN_SECOND, 1)],
+        .CloseSecond => [hidden_close(HIDDEN_SECOND)],
+        .AddExtra => [hidden_change(s.version, HIDDEN_ADD)],
+        .TornAddExtra => [torn(hidden_change(s.version, HIDDEN_ADD)).replace(r#""change":{"#, r#""change":{"metadata":7,"#)],
+        .DropShared => [hidden_change(s.version, hidden_drop(s.server))],
+        .LateDrop => {
+            let drop = hidden_drop(s.server)
+            [hidden_change(s.version - 1, drop), hidden_change(s.version, drop)]
+        },
+        .VagueClose => s.vague.clone(),
+        .NamelessText => [HIDDEN_TEXT_OPEN.replace(r#""uri""#, r#""url""#)],
+        .NamelessCell => [hidden_open(HIDDEN_SECOND, 1).replace(r#""document":"file:///work/shared""#, r#""document":7"#)],
+        .Propose => [],
+    }
+}
+
+// What a server with the planted defect would act on.
+priv fn hidden_misread(mut s: HiddenSession, op: HiddenStep, move sent: Vec<str>) -> Vec<str> {
+    let closing = op is .CloseText | .CloseFirst | .CloseSecond | .TornCloseText | .TornCloseFirst
+    match s.fault {
+        .IgnoredNotebook => if op is .OpenFirst | .TornOpenFirst | .OpenSecond { return [] },
+        .LostEarlyClose => if closing && !s.ready { return [] },
+        .CloseFreesOthers => if op is .CloseText {
+            sent.push(hidden_close(HIDDEN_FIRST))
+            sent.push(hidden_close(HIDDEN_SECOND))
+        },
+        .IgnoredTornChange => if op is .TornAddExtra { return [] },
+        .LateChangeApplied => if op is .LateDrop {
+            s.version += 1
+            return hidden_input(mut s, .DropShared)
+        },
+        .GuessedClose => if op is .VagueClose { sent.push(HIDDEN_TEXT_CLOSE.clone()) },
+        .IgnoredNameless => if op is .NamelessText | .NamelessCell { return [] },
+        .None => (),
+    }
+    sent
+}
+
+impl verify.Sut<HiddenState, HiddenStep> for HiddenSession {
+    fn reset(mut s: Self) {
+        s.server = s.initial.clone()
+        s.edit = s.first_edit.clone()
+        s.version = 1
+        s.ready = false
+        s.history = ""
+    }
+
+    fn apply(mut s: Self, op: HiddenStep) fails { verify.Refused } {
+        if op is .Propose {
+            let made = try hidden_edit(s.server)
+            if move made is .Ok(edit) { s.edit = move edit }
+            else if !hidden_held(s.server, HIDDEN_FREE) { fail verify.Refused {} }
+        }
+        let sent = hidden_input(mut s, op)
+        for body in hidden_misread(mut s, op, move sent) {
+            // No notification may be answered, however damaged it is.
+            let .Ok(replies) = try s.server.handle(body) else { fail verify.Refused {} }
+            if !replies.is_empty() { fail verify.Refused {} }
+        }
+        if op is .Initialized { s.ready = true }
+        s.history = "${s.history} $op"
+        hidden_record(mut s)
+    }
+
+    fn observe(s: Self) -> HiddenState { s.observed.lookup(s.history) ?? HiddenState { buffers: .Unexpected } }
+}
+
+priv fn hidden_shared(s: HiddenState) -> bool {
+    s.buffers is .Known { text, first, second } && (text || second || first is .Shared | .Both)
+}
+
+priv fn hidden_buffer_coverage(kind: HiddenServer) -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.EditError } {
+    let name = if kind is .Disabled { "hidden buffers, notebooks disabled" } else { "hidden buffers, notebooks filtered" }
+    let spec = verify.spec<HiddenModel, HiddenState, HiddenStep>(HiddenModel {})
+    let space = spec.explore(.{ name: name.clone(), deadlock: true })
+    assert space.is_exhausted()
+    let s = hidden_session(kind)?
+    heme_verify.replay_graph(name, spec, space, mut s, [
+        ("a text close keeps a notebook cell", { s, e, t => e is .CloseText && s.buffers is .Known { text: true, .. } && hidden_shared(t) }),
+        ("a notebook close keeps the text document", { s, e, t => e is .CloseFirst && s.buffers is .Known { first: .Shared, .. } && t.buffers is .Known { text: true, second: false, .. } }),
+        ("a notebook close keeps the cell of another", { s, e, t => e is .CloseFirst && s.buffers is .Known { first: .Shared, .. } && t.buffers is .Known { text: false, second: true, .. } }),
+        ("the last close releases the shared file", { s, e, t => e is .CloseSecond && hidden_shared(s) && !hidden_shared(t) }),
+        ("a close releases cells it does not list", { s, e, t => e is .CloseFirst && s.buffers is .Known { first: .Both, .. } && t.buffers is .Known { first: .Closed, .. } }),
+        ("a removed cell stays open elsewhere", { _s, e, t => e is .DropShared && hidden_shared(t) }),
+        ("a late change releases nothing", { s, e, t => e is .LateDrop && hidden_shared(s) && t == s }),
+        ("release before initialized", { s, e, t => !s.ready && e is .CloseText | .CloseFirst | .CloseSecond && hidden_shared(s) && !hidden_shared(t) }),
+        ("carry an early open past initialized", { s, e, t => e is .Initialized && hidden_shared(s) && hidden_shared(t) }),
+        ("a damaged close still releases its own document", { s, e, t => e is .TornCloseText | .TornCloseFirst && hidden_shared(s) && !hidden_shared(t) }),
+        ("a damaged change still holds its new cell", { s, e, t => s.fresh && e is .TornAddExtra && t.buffers is .Known { first: .Both, .. } && !t.fresh }),
+        ("a vague close releases nothing", { s, e, t => s.fresh && e is .VagueClose && hidden_shared(s) && t == s }),
+        ("a close of nothing keeps an edit usable", { s, e, t => s.fresh && e is .CloseText && hidden_shared(s) && t == s }),
+        ("an effective close retires an edit", { s, e, t => s.fresh && e is .CloseText && !t.fresh }),
+        ("a nameless open blocks every file", { s, e, t => s.fresh && e is .NamelessText | .NamelessCell && t.buffers is .Unknown }),
+        ("no close or new edit unblocks them", { s, e, t => s.buffers is .Unknown && e is .CloseText | .CloseFirst | .Propose && t == s }),
+    ])
+}
+
+@tag("model", "native")
+test "every hidden buffer holds its file until its own close" {
+    for kind in [HiddenServer.Disabled, HiddenServer.Filtered] {
+        let result = hidden_buffer_coverage(kind)?
+        assert result.states == 82 && result.edges == 1003 && result.depth == 7 && result.goals.len() == 16
+    }
+}
+
+priv fn hidden_part(kind: HiddenServer, scope: HiddenScope, states: u64, edges: u64) needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.EditError } {
+    let spec = verify.spec<HiddenModel, HiddenState, HiddenStep>(HiddenModel { scope })
+    let space = spec.explore(.{ name: "hidden buffers", deadlock: true })
+    assert space.is_exhausted()
+    let s = hidden_session(kind)?
+    spec.try_conform(space, mut s, .{ name: "hidden buffers" }).assert_proved()
+    assert space.states_len() == states
+    assert space.generated_edges() == edges
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "hidden holders conform without notebook support" { hidden_part(.Disabled, .Holders, 32, 256)? }
+
+@tag("model")
+@timeout(ms: 120000)
+test "hidden holders conform with filtered notebooks" { hidden_part(.Filtered, .Holders, 32, 256)? }
+
+@tag("model")
+@timeout(ms: 120000)
+test "hidden cells conform without notebook support" { hidden_part(.Disabled, .Cells, 22, 179)? }
+
+@tag("model")
+@timeout(ms: 120000)
+test "hidden cells conform with filtered notebooks" { hidden_part(.Filtered, .Cells, 22, 179)? }
+
+priv fn hidden_counterexample(fault: HiddenFault, scope: HiddenScope, name: str, path: Vec<HiddenStep>)
+    needs { std.test.Asserts } fails { heme.ProtocolError, heme.EditError } {
+    let spec = verify.spec<HiddenModel, HiddenState, HiddenStep>(HiddenModel { scope })
+    let space = spec.explore(.{ name: "hidden buffer faults", deadlock: true })
+    for kind in [HiddenServer.Disabled, HiddenServer.Filtered] {
+        let mutant = hidden_session(kind, fault)?
+        let proof = spec.try_conform(space, mut mutant, .{ name: name.clone() })
+        assert proof is .Violated { witness: .Edge { steps: found, .. }, .. } && found == path
+        verify.breaks(name, proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+@tag("model")
+test "hidden holder faults produce exact shortest counterexamples" {
+    hidden_counterexample(.IgnoredNotebook, .Holders, "ignored notebook", [.OpenSecond])?
+    hidden_counterexample(.LostEarlyClose, .Holders, "lost early close", [.OpenText, .CloseText])?
+    hidden_counterexample(.CloseFreesOthers, .Holders, "close frees others", [.OpenSecond, .CloseText])?
+    hidden_counterexample(.GuessedClose, .Holders, "guessed close", [.OpenText, .VagueClose])?
+}
+
+@tag("model")
+test "hidden cell faults produce exact shortest counterexamples" {
+    hidden_counterexample(.IgnoredTornChange, .Cells, "ignored damaged change", [.OpenFirst, .TornAddExtra])?
+    hidden_counterexample(.LateChangeApplied, .Cells, "applied late change", [.OpenFirst, .LateDrop])?
+    hidden_counterexample(.IgnoredNameless, .Cells, "ignored nameless open", [.NamelessText])?
+}

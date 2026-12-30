@@ -192,6 +192,11 @@ an alias, a newer open, a hidden buffer or an inconsistent input cannot
 leave the test client with half a rename. Disk writes and buffers the
 editor never announced are [outside this model](closed-files.md).
 
+Two [hidden buffer models](hidden-verification.md) replay the same
+edits when the server has no notebook support and when it filters out
+those notebooks. They check that closing one view of a file leaves other
+views protected, including when a message is damaged.
+
 ## Server-initiated progress
 
 The [work-done progress model](progress-verification.md) covers 34 states and 400 transitions, including cancellation, token reuse and replies to an earlier creation. The verification checks the exact counterexamples for two deliberately faulty adapters. Progress delivered during a running callback is covered separately by native execution tests. The [token reuse tests](../heme/execution/progress_reuse_tests.blood) replay all 8,192 combinations of polling, flushing, writing, recreating a stream and cancelling it at each of seven points.
