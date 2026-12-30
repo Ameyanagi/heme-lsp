@@ -122,6 +122,8 @@ The [duplex stream model](../verification/duplex_tests.blood) replays both direc
 
 The [timer and progress model](timer-reuse-verification.md) checks what the service does when a full pool holds a read and a progress token is reused. Its negative controls reproduce a missed wake and the stale cancellation that blocked a second timeout.
 
+The [direct round-trip model](../heme/features/roundtrip_model_tests.blood) checks reused numeric and string IDs, cancellation, late responses, shutdown and exit. The [concurrent model](../heme/execution/roundtrip_model_tests.blood) adds an intervening edit, a controlled clock and service scheduling. An editor call with a deadline eventually releases its slot under weak fairness of the clock and service, even when the editor never answers. The negative controls replay a repeating trace without each assumption and without the deadline.
+
 The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks the actual queue with a controlled clock. Two requests share a queue of two replies. The first expires at tick two and the second can wait indefinitely. A reply that enters before the deadline wins even if the service runs late. The graph has 608 states and 1,792 transitions. A separate liveness proof requires both the clock and service to keep advancing. Removing either assumption produces a counterexample.
 
 The [progress matrix](../verification/work_done_tests.blood) requires all 30 eligible providers to be advertised when requested, verifies both ways of attaching options and checks that editors restricted to a boolean keep their boolean. These 33 obligations and the diagnostic format matrix run with the model suite but remain separate from the graph totals.

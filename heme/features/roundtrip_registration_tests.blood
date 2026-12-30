@@ -1,0 +1,119 @@
+namespace heme
+
+@derive(Copy)
+priv struct FeatureSwitch {
+    pending: bool = false
+    answers: u64 = 0
+    cancelled: bool = false
+    active: bool = false
+}
+
+priv fn report_switch(mut service: FeatureSwitch, w: Workspace, reply: ClientResponse, _data: JsonValue,
+    mut client: Client) -> RoundTrip<FeatureSwitch> {
+    service.pending = false
+    service.answers += 1
+    service.cancelled = w.is_cancelled()
+    service.active = client.registration_active("switch")
+    if reply.error is .Some(error) { return RoundTrip.error(error.code, error.message.clone()) }
+    RoundTrip.value(service.active)
+}
+
+priv fn switch_hover(mut service: FeatureSwitch, _w: Workspace, _params: ExecuteCommandParams, mut client: Client)
+    -> RoundTrip<FeatureSwitch> {
+    let result = if client.registration_active("switch") {
+        try client.unregister_provider("switch")
+    } else {
+        try client.register_provider("switch", .Hover)
+    }
+    let .Ok(id) = result else { return RoundTrip.error(REQUEST_FAILED, "Cannot switch hover") }
+    service.pending = true
+    let _ = client.set_timeout(id, 500)
+    RoundTrip.wait(id, report_switch)
+}
+
+priv fn switch_editor() -> TestClient<FeatureSwitch> fails { TestError, RegistrationError } {
+    let handlers = Handlers<FeatureSwitch> {
+        hover: .Some({ mut _s, _ctx, _at, mut _client => Answer<Hover>.Value(Hover { text: "active" }) })
+        dynamic_providers: [.Hover]
+        project: ProjectHandlers { commands: ["test.switch"], execute_command_roundtrip: .Some(switch_hover) }
+    }
+    let server = Server.checked(move FeatureSwitch {}, move handlers)?
+    TestClient.with_options(move server, move TestOptions { profile: .Modern })?
+}
+
+test "a cancelled command still learns whether the editor registered or removed its provider" {
+    for accepted in [false, true] {
+        let editor = switch_editor()?
+        let uri = "untitled:check"
+        let start = Position { line: 0, character: 0 }
+        editor.open(uri, "notes", "hello")?
+        let options = ExecuteCommandParams { command: "test.switch" }
+        let request = editor.start_execute_command(options)?
+        assert editor.state().pending && !editor.has_response(request)
+        assert editor.messages().len() == 1 && editor.messages()[0].method == "client/registerCapability"
+        let call = editor.messages()[0].id.get()?
+        editor.cancel_request(request)?
+        assert (try editor.take_response(request)) is .Err(.Rejected { code: -32800, .. })
+        assert editor.waiting_requests() == 1 && editor.state().pending
+        if accepted { editor.respond_null(call)? }
+        else { editor.respond_error(call, REQUEST_FAILED, "Editor refused")? }
+        assert editor.messages().is_empty() && !editor.state().pending
+        assert editor.state().answers == 1 && editor.state().cancelled && editor.state().active == accepted
+        editor.respond_null(call)?
+        assert editor.messages().is_empty() && editor.state().answers == 1
+        if accepted {
+            assert editor.hover(uri, start)?.get()?.contents.value == "active"
+            let off = editor.start_execute_command(options)?
+            assert editor.messages()[0].method == "client/unregisterCapability"
+            let removal = editor.messages()[0].id.get()?
+            editor.cancel_request(off)?
+            editor.respond_null(removal)?
+            assert editor.state().answers == 2 && editor.state().cancelled && !editor.state().active
+            assert (try editor.take_response(off)) is .Err(.Rejected { code: -32800, .. })
+        }
+        assert (try editor.hover(uri, start)) is .Err(.Rejected { code: -32601, .. })
+        assert editor.waiting_requests() == 0 && editor.pending_client_requests() == 0
+        editor.shutdown()?
+    }
+}
+
+test "a silent editor releases the cancelled command on timeout without a second cancellation" {
+    let editor = switch_editor()?
+    let request = editor.start_execute_command(ExecuteCommandParams { command: "test.switch" })?
+    let call = editor.messages()[0].id.get()?
+    editor.cancel_request(request)?
+    assert editor.messages().len() == 1 && editor.messages()[0].method == "$$/cancelRequest"
+    editor.timeout(call)?
+    assert editor.messages().is_empty() && editor.state().answers == 1
+    assert editor.state().cancelled && !editor.state().pending && !editor.state().active
+    assert (try editor.take_response(request)) is .Err(.Rejected { code: -32800, .. })
+    assert editor.waiting_requests() == 0 && editor.pending_client_requests() == 0
+    editor.shutdown()?
+}
+
+test "round trips check enabled routes and arguments before starting an editor call" {
+    let disabled = Server.new(move RtService {}, move Handlers<RtService> {})
+    let _ = disabled.handle(INIT)?
+    let _ = disabled.handle(READY)?
+    let enabled = rt_server()?
+    let _ = enabled.handle(INIT)?
+    let _ = enabled.handle(READY)?
+    for (method, params) in [
+        ("workspace/executeCommand", r#"{"command":"rt.unknown"}"#),
+        ("workspace/executeCommand", r#"{"command":"rt.fast","workDoneToken":true}"#),
+        ("workspace/executeCommand", r#"{"command":"rt.fast","arguments":"bad"}"#),
+        ("acme/reformat", r#"{"uri":false}"#),
+    ] {
+        let suffix = r#""method":"METHOD","params":PARAMS}"#.replace("METHOD", method).replace("PARAMS", params)
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":\"round\",$suffix"
+        let note = "{\"jsonrpc\":\"2.0\",$suffix"
+        let absent = disabled.handle(req)?
+        assert absent.len() == 1 && error_code(absent)? == -32601
+        assert std.json.Cursor.new(absent[0]).field("id")?.as_str()? == "round"
+        let invalid = enabled.handle(req)?
+        assert invalid.len() == 1 && error_code(invalid)? == INVALID_PARAMS.to_i64()
+        assert std.json.Cursor.new(invalid[0]).field("id")?.as_str()? == "round"
+        assert disabled.handle(note)?.is_empty() && enabled.handle(note)?.is_empty()
+        assert enabled.waiting_requests() == 0 && enabled.pending_client_requests() == 0
+    }
+}

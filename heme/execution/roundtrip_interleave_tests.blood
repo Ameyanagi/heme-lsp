@@ -1,0 +1,339 @@
+namespace heme
+
+@tag("native")
+test "edits and unrelated replies preserve all suspended commands and their cancellation rights" {
+    for cancel in [false, true] {
+        let s = exec_rt_server()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        let held: Option<Job> = .None
+        for id in ["7", r#""7""#] {
+            assert accepted(x, exec_cmd_body(id))
+            assert exec_turn(x, mut s, mut held)? is .Ran
+            assert sent(x)? == ["rt/ask"]
+        }
+        assert s.waiting_requests() == 2 && s.pending_client_requests() == 2
+
+        // Neither the edit nor the response to an unknown editor call should
+        // touch the running commands. The two kinds of ID are independent.
+        assert accepted(x, change_body(2, "new"))
+        assert accepted(x, result_body(99))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        assert s.documents.version("untitled:a") == .Some(2)
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        assert sent(x)?.is_empty()
+        if cancel {
+            assert accepted(x, cancel_body("7"))
+            assert sent(x)? == ["7 -32800", "$$/cancelRequest"]
+        }
+        assert accepted(x, result_body(2))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        assert sent(x)? == ["window/logMessage", r#""7" ok"#]
+        assert accepted(x, result_body(1))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        if cancel { assert sent(x)? == ["window/logMessage"] }
+        else { assert sent(x)? == ["window/logMessage", "7 ok"] }
+        assert s.waiting_requests() == 0 && s.pending_client_requests() == 0
+    }
+}
+
+test "an unrelated provider cannot borrow a suspended command's progress tokens" {
+    let s = rt_server()?
+    let caps = r#"{"window":{"workDoneProgress":true},"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}}"#
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let req = r#"{"jsonrpc":"2.0","id":7,"method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"],"workDoneToken":"one","partialResultToken":"part"}}"#
+    let started = s.handle(req)?
+    assert started.len() == 2
+    let work = ProgressToken.String("one")
+    let part = ProgressToken.String("part")
+    assert (try s.client.progress_report(work, .{})) is .Err(.InvalidProgress)
+    assert (try s.client.progress_end(work, .None)) is .Err(.InvalidProgress)
+    assert (try s.client.create_work_done_progress(part)) is .Err(.InvalidProgress)
+    let extra = ProgressParams<u64> { token: part.clone(), value: 1 }
+    assert (try s.client.send_notification("$$/progress", extra)) is .Err(.InvalidProgress)
+    assert s.client.messages.is_empty()
+    let answer = s.handle(r#"{"jsonrpc":"2.0","id":1,"result":{"applied":true}}"#)?
+    assert answer.len() == 4
+    assert std.json.Cursor.new(answer[2]).field("params")?.field("value")?.field("kind")?.as_str()? == "end"
+    assert s.client.create_work_done_progress(part)? == 2
+}
+
+@tag("native")
+test "an explicit progress end in a continuation cannot be repeated by cancellation" {
+    let s = exec_rt_server(move ExecRtState { chain_second: true, finish_progress_early: true })?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, exec_cmd_body("1", .Some("live")))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["$$/progress", "rt/ask"]
+    assert accepted(x, result_body(1))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["$$/progress", "rt/second"]
+    assert accepted(x, cancel_body("1"))
+    assert sent(x)? == ["1 -32800", "$$/cancelRequest"]
+    assert accepted(x, result_body(2))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)?.is_empty()
+    assert s.client.work.is_empty() && s.waiting_requests() == 0
+}
+
+@tag("native")
+test "dropping an unflushed call keeps an independent call at the same output position" {
+    let s = exec_rt_server(move ExecRtState { cancel_during_step0: .Some("3"), extra_call: true })?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, exec_cmd_body("3"))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["3 -32800", "rt/independent", "window/logMessage"]
+    assert s.pending_client_requests() == 1 && s.waiting_requests() == 0
+    assert accepted(x, result_body(2))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert s.pending_client_requests() == 0 && sent(x)?.is_empty()
+}
+
+@tag("native")
+test "end of input and exit settle a suspended command while output is still writable" {
+    for exit in [true, false] {
+        let s = exec_rt_server()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        let held: Option<Job> = .None
+        assert accepted(x, exec_cmd_body("4", .Some("live")))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        assert sent(x)? == ["$$/progress", "rt/ask"]
+        if exit { assert accepted(x, EXIT) }
+        else { x.end_input() }
+        assert x.run(mut s)? == 1u8
+        assert sent(x)? == ["$$/progress", "4 -32800", "$$/cancelRequest"]
+        assert s.waiting_requests() == 0 && s.pending_client_requests() == 0
+        assert s.client.work.is_empty()
+    }
+}
+
+@tag("native")
+test "defer transfers an owned context without copying it into intermediate results" {
+    let data = JsonValue.new("x".repeat(1_048_576))
+    let s = exec_rt_server(move ExecRtState { saved: .Some(move data) })?
+    let wire = exec_cmd_body("1")
+    let before = std.perf.heap_bytes()
+    let replies = s.handle(wire)?
+    let bytes = std.perf.heap_bytes() - before
+    assert replies.len() == 1 && s.waiting_requests() == 1
+    assert s.waiting.values_view()[0].state.raw.len() == 1_048_578
+    assert bytes < 32 * 1024
+}
+
+@tag("native")
+test "suspended commands share a byte budget and free it when the editor replies" {
+    // The encoded state and the original string ID use exactly the budget.
+    let data = JsonValue.new("x".repeat(MAX_MESSAGE_BYTES - 5))
+    let s = exec_rt_server(move ExecRtState { saved: .Some(move data) })?
+    let first = s.handle(exec_cmd_body(r#""abc""#))?
+    assert first.len() == 1 && s.waiting_requests() == 1
+    let denied = s.handle(exec_cmd_body("2"))?
+    assert denied.len() == 1 && error_code(denied)? == REQUEST_FAILED.to_i64()
+    assert std.json.Cursor.new(denied[0]).field("id")?.as_i64()? == 2
+    assert s.pending_client_requests() == 1 && s.waiting_requests() == 1
+    assert s.handle(result_body(1))?.len() == 2
+    assert s.pending_client_requests() == 0 && s.waiting_requests() == 0
+    let next = s.handle(exec_cmd_body("3"))?
+    assert next.len() == 1 && s.waiting_requests() == 1
+    assert s.handle(cancel_body("3"))?.len() == 2
+    assert s.handle(result_body(3))?.len() == 1
+    assert s.pending_client_requests() == 0 && s.waiting_requests() == 0
+    assert s.handle(result_body(2))?.is_empty()
+}
+
+@tag("native")
+test "an oversized continuation retires only its own editor call whether buffered or flushed" {
+    for flushed in [false, true] {
+        let data = JsonValue.new("x".repeat(MAX_MESSAGE_BYTES))
+        let s = exec_rt_server(move ExecRtState { saved: .Some(move data), extra_call: true, flush_step0: flushed })?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        let held: Option<Job> = .None
+        assert accepted(x, exec_cmd_body("8", .Some("live")))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        let names = sent(x)?
+        if flushed {
+            assert names == ["$$/progress", "rt/ask", "rt/independent", "$$/cancelRequest", "$$/progress", "8 -32803"]
+        } else {
+            assert names == ["$$/progress", "rt/independent", "$$/progress", "8 -32803"]
+        }
+        assert s.waiting_requests() == 0
+        if flushed {
+            assert s.pending_client_requests() == 2
+            assert accepted(x, result_body(1))
+            assert exec_turn(x, mut s, mut held)? is .Ran
+            assert sent(x)?.is_empty()
+        }
+        assert s.pending_client_requests() == 1 && s.client.pending.contains(2)
+        assert s.client.work.is_empty()
+        assert accepted(x, result_body(2))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        assert sent(x)?.is_empty() && s.pending_client_requests() == 0
+    }
+}
+
+@tag("native")
+test "the deadline of a cancelled command releases the continuation without cancelling a second time" {
+    let s = exec_rt_server(move ExecRtState { timeout_ms: .Some(2) })?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, exec_cmd_body("7"))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    start_limits(mut s.client, 0)
+    assert sent(x)? == ["rt/ask"]
+    assert accepted(x, cancel_body("7"))
+    assert sent(x)? == ["7 -32800", "$$/cancelRequest"]
+    assert exec_turn(x, mut s, mut held, 2 * TICK)? is .Ran
+    assert s.service.log == ["step0:cancelled=false", "step1:cancelled=true:late=true"]
+    assert sent(x)?.is_empty()
+    assert s.waiting_requests() == 0 && s.pending_client_requests() == 0
+}
+
+@tag("native")
+test "a reused request token belongs to the new command even after the old editor answer" {
+    let s = exec_rt_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    let body = exec_cmd_body("1", .Some("live"))
+    for n in 0..2 {
+        assert accepted(x, body)
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        assert sent(x)? == ["$$/progress", "rt/ask"]
+        if n == 0 {
+            assert accepted(x, cancel_body("1"))
+            assert sent(x)? == ["$$/progress", "1 -32800", "$$/cancelRequest"]
+        }
+    }
+    assert s.waiting_requests() == 2
+    assert accepted(x, result_body(1))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["window/logMessage"]
+    assert accepted(x, result_body(2))
+    assert exec_turn(x, mut s, mut held)? is .Ran
+    assert sent(x)? == ["window/logMessage", "$$/progress", "1 ok"]
+    assert s.client.work.is_empty()
+}
+
+test "a direct connection releases progress ownership as soon as it answers cancellation" {
+    let s = rt_server()?
+    let caps = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}}"#
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"],"workDoneToken":"work"}}"#
+    assert s.handle(body)?.len() == 2
+    assert s.handle(cancel_body("1"))?.len() == 3
+    assert s.client.work.is_empty()
+    assert s.handle(body)?.len() == 2
+    assert s.handle(client_result(1, r#"{"applied":true}"#))?.len() == 1
+    // The late callback must leave the new owner's reservation intact. Its
+    // own saved stream would otherwise hide the loss when it next resumes.
+    assert s.client.work.get(ProgressToken.String("work"))? is .Held
+    assert s.handle(client_result(2, r#"{"applied":true}"#))?.len() == 4
+    assert s.client.work.is_empty()
+}
+
+test "cancelling a direct callback only replaces its own reply even when ids collide" {
+    let s = rt_server()?
+    let caps = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}}"#
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let fix = r#"{"jsonrpc":"2.0","id":"m","method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"]}}"#
+    assert s.handle(fix)?.len() == 1
+    let response = handle_cancelled(mut s, fix.replace("rt.fix", "rt.fast"))?
+    assert response.len() == 1 && error_code(response)? == REQUEST_CANCELLED.to_i64()
+    assert std.json.Cursor.new(response[0]).field("id")?.as_str()? == "m"
+    assert s.waiting_requests() == 1
+    assert s.handle(client_result(1, r#"{"applied":true}"#))?.len() == 2
+    assert s.waiting_requests() == 0
+}
+
+test "a malformed response can resume a cancelled direct callback" {
+    let s = rt_server()?
+    let caps = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}}"#
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let fix = r#"{"jsonrpc":"2.0","id":"m","method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"]}}"#
+    assert s.handle(fix)?.len() == 1
+    let bad = r#"{"jsonrpc":"2.0","id":1,"result":null,"error":null}"#
+    let response = handle_cancelled(mut s, bad)?
+    assert response.len() == 1 && error_code(response)? == REQUEST_CANCELLED.to_i64()
+    assert std.json.Cursor.new(response[0]).field("id")?.as_str()? == "m"
+    assert s.waiting_requests() == 0 && s.pending_client_requests() == 0
+    assert handle_cancelled(mut s, bad)?.is_empty()
+}
+
+@tag("native")
+test "a buffered progress creation awaited by a cancelled request does not escape" {
+    let server = rt_server()?
+    let caps = r#"{"window":{"workDoneProgress":true}}"#
+    let _ = server.handle(START.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let cmd = r#"{"jsonrpc":"2.0","id":8,"method":"workspace/executeCommand","params":{"command":"rt.create_progress"}}"#
+    let wire = handle_cancelled(mut server, cmd)?
+    assert wire.len() == 1 && error_code(wire)? == REQUEST_CANCELLED.to_i64()
+    assert server.client.work.is_empty() && server.client.created.is_empty()
+    assert server.pending_client_requests() == 0 && server.waiting_requests() == 0
+}
+
+// Unreadable input withdraws the open document. The removal hook restarts
+// its progress stream under the same token while an old cancellation waits.
+@tag("native")
+test "a progress creation after a parse error discards the old cancellation" {
+    let handlers = Handlers<Reuse> {
+        initialized: .Some({ mut _s, _w, mut client => let _ = try client.create_work_done_progress(reuse_token()) })
+        response: .Some(reuse_reply)
+        work_done_progress_cancel: .Some({ mut s, _w, _token, mut _client => s.hooks += 1 })
+        removed: .Some({ mut _s, _w, _uri, _why, mut client =>
+            let _ = try client.progress_end(reuse_token(), .None)
+            let _ = try client.create_work_done_progress(reuse_token())
+        })
+    }
+    let server = Server.new(move Reuse { plan: reuse_plan(0) }, move handlers)
+    let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    let _ = server.handle(client_result(1, "null"))?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, "{") && accepted(x, CANCEL_STREAM)
+    assert reuse_step(x, mut server)?
+    let first = sent(x)?
+    let queued = x.load().queued
+    assert first == ["null -32700", "$$/progress", "window/workDoneProgress/create", "window/showMessage"] && queued == 0
+    while reuse_step(x, mut server)? { }
+    assert server.client.is_pending(2) && server.service.hooks == 0
+}
+
+@tag("native")
+test "one cancellation settles each live command with the matching numeric id" {
+    let s = exec_rt_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    for id in ["10", "10", "\"10\""] {
+        assert accepted(x, exec_cmd_body(id))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+    }
+    assert sent(x)? == ["rt/ask", "rt/ask", "rt/ask"]
+    assert accepted(x, cancel_body("10"))
+    assert sent(x)? == ["10 -32800", "$$/cancelRequest", "10 -32800", "$$/cancelRequest"]
+    for call in [3i64, 2, 1] {
+        assert accepted(x, result_body(call))
+        assert exec_turn(x, mut s, mut held)? is .Ran
+        if call == 3 { assert sent(x)? == ["window/logMessage", "\"10\" ok"] }
+        else { assert sent(x)? == ["window/logMessage"] }
+    }
+    assert s.waiting_requests() == 0 && s.pending_client_requests() == 0
+}

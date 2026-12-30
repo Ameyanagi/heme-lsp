@@ -40,7 +40,12 @@ priv fn decode_test<T: std.Json>(value: str) -> T fails { TestError } {
     result
 }
 
-/// An in-process editor for synchronous tests. Every action travels through
+/// A request started by this test editor. Use the handle with the editor
+/// that returned it, including when a server call uses the same numeric ID.
+@derive(Copy, Eq, Show)
+pub struct PendingRequest { priv id: i64 }
+
+/// An in-process editor. Every action travels through
 /// the public message dispatcher, including initialization and shutdown.
 pub struct TestClient<S> {
     priv server: Server<S>
@@ -51,6 +56,8 @@ pub struct TestClient<S> {
     priv notebooks: TestNotebooks = TestNotebooks {}
     priv next_id: i64 = 1
     priv next: Option<TestRequestOptions> = .None
+    // An empty entry is waiting. A completed reply stays here until taken.
+    priv started: Map<i64, Option<Result<str, TestError>>> = Map.new<i64, Option<Result<str, TestError>>>()
 }
 
 pub fn TestClient.capabilities<S: std.Storable>(c: TestClient<S>) -> view ServerCapabilities from { c } {
@@ -91,9 +98,19 @@ pub fn TestClient.diagnostics<S: std.Storable>(c: TestClient<S>, uri: str)
     .None
 }
 
-priv fn collect_test_replies(mut messages: Vec<TestMessage>, replies: Vec<std.bytes.Bytes>,
-    expected: Option<i64>) -> TestResult fails { TestError } {
-    let result: Option<str> = .None
+priv fn test_reply(move outcome: jsonrpc.Outcome) -> Result<str, TestError> {
+    match move outcome {
+        .Result(value) => .Ok(move value),
+        .Error(error) => {
+            let data: Option<JsonValue> = if move error.data is .Some(raw) { .Some(JsonValue { raw }) } else { .None }
+            .Err(TestError.Rejected { code: error.code, message: move error.message, data })
+        },
+    }
+}
+
+priv fn collect_test_replies(mut messages: Vec<TestMessage>, mut started: Map<i64, Option<Result<str, TestError>>>,
+    replies: Vec<std.bytes.Bytes>, expected: Option<i64>) -> TestResult fails { TestError } {
+    let result: Option<Result<str, TestError>> = .None
     for reply in replies {
         let .Ok(packet) = try jsonrpc.parse_message_bytes(reply) else {
             fail TestError.Unexpected("Server returned invalid JSON-RPC")
@@ -111,52 +128,123 @@ priv fn collect_test_replies(mut messages: Vec<TestMessage>, replies: Vec<std.by
                 messages.push(TestMessage { method: move req.method, id: .Some(id), params: req.params ?? "null" })
             },
             .Response(response) => {
-                if result.is_some() || expected.is_none() || response.id != jsonrpc.Id.Int(expected ?? 0) {
-                    fail TestError.Unexpected("Duplicate or unexpected response id")
-                }
-                match move response.outcome {
-                    .Result(value) => { result = .Some(move value) },
-                    .Error(error) => {
-                        let data: Option<JsonValue> = if move error.data is .Some(raw) {
-                            .Some(JsonValue { raw })
-                        } else { .None }
-                        fail TestError.Rejected { code: error.code, message: move error.message, data }
-                    },
-                }
+                let .Int(id) = response.id else { fail TestError.Unexpected("Expected a numeric response id") }
+                let reply = test_reply(move response.outcome)
+                if expected == .Some(id) && result.is_none() {
+                    result = .Some(move reply)
+                } else if started.get_view(id) is .Some(.None) {
+                    started.insert(id, .Some(move reply))
+                } else { fail TestError.Unexpected("Duplicate or unexpected response id") }
             },
         }
     }
-    if expected.is_some() && result.is_none() { fail TestError.Unexpected("Missing synchronous reply") }
-    TestResult { raw: result ?? "null" }
+    if move result is .Some(reply) { return TestResult { raw: move reply? } }
+    if expected.is_some() { fail TestError.Unexpected("Missing synchronous reply") }
+    TestResult { raw: "null" }
+}
+
+// A synchronous test forgot to drive the editor round trip. The call never
+// left this editor, so reject it locally and release both sides of the wait.
+priv fn abandon_test_wait<S: std.Storable>(mut server: Server<S>, id: i64) fails { TestError } {
+    let call: Option<i64> = .None
+    for i in 0..server.waiting.len() {
+        let waiter = server.waiting.values_view()[i]
+        if !waiter.cancelled && waiter.id == jsonrpc.Id.Int(id) {
+            call = .Some(server.waiting.keys_view()[i])
+            break
+        }
+    }
+    let .Some(request) = call else { return }
+    let client = take_client(mut server)
+    cancel_waiting(mut server, .Some(.Int(id)), mut client)
+    let error = ClientResponseError { code: REQUEST_CANCELLED, message: "Test did not answer the editor call", data: .None }
+    finish_client_response(mut server, request, move .Some(move error), "", mut client, .None)
+    if (try flush_client(mut server, move client)).is_err() {
+        fail TestError.Unexpected("Invalid server output while cancelling the editor call")
+    }
+    fail TestError.Unexpected("The server needs an editor reply. Use start_request or start_execute_command")
 }
 
 priv fn test_exchange<S: std.Storable>(mut server: Server<S>, mut messages: Vec<TestMessage>,
-    wire: [u8], expected: Option<i64>, cancelled: bool = false) -> TestResult fails { TestError } {
+    mut started: Map<i64, Option<Result<str, TestError>>>, wire: [u8], expected: Option<i64>, cancelled: bool = false)
+    -> TestResult fails { TestError } {
     messages.clear()
     if server.exit_code().is_some() { fail TestError.Unexpected("The server has already exited") }
     if wire.len() > MAX_MESSAGE_BYTES { fail TestError.Unexpected("Encoded message exceeds 16 MiB") }
     let handled = if cancelled { try handle_cancelled(mut server, wire) } else { try server.handle(wire) }
     let .Ok(replies) = move handled else { fail TestError.Unexpected("Invalid server output") }
-    collect_test_replies(mut messages, replies, expected)?
+    if expected is .Some(id) && !server.waiting.is_empty() {
+        abandon_test_wait(mut server, id)?
+    }
+    collect_test_replies(mut messages, mut started, replies, expected)?
 }
 
 priv fn test_call<S: std.Storable, P: std.Json>(mut server: Server<S>, mut messages: Vec<TestMessage>,
     id: i64, method: str, params: P) -> TestResult fails { TestError } {
-    let wire = std.bytes.Bytes.new()
-    if (try jsonrpc.encode_request_typed_into(.Int(id), method, params, mut wire)).is_err() {
-        messages.clear()
-        fail TestError.Unexpected("Request parameters must encode an object or array")
-    }
-    test_exchange(mut server, mut messages, wire, .Some(id))?
+    messages.clear()
+    let wire = test_request_wire(id, method, params, .None)?
+    let started = Map.new<i64, Option<Result<str, TestError>>>()
+    test_exchange(mut server, mut messages, mut started, wire, .Some(id))?
 }
+
+priv fn next_test_id<S: std.Storable>(mut c: TestClient<S>) -> i64 {
+    loop {
+        let id = c.next_id
+        c.next_id = if id == 2147483647 { 1 } else { id + 1 }
+        if !c.started.contains(id) { return id }
+    }
+}
+
+// An editor action consumes options exactly once even when encoding fails.
+priv fn test_request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
+    -> (i64, std.bytes.Bytes, bool) from {} fails { TestError } {
+    c.messages.clear()
+    let id = next_test_id(mut c)
+    let options = std.mem.take(mut c.next)
+    let cancelled = options is .Some(chosen) && chosen.cancelled
+    let wire = test_request_wire(id, method, params, options)?
+    (id, move wire, cancelled)
+}
+
+/// Start an editor request that may need one or more responses before the
+/// server can answer. Inspect messages(), use respond or timeout, then call
+/// take_response. An immediate reply is ready to take on return.
+pub fn TestClient.start_request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
+    -> PendingRequest fails { TestError } {
+    let (id, wire, cancelled) = test_request(mut c, method, params)?
+    c.started.insert(id, .None)
+    let sent = try test_exchange(mut c.server, mut c.messages, mut c.started, wire, .None, cancelled)
+    if move sent is .Err(error) {
+        let _ = c.started.remove(id)
+        fail error
+    }
+    PendingRequest { id }
+}
+
+/// True for a result or an error that has not yet been taken.
+pub fn TestClient.has_response<S: std.Storable>(c: TestClient<S>, request: PendingRequest) -> bool {
+    c.started.get_view(request.id) is .Some(.Some(_))
+}
+
+/// Take the response once. A pending request stays pending after a premature read.
+pub fn TestClient.take_response<S: std.Storable>(mut c: TestClient<S>, request: PendingRequest)
+    -> TestResult fails { TestError } {
+    if c.started.get_view(request.id) is .Some(.None) { fail TestError.Unexpected("Still waiting for the editor") }
+    let .Some(.Some(reply)) = c.started.remove(request.id) else { fail TestError.Unexpected("Unknown request") }
+    TestResult { raw: move reply? }
+}
+
+/// Request cancellation. A command already answered keeps its original result.
+pub fn TestClient.cancel_request<S: std.Storable>(mut c: TestClient<S>, request: PendingRequest) fails { TestError } {
+    c.notify("$/cancelRequest", CancelClientRequest { id: request.id })?
+}
+
+pub fn TestClient.waiting_requests<S: std.Storable>(c: TestClient<S>) -> u64 { c.server.waiting_requests() }
 
 pub fn TestClient.request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
     -> TestResult fails { TestError } {
-    let id = c.next_id
-    c.next_id = if id == 2147483647 { 1 } else { id + 1 }
-    let options = std.mem.take(mut c.next)
-    if move options is .Some(chosen) { return test_call_with(mut c, id, method, params, chosen)? }
-    test_call(mut c.server, mut c.messages, id, method, params)?
+    let (id, wire, cancelled) = test_request(mut c, method, params)?
+    test_exchange(mut c.server, mut c.messages, mut c.started, wire, .Some(id), cancelled)?
 }
 
 pub fn TestClient.notify<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
@@ -166,7 +254,7 @@ pub fn TestClient.notify<S: std.Storable, P: std.Json>(mut c: TestClient<S>, met
         c.messages.clear()
         fail TestError.Unexpected("Notification parameters must encode an object or array")
     }
-    let _ = test_exchange(mut c.server, mut c.messages, wire, .None)?
+    let _ = test_exchange(mut c.server, mut c.messages, mut c.started, wire, .None)?
 }
 
 pub fn TestClient.shutdown<S: std.Storable>(mut c: TestClient<S>) fails { TestError } {
@@ -175,11 +263,12 @@ pub fn TestClient.shutdown<S: std.Storable>(mut c: TestClient<S>) fails { TestEr
         fail TestError.Unexpected("next_request was not followed by a request")
     }
     let wire = std.bytes.Bytes.new()
-    jsonrpc.encode_request_no_params_into(.Int(c.next_id), "shutdown", mut wire)
-    let result = test_exchange(mut c.server, mut c.messages, wire, .Some(c.next_id))?
+    let id = next_test_id(mut c)
+    jsonrpc.encode_request_no_params_into(.Int(id), "shutdown", mut wire)
+    let result = test_exchange(mut c.server, mut c.messages, mut c.started, wire, .Some(id))?
     if result.raw != "null" { fail TestError.Unexpected("Expected a null shutdown result") }
     wire.clear()
     jsonrpc.encode_notification_no_params_into("exit", mut wire)
-    let _ = test_exchange(mut c.server, mut c.messages, wire, .None)?
+    let _ = test_exchange(mut c.server, mut c.messages, mut c.started, wire, .None)?
     if c.exit_code() != .Some(0) { fail TestError.Unexpected("Expected a clean exit") }
 }

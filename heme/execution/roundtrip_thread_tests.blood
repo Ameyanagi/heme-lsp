@@ -1,0 +1,70 @@
+namespace heme
+
+// On the wire a client may deliver a change before the response to an edit.
+// On a real service thread, alternate cancellation and normal completion. A
+// barrier after the commands also lets us fail cleanly if a call is missing.
+priv fn waiting_editor(x: Execution, commands: i64) -> bool fails { std.json.Bad } {
+    for i in 1i64..=commands {
+        if !accepted(x, exec_cmd_body("${1000 + i}", .Some("work$i"))) { return false }
+    }
+    if !accepted(x, r#"{"jsonrpc":"2.0","id":1,"method":"test/barrier"}"#) { return false }
+    let answered = Set.new<i64>()
+    let asked: i64 = 0
+    let stops: i64 = 0
+    let finished = false
+    while x.next_output() is .Some(batch) {
+        for raw in batch {
+            let msg = std.json.Cursor.new(raw)
+            if msg.get_field("method")? is .Some(field) {
+                let method = field.as_str()?
+                if method == "$$/cancelRequest" { stops += 1 }
+                if method != "rt/ask" { continue }
+                let call = msg.field("id")?.as_i64()?
+                asked += 1
+                if call != asked || !accepted(x, change_body(call.to_u64() + 1, "text $call")) { return false }
+                if call % 2 == 0 && !accepted(x, cancel_body("${1000 + call}")) { return false }
+                if !accepted(x, result_body(call)) { return false }
+            } else if msg.field("id")?.kind()? is .Str {
+                if msg.field("id")?.as_str()? != "stop" || !(msg.field("result")?.kind()? is .Null) { return false }
+                finished = true
+            } else {
+                let id = msg.field("id")?.as_i64()?
+                if id == 1 {
+                    if asked != commands || !accepted(x, STOP_NAMED) || !accepted(x, EXIT) { return false }
+                    x.end_input()
+                    continue
+                }
+                if id <= 1000 || id > 1000 + commands || answered.contains(id) { return false }
+                if id % 2 == 0 {
+                    if msg.field("error")?.field("code")?.as_i64()? != REQUEST_CANCELLED.to_i64() { return false }
+                } else if msg.field("result")?.as_str()? != "ok" { return false }
+                answered.insert(id)
+            }
+        }
+    }
+    finished && stops == commands / 2 && answered.len() == commands.to_u64()
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "interleaved commands each get one reply when another thread edits and cancels" {
+    provide { std.tasks.PoolTasks } {
+        for _ in 0..4 {
+            let s = exec_rt_server()?
+            let x = Execution.new(ExecutionLimits {})
+            defer Execution.close(move x)
+            let (ok, code) = scope {
+                let editor = fork {
+                    let success = waiting_editor(x, 60) ?? false
+                    if !success { x.abort() }
+                    success
+                }
+                let status = x.run(mut s) ?? 9u8
+                (editor.join_ok(), status)
+            }
+            assert ok && code == 0u8
+            assert s.service.log.len() == 120
+            assert s.waiting_requests() == 0 && s.pending_client_requests() == 0
+        }
+    }
+}

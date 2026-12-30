@@ -1,0 +1,109 @@
+namespace heme_concurrent
+
+@derive(Copy)
+priv struct CmdWaiter {
+    asked_at: u64 = 0
+}
+
+priv fn cmd_timeout_finish(mut waiter: CmdWaiter, _w: heme.Workspace, reply: heme.ClientResponse,
+    data: heme.JsonValue, mut _client: heme.Client) -> heme.RoundTrip<CmdWaiter> {
+    let label = data.decode<str>() ?? ""
+    if reply.timed_out() {
+        let elapsed_ok = std.perf.now_ns() - waiter.asked_at >= LIMIT_MS * MS
+        return heme.RoundTrip.answer(.Value(heme.JsonValue.new("timeout:$label:$elapsed_ok")))
+    }
+    let .Ok(res) = try reply.edit_result() else {
+        return heme.RoundTrip.answer(.Error { code: heme.REQUEST_FAILED, message: "bad reply" })
+    }
+    heme.RoundTrip.answer(.Value(heme.JsonValue.new("applied:$label:${res.applied}")))
+}
+
+priv fn cmd_timeout_start(mut waiter: CmdWaiter, w: heme.Workspace, params: heme.ExecuteCommandParams,
+    mut client: heme.Client) -> heme.RoundTrip<CmdWaiter> {
+    let label = (params.argument<str>(0) ?? Option<str>.None) ?? "none"
+    waiter.asked_at = std.perf.now_ns()
+    let .Some(doc) = w.documents.get("untitled:rt") else {
+        return heme.RoundTrip.answer(.Error { code: heme.REQUEST_FAILED, message: "missing doc" })
+    }
+    let edit = doc.edit(
+        heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 1 } },
+        "X",
+    )
+    let .Ok(id) = try client.apply_edit(w, move edit) else {
+        return heme.RoundTrip.answer(.Error { code: heme.REQUEST_FAILED, message: "unsupported" })
+    }
+    if params.command == "rt.timeout" { let _ = client.set_timeout(id, LIMIT_MS) }
+    heme.RoundTrip.wait_with(id, label, cmd_timeout_finish)
+}
+
+priv fn drive_roundtrip_editor(execution: heme.Execution, reply_early: bool) -> Vec<str> {
+    let caps = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}}"#
+    deliver(execution, r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":CAPS}}"#.replace("CAPS", caps))
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:rt","languageId":"notes","version":1,"text":"a"}}}"#)
+    let cmd = if reply_early { "rt.apply" } else { "rt.timeout" }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":10,"method":"workspace/executeCommand","params":{"command":"CMD","arguments":["doc"]}}"#.replace("CMD", cmd))
+    let seen: Vec<str> = []
+    let replied = false
+    while !(seen.len() > 0 && seen[seen.len() - 1].contains("\"id\":10")) {
+        let .Some(batch) = execution.next_output() else { break }
+        for bytes in batch {
+            let text = bytes.to_str() ?? ""
+            if reply_early && !replied && text.contains("workspace/applyEdit") {
+                replied = true
+                deliver(execution, r#"{"jsonrpc":"2.0","id":1,"result":{"applied":true}}"#)
+            }
+            seen.push(move text)
+        }
+    }
+    if !reply_early {
+        // Late reply after timeout is ignored.
+        deliver(execution, r#"{"jsonrpc":"2.0","id":1,"result":{"applied":true}}"#)
+    }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":99,"method":"shutdown"}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+    execution.end_input()
+    for text in collect(execution) { seen.push(text.clone()) }
+    seen
+}
+
+priv fn run_threaded_roundtrip(reply_early: bool) needs { std.test.Asserts, std.tasks.Tasks }
+    fails { heme.RegistrationError } {
+    let execution = heme.Execution.new(heme.ExecutionLimits { messages: 4, output_messages: 4 })
+    defer heme.Execution.close(move execution)
+    let handlers = heme.Handlers<CmdWaiter> {
+        project: heme.ProjectHandlers {
+            commands: ["rt.apply", "rt.timeout"]
+            execute_command_roundtrip: .Some(cmd_timeout_start)
+        }
+    }
+    let server = heme.Server.checked(move CmdWaiter {}, move handlers)?
+    let seen = scope {
+        let editor = fork { drive_roundtrip_editor(execution, reply_early) }
+        let code = execution.run(mut server) ?? 9u8
+        assert code == 0u8
+        editor.join_ok()
+    }
+    assert server.waiting_requests() == 0 && server.pending_client_requests() == 0
+    if reply_early {
+        assert seen.len() == 4
+        assert seen[1].contains("workspace/applyEdit")
+        assert seen[2].contains("\"id\":10") && seen[2].contains("\"applied:doc:true\"")
+        assert seen[3].contains("\"id\":99")
+    } else {
+        assert seen.len() == 5
+        assert seen[1].contains("workspace/applyEdit")
+        assert seen[2] == r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}"#
+        assert seen[3].contains("\"id\":10") && seen[3].contains("\"timeout:doc:true\"")
+        assert seen[4].contains("\"id\":99")
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "threaded concurrent runner completes both live and timed-out deferred command round trips" {
+    provide { std.tasks.PoolTasks } {
+        run_threaded_roundtrip(true)?
+        run_threaded_roundtrip(false)?
+    }
+}

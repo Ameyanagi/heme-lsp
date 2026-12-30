@@ -1,0 +1,363 @@
+namespace heme
+
+// One command waits for the editor, with a time limit. The editor can answer,
+// cancel, shut down or send something unrelated at any moment.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum WaitOutcome { Open, Answered, TimedOut, Cancelled, Broken }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct WaitState {
+    now: u8 = 0
+    // When the editor's reply arrived, until the service handles it.
+    queued: Option<u8> = .None
+    outcome: WaitOutcome = .Open
+    // The continuation has run, so its call has left the pending table.
+    ran: bool = false
+    // How often the editor was asked to stop working on the call.
+    cancels: u8 = 0
+    stopped: bool = false
+    // Remembered, because a replay takes the shortest path to each state.
+    other: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum WaitEvent { Idle, Tick, Reply, Cancel, Other, Stop, Serve }
+
+@derive(Copy)
+priv struct WaitModel { limited: bool = true }
+
+priv const WAIT_LIMIT: u8 = 2
+priv const WAIT_END: u8 = 3
+
+priv fn wait_open(s: WaitState) -> bool { !s.ran && !s.stopped }
+
+priv fn wait_due(m: WaitModel, s: WaitState) -> bool { m.limited && wait_open(s) && s.now >= WAIT_LIMIT }
+
+// A message handled on arrival, so nothing else may be ahead of it.
+priv fn wait_free(m: WaitModel, s: WaitState) -> bool { s.queued.is_none() && !wait_due(m, s) && !s.stopped }
+
+impl verify.Named<WaitEvent> for WaitModel {
+    fn action_name(_m: Self, event: WaitEvent) -> str { "$event" }
+}
+
+impl verify.Model<WaitState, WaitEvent> for WaitModel {
+    fn init(_m: Self, mut out: Vec<WaitState>) { out.push(WaitState {}) }
+
+    fn actions(_m: Self, _s: WaitState, mut out: Vec<WaitEvent>) {
+        for event in [WaitEvent.Idle, WaitEvent.Tick, WaitEvent.Reply, WaitEvent.Cancel, WaitEvent.Other, WaitEvent.Stop, WaitEvent.Serve] {
+            out.push(event)
+        }
+    }
+
+    fn step(m: Self, s: WaitState, event: WaitEvent) -> Option<WaitState> {
+        let next = s
+        match event {
+            .Idle => (),
+            .Tick => {
+                if s.now == WAIT_END { return .None }
+                next.now += 1
+            },
+            .Reply => {
+                if s.queued.is_some() || s.stopped { return .None }
+                next.queued = .Some(s.now)
+            },
+            .Cancel => {
+                if s.outcome is .Open {
+                    next.outcome = .Cancelled
+                    next.cancels += 1
+                }
+            },
+            .Other => {
+                if s.other || !wait_free(m, s) { return .None }
+                next.other = true
+            },
+            .Stop => {
+                if !wait_free(m, s) { return .None }
+                next.stopped = true
+                if s.outcome is .Open {
+                    next.outcome = .Cancelled
+                    next.cancels += 1
+                }
+            },
+            .Serve => {
+                let due = wait_due(m, s)
+                if s.queued is .Some(at) && (!due || at < WAIT_LIMIT) {
+                    next.queued = .None
+                    if wait_open(s) {
+                        next.ran = true
+                        if s.outcome is .Open { next.outcome = .Answered }
+                    }
+                } else if due {
+                    next.ran = true
+                    if s.outcome is .Open {
+                        next.cancels += 1
+                        next.outcome = .TimedOut
+                    }
+                } else { return .None }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: WaitState, mut broken: Vec<verify.FailureId>) {
+        if s.outcome is .Broken || s.cancels > 1 { broken.push(verify.FailureId.invariant("wait", .Custom("broken implementation state"))) }
+        if s.outcome is .Answered | .TimedOut && !s.ran {
+            broken.push(verify.FailureId.invariant("wait", .Custom("answered without its continuation")))
+        }
+        if s.stopped && s.outcome is .Open { broken.push(verify.FailureId.invariant("wait", .Custom("open after shutdown"))) }
+    }
+}
+
+@derive(Copy, Show)
+priv enum WaitGoal { Settled, Informed }
+
+@derive(Copy, Eq, Show)
+priv enum WaitMover { Clock, Service }
+
+impl verify.Temporal<WaitState, WaitEvent, WaitGoal, WaitMover> for WaitModel {
+    fn holds(_m: Self, goal: WaitGoal, s: WaitState) -> bool {
+        match goal { .Settled => !(s.outcome is .Open), .Informed => s.ran || s.stopped }
+    }
+    fn law(_m: Self, event: WaitEvent) -> Option<WaitMover> {
+        match event { .Tick => .Some(.Clock), .Serve => .Some(.Service), _ => .None }
+    }
+    fn law_bit(_m: Self, law: WaitMover) -> u8 { if law is .Clock { 0 } else { 1 } }
+}
+
+priv struct WaitHost {
+    x: view Execution
+    server: Server<ExecRtState>
+    held: Option<Job> = .None
+    now: u8 = 0
+    limited: bool = true
+    lose_wait_on_edit: bool = false
+    other: bool = false
+    replies: Vec<str> = []
+    cancels: u8 = 0
+}
+
+priv fn wait_drain(mut host: WaitHost) {
+    for name in sent(host.x) ?? [] {
+        if name == "$$/cancelRequest" { host.cancels += 1 }
+        if name.starts_with("10 ") { host.replies.push(name.clone()) }
+    }
+}
+
+priv fn wait_turn(mut host: WaitHost) -> bool {
+    let ran = (try exec_turn(host.x, mut host.server, mut host.held, host.now.to_u64() * TICK)) is .Ok(.Ran)
+    wait_drain(mut host)
+    ran
+}
+
+impl verify.Sut<WaitState, WaitEvent> for WaitHost {
+    fn reset(mut host: Self) {
+        host.x.traffic.with { mut t => {
+            let fresh = Traffic { limits: ExecutionLimits { messages: 1 }, reads: new_read_pool(.None) }
+            let Traffic { reads, .. } = std.mem.replace(mut t, move fresh)
+            close_read_pool(move reads)
+        } }
+        let limit: Option<u64> = if host.limited { .Some(WAIT_LIMIT.to_u64()) } else { .None }
+        let fresh: Option<Server<ExecRtState>> = try exec_rt_server(move ExecRtState { timeout_ms: limit })
+        let .Some(server) = move fresh else { return }
+        host.server = move server
+        host.held = .None
+        host.now = 0
+        host.other = false
+        host.replies.clear()
+        host.cancels = 0
+        let _ = arrive(host.x, exec_cmd_body("10"), 0)
+        let _ = wait_turn(mut host)
+        start_limits(mut host.server.client, 0)
+    }
+
+    fn apply(mut host: Self, event: WaitEvent) fails { verify.Refused } {
+        let at = host.now.to_u64() * TICK
+        let free = wait_free(WaitModel { limited: host.limited }, host.observe())
+        let done = match event {
+            .Idle => true,
+            .Tick => {
+                let ticks = host.now < WAIT_END
+                if ticks { host.now += 1 }
+                ticks
+            },
+            .Reply => {
+                let seen = host.observe()
+                seen.queued.is_none() && !seen.stopped && arrive(host.x, result_body(1), at)
+            },
+            .Cancel => {
+                let taken = arrive(host.x, cancel_body("10"), at)
+                wait_drain(mut host)
+                taken
+            },
+            .Other => {
+                if !free || host.other { fail verify.Refused {} }
+                let handled = arrive(host.x, change_body(2, "two"), at) && wait_turn(mut host)
+                if handled && host.lose_wait_on_edit { host.x.traffic.with { mut t => t.suspended.clear() } }
+                host.other = host.server.documents.version("untitled:a") == .Some(2)
+                handled
+            },
+            .Stop => free && arrive(host.x, STOP_NAMED, at) && wait_turn(mut host),
+            .Serve => wait_turn(mut host),
+        }
+        if !done { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> WaitState {
+        let (queued, slots) = host.x.traffic.with { mut t => {
+            let first: Option<u8> = if t.queue.is_empty() { .None } else { .Some((t.queue[0].at / TICK).to_u8()) }
+            (first, t.suspended.len())
+        } }
+        let runs: u64 = 0
+        let told = false
+        for entry in host.server.service.log {
+            if entry.starts_with("step1:") { runs += 1 }
+            if entry.starts_with("step1:cancelled=true") { told = true }
+        }
+        let stopped = host.server.phase is .Shutdown
+        let outcome: WaitOutcome = if host.replies.is_empty() { .Open } else {
+            match host.replies[0] { "10 ok" => .Answered, "10 -32803" => .TimedOut, "10 -32800" => .Cancelled, _ => .Broken }
+        }
+        // All records of the request have to agree with what was sent.
+        let ran = runs == 1
+        let expected: u64 = if ran || stopped { 0 } else { 1 }
+        let open_slots: u64 = if outcome is .Open { 1 } else { 0 }
+        let agree = host.replies.len() <= 1 && runs <= 1 && slots == open_slots &&
+            host.server.waiting_requests() == expected && host.server.pending_client_requests() == expected &&
+            (!ran || told == (outcome is .Cancelled)) && host.x.traffic.with { mut t => t.running.is_none() }
+        WaitState {
+            now: host.now, queued, outcome: if agree { outcome } else { .Broken }
+            ran, cancels: host.cancels, stopped, other: host.other
+        }
+    }
+}
+
+pub fn deferred_deadline_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { ProtocolError, ReadsError } {
+    let spec = verify.spec<WaitModel, WaitState, WaitEvent>(WaitModel {})
+    let space = spec.explore(.{ name: "request waiting for the editor" })
+    assert space.is_exhausted()
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    let host = WaitHost { x, server: exec_rt_server()? }
+    let report = heme_verify.replay_graph("request waiting for the editor", spec, space, mut host, [
+        ("a reply after a change still answers", { s, e, t =>
+            s.other && e is .Serve && s.outcome is .Open && t.outcome is .Answered
+        }),
+        ("a cancellation answers at once, and the reply then reaches the provider", { s, e, t =>
+            e is .Serve && s.outcome is .Cancelled && s.queued.is_some() && !s.ran && t.ran && t.cancels == s.cancels
+        }),
+        ("the time limit also ends the wait after a cancellation", { s, e, t =>
+            e is .Serve && s.outcome is .Cancelled && s.queued.is_none() && !s.ran && t.ran && t.cancels == 1
+        }),
+        ("a reply before the limit beats the timer", { s, e, t =>
+            e is .Serve && s.now >= WAIT_LIMIT && s.outcome is .Open && t.outcome is .Answered
+        }),
+        ("shutdown answers and skips the continuation", { s, e, t =>
+            e is .Stop && s.outcome is .Open && t.outcome is .Cancelled && !t.ran
+        }),
+        ("the command can still be cancelled after an intervening edit", { s, e, t =>
+            e is .Cancel && s.other && s.outcome is .Open && t.outcome is .Cancelled
+        }),
+        ("a late reply loses to a deadline", { s, e, t =>
+            e is .Serve && s.queued is .Some(at) && at >= WAIT_LIMIT && t.outcome is .TimedOut && !s.ran
+        }),
+    ])
+    assert report.states == 150 && report.edges == 568 && report.depth == 8
+    host.lose_wait_on_edit = true
+    let lost = spec.try_conform(space, mut host, .{ name: "edit drops live request" })
+    assert lost is .Violated { witness: .Edge { steps, .. }, .. } && steps == [WaitEvent.Other]
+    verify.breaks("edit drops live request", lost, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+priv fn replay_wait(mut host: WaitHost, m: WaitModel, steps: [WaitEvent])
+    needs { std.test.Asserts } fails { verify.Refused } {
+    for event in steps {
+        let before = host.observe()
+        host.apply(event)?
+        assert verify.Model.step(m, before, event) == .Some(host.observe())
+    }
+}
+
+// Weak fairness of the clock and service suffices even if the editor never replies.
+pub fn deferred_liveness() -> heme_verify.LivenessCoverage needs { std.test.Asserts }
+    fails { ProtocolError, ReadsError, verify.Refused } {
+    let spec = verify.spec<WaitModel, WaitState, WaitEvent>(WaitModel { limited: true })
+    let space = spec.explore(.{ name: "deferred round-trip race" })
+    assert space.is_exhausted()
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    let host = WaitHost { x, server: exec_rt_server()? }
+    let promises: Vec<(WaitGoal, str)> = [(.Settled, "Settled"), (.Informed, "Informed")]
+    let assumptions: Vec<(WaitMover, str)> = [
+        (.Clock, "The clock advances while a tick remains enabled"),
+        (.Service, "The service runs while dispatch remains enabled"),
+    ]
+    let live = heme_verify.liveness_graph(
+        "Deferred round-trip deadlines",
+        "A command with a deadline settles and its continuation runs unless the session ends",
+        spec, space, promises, assumptions,
+    )
+    assert live.fair_components > 0
+
+    // Replay each counterexample twice on the real execution, including cleanup.
+    let clock = verify.Fairness<WaitMover>.Weak { law: .Clock }
+    let service = verify.Fairness<WaitMover>.Weak { law: .Service }
+    let prop_settled: Vec<verify.Property<WaitGoal>> = [.EventuallyAlways { pred: .Settled }]
+    let prop_informed: Vec<verify.Property<WaitGoal>> = [.EventuallyAlways { pred: .Informed }]
+    let variants: Vec<(str, Vec<verify.Fairness<WaitMover>>, bool)> = [
+        ("No service (settled)", [clock], true),
+        ("No service (informed)", [clock], false),
+        ("No clock (settled)", [service], true),
+    ]
+    for (name, fair, want_waiting) in variants {
+        let prop = if want_waiting { prop_settled } else { prop_informed }
+        let broken = spec.try_liveness_of(space, prop, fair, .{ name: name.clone() })
+        let .Violated { id, witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = broken else {
+            std.test.fail_msg("Missing counterexample for $name")
+            continue
+        }
+        assert id.kind is .Liveness && !cycle.is_empty()
+        let target = if want_waiting { "Settled" } else { "Informed" }
+        live.record(name, target, move ["$a" for a in stem], move ["$a" for a in cycle])
+        host.limited = true
+        host.reset()
+        replay_wait(mut host, WaitModel { limited: true }, stem)?
+        let stuck = host.observe()
+        assert if want_waiting { stuck.outcome is .Open } else { !stuck.ran }
+        for _ in 0..2 {
+            replay_wait(mut host, WaitModel { limited: true }, cycle)?
+            assert host.observe() == stuck
+        }
+    }
+
+    // A request without a deadline may wait for the editor indefinitely.
+    let unlim_spec = verify.spec<WaitModel, WaitState, WaitEvent>(WaitModel { limited: false })
+    let unlim_space = unlim_spec.explore(.{ name: "unlimited deferred round-trip" })
+    assert unlim_space.is_exhausted()
+    let broken_unlim = unlim_spec.try_liveness_of(unlim_space, prop_settled, [clock, service], .{ name: "no timeout" })
+    let .Violated { id: uid, witness: verify.Witness.Lasso { stem: ustem, cycle: ucycle, .. }, .. } = broken_unlim else {
+        std.test.fail_msg("Missing counterexample for unlimited deferred request")
+        return live
+    }
+    assert uid.kind is .Liveness && !ucycle.is_empty()
+    live.record("No timeout", "Settled", move ["$a" for a in ustem], move ["$a" for a in ucycle])
+    host.limited = false
+    host.reset()
+    replay_wait(mut host, WaitModel { limited: false }, ustem)?
+    let ustuck = host.observe()
+    assert ustuck.outcome is .Open
+    for _ in 0..2 {
+        replay_wait(mut host, WaitModel { limited: false }, ucycle)?
+        assert host.observe() == ustuck
+    }
+    assert live.counterexamples.len() == 4
+    live
+}
+
+@tag("native", "model")
+@timeout(ms: 60000)
+test "a waiting request settles once and its continuation learns how the call ended" {
+    let _ = deferred_deadline_coverage()?
+    let _ = deferred_liveness()?
+}

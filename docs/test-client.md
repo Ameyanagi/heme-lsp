@@ -84,6 +84,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | [Read virtual documents](virtual-documents.md) | `text_document_content`, `text_document_content_refreshes` |
 | [Open and close notebooks](testing-notebooks.md) | `open_notebook`, `open_notebook_with`, `save_notebook`, `close_notebook`, `close_notebook_with` |
 | [Edit notebooks](testing-notebooks.md) | `change_notebook`, `set_notebook_metadata`, `splice_notebook`, `change_notebook_cell`, `replace_notebook_cell` |
+| [Drive requests that wait for the editor](roundtrips.md) | `start_execute_command`, `start_request`, `has_response`, `take_response`, `cancel_request`, `waiting_requests` |
 | [Respond as the editor](client.md) | `respond`, `respond_null`, `respond_error`, `respond_error_with_data`, `timeout` |
 | [Report activity](work-done.md) | `send_progress` |
 | [Use custom methods](custom.md) | `request`, `notify` |

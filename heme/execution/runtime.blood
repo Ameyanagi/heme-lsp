@@ -10,13 +10,15 @@ priv struct CallbackRuntime {
     write: fn(Execution, mut Client) -> ()
     progress_stopped: fn(Execution, ProgressToken) -> bool
     pending_change: Option<fn(Execution, Document) -> bool> = .None
+    suspend: fn(Execution, mut Client, i64, Option<u64>) -> bool
+    resume: fn(Execution, i64) -> bool
 }
 
 priv fn callback_runtime(flag: Cancellation, execution: Option<view Execution>)
     -> CallbackRuntime from { flag, execution } {
     CallbackRuntime {
         flag: .Some(flag), stopped: Cancellation.is_cancelled, execution, write: flush_pending,
-        progress_stopped: progress_cancel_pending
+        progress_stopped: progress_cancel_pending, suspend: suspend_running, resume: resume_running
     }
 }
 
@@ -26,6 +28,7 @@ priv fn cancelled_runtime() -> CallbackRuntime from {} {
     CallbackRuntime {
         flag: .None, stopped: { _flag => true }, execution: .None
         write: { _output, mut _client => () }, progress_stopped: { _output, _token => false }
+        suspend: { _output, mut _client, _call, _index => false }, resume: { _output, _call => false }
     }
 }
 
@@ -76,30 +79,37 @@ priv fn scoped_role(client: Client, index: u64) -> OutputRole from { client } {
 
 priv fn flush_pending(output: Execution, mut client: Client) {
     if client.error.is_some() { return }
-    if !client.messages.is_empty() { send_pending(output, mut client) }
+    if !client.messages.is_empty() { let _ = send_pending(output, mut client) }
     start_limits(mut client, std.perf.now_ns())
 }
 
-priv fn send_pending(output: Execution, mut client: Client) {
+// False if a cancellation dropped the message at the awaited index.
+priv fn send_pending(output: Execution, mut client: Client, awaited: Option<u64> = .None) -> bool {
     let messages = std.mem.take(mut client.messages)
+    let kept = true
     let index: u64 = 0
     let next: u64 = 0
     let create: u64 = 0
     for message in move messages {
         let scoped = next < client.request_progress.len() && client.request_progress[next] == index
-        let role = if scoped { scoped_role(client, index) } else { create_role(client.created, create, index) }
-        let creates = role is .Create(_)
-        if !send_output(output, move message, role) { break }
+        let creation = create_role(client.created, create, index)
+        let creates = creation is .Create(_)
+        let role = if scoped && !creates { scoped_role(client, index) } else { creation }
+        match offer_output(output, move message, role, awaited == .Some(index)) {
+            .Queued => (),
+            .Dropped => if awaited == .Some(index) { kept = false },
+            .Closed => break,
+        }
         if scoped { next += 1 }
         if creates { create += 1 }
         index += 1
     }
     client.created.clear()
     reset_batch(mut client)
+    kept
 }
 
-priv fn end_live_work(mut traffic: Traffic) {
-    let token = std.mem.take(mut traffic.live_work)
+priv fn end_live_work(mut traffic: Traffic, move token: Option<ProgressToken>) {
     let .Some(owned) = move token else { return }
     let params = ProgressParams<WorkDoneValue> { token: move owned, value: WorkDoneValue { kind: "end" } }
     let bytes = std.bytes.Bytes.new()

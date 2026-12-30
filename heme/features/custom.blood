@@ -222,6 +222,7 @@ pub fn CustomReply.decode<T: std.Json>(reply: CustomReply) -> T from {} fails { 
 @derive(Copy)
 priv enum CustomRoute<S> {
     Request { run: fn(mut S, Workspace, CustomParams, mut Client) -> CustomReply }
+    RoundTrip { run: fn(mut S, Workspace, CustomParams, mut Client) -> RoundTrip<S> }
     Notification { run: fn(mut S, Workspace, CustomParams, mut Client) -> () }
 }
 
@@ -243,7 +244,7 @@ pub fn CustomMethods.is_empty<S: ?Discard>(routes: CustomMethods<S>) -> bool {
 }
 
 pub fn CustomMethods.has_request<S: ?Discard>(routes: CustomMethods<S>, method: str) -> bool {
-    routes.routes.get_view_str(method) is .Some(.Request(_))
+    routes.routes.get_view_str(method) is .Some(.Request(_) | .RoundTrip(_))
 }
 
 pub fn CustomMethods.has_notification<S: ?Discard>(routes: CustomMethods<S>, method: str) -> bool {
@@ -339,6 +340,15 @@ pub fn CustomMethods.request<S: ?Discard>(
     routes.register(method, .Request(handler))?
 }
 
+/// Register a custom request that may wait for the editor before it replies.
+pub fn CustomMethods.roundtrip_request<S: ?Discard>(
+    mut routes: CustomMethods<S>,
+    method: str,
+    handler: fn(mut S, Workspace, CustomParams, mut Client) -> RoundTrip<S>,
+) fails { CustomRouteError } {
+    routes.register(method, .RoundTrip(handler))?
+}
+
 /// Register a custom incoming JSON-RPC notification handler.
 pub fn CustomMethods.notification<S: ?Discard>(
     mut routes: CustomMethods<S>,
@@ -355,6 +365,15 @@ pub fn Handlers.custom_request<S: ?Discard>(
     handler: fn(mut S, Workspace, CustomParams, mut Client) -> CustomReply,
 ) fails { CustomRouteError } {
     handlers.custom.request(method, handler)?
+}
+
+/// Register a custom request on `Handlers<S>` that may wait for the editor.
+pub fn Handlers.custom_roundtrip_request<S: ?Discard>(
+    mut handlers: Handlers<S>,
+    method: str,
+    handler: fn(mut S, Workspace, CustomParams, mut Client) -> RoundTrip<S>,
+) fails { CustomRouteError } {
+    handlers.custom.roundtrip_request(method, handler)?
 }
 
 /// Register a custom incoming JSON-RPC notification handler on `Handlers<S>`.
@@ -404,20 +423,31 @@ priv fn encode_custom_reply(id: jsonrpc.Id, reply: CustomReply, mut out: std.byt
 
 // Dispatch custom requests only after built-in lifecycle and opt-in LSP methods.
 priv fn dispatch_custom_request<S: std.Storable>(
-    mut service: S,
-    methods: CustomMethods<S>,
-    workspace: Workspace,
+    mut server: Server<S>,
     req: jsonrpc.Request,
+    runtime: Option<view CallbackRuntime>,
     mut out: std.bytes.Bytes,
     mut client: Client,
 ) -> bool {
-    let .Some(.Request(run)) = methods.routes.get_view_str(req.method) else { return false }
+    let .Some(route) = server.handlers.custom.routes.get_view_str(req.method) else { return false }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
     let params = match req.params {
         .Some(raw) => CustomParams { raw: .Some(raw) },
         .None => CustomParams {},
     }
-    let reply = run(mut service, workspace, params, mut client)
-    encode_custom_reply(req.id, reply, mut out)
+    match route {
+        .Request(run) => {
+            let reply = run(mut server.service, workspace, params, mut client)
+            encode_custom_reply(req.id, reply, mut out)
+        },
+        .RoundTrip(run) => {
+            let first = client.next_id
+            let step = run(mut server.service, workspace, params, mut client)
+            let wait = read_step(req.id, mut step, mut out)
+            if move wait is .Some(next) { begin_wait(mut server, req.id, first, move next, mut out, mut client, runtime) }
+        },
+        .Notification(_) => return false,
+    }
     true
 }
 

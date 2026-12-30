@@ -1,0 +1,167 @@
+namespace heme
+
+/// The next step of a command or custom request that needs the editor. Reply
+/// ends the request. Wait keeps it open until the editor has answered one
+/// request that this callback sent, such as workspace/applyEdit.
+pub enum RoundTrip<S> {
+    Reply { reply: CustomReply }
+    Wait {
+        request: i64
+        state: JsonValue = JsonValue.null()
+        then: fn(mut S, Workspace, ClientResponse, JsonValue, mut Client) -> RoundTrip<S>
+    }
+}
+
+/// Encode one typed command or extension result.
+pub fn RoundTrip.value<S, T: std.Json>(value: T) -> RoundTrip<S> { .Reply(CustomReply.value(value)) }
+
+/// End a command or extension request with a JSON-RPC error.
+pub fn RoundTrip.error<S>(code: i32, move message: str) -> RoundTrip<S> {
+    .Reply(CustomReply.error(code, move message))
+}
+
+/// Reply with the same answer that execute_command would return.
+pub fn RoundTrip.answer<S>(move answer: Answer<JsonValue>) -> RoundTrip<S> { .Reply(CustomReply.answer(move answer)) }
+
+/// Call then once with the editor's reply, or with the error of a time limit
+/// from Client.set_timeout. Other messages are handled in between, including
+/// the didChange of an edit, so look documents up again.
+///
+/// If the user cancels the request, it is answered at once and the editor is
+/// asked to stop. The callback still runs once the editor has replied, with
+/// is_cancelled() set, to learn what happened and release its resources. Its
+/// own answer is then ignored. Only the end of the session skips it.
+pub fn RoundTrip.wait<S>(request: i64,
+    then: fn(mut S, Workspace, ClientResponse, JsonValue, mut Client) -> RoundTrip<S>) -> RoundTrip<S> {
+    .Wait { request, then }
+}
+
+/// Also pass a value to then. All waiting requests together may hold 16 MiB.
+pub fn RoundTrip.wait_with<S, D: std.Json>(request: i64, state: D,
+    then: fn(mut S, Workspace, ClientResponse, JsonValue, mut Client) -> RoundTrip<S>) -> RoundTrip<S> {
+    .Wait { request, state: JsonValue.new(state), then }
+}
+
+// A request without a reply, stored under the id of the editor request that it
+// waits for. No id is used twice, so a late reply never finds another waiter.
+priv struct Waiter<S> {
+    id: jsonrpc.Id
+    state: JsonValue
+    then: fn(mut S, Workspace, ClientResponse, JsonValue, mut Client) -> RoundTrip<S>
+    tokens: HeldTokens
+    // It already has its error. An executor keeps its own record of that.
+    cancelled: bool
+}
+
+priv struct Wait<S> {
+    request: i64
+    state: JsonValue
+    then: fn(mut S, Workspace, ClientResponse, JsonValue, mut Client) -> RoundTrip<S>
+}
+
+// End the provider borrow here. Move the JSON buffer into the waiter even
+// when the callback's result was inferred to borrow its service.
+priv fn read_step<S>(id: jsonrpc.Id, mut step: RoundTrip<S>, mut out: std.bytes.Bytes) -> Option<Wait<S>> from {} {
+    let owned = move step
+    step = .Reply(CustomReply.null())
+    match move owned {
+        .Reply(reply) => { encode_custom_reply(id, reply, mut out); .None },
+        .Wait { request, state, then } => .Some(Wait { request, state: move state, then }),
+    }
+}
+
+/// Requests that currently wait for the editor.
+pub fn Server.waiting_requests<S: std.Storable>(server: Server<S>) -> u64 { server.waiting.len() }
+
+// Count both unbounded values. The number of calls and the progress token
+// sizes have their own limits. Only handlers that wait do this accounting.
+priv fn saved_bytes(id: jsonrpc.Id, state: JsonValue) -> u64 {
+    let n = if id is .Str(text) { text.len() } else { 0u64 }
+    n + state.raw.len()
+}
+
+// Leaves out empty while the request waits. The call has to come from this
+// callback. An earlier one may be answered at any moment.
+priv fn begin_wait<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, first: i64, move wait: Wait<S>,
+    mut out: std.bytes.Bytes, mut client: Client, runtime: Option<view CallbackRuntime>) {
+    let Wait { request, state, then } = move wait
+    if request < first || !client.is_pending(request) {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Wait for an editor request from this callback", mut out)
+        return
+    }
+    let held = saved_bytes(id, state)
+    for waiter in server.waiting.values_view() { held += saved_bytes(waiter.id, waiter.state) }
+    if held > MAX_MESSAGE_BYTES {
+        abandon_call(mut client, request)
+        reject(id, REQUEST_FAILED, "Deferred state exceeds connection budget", mut out)
+        return
+    }
+    let sent = suspend_request(runtime, mut client, request)
+    let tokens = hold_tokens(mut client)
+    if !sent { release_tokens(mut client, tokens) }
+    server.waiting.insert(request, Waiter { id: id.clone(), state, then, tokens: move tokens, cancelled: !sent })
+    if sent { return }
+    // A cancellation came first, so the editor will never see the call.
+    let error = ClientResponseError { code: REQUEST_CANCELLED, message: "Cancelled before it was sent", data: .None }
+    finish_client_response(mut server, request, move .Some(move error), "", mut client, runtime)
+    reject(id, REQUEST_CANCELLED, "Request cancelled", mut out)
+}
+
+// The call has left the pending table, so this happens once for each waiter.
+priv fn resume_request<S: std.Storable>(mut server: Server<S>, move waiter: Waiter<S>, reply: ClientResponse,
+    mut client: Client, runtime: Option<view CallbackRuntime>) {
+    let Waiter { id, state, then, tokens, cancelled } = move waiter
+    let owed = !cancelled && reclaim_request(runtime, reply.id)
+    // Without an execution nothing leaves early, so all of its progress can go.
+    let stopped = cancelled_runtime()
+    let host: Option<view CallbackRuntime> = if owed { runtime } else { .Some(stopped) }
+    // A cancelled command cannot publish progress on the next owner's
+    // tokens. Its editor call can still report a successful side effect.
+    if owed {
+        if reply.timed_out() {
+            emit_client(mut client, "$$/cancelRequest", CancelClientRequest { id: reply.id })
+        }
+        restore_tokens(mut client, move tokens)
+    } else if !cancelled { release_tokens(mut client, tokens) }
+    let first = client.next_id
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, host)
+    let out = std.bytes.Bytes.new()
+    let step = then(mut server.service, workspace, reply, state, mut client)
+    let wait = read_step(id, mut step, mut out)
+    if owed {
+        if move wait is .Some(next) { begin_wait(mut server, id, first, move next, mut out, mut client, runtime) }
+        finish_request_progress(mut client)
+        if out.is_empty() { return }
+        if runtime.is_some() {
+            client.resumed = .Some(ResumedAnswer { id: move id, progress: std.mem.take(mut client.request_progress) })
+        }
+        client.messages.push(move out)
+        return
+    }
+    if wait is .Some(next) && next.request >= first { abandon_call(mut client, next.request) }
+    finish_request_progress(mut client)
+    strip_scoped(mut client.messages, mut client.request_progress, mut client.created)
+}
+
+// What settle does for an executor. None means every waiting request.
+priv fn cancel_waiting<S: std.Storable>(mut server: Server<S>, target: Option<jsonrpc.Id>, mut client: Client) {
+    for i in 0..server.waiting.len() {
+        let waiter = server.waiting.values_view()[i]
+        if waiter.cancelled || (target is .Some(id) && waiter.id != id) { continue }
+        if waiter.tokens.work is .Some(token) && waiter.tokens.state is .Some(.Active { .. }) {
+            end_stream(mut client, token)
+        }
+        release_tokens(mut client, waiter.tokens)
+        record_notification(mut client, move cancelled_reply(waiter.id))
+        emit_client(mut client, "$$/cancelRequest", CancelClientRequest { id: server.waiting.keys_view()[i] })
+        server.waiting.with_value_mut(i, { mut entry => entry.cancelled = true })
+    }
+}
+
+// An executor settles live requests as soon as it takes shutdown or exit.
+// A direct connection still owes these replies while output is writable.
+priv fn stop_waiting<S: std.Storable>(mut server: Server<S>, mut client: Client, runtime: Option<view CallbackRuntime>) {
+    if server.waiting.is_empty() { return }
+    if !(runtime is .Some(host) && host.execution.is_some()) { cancel_waiting(mut server, .None, mut client) }
+    server.waiting.clear()
+}

@@ -11,7 +11,8 @@ fn wait_for_index(mut s: Service, _workspace: heme.Workspace, _request: heme.Req
 
 fn count(mut s: Service, _workspace: heme.Workspace, _request: heme.RequestInfo, outcome: heme.RequestOutcome) {
     match outcome {
-        .Answered | .HandedOff => s.accepted += 1,
+        .Answered => s.answered += 1,
+        .HandedOff => s.handed_off += 1,
         .Failed(_) | .Declined(_) => s.failed += 1,
         .Cancelled => s.cancelled += 1,
     }
@@ -38,8 +39,10 @@ Return `.Ok(())` to go on, or a `RequestDecline` to answer with an error instead
 | `Answered` | A result, including null. |
 | `Failed { code }` | An error from the provider or from Heme's checks of the parameters, document or result. |
 | `Declined { code }` | The error from `before`. |
-| `HandedOff` | A worker owns this [parallel read](parallel.md). |
+| `HandedOff` | A worker owns this [parallel read](parallel.md) or a [command or extension](roundtrips.md) is waiting for the editor. |
 | `Cancelled` | A read was cancelled or given up between `before` and the handoff, or the connection ended there. |
+
+`HandedOff` counts a transfer of responsibility. Count final successes in the provider or continuation. A continuation runs later and does not enter `before` or `after` a second time.
 
 `after` runs once for each request that reached `before`. It reports the response that dispatch built, not its delivery. Under a concurrent host, a cancellation can still replace that response with `-32800`. `workspace.is_cancelled()` tells you whether the callback has been asked to stop by then.
 

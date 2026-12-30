@@ -1,0 +1,102 @@
+namespace heme
+
+// A request whose callback returned to wait for an editor reply. Its id has
+// left running and returns there with that reply. Until then a cancellation,
+// the end of the grace period or a shutdown answers it from here.
+// A timer can resume such a request beside a parked read. The id of the read
+// then waits here instead, without a call.
+priv struct Suspended { id: jsonrpc.Id, call: Option<i64> = .None, live_work: Option<ProgressToken> = .None }
+
+// Hand the call to the writer and give up running in one step. False if a
+// cancellation came first and the editor will never see the call.
+priv fn suspend_request(runtime: Option<view CallbackRuntime>, mut client: Client, call: i64) -> bool {
+    let index = scope_call(mut client, call)
+    if runtime is .Some(host) && host.execution is .Some(x) { return (host.suspend)(x, mut client, call, index) }
+    !callback_stopped(runtime)
+}
+
+// False if the request was answered while it waited.
+priv fn reclaim_request(runtime: Option<view CallbackRuntime>, call: i64) -> bool {
+    if runtime is .Some(host) && host.execution is .Some(x) { return (host.resume)(x, call) }
+    true
+}
+
+priv fn suspend_running(x: Execution, mut client: Client, call: i64, index: Option<u64>) -> bool {
+    if client.error.is_none() && !send_pending(x, mut client, index) { return false }
+    x.traffic.with { mut t => {
+        let live_work = std.mem.take(mut t.live_work)
+        let running = std.mem.take(mut t.running)
+        if move running is .Some(id) {
+            t.suspended.push(Suspended { id, call: .Some(call), live_work })
+        } else if !t.closed { queue_call_cancel(mut t, call) }
+    } }
+    wake(x.output)
+    true
+}
+
+priv fn resume_running(x: Execution, call: i64) -> bool {
+    x.traffic.with { mut t => {
+        let i: u64 = 0
+        while i < t.suspended.len() && t.suspended[i].call != .Some(call) { i += 1 }
+        let .Some(slot) = t.suspended.try_remove(i) else { return false }
+        let Suspended { id, live_work, .. } = move slot
+        let parked = std.mem.replace(mut t.running, .Some(move id))
+        if move parked is .Some(read) { t.suspended.push(Suspended { id: read }) }
+        t.live_work = move live_work
+        t.cancellable = true
+        true
+    } }
+}
+
+// A timer callback beside a parked read has returned. Give the read its id
+// back. False if the callback answered a request that was cancelled meanwhile.
+priv fn finish_timer(x: Execution, request: bool, now: u64) -> bool {
+    x.traffic.with { mut t => {
+        let owned = !request || t.running.is_some()
+        if t.cancellable {
+            t.running = .None
+            t.live_work = .None
+            for i in 0..t.suspended.len() {
+                if t.suspended[i].call.is_some() { continue }
+                if t.suspended.try_remove(i) is .Some(read) { t.running = .Some(read.id) }
+                break
+            }
+        }
+        t.callback = .None
+        renew_grace(mut t, now)
+        owned
+    } }
+}
+
+priv fn settle_suspended(mut t: Traffic, target: Option<jsonrpc.Id>) {
+    let i: u64 = 0
+    while i < t.suspended.len() {
+        if target is .Some(id) && t.suspended[i].id != id { i += 1; continue }
+        let .Some(slot) = t.suspended.try_remove(i) else { return }
+        let Suspended { id, call, live_work } = move slot
+        end_live_work(mut t, move live_work)
+        queue_output(mut t, cancelled_reply(id))
+        if call is .Some(n) { queue_call_cancel(mut t, n) }
+    }
+}
+
+// Cancellation runs on the reader. Release the service's token reservations
+// before another provider can reuse them, even if the editor has not replied.
+priv fn release_cancelled_calls<S: std.Storable>(x: Execution, mut server: Server<S>) {
+    let calls = x.traffic.with { mut t => std.mem.take(mut t.released_calls) }
+    for id in calls {
+        let .Some(i) = server.waiting.index_of_opt(id) else { continue }
+        let waiter = server.waiting.values_view()[i]
+        if waiter.cancelled { continue }
+        release_tokens(mut server.client, waiter.tokens)
+        server.waiting.with_value_mut(i, { mut entry => entry.cancelled = true })
+    }
+}
+
+priv fn queue_call_cancel(mut t: Traffic, call: i64) {
+    t.released_calls.push(call)
+    let bytes = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_notification_typed_into("$$/cancelRequest", CancelClientRequest { id: call }, mut bytes)).is_ok() {
+        queue_output(mut t, move bytes)
+    }
+}

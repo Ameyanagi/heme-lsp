@@ -4,6 +4,8 @@ Every handler ends with a `mut client: heme.Client` argument. Request providers 
 
 During [initialization](lifecycle.md), you can log, show messages, ask a question, send telemetry and report typed work-done progress on the editor's token. Wait for `initialized` before requesting configuration, creating progress tokens or publishing diagnostics.
 
+When a command or custom request needs to wait for an editor answer, [return a `RoundTrip`](roundtrips.md). Heme matches the call to its continuation and lets the session process other messages in the meantime.
+
 ## Load a setting
 
 This service keeps its default until the editor supplies a usable value. The [downstream test](../tests/consumer/client_tests.blood) exercises this pattern with a minimal editor, a successful reply, an unrelated ID and an error.
@@ -116,7 +118,7 @@ Use `reply.decode<T>()?` for an extension result, including `Option<T>` for a nu
 
 Under the concurrent runner, call `client.set_timeout(id, 5000)` to wait up to five seconds for an automatic reply. Test `reply.timed_out()` in the response handler. Calls have no time limit by default, so people can take their time answering a prompt. See [editor timeouts](editor-timeouts.md) for timing and cancellation rules.
 
-Call `client.cancel_request(id)` to send `$/cancelRequest` and retire a pending call. It returns false for an unknown or finished ID. A failed send leaves the call pending. Clear your own saved state on successful cancellation. Late replies are ignored. Applications can use `client.is_pending(id)`, `client.pending_count()` and `server.pending_client_requests()` to inspect outstanding work. Calls have no implicit timeout. Shutdown, exit and termination of the stdio connection discard pending calls and progress without invoking response handlers.
+Call `client.cancel_request(id)` to send `$/cancelRequest` and retire a pending call. It returns false for an unknown or finished ID, or for a call owned by a waiting command or extension. A failed send leaves the call pending. Clear your own saved state on successful cancellation. Late replies are ignored. Applications can use `client.is_pending(id)`, `client.pending_count()` and `server.pending_client_requests()` to inspect outstanding work. Calls have no implicit timeout. Shutdown, exit and termination of the stdio connection discard pending calls and progress without invoking response handlers.
 
 ## Editor-controlled tracing
 

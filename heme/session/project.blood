@@ -60,7 +60,6 @@ priv enum ProjectQuery<S> {
     Create { run: fn(mut S, Workspace, CreateFilesParams, mut Client) -> Answer<WorkspaceEdit> }
     Rename { run: fn(mut S, Workspace, RenameFilesParams, mut Client) -> Answer<WorkspaceEdit> }
     Delete { run: fn(mut S, Workspace, DeleteFilesParams, mut Client) -> Answer<WorkspaceEdit> }
-    Command { run: fn(mut S, Workspace, ExecuteCommandParams, mut Client) -> Answer<JsonValue> }
     Content
 }
 
@@ -74,10 +73,39 @@ priv fn project_query<S>(h: ProjectHandlers<S>, symbols: ProjectSymbolSupport, m
         "workspace/willCreateFiles" => if h.will_create_files is .Some(p) { .Some(.Create(p.run)) } else { .None },
         "workspace/willRenameFiles" => if h.will_rename_files is .Some(p) { .Some(.Rename(p.run)) } else { .None },
         "workspace/willDeleteFiles" => if h.will_delete_files is .Some(p) { .Some(.Delete(p.run)) } else { .None },
-        "workspace/executeCommand" => .Some(.Command(h.execute_command?)),
         "workspace/textDocumentContent" if content => .Some(.Content),
         _ => .None,
     }
+}
+
+// Synchronous commands and those that wait for the editor share one
+// registration check and one argument decoder.
+priv fn command_request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Request,
+    runtime: Option<view CallbackRuntime>, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let handlers = server.handlers.project
+    if !runs_commands(handlers) { return false }
+    let params = std.json.Cursor.new(raw_params(req.params))
+    let name = required_member(params, "command")?.as_str()?
+    if !provider_accepts_name(client, .ExecuteCommand, handlers.commands, name) {
+        reject(req.id, INVALID_PARAMS, "Unknown command", mut out)
+        return true
+    }
+    let command = ExecuteCommandParams {
+        command: move name
+        arguments: project_optional<Vec<JsonValue>>(params, "arguments")?
+        work_done_token: project_optional<ProgressToken>(params, "workDoneToken")?
+    }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+    if handlers.execute_command is .Some(run) {
+        let answer = run(mut server.service, workspace, command, mut client)
+        encode_answer(req.id, answer, mut out)
+    } else if handlers.execute_command_roundtrip is .Some(run) {
+        let first = client.next_id
+        let step = run(mut server.service, workspace, command, mut client)
+        let wait = read_step(req.id, mut step, mut out)
+        if move wait is .Some(next) { begin_wait(mut server, req.id, first, move next, mut out, mut client, runtime) }
+    }
+    true
 }
 
 // Return false only for unavailable methods. A rejected request still owns
@@ -135,20 +163,6 @@ priv fn project_request<S: std.Storable>(mut service: S, handlers: ProjectHandle
             let files = project_deletes(params)?
             let answer = run(mut service, workspace, files, mut client)
             project_file_edits(req.id, workspace, mut answer, false, pending_deletes(files), mut out)
-        },
-        .Command(run) => {
-            let name = required_member(params, "command")?.as_str()?
-            if !provider_accepts_name(client, .ExecuteCommand, handlers.commands, name) {
-                reject(req.id, INVALID_PARAMS, "Unknown command", mut out)
-                return true
-            }
-            let command = ExecuteCommandParams {
-                command: move name
-                arguments: project_optional<Vec<JsonValue>>(params, "arguments")?
-                work_done_token: project_optional<ProgressToken>(params, "workDoneToken")?
-            }
-            let answer = run(mut service, workspace, command, mut client)
-            encode_answer(req.id, answer, mut out)
         },
         .Content =>
             return project_text_document_content(mut service, handlers, workspace, req, mut out, mut client)?,

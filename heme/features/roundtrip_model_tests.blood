@@ -1,0 +1,276 @@
+namespace heme
+
+// Requests waiting on a host without an executor. Two of them use the number
+// 1, the second once the first has its answer, and one uses the string "1".
+@derive(Copy, Eq, std.Hash, Show)
+priv enum HostSlot {
+    Unused, Waiting, Answered
+    // It has its error, but the continuation still waits for the editor.
+    Cancelled
+    // The continuation of a cancelled request has run.
+    Informed
+    Broken
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct HostState {
+    first: HostSlot = .Unused
+    second: HostSlot = .Unused
+    text: HostSlot = .Unused
+    stopped: bool = false
+    exited: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum HostId { First, Second, Text }
+
+@derive(Copy, Eq, Show)
+priv enum HostEvent { Start { id: HostId }, Reply { id: HostId }, CancelNumber, CancelText, Stop, Exit }
+
+@derive(Copy)
+priv struct HostModel {}
+
+priv fn host_slot(s: HostState, id: HostId) -> HostSlot {
+    match id { .First => s.first, .Second => s.second, .Text => s.text }
+}
+
+priv fn with_slot(s: HostState, id: HostId, slot: HostSlot) -> HostState {
+    let next = s
+    match id { .First => { next.first = slot }, .Second => { next.second = slot }, .Text => { next.text = slot } }
+    next
+}
+
+priv fn host_cancel(slot: HostSlot) -> HostSlot { if slot is .Waiting { .Cancelled } else { slot } }
+
+impl verify.Named<HostEvent> for HostModel {
+    fn action_name(_m: Self, event: HostEvent) -> str { "$event" }
+}
+
+impl verify.Model<HostState, HostEvent> for HostModel {
+    fn init(_m: Self, mut out: Vec<HostState>) { out.push(HostState {}) }
+
+    fn actions(_m: Self, s: HostState, mut out: Vec<HostEvent>) {
+        if s.stopped { return }
+        for id in [HostId.First, HostId.Second, HostId.Text] {
+            if !(host_slot(s, id) is .Unused) {
+                out.push(.Reply(id))
+            } else if !(id is .Second && s.first is .Unused | .Waiting) { out.push(.Start(id)) }
+        }
+        for event in [HostEvent.CancelNumber, HostEvent.CancelText, HostEvent.Stop, HostEvent.Exit] { out.push(event) }
+    }
+
+    fn step(_m: Self, s: HostState, event: HostEvent) -> Option<HostState> {
+        if s.stopped { return .None }
+        let next = s
+        match event {
+            .Start(id) => {
+                if !(host_slot(s, id) is .Unused) { return .None }
+                if id is .Second && s.first is .Unused | .Waiting { return .None }
+                next = with_slot(s, id, .Waiting)
+            },
+            // A second reply finds nothing to continue.
+            .Reply(id) => match host_slot(s, id) {
+                .Unused => return .None,
+                .Waiting => { next = with_slot(s, id, .Answered) },
+                .Cancelled => { next = with_slot(s, id, .Informed) },
+                _ => (),
+            },
+            .CancelNumber => { next.first = host_cancel(s.first); next.second = host_cancel(s.second) },
+            .CancelText => { next.text = host_cancel(s.text) },
+            .Stop | .Exit => {
+                next.exited = event is .Exit
+                next.stopped = true
+                for id in [HostId.First, HostId.Second, HostId.Text] {
+                    next = with_slot(next, id, host_cancel(host_slot(s, id)))
+                }
+            },
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: HostState, mut broken: Vec<verify.FailureId>) {
+        if s.first is .Broken || s.second is .Broken || s.text is .Broken {
+            broken.push(verify.FailureId.invariant("host", .Custom("broken implementation state")))
+        }
+        if s.stopped && (s.first is .Waiting || s.second is .Waiting || s.text is .Waiting) {
+            broken.push(verify.FailureId.invariant("host", .Custom("a request without an answer after shutdown")))
+        }
+    }
+}
+
+@derive(Copy)
+priv struct HostRun { call: i64, cancelled: bool }
+
+priv struct HostService { runs: Vec<HostRun> = [] }
+
+priv fn host_finish(mut s: HostService, w: Workspace, reply: ClientResponse, _state: JsonValue, mut _client: Client)
+    -> RoundTrip<HostService> {
+    s.runs.push(HostRun { call: reply.id, cancelled: w.is_cancelled() })
+    RoundTrip.answer(.Value(JsonValue.new("ok")))
+}
+
+priv fn host_start(mut _s: HostService, _w: Workspace, _params: ExecuteCommandParams, mut client: Client)
+    -> RoundTrip<HostService> {
+    let .Ok(call) = try client.send_request_no_params("host/ask") else {
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "send failed" })
+    }
+    RoundTrip.wait(call, host_finish)
+}
+
+priv fn host_server() -> Server<HostService> fails { ProtocolError } {
+    let handlers = Handlers<HostService> {
+        project: ProjectHandlers { commands: ["host.run"], execute_command_roundtrip: .Some(host_start) }
+    }
+    let server = Server.new(move HostService {}, move handlers)
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    server
+}
+
+@derive(Copy)
+priv enum HostFault { None, ConflateIds, OmitExitReplies }
+
+priv struct Host {
+    fault: HostFault = .None
+    shutdown_replies: u64 = 0
+    bad_id: bool = false
+    base: Server<HostService>
+    server: Server<HostService>
+    // The editor request of each slot, in the order of HostId.
+    calls: Vec<Option<i64>> = [.None, .None, .None]
+    numbers: Vec<str> = []
+    texts: Vec<str> = []
+    // Editor requests that were asked to stop.
+    stops: Vec<i64> = []
+}
+
+priv fn host_index(id: HostId) -> u64 { match id { .First => 0, .Second => 1, .Text => 2 } }
+
+priv fn host_read(mut host: Host, out: Vec<std.bytes.Bytes>, started: Option<HostId>) fails { std.json.Bad } {
+    for bytes in out {
+        let root = std.json.Cursor.new(bytes)
+        if root.get_field("method")? is .Some(method) {
+            if method.as_str()? == "$$/cancelRequest" {
+                host.stops.push(root.field("params")?.field("id")?.as_i64()?)
+            } else if started is .Some(id) && method.as_str()? == "host/ask" {
+                let at = host_index(id)
+                if host.calls[at].is_some() { host.bad_id = true }
+                host.calls[at] = .Some(root.field("id")?.as_i64()?)
+            } else { host.bad_id = true }
+            continue
+        }
+        let kind = if root.get_field("error")? is .Some(error) { "${error.field("code")?.as_i64()?}" } else { "ok" }
+        let id = root.field("id")?
+        if id.kind()? is .Number && id.as_i64()? == 1 { host.numbers.push(kind) }
+        else if id.kind()? is .Str && id.as_str()? == "1" { host.texts.push(kind) }
+        else if id.kind()? is .Str && id.as_str()? == "stop" && root.field("result")?.kind()? is .Null {
+            host.shutdown_replies += 1
+        } else { host.bad_id = true }
+    }
+}
+
+priv fn host_seen(host: Host, id: HostId, replies: Vec<str>, at: u64) -> HostSlot {
+    let .Some(call) = host.calls[host_index(id)] else { return .Unused }
+    let runs: u64 = 0
+    let told = false
+    for run in host.server.service.runs { if run.call == call { runs += 1; told = run.cancelled } }
+    let stops: u64 = 0
+    for stop in host.stops { if stop == call { stops += 1 } }
+    if replies.len() <= at { return if runs == 0 && stops == 0 { .Waiting } else { .Broken } }
+    let cancelled = replies[at] == "-32800"
+    if runs > 1 || stops != (if cancelled { 1u64 } else { 0u64 }) || (runs == 1 && told != cancelled) { return .Broken }
+    if cancelled { return if runs == 1 { .Informed } else { .Cancelled } }
+    if replies[at] == "ok" && runs == 1 { .Answered } else { .Broken }
+}
+
+impl verify.Sut<HostState, HostEvent> for Host {
+    fn reset(mut host: Self) {
+        host.server = host.base.clone()
+        host.calls = [.None, .None, .None]
+        host.numbers.clear()
+        host.texts.clear()
+        host.stops.clear()
+        host.shutdown_replies = 0
+        host.bad_id = false
+    }
+
+    fn apply(mut host: Self, event: HostEvent) fails { verify.Refused } {
+        let run = r#"{"jsonrpc":"2.0","id":ID,"method":"workspace/executeCommand","params":{"command":"host.run"}}"#
+        let cancel = r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#
+        let started: Option<HostId> = .None
+        let wire = match event {
+            .Start(id) => {
+                started = .Some(id)
+                run.replace("ID", if id is .Text { "\"1\"" } else { "1" })
+            },
+            .Reply(id) => r#"{"jsonrpc":"2.0","id":ID,"result":null}"#.replace("ID", "${host.calls[host_index(id)] ?? 0}"),
+            .CancelNumber => cancel.replace("ID", "1"),
+            .CancelText => cancel.replace("ID", if host.fault is .ConflateIds { "1" } else { "\"1\"" }),
+            .Exit => EXIT,
+            .Stop => r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#,
+        }
+        let out: Option<Vec<std.bytes.Bytes>> = try host.server.handle(wire)
+        let .Some(messages) = move out else { fail verify.Refused {} }
+        if host.fault is .OmitExitReplies && event is .Exit { return }
+        if (try host_read(mut host, messages, started)).is_err() { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> HostState {
+        let first = host_seen(host, .First, host.numbers, 0)
+        let second = host_seen(host, .Second, host.numbers, 1)
+        let text = host_seen(host, .Text, host.texts, 0)
+        let exited = host.server.exit_code() == .Some(1)
+        let stopped = exited || host.server.phase is .Shutdown
+        // Every waiting request has one call in the pending table, and no other.
+        let open: u64 = 0
+        if !stopped { for slot in [first, second, text] { if slot is .Waiting | .Cancelled { open += 1 } } }
+        let agree = host.server.waiting_requests() == open && host.server.pending_client_requests() == open &&
+            !host.bad_id && host.shutdown_replies == (if stopped && !exited { 1u64 } else { 0u64 }) &&
+            host.numbers.len() <= (if second is .Unused { 1u64 } else { 2u64 }) && host.texts.len() <= 1
+        HostState { first: if agree { first } else { .Broken }, second, text, stopped, exited }
+    }
+}
+
+pub fn deferred_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { ProtocolError } {
+    let spec = verify.spec<HostModel, HostState, HostEvent>(HostModel {})
+    let space = spec.explore(.{ name: "requests waiting on a synchronous host" })
+    assert space.is_exhausted()
+    let base = host_server()?
+    let host = Host { base: base.clone(), server: move base }
+    let report = heme_verify.replay_graph("requests waiting on a synchronous host", spec, space, mut host, [
+        ("a late reply to a cancelled request does not touch the one that reuses its id", { s, e, t =>
+            s.first is .Cancelled && s.second is .Waiting && e == HostEvent.Reply(.First) &&
+                t.first is .Informed && t.second is .Waiting
+        }),
+        ("a duplicate editor answer cannot complete the original command twice", { s, e, t =>
+            s.first is .Answered && e is .Reply(.First) && t == s
+        }),
+        ("a number and a string are different ids", { s, e, t =>
+            s.first is .Waiting && s.text is .Waiting && e is .CancelNumber && t.first is .Cancelled && t.text is .Waiting
+        }),
+        ("shutdown answers every waiting request", { s, e, t =>
+            s.second is .Waiting && s.text is .Waiting && e is .Stop && t.second is .Cancelled && t.text is .Cancelled
+        }),
+        ("exit settles live requests without its own reply", { s, e, t =>
+            s.first is .Waiting && s.text is .Waiting && e is .Exit && t.exited &&
+                t.first is .Cancelled && t.text is .Cancelled
+        }),
+        ("late reply to a cancelled string does not complete a numeric command", { s, e, t =>
+            s.text is .Cancelled && e is .Reply(.Text) && t.first is .Waiting && t.text is .Informed
+        }),
+    ])
+    assert report.states == 189 && report.edges == 585 && report.depth == 10
+    for (fault, name) in [(HostFault.ConflateIds, "merge ID types"), (HostFault.OmitExitReplies, "ignore exit")] {
+        host.fault = fault
+        let bad = spec.try_conform(space, mut host, .{ name: name.clone() })
+        assert bad is .Violated { witness: .Edge { steps, .. }, .. } && steps.len() == 2
+        verify.breaks(name, bad, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+    report
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "waiting requests with reused ids each settle once without an executor" {
+    let _ = deferred_coverage()?
+}

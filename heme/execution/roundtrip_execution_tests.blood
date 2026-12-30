@@ -1,0 +1,289 @@
+namespace heme
+
+priv struct ExecRtState {
+    log: Vec<str> = []
+    flush_step0: bool = false
+    extra_call: bool = false
+    saved: Option<JsonValue> = .None
+    finish_progress_early: bool = false
+    cancel_during_step0: Option<str> = .None
+    cancel_during_step1: Option<str> = .None
+    stall_during_step1: bool = false
+    chain_second: bool = false
+    timeout_ms: Option<u64> = .None
+}
+
+priv fn exec_rt_step2(mut s: ExecRtState, w: Workspace, reply: ClientResponse, _data: JsonValue, mut _c: Client)
+    -> RoundTrip<ExecRtState> {
+    s.log.push("step2:cancelled=${w.is_cancelled()}:late=${reply.timed_out()}")
+    RoundTrip.answer(.Value(JsonValue.new("chained")))
+}
+
+priv fn trigger_rt_stall(x: Execution) {
+    let now = std.perf.now_ns() + 10
+    let _ = x.traffic.with { mut t => give_up_one(mut t, x, now, 1) }
+}
+
+priv fn exec_rt_step1(mut s: ExecRtState, w: Workspace, reply: ClientResponse, _data: JsonValue, mut client: Client)
+    -> RoundTrip<ExecRtState> {
+    if hook_execution(w) is .Some(x) {
+        if s.cancel_during_step1 is .Some(id) {
+            let _ = offer_at(x, incoming(cancel_body(id)), 0)
+        }
+        if s.stall_during_step1 {
+            trigger_rt_stall(x)
+        }
+    }
+    let stopped = w.is_cancelled()
+    let late = reply.timed_out()
+    s.log.push("step1:cancelled=$stopped:late=$late")
+    if s.chain_second {
+        s.chain_second = false
+        if s.finish_progress_early && client.work_done_token() is .Some(token) {
+            let _ = try client.progress_end(token, .None)
+        }
+        let .Ok(id2) = try client.send_request_no_params("rt/second") else {
+            return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "send failed" })
+        }
+        return RoundTrip.wait(id2, exec_rt_step2)
+    }
+    if reply.timed_out() {
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "timed out" })
+    }
+    client.log_message(.Info, "step1-log")
+    RoundTrip.answer(.Value(JsonValue.new("ok")))
+}
+
+priv fn exec_rt_start(mut s: ExecRtState, w: Workspace, _params: ExecuteCommandParams, mut client: Client)
+    -> RoundTrip<ExecRtState> {
+    if client.work_done_token() is .Some(tok) {
+        let _ = try client.progress(tok, "Working")
+    }
+    let .Ok(id) = try client.send_request_no_params("rt/ask") else {
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "send failed" })
+    }
+    if s.extra_call { let _ = try client.send_request_no_params("rt/independent") }
+    if s.timeout_ms is .Some(ms) { let _ = client.set_timeout(id, ms) }
+    if s.flush_step0 { w.flush(mut client) }
+    if hook_execution(w) is .Some(x) {
+        if s.cancel_during_step0 is .Some(target) {
+            let _ = offer_at(x, incoming(cancel_body(target)), 0)
+        }
+    }
+    let stopped = w.is_cancelled()
+    s.log.push("step0:cancelled=$stopped")
+    if move std.mem.take(mut s.saved) is .Some(data) {
+        return .Wait { request: id, state: move data, then: exec_rt_step1 }
+    }
+    RoundTrip.wait(id, exec_rt_step1)
+}
+
+priv fn exec_rt_server(move state: ExecRtState = ExecRtState {}, with_reads: bool = false)
+    -> Server<ExecRtState> fails { ProtocolError, ReadsError } {
+    let handlers = Handlers<ExecRtState> {
+        project: ProjectHandlers {
+            commands: ["rt.run"]
+            execute_command_roundtrip: .Some(exec_rt_start)
+        }
+    }
+    let server = Server.new(move state, move handlers)
+    if with_reads { server.register_reads(text_reads)? }
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server
+}
+
+priv fn exec_cmd_body(id: str, token: Option<str> = .None) -> str {
+    let extra = if token is .Some(t) { r#","workDoneToken":"TOK""#.replace("TOK", t) } else { "" }
+    r#"{"jsonrpc":"2.0","id":ID,"method":"workspace/executeCommand","params":{"command":"rt.run"EXTRA}}"#
+        .replace("ID", id).replace("EXTRA", extra)
+}
+
+priv fn exec_turn(x: Execution, mut server: Server<ExecRtState>, mut held: Option<Job>, now: u64 = 0)
+    -> Progress fails { ProtocolError } {
+    start_limits(mut server.client, now)
+    advance(x, mut server, mut held, next_limit(server.client), now)?
+}
+
+@tag("native")
+test "a cancellation answers a waiting request at once and the continuation follows the editor's reply" {
+    let server = exec_rt_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let held: Option<Job> = .None
+    assert accepted(x, exec_cmd_body("1", .Some("tok")))
+    assert exec_turn(x, mut server, mut held)? is .Ran
+    assert server.waiting_requests() == 1 && server.pending_client_requests() == 1
+    assert sent(x)? == ["$$/progress", "rt/ask"]
+
+    // No service turn is needed for any of this.
+    assert accepted(x, cancel_body("1"))
+    assert sent(x)? == ["$$/progress", "1 -32800", "$$/cancelRequest"]
+    assert exec_turn(x, mut server, mut held)? is .Idle
+
+    // The id is free again, and the old reply cannot reach the new request.
+    assert accepted(x, exec_cmd_body("1")) && accepted(x, result_body(1))
+    assert exec_turn(x, mut server, mut held)? is .Ran
+    assert exec_turn(x, mut server, mut held)? is .Ran
+    assert server.service.log == ["step0:cancelled=false", "step0:cancelled=false", "step1:cancelled=true:late=false"]
+    assert sent(x)? == ["rt/ask", "window/logMessage"]
+    assert accepted(x, result_body(2))
+    assert exec_turn(x, mut server, mut held)? is .Ran
+    assert sent(x)? == ["window/logMessage", "1 ok"]
+    assert server.waiting_requests() == 0 && server.pending_client_requests() == 0 && server.client.work.is_empty()
+}
+
+@tag("native")
+test "a cancellation during the first callback withdraws the call or cancels it on the wire" {
+    // Still buffered: the editor never sees the call, and the provider hears that at once.
+    let s1 = exec_rt_server(move ExecRtState { cancel_during_step0: .Some("1") })?
+    let x1 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x1)
+    let h1: Option<Job> = .None
+    assert accepted(x1, exec_cmd_body("1", .Some("tok")))
+    assert exec_turn(x1, mut s1, mut h1)? is .Ran
+    assert sent(x1)? == ["1 -32800", "window/logMessage"]
+    assert s1.service.log == ["step0:cancelled=true", "step1:cancelled=true:late=false"]
+    assert s1.waiting_requests() == 0 && s1.pending_client_requests() == 0 && s1.client.work.is_empty()
+
+    // Already flushed: the provider has to wait for the editor.
+    let s2 = exec_rt_server(move ExecRtState { flush_step0: true, cancel_during_step0: .Some("1") })?
+    let x2 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x2)
+    let h2: Option<Job> = .None
+    assert accepted(x2, exec_cmd_body("1", .Some("tok")))
+    assert exec_turn(x2, mut s2, mut h2)? is .Ran
+    assert sent(x2)? == ["$$/progress", "rt/ask", "$$/progress", "1 -32800", "$$/cancelRequest"]
+    assert s2.waiting_requests() == 1 && s2.pending_client_requests() == 1
+    assert accepted(x2, result_body(1))
+    assert exec_turn(x2, mut s2, mut h2)? is .Ran
+    assert sent(x2)? == ["window/logMessage"]
+    assert s2.waiting_requests() == 0 && s2.pending_client_requests() == 0 && s2.client.work.is_empty()
+}
+
+@tag("native")
+test "a cancellation or input stall during a continuation discards its answer or its next call" {
+    let s1 = exec_rt_server(move ExecRtState { cancel_during_step1: .Some("1") })?
+    let x1 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x1)
+    let h1: Option<Job> = .None
+    assert accepted(x1, exec_cmd_body("1")) && accepted(x1, result_body(1))
+    assert exec_turn(x1, mut s1, mut h1)? is .Ran
+    assert exec_turn(x1, mut s1, mut h1)? is .Ran
+    assert s1.service.log == ["step0:cancelled=false", "step1:cancelled=true:late=false"]
+    assert sent(x1)? == ["rt/ask", "1 -32800", "window/logMessage"]
+    assert s1.waiting_requests() == 0 && s1.pending_client_requests() == 0
+
+    // The second call is withdrawn, and its continuation still runs.
+    let s2 = exec_rt_server(move ExecRtState { cancel_during_step1: .Some("1"), chain_second: true })?
+    let x2 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x2)
+    let h2: Option<Job> = .None
+    assert accepted(x2, exec_cmd_body("1")) && accepted(x2, result_body(1))
+    assert exec_turn(x2, mut s2, mut h2)? is .Ran
+    assert exec_turn(x2, mut s2, mut h2)? is .Ran
+    assert sent(x2)? == ["rt/ask", "1 -32800"]
+    assert s2.service.log == ["step0:cancelled=false", "step1:cancelled=true:late=false", "step2:cancelled=true:late=false"]
+    assert s2.waiting_requests() == 0 && s2.pending_client_requests() == 0
+
+    let s3 = exec_rt_server(move ExecRtState { stall_during_step1: true })?
+    let x3 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x3)
+    let h3: Option<Job> = .None
+    assert accepted(x3, exec_cmd_body("1")) && accepted(x3, result_body(1))
+    assert exec_turn(x3, mut s3, mut h3)? is .Ran
+    assert exec_turn(x3, mut s3, mut h3)? is .Ran
+    assert s3.service.log == ["step0:cancelled=false", "step1:cancelled=true:late=false"]
+    assert sent(x3)? == ["rt/ask", "1 -32803", "window/logMessage"]
+    assert s3.waiting_requests() == 0 && s3.pending_client_requests() == 0
+}
+
+// A command times out while a read is parked. The read keeps its place, also
+// if the continuation asks again or either of the two is cancelled meanwhile.
+@tag("native")
+test "a timeout resumes a request beside a parked read" {
+    for plan in ["answer", "chain", "cancel command", "cancel read"] {
+        let state = ExecRtState { timeout_ms: .Some(2), chain_second: plan == "chain" }
+        if plan == "cancel command" { state.cancel_during_step1 = .Some("10") }
+        if plan == "cancel read" { state.cancel_during_step1 = .Some("9") }
+        let server = exec_rt_server(move state, true)?
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+        defer close_rig(move rig)
+        assert accepted(rig.x, exec_cmd_body("10"))
+        assert exec_turn(rig.x, mut server, mut rig.held, 0)? is .Ran
+        assert sent(rig.x)? == ["rt/ask"]
+        assert accepted(rig.x, hover_body("7")) && accepted(rig.x, hover_body("8")) && accepted(rig.x, hover_body("9"))
+        assert exec_turn(rig.x, mut server, mut rig.held, 0)? is .Ran
+        assert begin(mut rig)
+        assert exec_turn(rig.x, mut server, mut rig.held, 0)? is .Ran
+        assert exec_turn(rig.x, mut server, mut rig.held, 0)? is .Idle
+        assert rig.held.is_some()
+
+        assert exec_turn(rig.x, mut server, mut rig.held, 2 * TICK)? is .Ran
+        let out = sent(rig.x)?
+        match plan {
+            "chain" => { assert out == ["$$/cancelRequest", "rt/second"] },
+            "cancel command" => { assert out == ["10 -32800", "$$/cancelRequest"] },
+            "cancel read" => { assert out == ["9 -32800", "$$/cancelRequest", "10 -32803"] },
+            _ => { assert out == ["$$/cancelRequest", "10 -32803"] },
+        }
+        assert server.waiting_requests() == (if plan == "chain" { 1u64 } else { 0u64 })
+        assert rig.held.is_some()
+
+        finish(mut rig, 0)
+        assert begin(mut rig)
+        assert exec_turn(rig.x, mut server, mut rig.held, 3 * TICK)? is .Ran
+        finish(mut rig, 0)
+        finish_all(mut rig)
+        assert sent(rig.x)? == (if plan == "cancel read" { ["7 ok", "8 ok"] } else { ["7 ok", "8 ok", "9 ok"] })
+        if plan == "chain" {
+            assert accepted(rig.x, result_body(2))
+            while exec_turn(rig.x, mut server, mut rig.held, 3 * TICK)? is .Ran { }
+            assert sent(rig.x)? == ["10 ok"]
+        }
+        assert server.waiting_requests() == 0 && rig.x.traffic.with { mut t => t.suspended.is_empty() }
+    }
+}
+
+@tag("native")
+test "shutdown, the end of the grace period, EOF and an abort settle waiting requests once" {
+    let s1 = exec_rt_server()?
+    let x1 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x1)
+    let h1: Option<Job> = .None
+    assert accepted(x1, exec_cmd_body("10"))
+    assert exec_turn(x1, mut s1, mut h1)? is .Ran
+    assert offer_at(x1, incoming(STOP_NAMED), 100).is_none()
+    assert expire_at(x1, 110, 10).is_none()
+    while exec_turn(x1, mut s1, mut h1)? is .Ran { }
+    assert sent(x1)? == ["rt/ask", "10 -32800", "$$/cancelRequest", "\"stop\" ok"]
+    assert s1.waiting_requests() == 0 && s1.pending_client_requests() == 0
+
+    let s2 = exec_rt_server()?
+    let x2 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x2)
+    let h2: Option<Job> = .None
+    assert accepted(x2, exec_cmd_body("10")) && accepted(x2, STOP_NAMED)
+    while exec_turn(x2, mut s2, mut h2)? is .Ran { }
+    assert sent(x2)? == ["rt/ask", "10 -32800", "$$/cancelRequest", "\"stop\" ok"]
+    assert s2.waiting_requests() == 0 && s2.pending_client_requests() == 0
+
+    let s3 = exec_rt_server()?
+    let x3 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x3)
+    assert accepted(x3, exec_cmd_body("10"))
+    x3.end_input()
+    assert x3.run(mut s3)? == 1u8
+    assert s3.waiting_requests() == 0 && s3.pending_client_requests() == 0
+
+    let s4 = exec_rt_server()?
+    let x4 = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x4)
+    let h4: Option<Job> = .None
+    assert accepted(x4, exec_cmd_body("10"))
+    assert exec_turn(x4, mut s4, mut h4)? is .Ran
+    x4.abort()
+    assert x4.run(mut s4)? == 1u8
+    assert s4.waiting_requests() == 0 && s4.pending_client_requests() == 0
+}

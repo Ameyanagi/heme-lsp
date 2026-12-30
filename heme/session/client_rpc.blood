@@ -20,6 +20,9 @@ priv struct ClientCall {
     // Set by the application. The concurrent runner starts the clock.
     limit_ns: Option<u64> = .None
     deadline: Option<u64> = .None
+    // Valid only if this call is still in the current output batch.
+    queued_index: u64 = 0
+    awaited: bool = false
 }
 
 /// An editor's JSON-RPC error, or a local protocol failure when an identifiable
@@ -156,6 +159,7 @@ pub fn Client.send_notification<P: std.Json>(mut client: Client, method: str, pa
     if method == "$$/progress" {
         let fields = std.json.Cursor.new(value)
         let .Some(token) = progress_token(fields, "token") ?? .None else { fail .InvalidParams }
+        if client.work.lookup(token) is .Some(.Held) { fail .InvalidProgress }
         if client.work.contains(token) || (client.request_token is .Some(t) && t == token) {
             forward_work_done(mut client, token, fields)?
             return
@@ -186,9 +190,12 @@ priv fn issue_client_request(mut client: Client, method: str, params: Option<str
     move registrations: Vec<str> = []) -> i64 fails { ClientError } {
     let id = client.available_id()?
     if client.pending.len() >= MAX_CLIENT_REQUESTS { fail .QueueFull }
+    let index = client.messages.len()
     enqueue_client(mut client, method, params, .Some(id))?
     client.next_id += 1
-    client.pending.insert(id, ClientCall { method: method.clone(), progress_token, registrations })
+    client.pending.insert(id, ClientCall {
+        method: method.clone(), progress_token, registrations, queued_index: index
+    })
     id
 }
 
@@ -215,15 +222,63 @@ pub fn Client.send_request_no_params(mut client: Client, method: str) -> i64 fai
 priv struct CancelClientRequest { id: i64 }
 
 /// Forget the call only after its cancellation has been queued. A late reply
-/// cannot finish a different call. Returns false for a nonpending ID.
+/// cannot finish a different call. Returns false when the call ended or
+/// belongs to a waiting request, which owns its cancellation.
 pub fn Client.cancel_request(mut client: Client, id: i64) -> bool fails { ClientError } {
-    if !client.is_pending(id) { return false }
+    let .Some(call) = client.pending.get_view(id) else { return false }
+    if call.awaited { return false }
     client.send_notification("$$/cancelRequest", CancelClientRequest { id })?
-    if client.pending.remove(id) is .Some(call) {
-        if call.progress_token is .Some(token) { let _ = client.work.remove(token) }
-        settle_registrations(mut client, call.registrations, false)
-    }
+    forget_call(mut client, id)
     true
+}
+
+priv fn forget_call(mut client: Client, id: i64) {
+    let .Some(call) = client.pending.remove(id) else { return }
+    if call.progress_token is .Some(token) { let _ = client.work.remove(token) }
+    settle_registrations(mut client, call.registrations, false)
+}
+
+// A provider may already have sent the editor call when it returns the state
+// to retain. Cancel a sent call and discard an unsent one, preserving indices
+// used to cancel the parent or publish independent progress creations.
+priv fn abandon_call(mut client: Client, request_id: i64) {
+    let .Some(call) = client.pending.get_view(request_id) else { return }
+    if request_id < client.first_buffered_id {
+        // The editor may have accepted the call already. Keep it independent
+        // so an acknowledgement can still settle a managed registration.
+        emit_client(mut client, "$$/cancelRequest", CancelClientRequest { id: request_id })
+        return
+    }
+    let index = call.queued_index
+    forget_call(mut client, request_id)
+    let .Some(msg) = client.messages.try_remove(index) else { return }
+    client.queued_bytes -= msg.len()
+    let i: u64 = 0
+    while i < client.created.len() {
+        if client.created[i].index == index {
+            let _ = client.created.try_remove(i)
+            continue
+        }
+        if client.created[i].index > index { client.created[i].index -= 1 }
+        i += 1
+    }
+    for p in 0..client.request_progress.len() {
+        if client.request_progress[p] > index { client.request_progress[p] -= 1 }
+    }
+    if client.request_begin is .Some(at) && at > index { client.request_begin = .Some(at - 1) }
+    if client.request_end is .Some(at) && at > index { client.request_end = .Some(at - 1) }
+}
+
+// A cancellation can remove the awaited call just like request progress.
+// An independent editor call from the same callback keeps its place.
+priv fn scope_call(mut client: Client, id: i64) -> Option<u64> {
+    let .Some(i) = client.pending.index_of_opt(id) else { return .None }
+    client.pending.with_value_mut(i, { mut call => call.awaited = true })
+    if id < client.first_buffered_id { return .None }
+    let index = client.pending.values_view()[i].queued_index
+    client.request_progress.push(index)
+    client.request_progress.sort()
+    .Some(index)
 }
 
 priv fn is_jsonrpc_2_0(value: std.json.Cursor) -> bool {
@@ -297,6 +352,10 @@ priv fn deliver_response<S: std.Storable>(mut server: Server<S>, id: i64, move c
         id, method: move call.method, progress_token: move call.progress_token, error, result, late
     }
     created_progress(mut client, reply)
+    if call.awaited && server.waiting.remove(id) is .Some(waiter) {
+        resume_request(mut server, move waiter, reply, mut client, runtime)
+        return
+    }
     if server.handlers.response is .Some(callback) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
         callback(mut server.service, workspace, reply, mut client)

@@ -1,0 +1,512 @@
+namespace heme
+
+@derive(std.Json, Eq, Show)
+priv struct ReformatParams { uri: str }
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct ReformatConfig { width: u32 }
+
+@derive(std.Json, Eq, Show)
+priv struct ReformatResult { uri: str, width: u32, applied: bool }
+
+@derive(std.Json, Eq, Show)
+priv struct ReformatStep { uri: str, width: u32 = 0 }
+
+priv struct RtService {
+    log: Vec<str> = []
+    other_replies: Vec<i64> = []
+    progress_cancels: Vec<ProgressToken> = []
+    decline: bool = false
+    use_timeout_ms: Option<u64> = .None
+    bad_wait_id: Option<i64> = .None
+    retry_once: bool = false
+}
+
+// A command that reports whether the editor applied its edit.
+priv fn rt_cmd_finish(mut s: RtService, _w: Workspace, reply: ClientResponse, data: JsonValue, mut client: Client)
+    -> RoundTrip<RtService> {
+    let uri = data.decode<str>() ?? ""
+    if client.work_done_token() is .Some(tok) {
+        let _ = try client.progress_report(tok, WorkDoneProgressReport { message: .Some("Applied $uri") })
+    }
+    if reply.timed_out() {
+        s.log.push("cmd_timeout:$uri")
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "applyEdit timed out" })
+    }
+    if reply.error is .Some(err) {
+        s.log.push("cmd_err:${err.code}")
+        return RoundTrip.answer(.Error { code: err.code, message: err.message.clone() })
+    }
+    let .Ok(res) = try reply.edit_result() else {
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "Bad applyEdit response" })
+    }
+    s.log.push("cmd_done:$uri:${res.applied}")
+    if !res.applied {
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: res.failure_reason ?? "Edit declined" })
+    }
+    client.log_message(.Info, "command applied $uri")
+    RoundTrip.answer(.Value(JsonValue.new(ReformatResult { uri, width: 0, applied: true })))
+}
+
+priv fn rt_cmd_start(mut s: RtService, w: Workspace, params: ExecuteCommandParams, mut client: Client)
+    -> RoundTrip<RtService> {
+    s.log.push("cmd_start:${params.command}")
+    if params.command == "rt.fast" {
+        return RoundTrip.value("immediate")
+    }
+    if params.command == "rt.bad_wait" {
+        let bad = s.bad_wait_id ?? 999
+        return RoundTrip.wait(bad, rt_cmd_finish)
+    }
+    if params.command == "rt.create_progress" {
+        let .Ok(id) = try client.create_work_done_progress(.String("srv-prog")) else {
+            return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "Cannot create progress" })
+        }
+        return RoundTrip.wait(id, rt_cmd_finish)
+    }
+    let .Some(uri) = params.argument<str>(0) ?? .None else {
+        return RoundTrip.answer(.Error { code: INVALID_PARAMS, message: "Expected URI argument" })
+    }
+    let .Some(doc) = w.documents.get(uri) else {
+        return RoundTrip.answer(.Empty)
+    }
+    if client.work_done_token() is .Some(tok) {
+        let _ = try client.progress(tok, "Applying edit")
+    }
+    let end_pos = Position { line: 0, character: doc.line(0).map { move l => l.char_count() } ?? 0u64 }
+    let edit = doc.edit(Range { start: Position { line: 0, character: 0 }, end: end_pos }, "edited")
+    let .Ok(id) = try client.apply_edit(w, move edit, ApplyEditOptions { label: "RT fix" }) else {
+        return RoundTrip.answer(.Error { code: REQUEST_FAILED, message: "Editor cannot apply edits" })
+    }
+    if s.use_timeout_ms is .Some(ms) { let _ = client.set_timeout(id, ms) }
+    RoundTrip.wait_with(id, uri, rt_cmd_finish)
+}
+
+// A custom request first asks for configuration, then requests an edit.
+priv fn rt_reformat_applied(mut s: RtService, _w: Workspace, reply: ClientResponse, data: JsonValue, mut _c: Client)
+    -> RoundTrip<RtService> {
+    let .Ok(step) = try data.decode<ReformatStep>() else {
+        return .Reply(CustomReply.error(REQUEST_FAILED, "Lost step state"))
+    }
+    if reply.timed_out() {
+        return RoundTrip.error(REQUEST_FAILED, "applyEdit timed out")
+    }
+    if reply.error is .Some(err) {
+        return .Reply(CustomReply.error(err.code, err.message.clone()))
+    }
+    let .Ok(res) = try reply.edit_result() else {
+        return .Reply(CustomReply.error(REQUEST_FAILED, "Invalid applyEdit result"))
+    }
+    s.log.push("reformat_done:${step.uri}:${step.width}:${res.applied}")
+    .Reply(CustomReply.value(ReformatResult { uri: step.uri, width: step.width, applied: res.applied }))
+}
+
+// A function cannot name itself as its continuation on Blood 0.0.26.
+priv fn rt_reformat_again(mut s: RtService, w: Workspace, reply: ClientResponse, data: JsonValue, mut client: Client)
+    -> RoundTrip<RtService> {
+    rt_reformat_config(mut s, w, reply, data, mut client)
+}
+
+priv fn rt_reformat_config(mut s: RtService, w: Workspace, reply: ClientResponse, data: JsonValue, mut client: Client)
+    -> RoundTrip<RtService> {
+    let .Ok(step) = try data.decode<ReformatStep>() else {
+        return .Reply(CustomReply.error(REQUEST_FAILED, "Lost URI state"))
+    }
+    if reply.timed_out() {
+        if s.retry_once {
+            s.retry_once = false
+            let item = ConfigurationItem { section: .Some("rt.format") }
+            let .Ok(retry_id) = try client.configuration(move [move item]) else {
+                return .Reply(CustomReply.error(REQUEST_FAILED, "Retry failed"))
+            }
+            let _ = client.set_timeout(retry_id, 1000)
+            s.log.push("reformat_retry:${step.uri}")
+            return RoundTrip.wait_with(retry_id, step, rt_reformat_again)
+        }
+        s.log.push("reformat_cfg_timeout:${step.uri}")
+        return .Reply(CustomReply.error(REQUEST_FAILED, "Configuration timed out"))
+    }
+    if reply.error is .Some(err) {
+        return .Reply(CustomReply.error(err.code, err.message.clone()))
+    }
+    let width = match try reply.configuration<ReformatConfig>(0) {
+        .Ok(.Some(cfg)) => cfg.width,
+        _ => 80u32,
+    }
+    let .Some(doc) = w.documents.get(step.uri) else {
+        return .Reply(CustomReply.error(CONTENT_MODIFIED, "Document closed"))
+    }
+    let line = doc.line(0) ?? ""
+    let edit = doc.edit(
+        Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: line.char_count() } },
+        "$line[$width]",
+    )
+    let .Ok(edit_id) = try client.apply_edit(w, move edit) else {
+        return .Reply(CustomReply.error(REQUEST_FAILED, "applyEdit unavailable"))
+    }
+    if s.use_timeout_ms is .Some(ms) { let _ = client.set_timeout(edit_id, ms) }
+    s.log.push("reformat_cfg:${step.uri}:$width")
+    RoundTrip.wait_with(edit_id, ReformatStep { uri: step.uri, width }, rt_reformat_applied)
+}
+
+priv fn rt_reformat_start(mut s: RtService, _w: Workspace, params: CustomParams, mut client: Client)
+    -> RoundTrip<RtService> {
+    let req = params.decode<ReformatParams>() catch { e => return .Reply(CustomReply.from_invalid(move e)) }
+    let item = ConfigurationItem { section: .Some("rt.format") }
+    let .Ok(cfg_id) = try client.configuration(move [move item]) else {
+        return .Reply(CustomReply.error(REQUEST_FAILED, "Configuration unavailable"))
+    }
+    if s.use_timeout_ms is .Some(ms) { let _ = client.set_timeout(cfg_id, ms) }
+    s.log.push("reformat_start:${req.uri}")
+    RoundTrip.wait_with(cfg_id, ReformatStep { uri: req.uri }, rt_reformat_config)
+}
+
+priv fn rt_hover(mut s: RtService, ctx: Context, _at: Position, mut client: Client) -> Answer<Hover> {
+    let tok = if client.work_done_token() is .Some(_) { "has_tok" } else { "no_tok" }
+    s.log.push("hover:$tok")
+    .Value(Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn rt_other_response(mut s: RtService, _w: Workspace, reply: ClientResponse, mut _c: Client) {
+    s.other_replies.push(reply.id)
+}
+
+priv fn rt_before(mut s: RtService, _w: Workspace, info: RequestInfo) -> Result<(), RequestDecline> {
+    s.log.push("before:${info.method}")
+    if s.decline { return .Err(RequestDecline { message: "Busy" }) }
+    .Ok(())
+}
+
+priv fn rt_after(mut s: RtService, _w: Workspace, info: RequestInfo, outcome: RequestOutcome) {
+    let tag = match outcome {
+        .Answered => "answered",
+        .Failed(c) => "failed:$c",
+        .Declined(c) => "declined:$c",
+        .HandedOff => "handed_off",
+        .Cancelled => "cancelled",
+    }
+    s.log.push("after:${info.method}:$tag")
+}
+
+priv fn rt_server(move service: RtService = RtService {}, with_hooks: bool = false)
+    -> Server<RtService> fails { CustomRouteError, RegistrationError } {
+    let handlers = Handlers<RtService> {
+        hover: .Some(rt_hover)
+        response: .Some(rt_other_response)
+        work_done_progress_cancel: .Some({ mut s, _w, tok, mut _c => s.progress_cancels.push(tok.clone()) })
+        work_done_progress: [.ExecuteCommand]
+        project: ProjectHandlers {
+            commands: ["rt.fix", "rt.fast", "rt.bad_wait", "rt.create_progress"]
+            execute_command_roundtrip: .Some(rt_cmd_start)
+        }
+    }
+    if with_hooks {
+        handlers.requests = RequestHooks { before: .Some(rt_before), after: .Some(rt_after) }
+    }
+    handlers.custom_roundtrip_request("acme/reformat", rt_reformat_start)?
+    handlers.custom_notification("acme/try_cancel_client", { mut s, _w, params, mut client =>
+        if (try params.decode<CancelClientRequest>()) is .Ok(target) {
+            let ok = client.cancel_request(target.id) ?? false
+            s.log.push("manual_cancel:${target.id}:$ok")
+        }
+    })?
+    handlers.custom_notification("acme/send_other", { mut _s, _w, _p, mut client =>
+        let _ = try client.send_request_no_params("acme/independent")
+    })?
+    Server.checked(move service, move handlers)?
+}
+
+test "executeCommand round trip awaits workspace/applyEdit and handles success, refusal, error and fast path" {
+    let c = TestClient.with_options(rt_server()?, TestOptions { profile: .Modern })?
+    assert c.capabilities().execute_command.is_some()
+    assert c.reports_work_done(.ExecuteCommand)
+    c.open("untitled:a", "notes", "hello")?
+
+    // The same handler can reply immediately.
+    let fast = c.execute_command(ExecuteCommandParams { command: "rt.fast" })?.decode<str>()?
+    assert fast == "immediate" && c.waiting_requests() == 0
+
+    let args: Vec<JsonValue> = [JsonValue.new("untitled:a")]
+    let req = c.start_execute_command(ExecuteCommandParams { command: "rt.fix", arguments: .Some(move args) })?
+    assert !c.has_response(req) && c.waiting_requests() == 1 && c.pending_client_requests() == 1
+    assert c.messages().len() == 1 && c.messages()[0].method == "workspace/applyEdit"
+    let edit_id = c.messages()[0].id.get()?
+
+    // The session remains available for reads.
+    let h = c.hover("untitled:a", Position { line: 0, character: 0 })?.get()?
+    assert h.contents.value == "hello" && c.waiting_requests() == 1
+
+    // An independent callback cannot orphan or cancel this command's call.
+    c.notify("acme/try_cancel_client", CancelClientRequest { id: edit_id })?
+    assert c.messages().is_empty()
+    assert c.waiting_requests() == 1 && c.pending_client_requests() == 1
+    assert c.state().log.contains("manual_cancel:$edit_id:false")
+
+    // Independent outbound request still goes to Handlers.response, not the deferred command.
+    c.notify("acme/send_other", EmptyParams {})?
+    let other_id = c.messages()[0].id.get()?
+    c.respond_null(other_id)?
+    assert c.state().other_replies == [other_id] && !c.has_response(req)
+
+    c.respond(edit_id, ApplyWorkspaceEditResult { applied: true })?
+    assert c.has_response(req) && c.waiting_requests() == 0 && c.pending_client_requests() == 0
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/logMessage"
+    let res = c.take_response(req)?.decode<ReformatResult>()?
+    assert res == ReformatResult { uri: "untitled:a", width: 0, applied: true }
+
+    // Duplicate late reply to edit_id is completely silent.
+    c.respond(edit_id, ApplyWorkspaceEditResult { applied: true })?
+    assert c.messages().is_empty() && c.state().other_replies == [other_id]
+
+    let req2 = c.start_execute_command(ExecuteCommandParams {
+        command: "rt.fix", arguments: .Some([JsonValue.new("untitled:a")])
+    })?
+    let edit_id2 = c.messages()[0].id.get()?
+    c.respond(edit_id2, ApplyWorkspaceEditResult { applied: false, failure_reason: .Some("read-only") })?
+    let .Err(.Rejected { code, message, .. }) = try c.take_response(req2) else { assert false; return }
+    assert code == REQUEST_FAILED && message == "read-only"
+
+    let req3 = c.start_execute_command(ExecuteCommandParams {
+        command: "rt.fix", arguments: .Some([JsonValue.new("untitled:a")])
+    })?
+    let edit_id3 = c.messages()[0].id.get()?
+    c.respond_error(edit_id3, -32055, "editor failed")?
+    let .Err(.Rejected { code: code3, message: msg3, .. }) = try c.take_response(req3) else { assert false; return }
+    assert code3 == -32055 && msg3 == "editor failed"
+
+    c.shutdown()?
+}
+
+test "custom round trip chains configuration -> applyEdit with carried state, interleaved edits, and timeout retry" {
+    let c = TestClient.with_options(
+        rt_server(move RtService { use_timeout_ms: .Some(2000), retry_once: true })?,
+        TestOptions { profile: .Modern },
+    )?
+    c.open("untitled:a", "notes", "abc")?
+    c.open("untitled:b", "notes", "xyz")?
+
+    // Start two concurrent custom round trips on two documents.
+    let req_a = c.start_request("acme/reformat", ReformatParams { uri: "untitled:a" })?
+    let cfg_a = c.messages()[0].id.get()?
+    assert c.messages()[0].method == "workspace/configuration"
+
+    let req_b = c.start_request("acme/reformat", ReformatParams { uri: "untitled:b" })?
+    let cfg_b = c.messages()[0].id.get()?
+    assert c.waiting_requests() == 2 && c.pending_client_requests() == 2
+
+    c.replace("untitled:a", "updated")?
+
+    // Retrying creates a new editor call. The old reply must stay stale.
+    c.timeout(cfg_a)?
+    assert c.messages().len() == 2
+    assert c.messages()[0].method == "$/cancelRequest"
+    assert c.messages()[1].method == "workspace/configuration"
+    let cfg_a_retry = c.messages()[1].id.get()?
+    assert !c.has_response(req_a) && c.waiting_requests() == 2
+
+    let cfg_late: Vec<ReformatConfig> = [ReformatConfig { width: 999 }]
+    c.respond(cfg_a, cfg_late)?
+    assert c.messages().is_empty() && c.waiting_requests() == 2
+
+    // The two requests complete in reverse order.
+    let cfg_b_val: Vec<ReformatConfig> = [ReformatConfig { width: 100 }]
+    c.respond(cfg_b, cfg_b_val)?
+    assert c.messages().len() == 1 && c.messages()[0].method == "workspace/applyEdit"
+    let edit_b = c.messages()[0].id.get()?
+    c.respond(edit_b, ApplyWorkspaceEditResult { applied: true })?
+    assert c.has_response(req_b) && !c.has_response(req_a)
+    let res_b = c.take_response(req_b)?.decode<ReformatResult>()?
+    assert res_b == ReformatResult { uri: "untitled:b", width: 100, applied: true }
+
+    // The retry must see the edited document.
+    let cfg_a_val: Vec<ReformatConfig> = [ReformatConfig { width: 72 }]
+    c.respond(cfg_a_retry, cfg_a_val)?
+    assert c.messages().len() == 1 && c.messages()[0].method == "workspace/applyEdit"
+    assert c.messages()[0].params.contains("updated[72]")
+    let edit_a = c.messages()[0].id.get()?
+    c.respond(edit_a, ApplyWorkspaceEditResult { applied: true })?
+    let res_a = c.take_response(req_a)?.decode<ReformatResult>()?
+    assert res_a == ReformatResult { uri: "untitled:a", width: 72, applied: true }
+    assert c.waiting_requests() == 0 && c.pending_client_requests() == 0
+    c.shutdown()?
+}
+
+test "invalid wait id and malformed editor reply settle deferred requests cleanly" {
+    let server = rt_server()?
+    let _ = server.handle(INIT.replace("{}", r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true},"configuration":true}}"#))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+
+    let bad_req = r#"{"jsonrpc":"2.0","id":1,"method":"workspace/executeCommand","params":{"command":"rt.bad_wait"}}"#
+    let bad_out = server.handle(bad_req)?
+    assert bad_out.len() == 1 && error_code(bad_out)? == jsonrpc.ERR_INTERNAL_ERROR.to_i64()
+    assert server.waiting_requests() == 0
+
+    // The handler cannot take over a call from an earlier callback.
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"acme/send_other"}"#)?
+    assert server.pending_client_requests() == 1
+    server.service.bad_wait_id = .Some(1)
+    let hijack_out = server.handle(bad_req)?
+    assert hijack_out.len() == 1 && error_code(hijack_out)? == jsonrpc.ERR_INTERNAL_ERROR.to_i64()
+    assert server.waiting_requests() == 0 && server.pending_client_requests() == 1
+
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":1,"result":null}"#)?
+    assert server.service.other_replies == [1]
+
+    // A response with both result and error still identifies its caller.
+    let fix_req = r#"{"jsonrpc":"2.0","id":"m1","method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"]}}"#
+    let start_out = server.handle(fix_req)?
+    assert start_out.len() == 1 && server.waiting_requests() == 1
+    let awaited_id = std.json.Cursor.new(start_out[0]).field("id")?.as_i64()?
+    let malformed = r#"{"jsonrpc":"2.0","id":ID,"result":null,"error":null}"#.replace("ID", "$awaited_id")
+    let mal_out = server.handle(malformed)?
+    assert mal_out.len() == 1
+    let err_msg = std.json.Cursor.new(mal_out[0])
+    assert err_msg.field("id")?.as_str()? == "m1" && err_msg.field("error")?.field("code")?.as_i64()? == -32700
+    assert server.waiting_requests() == 0 && server.pending_client_requests() == 0
+}
+
+@tag("native")
+test "oversized editor reply settles deferred request with local error" {
+    let server = rt_server()?
+    let _ = server.handle(INIT.replace("{}", r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true},"configuration":true}}"#))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let fix_req = r#"{"jsonrpc":"2.0","id":"m2","method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"]}}"#
+    let start_out2 = server.handle(fix_req)?
+    let awaited_id2 = std.json.Cursor.new(start_out2[0]).field("id")?.as_i64()?
+    let huge = r#"{"jsonrpc":"2.0","id":ID,"result":""#.replace("ID", "$awaited_id2")
+    let huge_bytes = std.bytes.Bytes.with_capacity(MAX_MESSAGE_BYTES + 64)
+    huge_bytes.push_str(huge)
+    for _ in 0..(MAX_MESSAGE_BYTES / 64 + 2) {
+        huge_bytes.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    }
+    huge_bytes.push_str("\"}")
+    let huge_out = server.handle(huge_bytes)?
+    assert huge_out.len() == 1
+    let huge_err = std.json.Cursor.new(huge_out[0])
+    assert huge_err.field("id")?.as_str()? == "m2" && huge_err.field("error")?.field("code")?.as_i64()? == REQUEST_FAILED.to_i64()
+    assert server.waiting_requests() == 0 && server.pending_client_requests() == 0
+}
+
+test "workDoneToken lives across deferred round trips, resists workDoneProgress/cancel, and ends on cancel or shutdown" {
+    let c = TestClient.with_options(rt_server()?, TestOptions { profile: .Modern })?
+    c.open("untitled:a", "notes", "hello")?
+
+    c.next_request(TestRequestOptions { work_done_token: .Some(.String("job-1")) })?
+    let req = c.start_execute_command(ExecuteCommandParams {
+        command: "rt.fix", arguments: .Some([JsonValue.new("untitled:a")])
+    })?
+    assert c.messages().len() == 2
+    assert c.messages()[0].method == "$$/progress" && c.messages()[0].params.contains("\"begin\"")
+    assert c.messages()[1].method == "workspace/applyEdit"
+    let edit_id = c.messages()[1].id.get()?
+
+    // Interleaved hover does not see job-1, and cannot collide on job-1.
+    let _ = c.hover("untitled:a", Position { line: 0, character: 0 })?
+    assert c.state().log.contains("hover:no_tok")
+    c.next_request(TestRequestOptions { work_done_token: .Some(.String("job-1")) })?
+    let _ = c.hover("untitled:a", Position { line: 0, character: 0 })?
+    assert c.state().log[c.state().log.len() - 1] == "hover:no_tok"
+
+    // Only the inbound request can cancel this token.
+    c.notify("window/workDoneProgress/cancel", WorkDoneParams { token: .String("job-1") })?
+    assert c.messages().is_empty() && c.state().progress_cancels.is_empty()
+
+    c.respond(edit_id, ApplyWorkspaceEditResult { applied: true })?
+    assert c.messages().len() == 3
+    assert c.messages()[0].method == "$$/progress" && c.messages()[0].params.contains("\"report\"")
+    assert c.messages()[1].method == "window/logMessage"
+    assert c.messages()[2].method == "$$/progress" && c.messages()[2].params.contains("\"end\"")
+    assert c.take_response(req)?.decode<ReformatResult>()?.applied
+
+    // A cancellation ends visible progress before the command fails.
+    c.next_request(TestRequestOptions { work_done_token: .Some(.String("job-2")) })?
+    let req2 = c.start_execute_command(ExecuteCommandParams {
+        command: "rt.fix", arguments: .Some([JsonValue.new("untitled:a")])
+    })?
+    assert c.messages().len() == 2
+    let edit_id2 = c.messages()[1].id.get()?
+    c.cancel_request(req2)?
+    assert c.messages().len() == 2
+    assert c.messages()[0].method == "$$/progress" && c.messages()[0].params.contains("\"end\"")
+    assert c.messages()[1].method == "$$/cancelRequest" && c.messages()[1].params<CancelClientRequest>()?.id == edit_id2
+    assert (try c.take_response(req2)) is .Err(.Rejected { code: -32800, .. })
+    // The provider hears how the edit ended once the editor has replied. Its progress is gone.
+    assert c.waiting_requests() == 1 && c.pending_client_requests() == 1
+    c.respond(edit_id2, ApplyWorkspaceEditResult { applied: true })?
+    assert c.state().log[c.state().log.len() - 1] == "cmd_done:untitled:a:true"
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/logMessage"
+    assert c.waiting_requests() == 0 && c.pending_client_requests() == 0 && c.server.client.work.is_empty()
+
+    // Cancelling a server-created token also settles a wait on its creation.
+    let req3 = c.start_execute_command(ExecuteCommandParams { command: "rt.create_progress" })?
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/workDoneProgress/create"
+    c.notify("window/workDoneProgress/cancel", WorkDoneParams { token: .String("srv-prog") })?
+    assert c.state().progress_cancels == [ProgressToken.String("srv-prog")]
+    assert (try c.take_response(req3)) is .Err(.Rejected { code: -32800, .. })
+
+    // End visible progress before the shutdown reply.
+    c.next_request(TestRequestOptions { work_done_token: .Some(.String("job-4")) })?
+    let req4 = c.start_execute_command(ExecuteCommandParams {
+        command: "rt.fix", arguments: .Some([JsonValue.new("untitled:a")])
+    })?
+    c.shutdown()?
+    assert (try c.take_response(req4)) is .Err(.Rejected { code: -32800, .. })
+    assert c.waiting_requests() == 0 && c.pending_client_requests() == 0
+}
+
+test "request hooks surround round-trip requests with HandedOff and validation rejects dual execute_command registration" {
+    // Registration rejects setting both execute_command and execute_command_roundtrip.
+    let dup = Handlers<RtService> {
+        project: ProjectHandlers {
+            commands: ["rt.fix"]
+            execute_command: .Some({ mut _s, _w, _p, mut _c => Answer.Empty })
+            execute_command_roundtrip: .Some(rt_cmd_start)
+        }
+    }
+    let .Err(err) = try Server.checked(move RtService {}, move dup) else { assert false; return }
+    assert err.field == "project.execute_command_roundtrip"
+
+    let c = TestClient.with_options(rt_server(move RtService {}, true)?, TestOptions { profile: .Modern })?
+    c.open("untitled:a", "notes", "hello")?
+
+    let _ = c.execute_command(ExecuteCommandParams { command: "rt.fast" })?
+    assert c.state().log == ["before:workspace/executeCommand", "cmd_start:rt.fast", "after:workspace/executeCommand:answered"]
+
+    // Hooks surround the initial dispatch once. The continuation can run much later.
+    let req = c.start_execute_command(ExecuteCommandParams {
+        command: "rt.fix", arguments: .Some([JsonValue.new("untitled:a")])
+    })?
+    let edit_id = c.messages()[0].id.get()?
+    let after_start = c.state().log.len()
+    assert c.state().log[after_start - 3] == "before:workspace/executeCommand"
+    assert c.state().log[after_start - 2] == "cmd_start:rt.fix"
+    assert c.state().log[after_start - 1] == "after:workspace/executeCommand:handed_off"
+    c.respond(edit_id, ApplyWorkspaceEditResult { applied: true })?
+    assert c.take_response(req)?.decode<ReformatResult>()?.applied
+    assert c.state().log.len() == after_start + 1 && c.state().log[after_start] == "cmd_done:untitled:a:true"
+
+    let c2 = TestClient.with_options(rt_server(move RtService { decline: true }, true)?, TestOptions { profile: .Modern })?
+    let dec = c2.start_request("acme/reformat", ReformatParams { uri: "untitled:a" })?
+    assert c2.waiting_requests() == 0 && c2.pending_client_requests() == 0
+    assert (try c2.take_response(dec)) is .Err(.Rejected { code: -32803, .. })
+    assert c2.state().log == ["before:acme/reformat", "after:acme/reformat:declined:-32803"]
+    c.shutdown()?
+    c2.shutdown()?
+}
+
+@tag("native")
+test "handle_cancellable unwinds a deferred request cleanly without leaking its buffered editor request" {
+    let server = rt_server()?
+    let _ = server.handle(INIT.replace("{}", r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true}}}"#))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let req = r#"{"jsonrpc":"2.0","id":7,"method":"workspace/executeCommand","params":{"command":"rt.fix","arguments":["untitled:a"],"workDoneToken":"t"}}"#
+    let out = server.handle_cancellable(req, flag)?
+    // No buffered edit or progress notification can leave the connection.
+    assert out.len() == 1 && error_code(out)? == REQUEST_CANCELLED.to_i64()
+    assert server.waiting_requests() == 0 && server.pending_client_requests() == 0 && server.client.work.is_empty()
+}

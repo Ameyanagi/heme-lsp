@@ -98,6 +98,8 @@ The before callbacks require `workspace.workspaceEdit.documentChanges`. Heme che
 
 ## Dispatch a command
 
+When the command needs an editor response before it can answer, register `commands` and [`execute_command_roundtrip`](roundtrips.md). This lets an edit arrive before the editor acknowledges the request that produced it.
+
 By default, register both `commands` and `execute_command`. Heme advertises the deduplicated list of valid identifiers under [`executeCommandProvider.commands`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_executeCommand). It rejects unlisted names before calling the provider. It never invokes a shell or an operating-system command.
 
 If commands depend on the workspace, select `dynamic_providers: [.ExecuteCommand]` and use [`client.register_commands`](dynamic-registration.md#choose-what-to-register). Editors without dynamic support receive the original list. Leave it empty if no commands are available at startup.

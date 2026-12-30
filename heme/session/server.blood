@@ -17,6 +17,7 @@ pub struct Server<S> {
     priv settings: Settings = Settings {}
     priv reads: Reads = Reads {}
     priv snapshot_reads: SnapshotReadBinding<S> = snapshot_binding_empty<S>()
+    priv waiting: Map<i64, Waiter<S>> = Map.new<i64, Waiter<S>>()
 }
 
 /// Create an incremental server. The editor and server negotiate the position encoding.
@@ -101,6 +102,7 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
         server.encoding = encoding
         server.phase = .Initializing
     } else if req.method == "shutdown" {
+        stop_waiting(mut server, mut client, runtime)
         close_client(mut client)
         server.phase = .Shutdown
         run_shutdown(mut server, req.id, mut out, mut client, runtime)
@@ -141,6 +143,7 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     }
     if note.method == "exit" {
         let code: u8 = if server.phase is .Shutdown { 0 } else { 1 }
+        stop_waiting(mut server, mut client, runtime)
         close_client(mut client)
         server.phase = .Exited(code)
     } else if note.method == "initialized" && server.phase is .Initializing {
@@ -154,6 +157,8 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
         match note.method {
             "$/setTrace" => set_trace(mut server.settings, note, mut client),
             "$/progress" => receive_progress(mut server, note, mut client, runtime),
+            // An executor never passes these on.
+            "$/cancelRequest" => if cancelled_id(note) is .Some(id) { cancel_waiting(mut server, .Some(id), mut client) },
             "window/workDoneProgress/cancel" => {
                 if cancelled_progress_token(note) is .Some(token) {
                     cancel_progress(mut server, token, mut client, runtime)
@@ -225,18 +230,19 @@ priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], ki
 priv fn dispatch<S: std.Storable>(mut server: Server<S>, move message: jsonrpc.Message,
     runtime: Option<view CallbackRuntime>) -> ReplyBatch from {} fails { ProtocolError } {
     let client = take_client(mut server)
+    let deferred = false
     match move message {
         .Request(req) => {
             let out = std.bytes.Bytes.new()
             server.request(req, mut out, mut client, runtime)
-            finish_request_progress(mut client)
-            client.messages.push(move out)
+            deferred = out.is_empty()
+            finish_answer(mut client, move out)
         },
         .Notification(note) => server.notify(note, mut client, runtime),
         .Response(response) => client_response(mut server, move response, mut client, runtime),
     }
     let progress = std.mem.take(mut client.request_progress)
-    ReplyBatch { messages: flush_client(mut server, move client)?, progress: move progress }
+    ReplyBatch { messages: flush_client(mut server, move client)?, progress: move progress, deferred }
 }
 
 /// Dispatch a single unframed JSON-RPC payload, returning unframed messages in send order.
@@ -250,14 +256,36 @@ pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<
 priv struct ReplyBatch {
     messages: Vec<std.bytes.Bytes> = []
     request: Option<jsonrpc.Id> = .None
+    // A handoff has no response to replace. Any messages after the handoff
+    // are independent, even when a cancellation wins before the batch leaves.
+    deferred: bool = false
     // Message indices in increasing order, used only when cancellation wins.
     progress: Vec<u64> = []
     created: Vec<CreatedToken> = []
 }
 
+// What a drained client still knows about its last batch.
+priv fn collect_batch(mut batch: ReplyBatch, mut client: Client) {
+    batch.created = std.mem.take(mut client.created)
+    let resumed = std.mem.take(mut client.resumed)
+    if move resumed is .Some(answer) {
+        batch.request = .Some(move answer.id)
+        batch.progress = move answer.progress
+    }
+}
+
 // Direct hosts already hold a complete payload. Inspect it in place, including
 // oversized input, without building a second owned frame for cancellation.
 priv fn handle_payload<S: std.Storable>(mut server: Server<S>, body: [u8], runtime: Option<view CallbackRuntime>)
+    -> ReplyBatch from {} fails { ProtocolError } {
+    let batch = route_payload(mut server, body, runtime)?
+    // Invalid and oversized envelopes can also identify a pending editor
+    // call and run a continuation. Claim its answer in all three paths.
+    collect_batch(mut batch, mut server.client)
+    batch
+}
+
+priv fn route_payload<S: std.Storable>(mut server: Server<S>, body: [u8], runtime: Option<view CallbackRuntime>)
     -> ReplyBatch from {} fails { ProtocolError } {
     if server.phase is .Exited { return ReplyBatch {} }
     if body.len() > MAX_MESSAGE_BYTES {
@@ -274,6 +302,6 @@ priv fn handle_payload<S: std.Storable>(mut server: Server<S>, body: [u8], runti
     }
     let id: Option<jsonrpc.Id> = if runtime.is_some() { cancellable_id(message) } else { .None }
     let batch = dispatch(mut server, move message, runtime)?
-    batch.request = move id
+    if !batch.deferred { batch.request = move id }
     batch
 }
