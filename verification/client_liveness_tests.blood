@@ -1,0 +1,88 @@
+namespace conformance
+
+// Reuse the two-call graph with labels on the actions that can discharge
+// each outstanding call. Late replies remain legal. They carry no fairness
+// obligation once that call is gone.
+@derive(Copy, Eq, Show)
+priv enum Delivery { First, Second }
+
+@derive(Copy, Eq, Show)
+priv struct Attempt {
+    event: ClientEvent
+    for_call: Option<Delivery>
+}
+
+@derive(Copy)
+priv enum Drain { Empty }
+
+@derive(Copy)
+priv struct EditorSchedule {}
+
+priv fn delivery(s: ClientState, event: ClientEvent) -> Option<Delivery> {
+    if s.a && event is .Value | .Malformed | .CancelA { return .Some(.First) }
+    if s.b && event is .Error | .CancelB { return .Some(.Second) }
+    .None
+}
+
+impl verify.Model<ClientState, Attempt> for EditorSchedule {
+    fn init(_m: Self, mut out: Vec<ClientState>) { verify.Model.init(ClientModel {}, mut out) }
+
+    fn actions(_m: Self, s: ClientState, mut out: Vec<Attempt>) {
+        let choices: Vec<ClientEvent> = []
+        verify.Model.actions(ClientModel {}, s, mut choices)
+        for event in choices { out.push(Attempt { event, for_call: delivery(s, event) }) }
+    }
+
+    fn step(_m: Self, s: ClientState, a: Attempt) -> Option<ClientState> {
+        if a.for_call != delivery(s, a.event) { return .None }
+        verify.Model.step(ClientModel {}, s, a.event)
+    }
+}
+
+impl verify.Temporal<ClientState, Attempt, Drain, Delivery> for EditorSchedule {
+    fn holds(_m: Self, _p: Drain, s: ClientState) -> bool { !s.a && !s.b }
+    fn law(_m: Self, a: Attempt) -> Option<Delivery> { a.for_call }
+    fn law_bit(_m: Self, law: Delivery) -> u8 { if law is .First { 0 } else { 1 } }
+}
+
+// Check the reported counterexample against the real connection too. A
+// failure trace must loop with a pending call, even after repeated replays.
+priv fn replay_wait(mut connection: ClientConnection, attempts: Vec<Attempt>)
+    needs { std.test.Asserts } fails { verify.Refused } {
+    for a in attempts {
+        let before = connection.observe()
+        assert delivery(before, a.event) == a.for_call
+        connection.apply(a.event)?
+        assert verify.Model.step(ClientModel {}, before, a.event) == .Some(connection.observe())
+    }
+}
+
+@tag("model")
+test "two pending calls drain under fair delivery and each assumption has a wire counterexample" {
+    let spec = verify.spec<EditorSchedule, ClientState, Attempt>(EditorSchedule {})
+    let space = spec.explore(.{ name: "pending calls", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 19 && space.generated_edges() == 190
+    let property: Vec<verify.Property<Drain>> = [.EventuallyAlways { pred: .Empty }]
+    let both: Vec<verify.Fairness<Delivery>> = [.Weak { law: .First }, .Weak { law: .Second }]
+    let proof = spec.try_liveness_of(space, property, both, .{ name: "release both pending slots" })
+    proof.assert_proved()
+    for missing in [Delivery.First, Delivery.Second] {
+        let other: Delivery = if missing is .First { .Second } else { .First }
+        let fair: Vec<verify.Fairness<Delivery>> = [.Weak { law: other }]
+        let fault = spec.try_liveness_of(space, property, fair, .{ name: "unanswered client call" })
+        let .Violated { witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = fault else {
+            std.test.fail_msg("Missing infinite wait when delivery for $missing is omitted")
+            return
+        }
+        assert !cycle.is_empty()
+        let server = pending_pair()?
+        let connection = ClientConnection { initial: server.clone(), server }
+        replay_wait(mut connection, stem)?
+        let stuck = connection.observe()
+        assert stuck.a == (missing is .First) && stuck.b == (missing is .Second)
+        for _ in 0..2 {
+            replay_wait(mut connection, cycle)?
+            assert connection.observe() == stuck
+        }
+    }
+}

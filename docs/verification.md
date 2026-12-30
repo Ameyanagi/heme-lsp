@@ -64,6 +64,14 @@ Run the public protocol models with `blood test --frozen --tag model`. The lifec
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
 
+## When an editor call can stay pending
+
+The [liveness test](../verification/client_liveness_tests.blood) reuses the two-call [client model](../verification/client_tests.blood). It asks a different question about the same graph. Will both pending slots eventually be released and stay free?
+
+The model assumes that each continuously pending call eventually receives an identifiable reply or a local cancellation. Shutdown and exit also clear the calls. Under those assumptions `verify.Temporal` proves eventual release for the two existing calls. The test removes each assumption in turn. Blood must then produce a counterexample made of a prefix and a repeating cycle. It replays that prefix and two cycles against a real Heme session, probes the live IDs and checks that exactly the unanswered call remains.
+
+This is a conditional property of this model. It gives no wall-clock guarantee. An unresponsive editor can keep an unanswered call pending. Run `blood test --frozen -k 'fair delivery'` to inspect this case. The same states and transitions already appear in the editor request counts.
+
 ## Incremental document model
 
 The [overlay model](../verification/overlay_tests.blood) exercises the modular constructor through its public API. It has 19 reachable states and 323 directed transitions. The inputs include open, a valid UTF-16 edit, an edit splitting a surrogate pair, a malformed batch alongside an unpaired UTF-16 unit, an unrelated trace notification with a lone unit, a foreign language open, damaged open metadata, a close with a damaged envelope, close notifications with and without readable identities, a version jump, replacement, close, hover, malformed JSON, initialized and shutdown. It checks exact text, version watermarks, stale-event suppression, recovery, and the number, type and version of outgoing notifications. A parse error and a diagnostic clear may legitimately occur in the same step.
