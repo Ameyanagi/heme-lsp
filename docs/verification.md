@@ -108,6 +108,16 @@ list of actions with bytes written in the test. If the editor can resolve
 an action, the test also returns a tag that the editor cannot have
 received. Heme must refuse it without calling the resolver.
 
+The [workspace snippet edit and capability matrices](../verification/snippet_edit_tests.blood)
+cover 214 editor-and-route combinations for LSP 3.18 `SnippetTextEdit`
+(strict edits, plain fallbacks, informational and confirming annotations,
+file operations, Neovim confirmation safety and legacy single-document
+rename fallback across all six workspace edit routes) and 360 capability
+combinations across all seven `WorkspaceEditClientCapabilities` fields
+including malformed and duplicate siblings. Every case compares the
+complete wire payload or refusal against an independent specification
+oracle and checks agreement across all capability getters.
+
 The **Completion promises** matrix checks all 15 nonempty subsets of
 detail, documentation, imports and commands against the 16 subsets an
 editor can resolve. Its 240 cases check what appears on all three offered

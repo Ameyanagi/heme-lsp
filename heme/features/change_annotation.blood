@@ -45,13 +45,18 @@ pub fn Workspace.annotation_support(workspace: Workspace) -> AnnotationSupport {
     let edits = project_section(project_section(caps, "workspace"), "workspaceEdit")
     // Annotated edits can only be written in documentChanges.
     if !project_flag(edits, "documentChanges") { return AnnotationSupport {} }
+    parse_annotation_support(caps, edits, workspace.settings.client_info)
+}
+
+priv fn parse_annotation_support(caps: std.json.Cursor, edits: std.json.Cursor, client_info: Option<ClientInfo>)
+    -> AnnotationSupport {
     let .Some(options) = optional_member(edits, "changeAnnotationSupport") ?? .None else { return AnnotationSupport {} }
     // The capability is an object, so true is malformed and not an opt-in.
     if !((options.kind() ?? .Null) is .Object) { return AnnotationSupport {} }
     let text = project_section(caps, "textDocument")
     AnnotationSupport {
         annotations: true
-        file_confirmations: !neovim_client(workspace.settings.client_info)
+        file_confirmations: !neovim_client(client_info)
         groups_on_label: project_flag(options, "groupsOnLabel")
         honored_in_renames: project_flag(project_section(text, "rename"), "honorsChangeAnnotations")
         honored_in_code_actions: project_flag(project_section(text, "codeAction"), "honorsChangeAnnotations")
@@ -82,8 +87,7 @@ pub fn AnnotationSupport.can_confirm_files(support: AnnotationSupport, route: Ed
 /// inserts at the same point keep the order in which they were added.
 pub fn WorkspaceEdit.add_annotated(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>,
     annotation: ChangeAnnotation) {
-    let document = VersionedDocument { uri: doc.uri.clone(), version: doc.version, revision: doc.revision }
-    edit.steps.push(.Text { change: TextDocumentEdit { document, edits }, note: .Some(annotation.clone()) })
+    add_open(mut edit, doc, .Plain(move edits), .Some(annotation.clone()))
 }
 
 /// Like create_file. The annotation also covers the initial contents.
@@ -134,7 +138,7 @@ pub fn PreparedEdit.needs_confirmation(edit: PreparedEdit) -> bool {
     for file in edit.external {
         for item in file.annotated { if item.annotation.needs_confirmation { return true } }
     }
-    false
+    snippets_need_confirmation(edit)
 }
 
 // The kept annotation. An informational one disappears for an editor that
@@ -149,31 +153,39 @@ priv fn settle_annotation(move note: Option<ChangeAnnotation>, support: Annotati
     .Some(move annotation)
 }
 
-priv struct MixedEdit { edit: TextEdit, note: Option<ChangeAnnotation> }
+priv struct MixedEdit {
+    edit: TextEdit
+    note: Option<ChangeAnnotation> = .None
+    snippet: bool = false
+    alternate: Option<u64> = .None
+}
 
-// Validate all groups of one document together, then separate the annotated
-// edits. notes has one entry per edit, in input order.
-priv fn separate_edits(doc: Document, mut change: TextDocumentEdit, move notes: Vec<Option<ChangeAnnotation>>)
-    fails { EditError } {
-    if !notes.any(|note| { note.is_some() }) {
+// Check selected and fallback sizes over the same spans. Both refer to the
+// original document, so one stable sort and one pass over its text suffice.
+priv fn separate_edits(doc: Document, mut change: TextDocumentEdit, move mixed: Vec<MixedEdit>) fails { EditError } {
+    if mixed.is_empty() {
         let _ = process_edits(doc, mut change.edits, false)?
         return
     }
-    let mixed = Vec.with_capacity<MixedEdit>(change.edits.len())
-    let edits = std.mem.take(mut change.edits)
-    for edit in move edits {
-        let at = mixed.len()
-        mixed.push(MixedEdit { edit: move edit, note: std.mem.take(mut notes[at]) })
-    }
     mixed.sort_by(|a: MixedEdit, b: MixedEdit| -> std.Ordering { edit_order(a.edit, b.edit) })
     let scan = EditScan {}
+    let alternate: u64 = 0
     for item in move mixed {
-        let _ = scan_edit(mut scan, doc, item.edit)?
-        if move item.note is .Some(annotation) {
+        let at = scan.at
+        let start = scan_edit(mut scan, doc, item.edit)?
+        alternate += start - at + (item.alternate ?? item.edit.new_text.len())
+        if alternate > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
+        if item.snippet {
+            change.snippets.push(PreparedSnippetEdit {
+                after: change.edits.len(), after_annotated: change.annotated.len()
+                range: item.edit.range, snippet: move item.edit.new_text, annotation: move item.note
+            })
+        } else if move item.note is .Some(annotation) {
             change.annotated.push(AnnotatedTextEdit { after: change.edits.len(), edit: move item.edit, annotation })
         } else { change.edits.push(move item.edit) }
     }
     check_edit_tail(scan, doc)?
+    if alternate + (doc.text.len() - scan.at) > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
 }
 
 // The complete list in protocol order. A caller can shorten the plain edits.
@@ -207,12 +219,14 @@ priv fn annotation_table(edit: PreparedEdit) -> AnnotationTable {
     let table = AnnotationTable {}
     for change in edit.changes {
         for item in change.annotated { register_annotation(mut table, item.annotation) }
+        for item in change.snippets { if item.annotation is .Some(note) { register_annotation(mut table, note) } }
     }
     for item in edit.resources {
         if item.annotation is .Some(note) { register_annotation(mut table, note) }
     }
     for file in edit.external {
         for item in file.annotated { register_annotation(mut table, item.annotation) }
+        for item in file.snippets { if item.annotation is .Some(note) { register_annotation(mut table, note) } }
     }
     table
 }
@@ -240,12 +254,12 @@ priv fn put_annotations(mut out: [u8], mut at: u64, table: AnnotationTable) {
 
 priv fn put_text_change(mut out: [u8], mut at: u64, change: TextDocumentEdit, table: AnnotationTable) {
     put_member(mut out, mut at, r#"{"textDocument":"#, change.document)
-    put_text_edits(mut out, mut at, change.edits, change.annotated, table)
+    put_text_edits(mut out, mut at, change.edits, change.annotated, change.snippets, table)
 }
 
 priv fn put_text_edits(mut out: [u8], mut at: u64, edits: Vec<TextEdit>, annotated: Vec<AnnotatedTextEdit>,
-    table: AnnotationTable) {
-    if annotated.is_empty() {
+    snippets: Vec<PreparedSnippetEdit>, table: AnnotationTable) {
+    if annotated.is_empty() && snippets.is_empty() {
         put_member(mut out, mut at, r#","edits":"#, edits)
         std.json.put(mut out, mut at, "}")
         return
@@ -253,8 +267,10 @@ priv fn put_text_edits(mut out: [u8], mut at: u64, edits: Vec<TextEdit>, annotat
     std.json.put(mut out, mut at, r#","edits":["#)
     let first = true
     let next: u64 = 0
+    let snip: u64 = 0
     for i in 0..(edits.len() + 1) {
         while next < annotated.len() && (annotated[next].after <= i || i == edits.len()) {
+            put_snippets(mut out, mut at, mut snip, mut first, snippets, i, edits.len(), next, annotated.len(), table)
             let item = annotated[next]
             put_member(mut out, mut at, if first { r#"{"range":"# } else { r#",{"range":"# }, item.edit.range)
             put_member(mut out, mut at, r#","newText":"#, item.edit.new_text)
@@ -263,6 +279,7 @@ priv fn put_text_edits(mut out: [u8], mut at: u64, edits: Vec<TextEdit>, annotat
             first = false
             next += 1
         }
+        put_snippets(mut out, mut at, mut snip, mut first, snippets, i, edits.len(), next, annotated.len(), table)
         if i < edits.len() {
             put_member(mut out, mut at, if first { "" } else { "," }, edits[i])
             first = false
@@ -271,12 +288,14 @@ priv fn put_text_edits(mut out: [u8], mut at: u64, edits: Vec<TextEdit>, annotat
     std.json.put(mut out, mut at, "]}")
 }
 
-// Raw values keep null apart from an absent member. A damaged identifier or
-// flag must not look like an edit that needs no confirmation.
+// FieldPatch keeps null apart from an absent member and decodes each
+// replacement directly, even for an empty newText. A raw JSON string here
+// would copy and scan every ordinary replacement again.
 @derive(std.Json)
 priv struct WireTextEdit {
     range: Range
-    @std.Json(rename: "newText") new_text: str
+    @std.Json(rename: "newText", omit_empty: true) new_text: std.FieldPatch<str> = .Unchanged
+    @std.Json(omit_empty: true) snippet: std.FieldPatch<WireStringValue> = .Unchanged
     @std.Json(rename: "annotationId", raw: true, omit_empty: true) annotation: str = ""
 }
 
@@ -333,10 +352,33 @@ priv fn check_unused(received: ReceivedAnnotations, at: u64) fails { std.json.Ba
 
 priv fn receive_edits(move document: VersionedDocument, move edits: Vec<WireTextEdit>, mut received: ReceivedAnnotations,
     at: u64) -> TextDocumentEdit fails { std.json.Bad } {
-    let change = TextDocumentEdit { document, edits: [] }
+    let snippets: u64 = 0
+    let annotated: u64 = 0
+    for item in edits {
+        if !item.snippet.is_unchanged() { snippets += 1 }
+        else if !item.annotation.is_empty() { annotated += 1 }
+    }
+    let change = TextDocumentEdit {
+        document
+        edits: Vec.with_capacity<TextEdit>(edits.len() - snippets - annotated)
+        annotated: Vec.with_capacity<AnnotatedTextEdit>(annotated)
+        snippets: Vec.with_capacity<PreparedSnippetEdit>(snippets)
+    }
     for item in move edits {
         let note = find_annotation(mut received, item.annotation, at)?
-        let edit = TextEdit { range: item.range, new_text: move item.new_text }
+        if !item.snippet.is_unchanged() {
+            let .Set(value) = move item.snippet else { fail bad_edit_value(at, "snippet", "StringValue") }
+            if !item.new_text.is_unchanged() { fail bad_edit_value(at, "edits", "either newText or snippet") }
+            if value.kind != "snippet" { fail bad_edit_value(at, "kind", "snippet") }
+            let snippet = move value.value
+            change.snippets.push(PreparedSnippetEdit {
+                after: change.edits.len(), after_annotated: change.annotated.len()
+                range: item.range, snippet, annotation: move note
+            })
+            continue
+        }
+        let .Set(new_text) = move item.new_text else { fail bad_edit_value(at, "edits", "newText or snippet") }
+        let edit = TextEdit { range: item.range, new_text }
         if move note is .Some(annotation) {
             change.annotated.push(AnnotatedTextEdit { after: change.edits.len(), edit, annotation })
         } else { change.edits.push(move edit) }

@@ -1,0 +1,473 @@
+namespace conformance
+
+// Every way an editor can declare workspace snippet edit support and sibling
+// WorkspaceEditClientCapabilities, crossed with each route an edit takes to
+// the editor. Expected wire bytes are built here independently of Heme.
+@derive(Copy, Eq, Show)
+priv enum SnipFlag { Absent, No, Yes, Null, WrongType, Repeated, EscapedRepeated }
+
+@derive(Copy, Eq, Show)
+priv enum SnipNoteMode { Absent, Info, Confirm }
+
+@derive(Copy, Eq, Show)
+priv struct SnipProbe {
+    fallback: bool
+    confirm: bool
+    files: bool
+}
+
+priv const SNIP_ROUTES: [str; 6] = ["rename", "action", "resolved action", "eager action", "file request", "apply_edit"]
+
+priv const SNIP_PROBES: [SnipProbe; 5] = [
+    SnipProbe { fallback: false, confirm: false, files: false },
+    SnipProbe { fallback: true, confirm: false, files: false },
+    SnipProbe { fallback: false, confirm: false, files: true },
+    SnipProbe { fallback: false, confirm: true, files: true },
+    SnipProbe { fallback: true, confirm: true, files: false },
+]
+
+priv fn snip_flag_json(flag: SnipFlag) -> str {
+    match flag {
+        .Absent => "",
+        .No => r#","snippetEditSupport":false"#,
+        .Yes => r#","snippetEditSupport":true"#,
+        .Null => r#","snippetEditSupport":null"#,
+        .WrongType => r#","snippetEditSupport":"true""#,
+        .Repeated => r#","snippetEditSupport":true,"snippetEditSupport":true"#,
+        .EscapedRepeated => r#","snippetEditSupport":true,"\u0073nippetEditSupport":true"#,
+    }
+}
+
+priv fn snip_caps(versioned: bool, flag: SnipFlag, note_mode: SnipNoteMode, lazy: bool) -> str {
+    let notes = match note_mode {
+        .Absent => "",
+        .Info => r#","changeAnnotationSupport":{}"#,
+        .Confirm => r#","changeAnnotationSupport":{"groupsOnLabel":true}"#,
+    }
+    let honors = if note_mode is .Confirm { r#","honorsChangeAnnotations":true"# } else { "" }
+    let resolve = if lazy { r#","dataSupport":true,"resolveSupport":{"properties":["edit"]}"# } else { "" }
+    r#"{"workspace":{"applyEdit":true,"fileOperations":{"willCreate":true},"workspaceEdit":{"documentChanges":VERSIONED,"resourceOperations":["delete"]NOTES SNIP}},"textDocument":{"rename":{"prepareSupport":true HONORS},"codeAction":{"isPreferredSupport":true,"codeActionLiteralSupport":{"codeActionKind":{"valueSet":[]}}RESOLVE HONORS}}}"#
+        .replace("VERSIONED", if versioned { "true" } else { "false" })
+        .replace("NOTES SNIP", "$notes${snip_flag_json(flag)}")
+        .replace(" HONORS", honors)
+        .replace("RESOLVE", resolve)
+}
+
+priv fn snip_edit(probe: SnipProbe, workspace: heme.Workspace) -> heme.WorkspaceEdit {
+    let edit = heme.WorkspaceEdit.new()
+    let .Some(ctx) = workspace.context(S2C_DOC_URI) else { return edit }
+    let has_note = probe.confirm || probe.files
+    let note = heme.ChangeAnnotation {
+        label: "Template", description: .Some("Interactive edit"), needs_confirmation: probe.confirm
+    }
+    if ctx.document.range(0, 1) is .Some(first) {
+        edit.add(ctx.document, move [heme.TextEdit { range: first, new_text: "W" }])
+    }
+    if ctx.document.range(2, 3) is .Some(late) {
+        let item = if probe.fallback {
+            heme.SnippetTextEdit.or_plain(late, r#"${1:R}"#, "R")
+        } else {
+            heme.SnippetTextEdit.new(late, r#"${1:R}"#)
+        }
+        if has_note {
+            edit.add_snippets_annotated(ctx.document, move [move item], note)
+        } else {
+            edit.add_snippets(ctx.document, move [move item])
+        }
+    }
+    if probe.files { edit.delete_file_annotated("file:///old", note) }
+    edit
+}
+
+priv fn snip_service(probe: SnipProbe) -> heme.Server<SnipProbe> fails { heme.CustomRouteError } {
+    let handlers = heme.Handlers<SnipProbe> {
+        rename: .Some({ mut s, ctx, _at, _name, mut _client => .Value(snip_edit(s, ctx.workspace)) })
+        code_action_kinds: ["quickfix", "refactor"]
+        code_actions: .Some({ mut s, ctx, _range, request, mut _client =>
+            let action = if request.allows("refactor") { heme.CodeAction.deferred_for("refactor", "Later", 1u64) }
+                else { heme.CodeAction.quick_fix("Now", snip_edit(s, ctx.workspace)) }
+            action.is_preferred = true
+            .Value([move action])
+        })
+        resolve_code_action: .Some({ mut s, ctx, _action, mut _client => .Value(.Edit(snip_edit(s, ctx.workspace))) })
+    }
+    handlers.project.will_create_files = .Some(heme.FileRequest {
+        filters: [heme.FileOperationFilter.files("**/*")]
+        run: { mut s, workspace, _params, mut _client => .Value(snip_edit(s, workspace)) }
+    })
+    handlers.custom_request("snip/apply", { mut s, workspace, _params, mut client =>
+        heme.CustomReply.value(match try client.apply_edit(workspace, snip_edit(s, workspace)) {
+            .Ok(_) => "sent",
+            .Err(problem) => s2c_client_err_name(problem),
+        })
+    })?
+    heme.Server.new(move probe, move handlers)
+}
+
+priv fn snip_ready(probe: SnipProbe, caps: str, neovim: bool = false) -> heme.Server<SnipProbe>
+    fails { heme.CustomRouteError, heme.ProtocolError } {
+    let server = snip_service(probe)?
+    let init = s2c_init_payload(caps)
+    if neovim {
+        init = init.replace(r#""params":{"capabilities":"#,
+            r#""params":{"clientInfo":{"name":"Neovim","version":"0.13.0"},"capabilities":"#)
+    }
+    let _ = server.handle(init)?
+    let _ = server.handle(s2c_initialized_payload())?
+    let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
+    server
+}
+
+@derive(Copy, Eq, Show)
+priv enum SnipOutcome {
+    SnippetAnnotated
+    SnippetPlain
+    DowngradedAnnotated
+    DowngradedPlain
+    LegacyFallback
+    RefusedUnsupported
+    RefusedConfirm
+    NotOffered
+    Skipped
+}
+
+priv fn snip_wire(probe: SnipProbe, outcome: SnipOutcome) -> str {
+    let is_snippet = outcome is .SnippetAnnotated | .SnippetPlain
+    let is_annotated = outcome is .SnippetAnnotated | .DowngradedAnnotated
+    let id = if is_annotated { r#","annotationId":"1""# } else { "" }
+    let second = if is_snippet {
+        r#"{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"snippet":{"kind":"snippet","value":"${1:R}"}ID}"#.replace("ID", id)
+    } else {
+        r#"{"range":{"start":{"line":0,"character":2},"end":{"line":0,"character":3}},"newText":"R"ID}"#.replace("ID", id)
+    }
+    let edits = r#"[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"W"},SECOND]"#.replace("SECOND", second)
+    if outcome is .LegacyFallback { return r#"{"changes":{"file:///s2c.txt":EDITS}}"#.replace("EDITS", edits) }
+    let file = if probe.files { r#",{"kind":"delete","uri":"file:///old"ID}"#.replace("ID", id) } else { "" }
+    let confirm = if probe.confirm { r#","needsConfirmation":true"# } else { "" }
+    let notes = if is_annotated {
+        r#","changeAnnotations":{"1":{"label":"Template"CONFIRM,"description":"Interactive edit"}}"#.replace("CONFIRM", confirm)
+    } else { "" }
+    r#"{"documentChanges":[{"textDocument":{"uri":"file:///s2c.txt","version":1},"edits":EDITSFILE]NOTES}"#
+        .replace("EDITSFILE", "$edits}$file").replace("NOTES", notes)
+}
+
+// Independent LSP 3.18 specification oracle for workspace SnippetTextEdit.
+priv fn snip_expected(route: str, probe: SnipProbe, versioned: bool, flag: SnipFlag,
+    note_mode: SnipNoteMode, neovim: bool) -> SnipOutcome {
+    let has_snip = versioned && flag is .Yes
+    let has_notes = versioned && !(note_mode is .Absent)
+    if !versioned {
+        if route.contains("action") || route == "file request" { return .NotOffered }
+        if route == "apply_edit" { return .RefusedUnsupported }
+        if !probe.fallback || probe.files { return .RefusedUnsupported }
+        if probe.confirm { return .RefusedConfirm }
+        return .LegacyFallback
+    }
+    // A required confirmation on the group is checked first, just as for
+    // ordinary text. The Neovim guard depends on the complete file plan.
+    let can_confirm_route = has_notes && (route == "file request" || route == "apply_edit" || note_mode is .Confirm)
+    if probe.confirm && !can_confirm_route {
+        return if route == "action" || route == "eager action" { .Skipped } else { .RefusedConfirm }
+    }
+    if !has_snip && !probe.fallback {
+        return if route == "action" || route == "eager action" { .Skipped } else { .RefusedUnsupported }
+    }
+    if probe.confirm && neovim && probe.files {
+        return if route == "action" || route == "eager action" { .Skipped } else { .RefusedConfirm }
+    }
+    let annotated = (probe.confirm || probe.files) && has_notes
+    if has_snip {
+        if annotated { .SnippetAnnotated } else { .SnippetPlain }
+    } else if annotated {
+        .DowngradedAnnotated
+    } else {
+        .DowngradedPlain
+    }
+}
+
+priv fn snip_reply(route: str, mut server: heme.Server<SnipProbe>, mut lazy: heme.Server<SnipProbe>)
+    -> (std.bytes.Bytes, Option<str>) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad } {
+    let path = "result"
+    let out: Vec<std.bytes.Bytes> = if route == "rename" {
+        server.handle(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/rename","params":{"textDocument":{"uri":"file:///s2c.txt"},"position":{"line":0,"character":0},"newName":"x"}}"#)?
+    } else if route == "file request" {
+        server.handle(r#"{"jsonrpc":"2.0","id":2,"method":"workspace/willCreateFiles","params":{"files":[{"uri":"file:///new"}]}}"#)?
+    } else if route == "apply_edit" {
+        path = "params.edit"
+        server.handle(s2c_custom_req(2, "snip/apply"))?
+    } else if route == "resolved action" {
+        let offered = lazy.handle(note_action_request("refactor"))?
+        let first = s2c_at(s2c_parse(offered[0])?, "result.0")
+        if first is .Some(action) {
+            assert !s2c_has(action, "edit") && s2c_bool(action, "isPreferred") == .Some(true)
+            path = "result.edit"
+            lazy.handle(r#"{"jsonrpc":"2.0","id":4,"method":"codeAction/resolve","params":ACTION}"#.replace("ACTION", action.encode()))?
+        } else { move offered }
+    } else {
+        path = "result.0.edit"
+        server.handle(note_action_request(if route == "action" { "quickfix" } else { "refactor" }))?
+    }
+    let found = s2c_at(s2c_parse(out[0])?, path)
+    let edit: Option<str> = .None
+    if found is .Some(value) && value.is_object() { edit = .Some(value.encode()) }
+    (out[0].clone(), move edit)
+}
+
+priv fn check_snip_case(mut matrix: heme_verify.Matrix, versioned: bool, flag: SnipFlag,
+    note_mode: SnipNoteMode, probe: SnipProbe, neovim: bool = false)
+    needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed, std.NotFound } {
+    let eager = snip_ready(probe, snip_caps(versioned, flag, note_mode, false), neovim)?
+    let lazy = snip_ready(probe, snip_caps(versioned, flag, note_mode, true), neovim)?
+    let w = eager.workspace()
+    let ctx = w.context(S2C_DOC_URI).get()?
+    let want_snip = versioned && flag is .Yes
+    let want_notes = versioned && !(note_mode is .Absent)
+    let want_confirm = note_mode is .Confirm
+    let expected_support = heme.WorkspaceEditSupport {
+        document_changes: versioned
+        resources: heme.ResourceSupport { delete: versioned }
+        annotations: if want_notes {
+            heme.AnnotationSupport {
+                annotations: true, file_confirmations: !neovim, groups_on_label: want_confirm
+                honored_in_renames: want_confirm, honored_in_code_actions: want_confirm
+            }
+        } else { heme.AnnotationSupport {} }
+        snippet_edits: want_snip
+    }
+    let _ = matrix.always("Workspace snippet and edit support getters agree",
+        w.snippet_edit_support() == want_snip &&
+        w.settings.snippet_edit_support() == want_snip &&
+        ctx.supports_snippet_edits() == want_snip &&
+        w.workspace_edit_support() == expected_support &&
+        ctx.workspace_edit_support() == expected_support)
+    for route in SNIP_ROUTES {
+        let expected = snip_expected(route, probe, versioned, flag, note_mode, neovim)
+        let (reply, edit) = snip_reply(route, mut eager, mut lazy)?
+        let text = reply.to_str()?
+        match expected {
+            .SnippetAnnotated | .SnippetPlain | .DowngradedAnnotated | .DowngradedPlain | .LegacyFallback => {
+                let raw = snip_wire(probe, expected)
+                let want = std.json.Value.parse(raw)?.encode()
+                assert edit == .Some(want)
+                assert text.contains(raw)
+                matrix.reachable(match expected {
+                    .SnippetAnnotated => "$route: annotated snippet",
+                    .SnippetPlain => "$route: plain snippet",
+                    .DowngradedAnnotated => "$route: downgraded annotated",
+                    .DowngradedPlain => "$route: downgraded plain",
+                    _ => "rename: legacy single-document fallback",
+                })
+            },
+            .RefusedUnsupported | .RefusedConfirm => {
+                if route == "apply_edit" {
+                    let reason = if !versioned { "Unsupported" }
+                        else if expected is .RefusedUnsupported { "InvalidEdit:EditError.Unsupported" }
+                        else { "InvalidEdit:EditError.ConfirmationUnsupported" }
+                    assert text.contains(reason)
+                } else { assert s2c_error_code(reply)? == .Some(-32803) }
+                matrix.reachable("$route: refused")
+            },
+            .Skipped => {
+                assert text.contains(r#""result":[]"#)
+                matrix.reachable("$route: unsupported action omitted")
+            },
+            .NotOffered => {
+                if route == "file request" { assert s2c_error_code(reply)? == .Some(-32601) }
+                else {
+                    assert text.contains(r#""result":[]"#)
+                    matrix.reachable("actions: not offered without versioned edits")
+                }
+            },
+        }
+        if neovim && probe.files && probe.confirm {
+            let _ = matrix.always("Neovim receives no unsafe snippet file edit", edit.is_none() && !text.contains("delete"))
+        }
+        if expected is .RefusedUnsupported | .RefusedConfirm | .NotOffered | .Skipped {
+            assert edit.is_none()
+            let _ = matrix.always("a refusal carries no snippet or edit",
+                !text.contains(r#""snippet":"#) && !text.contains(r#""newText":"#) && !text.contains("delete"))
+        }
+        if probe.confirm && route.contains("action") && edit.is_some() {
+            let _ = matrix.always("a confirmed snippet action is never preferred", !text.contains("isPreferred"))
+        }
+    }
+    matrix.case_checked()
+}
+
+priv fn snippet_edit_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed, std.NotFound } {
+    let matrix = heme_verify.Matrix.new()
+    for route in SNIP_ROUTES {
+        let unavailable = if route == "action" || route == "eager action" { "unsupported action omitted" } else { "refused" }
+        for goal in ["annotated snippet", "plain snippet", "downgraded annotated", "downgraded plain", unavailable] {
+            matrix.expect(.Reachable, "$route: $goal")
+        }
+    }
+    for goal in ["rename: legacy single-document fallback", "actions: not offered without versioned edits"] {
+        matrix.expect(.Reachable, goal)
+    }
+    matrix.expect_each("Workspace snippet and edit support getters agree")
+    matrix.expect(.Always, "a refusal carries no snippet or edit")
+    matrix.expect(.Always, "a confirmed snippet action is never preferred")
+    matrix.expect(.Always, "Neovim receives no unsafe snippet file edit")
+    for versioned in [true, false] {
+        for flag in [SnipFlag.Absent, .No, .Yes, .Null, .WrongType, .Repeated, .EscapedRepeated] {
+            for note_mode in [SnipNoteMode.Absent, .Info, .Confirm] {
+                for probe in SNIP_PROBES {
+                    check_snip_case(mut matrix, versioned, flag, note_mode, probe)?
+                }
+            }
+        }
+    }
+    for probe in [SNIP_PROBES[2], SNIP_PROBES[3]] {
+        for flag in [SnipFlag.Yes, .No] {
+            check_snip_case(mut matrix, true, flag, .Confirm, probe, true)?
+        }
+    }
+    assert matrix.sites_len() == 36
+    matrix.finish("Workspace snippet edits", 214)
+}
+
+// Matrix 2: Negotiated WorkspaceEditClientCapabilities across all 7 LSP 3.18
+// fields, malformed/duplicate siblings and consistency across all getters.
+priv fn workspace_edit_capabilities_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.NotFound } {
+    let matrix = heme_verify.Matrix.new()
+    matrix.expect_each("all workspace edit capability getters agree with LSP 3.18")
+    for goal in [
+        "documentChanges: true", "documentChanges: false",
+        "failureHandling: abort", "failureHandling: transactional",
+        "failureHandling: textOnlyTransactional", "failureHandling: undo",
+        "failureHandling: none or invalid",
+        "normalizesLineEndings: true", "normalizesLineEndings: false",
+        "metadataSupport: true", "metadataSupport: false",
+        "snippetEditSupport: enabled", "snippetEditSupport: gated by documentChanges",
+        "snippetEditSupport: disabled or malformed",
+        "malformed sibling isolates valid neighbors",
+    ] { matrix.expect(.Reachable, goal) }
+
+    let dc_forms: Vec<(str, bool)> = [
+        (r#""documentChanges":true"#, true),
+        (r#""documentChanges":false"#, false),
+        (r#""documentChanges":null"#, false),
+        (r#""documentChanges":"true""#, false),
+        (r#""documentChanges":true,"documentChanges":true"#, false),
+        (r#""documentChanges":true,"\u0064ocumentChanges":true"#, false),
+    ]
+    let fh_forms: Vec<(str, Option<heme.FailureHandlingKind>, str)> = [
+        ("", .None, "failureHandling: none or invalid"),
+        (r#","failureHandling":"abort""#, .Some(.Abort), "failureHandling: abort"),
+        (r#","failureHandling":"transactional""#, .Some(.Transactional), "failureHandling: transactional"),
+        (r#","failureHandling":"textOnlyTransactional""#, .Some(.TextOnlyTransactional), "failureHandling: textOnlyTransactional"),
+        (r#","failureHandling":"undo""#, .Some(.Undo), "failureHandling: undo"),
+        (r#","failureHandling":"unknown""#, .None, "failureHandling: none or invalid"),
+        (r#","failureHandling":null"#, .None, "failureHandling: none or invalid"),
+        (r#","failureHandling":1"#, .None, "failureHandling: none or invalid"),
+        (r#","failureHandling":"abort","failureHandling":"undo""#, .None, "failureHandling: none or invalid"),
+        (r#","failureHandling":"abort","\u0066ailureHandling":"undo""#, .None, "failureHandling: none or invalid"),
+    ]
+    let sibling_forms: Vec<(str, bool, bool, bool, heme.ResourceSupport, bool, bool, bool)> = [
+        // (json, norm, meta, raw_snip, res, ann, groups, has_malformed)
+        (r#","normalizesLineEndings":true,"metadataSupport":true,"snippetEditSupport":true,"resourceOperations":["create","rename","delete"],"changeAnnotationSupport":{"groupsOnLabel":true}"#,
+            true, true, true, heme.ResourceSupport { create: true, rename: true, delete: true }, true, true, false),
+        (r#","normalizesLineEndings":false,"metadataSupport":false,"snippetEditSupport":false,"resourceOperations":["create","futureOp"],"changeAnnotationSupport":{}"#,
+            false, false, false, heme.ResourceSupport { create: true }, true, false, false),
+        (r#","normalizesLineEndings":"yes","metadataSupport":true,"snippetEditSupport":true,"resourceOperations":["create",1],"changeAnnotationSupport":true"#,
+            false, true, true, heme.ResourceSupport {}, false, false, true),
+        (r#","normalizesLineEndings":true,"metadataSupport":1,"snippetEditSupport":"true","resourceOperations":"create","changeAnnotationSupport":null"#,
+            true, false, false, heme.ResourceSupport {}, false, false, true),
+        (r#","normalizesLineEndings":true,"normalizesLineEndings":true,"metadataSupport":true,"snippetEditSupport":true,"snippetEditSupport":true"#,
+            false, true, false, heme.ResourceSupport {}, false, false, true),
+        ("", false, false, false, heme.ResourceSupport {}, false, false, false),
+    ]
+    let cases: u64 = 0
+    for (dc_json, dc_ok) in dc_forms {
+        for (fh_json, fh_want, fh_goal) in fh_forms {
+            for (sib_json, norm, meta, raw_snip, res, ann, groups, has_bad) in sibling_forms {
+                let caps = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{BODY}}}"#
+                    .replace("BODY", "$dc_json$fh_json$sib_json")
+                let server = snip_ready(SNIP_PROBES[0], caps)?
+                let w = server.workspace()
+                let ctx = w.context(S2C_DOC_URI).get()?
+                let want = heme.WorkspaceEditSupport {
+                    document_changes: dc_ok
+                    resources: if dc_ok { res } else { heme.ResourceSupport {} }
+                    failure_handling: fh_want
+                    normalizes_line_endings: norm
+                    annotations: if dc_ok && ann {
+                        heme.AnnotationSupport { annotations: true, file_confirmations: true, groups_on_label: groups }
+                    } else { heme.AnnotationSupport {} }
+                    metadata_support: meta
+                    snippet_edits: dc_ok && raw_snip
+                }
+                let got = w.workspace_edit_support()
+                let ok = got == want &&
+                    w.settings.workspace_edit_support() == want &&
+                    ctx.workspace_edit_support() == want &&
+                    got.resources == w.resource_support() &&
+                    got.annotations == w.annotation_support() &&
+                    got.document_changes == w.can_edit_closed() &&
+                    got.snippet_edits == w.snippet_edit_support() &&
+                    got.snippet_edits == ctx.supports_snippet_edits()
+                let _ = matrix.always("all workspace edit capability getters agree with LSP 3.18", ok)
+                matrix.reachable(if dc_ok { "documentChanges: true" } else { "documentChanges: false" })
+                matrix.reachable(fh_goal)
+                matrix.reachable(if norm { "normalizesLineEndings: true" } else { "normalizesLineEndings: false" })
+                matrix.reachable(if meta { "metadataSupport: true" } else { "metadataSupport: false" })
+                if dc_ok && raw_snip { matrix.reachable("snippetEditSupport: enabled") }
+                else if !dc_ok && raw_snip { matrix.reachable("snippetEditSupport: gated by documentChanges") }
+                else { matrix.reachable("snippetEditSupport: disabled or malformed") }
+                if has_bad && (norm || meta || (dc_ok && raw_snip) || fh_want.is_some()) {
+                    matrix.reachable("malformed sibling isolates valid neighbors")
+                }
+                matrix.case_checked()
+                cases += 1
+            }
+        }
+    }
+    assert matrix.sites_len() == 16
+    matrix.finish("Workspace edit capabilities", cases)
+}
+
+@tag("model", "native")
+test "workspace snippet edits reach only capable editors across every route" {
+    let _ = snippet_edit_matrix()?
+}
+
+@tag("model", "native")
+test "negotiated workspace edit capabilities agree across all 3.18 fields and malformed inputs" {
+    let _ = workspace_edit_capabilities_matrix()?
+}
+
+// Fast VM-compatible representative slice + negative controls.
+@tag("model")
+test "representative editors negotiate snippet edits and enforce safety rules" {
+    let matrix = heme_verify.Matrix.new()
+    for (flag, mode) in [(SnipFlag.Yes, SnipNoteMode.Confirm), (.Yes, .Info), (.No, .Confirm),
+        (.WrongType, .Confirm), (.EscapedRepeated, .Confirm)] {
+        for probe in [SNIP_PROBES[0], SNIP_PROBES[1], SNIP_PROBES[3], SNIP_PROBES[4]] {
+            check_snip_case(mut matrix, true, flag, mode, probe)?
+        }
+    }
+    check_snip_case(mut matrix, false, .Yes, .Confirm, SNIP_PROBES[0])?
+    check_snip_case(mut matrix, false, .Yes, .Absent, SNIP_PROBES[1])?
+    check_snip_case(mut matrix, true, .Yes, .Confirm, SNIP_PROBES[3], true)?
+
+    // Negative control: an unadvertised snippet edit must never appear on the wire
+    // even when changeAnnotationSupport and documentChanges are enabled, and a
+    // malformed wire snippet with both newText and snippet is rejected.
+    let no_snip = snip_ready(SNIP_PROBES[0], snip_caps(true, .No, .Confirm, false))?
+    let no_snip_lazy = no_snip.clone()
+    let (reply, edit) = snip_reply("rename", mut no_snip, mut no_snip_lazy)?
+    assert edit.is_none() && s2c_error_code(reply)? == .Some(-32803)
+    assert !reply.to_str()?.contains(r#""snippet":"#)
+    let both_fields = r#"{"documentChanges":[{"textDocument":{"uri":"file:///s2c.txt","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"x","snippet":{"kind":"snippet","value":"$0"}}]}]}"#
+    assert (try std.json.Cursor.new(both_fields).decode<heme.PreparedEdit>()).is_err()
+}
+
+priv fn snippet_edit_matrices() -> Vec<heme_verify.MatrixCoverage> needs { std.test.Asserts }
+    fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad, std.Malformed, std.NotFound } {
+    [snippet_edit_matrix()?, workspace_edit_capabilities_matrix()?]
+}

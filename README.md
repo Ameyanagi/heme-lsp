@@ -223,6 +223,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Convert a POSIX or Windows path to or from a file URI | `heme.file_uri`, `heme.file_path` | [File URIs](docs/file-uris.md) |
 | Create, rename or delete files in an edit | `WorkspaceEdit` | [File operations](docs/resource-edits.md) |
 | Describe changes or ask before applying them | `ChangeAnnotation` | [Change annotations](docs/change-annotations.md) |
+| Insert interactive snippets or inspect workspace edit support | `SnippetTextEdit`, `Workspace.workspace_edit_support` | [Snippet text edits](docs/snippet-edits.md) |
 | Navigate, outline and fold | `definition`, `references`, `document_symbols`, `structure` | [Navigation and structure](docs/structure.md) |
 | Color tokens and show inlay hints or debugger values | `semantic` | [Semantic features](docs/semantic.md) |
 | Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |

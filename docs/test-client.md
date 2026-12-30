@@ -38,6 +38,7 @@ test "changing two words after an emoji uses the original positions" {
 | The user typed several changes in order | `change` computes each edit against the previous result |
 | The editor mixed ranged edits with full replacements | `change_content` takes one ordered batch of `ContentChange` values |
 | A provider returned several text edits | `apply_edits` takes all ranges against the same snapshot |
+| An edit uses [interactive snippets](snippet-edits.md) | Inspect `has_snippets()` and each target’s `snippets` on `Modern`. The apply helpers refuse unexpanded snippets. Use `Standard` to exercise a plain fallback. |
 | A rename affects several open documents | `apply` checks the versions before sending the first change |
 | The user chooses which changes to accept | `apply_reviewed` asks once per required annotation |
 | A rename also affects a closed file | `apply_external` or `apply_external_reviewed` takes the files and returns their updated text by URI |

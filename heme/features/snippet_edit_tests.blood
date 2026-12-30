@@ -1,0 +1,672 @@
+namespace heme
+
+priv const SNIPPET_CAPS: str = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true,"snippetEditSupport":true,"changeAnnotationSupport":{"groupsOnLabel":true},"resourceOperations":["create","rename","delete"],"failureHandling":"transactional","normalizesLineEndings":true,"metadataSupport":true}},"textDocument":{"rename":{"honorsChangeAnnotations":true},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor"]}},"isPreferredSupport":true,"dataSupport":true,"resolveSupport":{"properties":["edit"]},"honorsChangeAnnotations":true}}}"#
+
+priv fn snippet_range(a: u64, b: u64) -> Range {
+    Range { start: pos(0, a), end: pos(0, b) }
+}
+
+priv fn snippet_server_with(caps: str, client_info: str = "") -> Server<SavedEdit> fails { ProtocolError } {
+    let s = resource_server()
+    let extra = if client_info.is_empty() {
+        r#""capabilities":CAPS"#.replace("CAPS", caps)
+    } else {
+        r#""clientInfo":INFO,"capabilities":CAPS"#.replace("INFO", client_info).replace("CAPS", caps)
+    }
+    let _ = s.handle(INIT.replace(r#""capabilities":{}"#, extra))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+test "FailureHandlingKind round-trips LSP 3.18 names and rejects invalid values" {
+    for (kind, wire) in [
+        (FailureHandlingKind.Abort, r#""abort""#),
+        (.Transactional, r#""transactional""#),
+        (.TextOnlyTransactional, r#""textOnlyTransactional""#),
+        (.Undo, r#""undo""#),
+    ] {
+        assert std.json.encode(kind) == wire
+        assert std.json.Cursor.new(wire).decode<FailureHandlingKind>()? == kind
+    }
+    for bad in [r#""Abort""#, r#""ignore""#, r#""""#, "null", "true", "1", "[]", "{}"] {
+        assert (try std.json.Cursor.new(bad).decode<FailureHandlingKind>()).is_err()
+    }
+}
+
+test "workspace_edit_support reads all LSP 3.18 fields independently and isolates malformed siblings" {
+    let full = snippet_server_with(SNIPPET_CAPS)?
+    let w = full.workspace()
+    let ctx = w.context("file:///a").get()?
+    let expected_full = WorkspaceEditSupport {
+        document_changes: true
+        resources: ResourceSupport { create: true, rename: true, delete: true }
+        failure_handling: .Some(.Transactional)
+        normalizes_line_endings: true
+        annotations: AnnotationSupport {
+            annotations: true, file_confirmations: true, groups_on_label: true
+            honored_in_renames: true, honored_in_code_actions: true
+        }
+        metadata_support: true
+        snippet_edits: true
+    }
+    assert w.workspace_edit_support() == expected_full
+    assert w.settings.workspace_edit_support() == expected_full
+    assert ctx.workspace_edit_support() == expected_full
+    assert w.snippet_edit_support() && w.settings.snippet_edit_support() && ctx.supports_snippet_edits()
+    assert w.workspace_edit_support().resources == w.resource_support()
+    assert w.workspace_edit_support().annotations == w.annotation_support()
+    assert w.workspace_edit_support().document_changes == w.can_edit_closed()
+    assert w.workspace_edit_support().metadata_support == full.client.support().edit_metadata
+
+    // Without documentChanges, dependent capabilities stay off while independent ones survive.
+    let no_dc = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":false,"resourceOperations":["create"],"changeAnnotationSupport":{"groupsOnLabel":true},"snippetEditSupport":true,"failureHandling":"undo","normalizesLineEndings":true,"metadataSupport":true}}}"#)?
+    let got_no_dc = no_dc.workspace().workspace_edit_support()
+    assert got_no_dc == WorkspaceEditSupport {
+        document_changes: false
+        resources: ResourceSupport {}
+        failure_handling: .Some(.Undo)
+        normalizes_line_endings: true
+        annotations: AnnotationSupport {}
+        metadata_support: true
+        snippet_edits: false
+    }
+    assert !no_dc.workspace().snippet_edit_support()
+    assert got_no_dc.metadata_support == no_dc.client.support().edit_metadata
+
+    // Non-object or repeated containers yield an empty support value.
+    for broken in [
+        "{}",
+        r#"{"workspace":null}"#,
+        r#"{"workspace":true}"#,
+        r#"{"workspace":{"workspaceEdit":null}}"#,
+        r#"{"workspace":{"workspaceEdit":true}}"#,
+        r#"{"workspace":{"workspaceEdit":[]}}"#,
+        r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"snippetEditSupport":true},"workspaceEdit":{"documentChanges":true}}}"#,
+        r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"workspace":{"workspaceEdit":{"documentChanges":true}}}"#,
+    ] {
+        let s = snippet_server_with(broken)?
+        assert s.workspace().workspace_edit_support() == WorkspaceEditSupport {}
+        assert !s.workspace().snippet_edit_support()
+    }
+
+    // One malformed or repeated sibling never disables unrelated valid siblings.
+    let partial = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"resourceOperations":["create",2],"failureHandling":"bogus","normalizesLineEndings":"true","changeAnnotationSupport":true,"metadataSupport":true,"metadataSupport":true,"snippetEditSupport":true}}}"#)?
+    assert partial.workspace().workspace_edit_support() == WorkspaceEditSupport {
+        document_changes: true, snippet_edits: true
+    }
+
+    // Escaped duplicate snippetEditSupport or failureHandling disables only that key.
+    let dup_snip = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"snippetEditSupport":true,"\u0073nippetEditSupport":true,"failureHandling":"textOnlyTransactional","normalizesLineEndings":true}}}"#)?
+    assert dup_snip.workspace().workspace_edit_support() == WorkspaceEditSupport {
+        document_changes: true
+        failure_handling: .Some(.TextOnlyTransactional)
+        normalizes_line_endings: true
+        snippet_edits: false
+    }
+    let dup_fh = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"snippetEditSupport":true,"failureHandling":"abort","\u0066ailureHandling":"undo"}}}"#)?
+    assert dup_fh.workspace().workspace_edit_support() == WorkspaceEditSupport {
+        document_changes: true, failure_handling: .None, snippet_edits: true
+    }
+}
+
+test "mixed plain, annotated and snippet edits preserve exact order, wire parity and round-trip" {
+    let s = snippet_server_with(SNIPPET_CAPS)?
+    let doc = s.documents().get("file:///a").get()?
+    let edit = WorkspaceEdit.new()
+    // Interleave zero-width inserts at (0, 1) across all three edit types plus replacements.
+    edit.add_annotated(doc, move [replacement(1, 1, "A1"), replacement(4, 5, "O")], ask("Ask"))
+    edit.add_snippets_annotated(doc, move [SnippetTextEdit.new(snippet_range(1, 1), r#"${1:S1}"#)], ask("Ask"))
+    edit.add(doc, move [replacement(0, 1, "H"), replacement(1, 1, "P1")])
+    edit.add_annotated(doc, move [replacement(1, 1, "A2")], tell("Tell"))
+    edit.add_snippets(doc, move [SnippetTextEdit.new(snippet_range(1, 1), "$2"), SnippetTextEdit.new(snippet_range(1, 2), r#"${3:E}"#)])
+    edit.delete_file_annotated("file:///old", tell("Tell"))
+
+    let prepared = s.workspace().prepare_edit(move edit)?
+    assert prepared.changes.len() == 1 && prepared.has_snippets() && !prepared.is_text_only() && prepared.needs_confirmation()
+    let change = prepared.changes[0]
+    assert change.edits.len() == 2 && change.annotated.len() == 3 && change.snippets.len() == 3
+    assert change.snippets[0] == PreparedSnippetEdit {
+        after: 1, after_annotated: 1, range: snippet_range(1, 1), snippet: r#"${1:S1}"#, annotation: .Some(ask("Ask"))
+    }
+    assert change.snippets[1] == PreparedSnippetEdit {
+        after: 2, after_annotated: 2, range: snippet_range(1, 1), snippet: "$2", annotation: .None
+    }
+    assert change.snippets[2] == PreparedSnippetEdit {
+        after: 2, after_annotated: 2, range: snippet_range(1, 2), snippet: r#"${3:E}"#, annotation: .None
+    }
+
+    let wire = std.json.encode(prepared)
+    let expected = r#"{"documentChanges":[{"textDocument":{"uri":"file:///a","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"H"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"newText":"A1","annotationId":"1"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"snippet":{"kind":"snippet","value":"${1:S1}"},"annotationId":"1"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"newText":"P1"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"newText":"A2","annotationId":"2"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":1}},"snippet":{"kind":"snippet","value":"$2"}},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"snippet":{"kind":"snippet","value":"${3:E}"}},{"range":{"start":{"line":0,"character":4},"end":{"line":0,"character":5}},"newText":"O","annotationId":"1"}]},{"kind":"delete","uri":"file:///old","annotationId":"2"}],"changeAnnotations":{"1":{"label":"Ask","needsConfirmation":true},"2":{"label":"Tell"}}}"#
+    assert wire == expected
+    let decoded = std.json.Cursor.new(wire).decode<PreparedEdit>()?
+    assert std.json.encode(decoded) == wire && decoded.has_snippets() && decoded.needs_confirmation()
+    assert decoded.changes[0].snippets == change.snippets
+
+    // Clearing plain or annotated lists never drops snippets or scrambles their order.
+    let no_plain = decoded.clone()
+    no_plain.changes[0].edits.clear()
+    let after_plain = std.json.Cursor.new(std.json.encode(no_plain)).decode<PreparedEdit>()?
+    assert after_plain.changes[0].edits.is_empty() && after_plain.changes[0].annotated.len() == 3 &&
+        after_plain.changes[0].snippets.len() == 3
+    let no_ann = decoded.clone()
+    no_ann.changes[0].annotated.clear()
+    let after_ann = std.json.Cursor.new(std.json.encode(no_ann)).decode<PreparedEdit>()?
+    assert after_ann.changes[0].edits.len() == 2 && after_ann.changes[0].annotated.is_empty() &&
+        after_ann.changes[0].snippets.len() == 3
+
+    // Standalone TextDocumentEdit allows unannotated snippets and rejects annotated ones.
+    let plain_snip = s.workspace().prepare_edit(doc.snippet_edit(snippet_range(0, 1), r#"${1:H}"#))?
+    assert plain_snip.has_snippets() && !plain_snip.is_text_only() && !plain_snip.needs_confirmation()
+    let alone_ok = std.json.encode(plain_snip.changes[0])
+    let decoded_alone = std.json.Cursor.new(alone_ok).decode<TextDocumentEdit>()?
+    assert std.json.encode(decoded_alone) == alone_ok && decoded_alone.snippets.len() == 1
+    let alone_ann = std.json.encode(decoded.changes[0])
+    assert alone_ann.contains("annotationId") && (try std.json.Cursor.new(alone_ann).decode<TextDocumentEdit>()).is_err()
+}
+
+test "snippet edits gate on snippetEditSupport and downgrade cleanly with fallback" {
+    let no_snip = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"changeAnnotationSupport":{}}},"textDocument":{"rename":{"honorsChangeAnnotations":true}}}"#)?
+    let doc = no_snip.documents().get("file:///a").get()?
+
+    // Strict snippet edit is refused without snippetEditSupport.
+    assert prepare_error(no_snip.workspace(), doc.snippet_edit(snippet_range(0, 1), r#"${1:H}"#)) == .Some(.Unsupported)
+
+    // Mixed step with one fallback and one strict still fails atomically.
+    let mixed_strict = doc.snippet_edits(move [
+        SnippetTextEdit.or_plain(snippet_range(0, 1), r#"${1:H}"#, "H")
+        SnippetTextEdit.new(snippet_range(1, 2), r#"${2:E}"#)
+    ])
+    assert prepare_error(no_snip.workspace(), mixed_strict) == .Some(.Unsupported)
+
+    // Fallback combines cleanly with plain add on the same document (no DuplicateDocument).
+    let combined = doc.edit(snippet_range(0, 1), "H")
+    combined.add_snippets(doc, move [SnippetTextEdit.or_plain(snippet_range(1, 2), r#"${1:E}"#, "E")])
+    let prepared = no_snip.workspace().prepare_edit(move combined)?
+    assert prepared.is_text_only() && !prepared.has_snippets() && prepared.changes[0].edits.len() == 2
+    assert doc.apply_edits(move prepared.changes[0].edits.clone())? == "HEllo"
+
+    // Annotated fallback preserves confirmation on supporting editors, refuses when unsupported.
+    let annotated = WorkspaceEdit.new()
+    annotated.add_snippets_annotated(doc, move [SnippetTextEdit.or_plain(snippet_range(0, 1), r#"${1:H}"#, "H")], ask("Review"))
+    let confirmed = no_snip.workspace().prepare_edit(move annotated.clone(), .Rename)?
+    assert !confirmed.has_snippets() && confirmed.needs_confirmation() && confirmed.changes[0].annotated.len() == 1
+    assert (try no_snip.workspace().prepare_edit(move annotated, .CodeAction)) is .Err(.ConfirmationUnsupported)
+
+    // The same confirmation check applies to a strict snippet. Negotiate
+    // its representation only once the editor can honor the confirmation.
+    let strict = WorkspaceEdit.new()
+    strict.add_snippets_annotated(doc, move [SnippetTextEdit.new(snippet_range(0, 1), "$0")], ask("Review"))
+    assert (try no_snip.workspace().prepare_edit(move strict.clone(), .CodeAction)) is .Err(.ConfirmationUnsupported)
+    assert (try no_snip.workspace().prepare_edit(move strict, .Rename)) is .Err(.Unsupported)
+
+    // Informational annotation on snippet disappears when editor lacks changeAnnotationSupport.
+    let snip_only = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":true,"snippetEditSupport":true}}}"#)?
+    let d2 = snip_only.documents().get("file:///a").get()?
+    let info = WorkspaceEdit.new()
+    info.add_snippets_annotated(d2, move [SnippetTextEdit.new(snippet_range(0, 1), r#"${1:H}"#)], tell("Info"))
+    let p_info = snip_only.workspace().prepare_edit(move info)?
+    assert p_info.has_snippets() && p_info.changes[0].snippets[0].annotation.is_none()
+    assert !std.json.encode(p_info).contains("changeAnnotations")
+
+    // Without documentChanges, snippetEditSupport alone is not enough, while fallback still degrades.
+    let legacy = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":false,"snippetEditSupport":true}}}"#)?
+    let d3 = legacy.documents().get("file:///a").get()?
+    assert prepare_error(legacy.workspace(), d3.snippet_edit(snippet_range(0, 1), r#"${1:H}"#)) == .Some(.Unsupported)
+    let fb = legacy.workspace().prepare_edit(d3.snippet_edit_or_plain(snippet_range(0, 1), r#"${1:H}"#, "H"))?
+    assert fb.is_text_only() && !fb.has_snippets() && fb.changes[0].edits[0].new_text == "H"
+}
+
+test "snippet edits enforce overlap, range, staleness, annotation, size and resource rules" {
+    let s = snippet_server_with(SNIPPET_CAPS)?
+    let w = s.workspace()
+    let doc = s.documents().get("file:///a").get()?
+
+    // Overlap between plain and snippet, annotated and snippet, snippet and snippet, insert after replacement.
+    let plain_ov = doc.edit(snippet_range(0, 2), "X")
+    plain_ov.add_snippets(doc, move [SnippetTextEdit.new(snippet_range(1, 3), "$1")])
+    assert prepare_error(w, plain_ov) == .Some(.Overlap)
+
+    let ann_ov = WorkspaceEdit.new()
+    ann_ov.add_annotated(doc, move [replacement(0, 2, "X")], tell("T"))
+    ann_ov.add_snippets(doc, move [SnippetTextEdit.new(snippet_range(1, 3), "$1")])
+    assert prepare_error(w, ann_ov) == .Some(.Overlap)
+
+    let snip_ov = doc.snippet_edits(move [
+        SnippetTextEdit.new(snippet_range(0, 2), "$1")
+        SnippetTextEdit.new(snippet_range(1, 3), "$2")
+    ])
+    assert prepare_error(w, snip_ov) == .Some(.Overlap)
+
+    let insert_after_rep = doc.snippet_edits(move [
+        SnippetTextEdit.new(snippet_range(0, 1), "$1")
+        SnippetTextEdit.new(snippet_range(0, 0), "$2")
+    ])
+    assert prepare_error(w, insert_after_rep) == .Some(.Overlap)
+
+    // Invalid range, empty list, duplicate plain add around snippet, late edit after resource op.
+    assert prepare_error(w, doc.snippet_edit(snippet_range(2, 1), "$1")) == .Some(.InvalidRange)
+    assert prepare_error(w, doc.snippet_edit(snippet_range(0, 99), "$1")) == .Some(.InvalidRange)
+    assert prepare_error(w, doc.snippet_edits(move [])) == .Some(.Empty)
+
+    let dup_plain = doc.edit(snippet_range(0, 1), "H")
+    dup_plain.add_snippets(doc, move [SnippetTextEdit.new(snippet_range(1, 2), "$1")])
+    dup_plain.add(doc, move [replacement(2, 3, "L")])
+    assert prepare_error(w, dup_plain) == .Some(.DuplicateDocument)
+
+    let late = WorkspaceEdit.new()
+    late.rename_file("file:///a", "file:///b")
+    late.add_snippets(doc, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")])
+    assert prepare_error(w, late) == .Some(.LateTextEdit)
+
+    let before_rename = doc.snippet_edit(snippet_range(0, 1), r#"${1:H}"#)
+    before_rename.rename_file("file:///a", "file:///b")
+    let ok_res = w.prepare_edit(move before_rename)?
+    assert ok_res.has_snippets() && ok_res.resources.len() == 1 && ok_res.resources[0].after == 1
+
+    // Invalid annotation is reported even when editor lacks snippet support.
+    let no_snip = snippet_server_with("{}")?
+    let d_bare = no_snip.documents().get("file:///a").get()?
+    let bad_note = WorkspaceEdit.new()
+    bad_note.add_snippets_annotated(d_bare, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")], tell("bad\nline"))
+    assert prepare_error(no_snip.workspace(), bad_note) == .Some(.InvalidAnnotation)
+
+    // UTF-8 and UTF-16 split-character ranges are rejected.
+    for enc in [Encoding.Utf8, Encoding.Utf16] {
+        let c = TestClient.with_options(echo_server(), move TestOptions { profile: .Modern, encoding: enc })?
+        c.open("file:///u", "test", "a🍵b")?
+        let udoc = c.workspace().documents.get("file:///u").get()?
+        assert (try c.workspace().prepare_edit(udoc.snippet_edit(snippet_range(0, 2), "$1"))) is .Err(.InvalidRange)
+        let valid = udoc.range(1, 5).get()?
+        assert c.workspace().prepare_edit(udoc.snippet_edit(valid, r#"${1:🍵}"#))?.has_snippets()
+        c.shutdown()?
+    }
+
+    // Reopening at the same version makes a snippet edit stale.
+    let stale = doc.snippet_edit(snippet_range(0, 1), "$1")
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(OPEN)?
+    assert prepare_error(s.workspace(), stale) == .Some(.Stale)
+}
+
+@tag("native")
+test "oversized snippet or fallback text is rejected on both capable and fallback editors" {
+    let s = snippet_server_with(SNIPPET_CAPS)?
+    let doc = s.documents().get("file:///a").get()?
+    let no_snip = snippet_server_with("{}")?
+    let d_bare = no_snip.documents().get("file:///a").get()?
+    let chunk = "a".repeat(MAX_MESSAGE_BYTES / 16)
+    let big_snip: Vec<SnippetTextEdit> = []
+    let big_fb: Vec<SnippetTextEdit> = []
+    let big_alt: Vec<SnippetTextEdit> = []
+    for _ in 0..17 {
+        big_snip.push(SnippetTextEdit.new(snippet_range(0, 0), chunk.clone()))
+        big_fb.push(SnippetTextEdit.or_plain(snippet_range(0, 0), "$1", chunk.clone()))
+        big_alt.push(SnippetTextEdit.or_plain(snippet_range(0, 0), chunk.clone(), "ok"))
+    }
+    assert prepare_error(s.workspace(), doc.snippet_edits(move big_snip)) == .Some(.TooLarge)
+    assert prepare_error(s.workspace(), doc.snippet_edits(move big_fb)) == .Some(.TooLarge)
+    assert prepare_error(no_snip.workspace(), d_bare.snippet_edits(move big_alt)) == .Some(.TooLarge)
+}
+
+test "Neovim never receives a confirmed snippet edit alongside a file operation" {
+    for name in ["Neovim", "neovim", " Nvim ", "Other editor"] {
+        let info = r#"{"name":NAME,"version":"0.13.0"}"#.replace("NAME", std.json.encode(name))
+        let s = snippet_server_with(SNIPPET_CAPS, info)?
+        let w = s.workspace()
+        let doc = s.documents().get("file:///a").get()?
+        let closed = w.closed_document("file:///closed", "hello")?
+        for mode in 0..4 {
+            let edit = WorkspaceEdit.new()
+            match mode {
+                0 => {
+                    edit.add_snippets_annotated(doc, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")], ask("Confirm"))
+                    edit.delete_file("file:///old")
+                },
+                1 => {
+                    edit.delete_file("file:///old")
+                    edit.add_snippets_annotated(doc, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")], ask("Confirm"))
+                },
+                2 => {
+                    edit.add_closed_snippets_annotated(closed, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")], ask("Confirm"))
+                    edit.delete_file("file:///old")
+                },
+                _ => {
+                    edit.delete_file("file:///old")
+                    edit.add_closed_snippets_annotated(closed, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")], ask("Confirm"))
+                },
+            }
+            let err = prepare_error(w, edit)
+            assert if name == "Other editor" { err.is_none() } else { err == .Some(.ConfirmationUnsupported) }
+        }
+    }
+}
+
+test "closed files support snippet edits, fallbacks, resource protection and wire round-trip" {
+    let s = snippet_server_with(SNIPPET_CAPS)?
+    let w = s.workspace()
+    let closed = w.closed_document("file:///closed", "hello")?
+    let edit = WorkspaceEdit.new()
+    edit.add_closed(closed, move [replacement(0, 1, "H")])
+    edit.add_closed_snippets_annotated(closed, move [SnippetTextEdit.new(snippet_range(1, 2), r#"${1:E}"#)], ask("Review"))
+    let prepared = w.prepare_edit(move edit)?
+    assert prepared.has_snippets() && !prepared.is_text_only() && prepared.needs_confirmation()
+    assert prepared.external.len() == 1 && prepared.external[0].edits.len() == 1 && prepared.external[0].snippets.len() == 1
+    let wire = std.json.encode(prepared)
+    let expected = r#"{"documentChanges":[{"textDocument":{"uri":"file:///closed","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"H"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"snippet":{"kind":"snippet","value":"${1:E}"},"annotationId":"1"}]}],"changeAnnotations":{"1":{"label":"Review","needsConfirmation":true}}}"#
+    assert wire == expected
+    let decoded = std.json.Cursor.new(wire).decode<PreparedEdit>()?
+    assert std.json.encode(decoded) == wire && decoded.external[0].snippets == prepared.external[0].snippets
+
+    // A later overwrite of the edited closed file is refused, as is a late snippet after delete.
+    let overwrite = WorkspaceEdit.new()
+    overwrite.add_closed_snippets(closed, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")])
+    overwrite.create_file("file:///closed", if_exists: .Overwrite)
+    assert prepare_error(w, overwrite) == .Some(.TargetExists)
+
+    let late = WorkspaceEdit.new()
+    late.delete_file("file:///closed")
+    late.add_closed_snippets(closed, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")])
+    assert prepare_error(w, late) == .Some(.LateTextEdit)
+
+    // Without snippetEditSupport, strict closed snippet fails while fallback degrades cleanly.
+    let no_snip = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":true}}}"#)?
+    let c2 = no_snip.workspace().closed_document("file:///closed", "hello")?
+    let strict = WorkspaceEdit.new()
+    strict.add_closed_snippets(c2, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")])
+    assert prepare_error(no_snip.workspace(), strict) == .Some(.Unsupported)
+    let fallback = WorkspaceEdit.new()
+    fallback.add_closed_snippets(c2, move [SnippetTextEdit.or_plain(snippet_range(0, 1), "$1", "H")])
+    let downgraded = no_snip.workspace().prepare_edit(move fallback)?
+    assert !downgraded.has_snippets() && downgraded.external[0].edits[0].new_text == "H"
+
+    // Without documentChanges, even a closed snippet with fallback is refused.
+    let no_dc = snippet_server_with(r#"{"workspace":{"workspaceEdit":{"documentChanges":false,"snippetEditSupport":true}}}"#)?
+    let c3 = no_dc.workspace().closed_document("file:///closed", "hello")?
+    let closed_fb = WorkspaceEdit.new()
+    closed_fb.add_closed_snippets(c3, move [SnippetTextEdit.or_plain(snippet_range(0, 1), "$1", "H")])
+    assert prepare_error(no_dc.workspace(), closed_fb) == .Some(.Unsupported)
+}
+
+test "decoding rejects malformed SnippetTextEdit payloads and never folds snippets into Create" {
+    let base = r#"{"documentChanges":[{"textDocument":{"uri":"file:///x","version":1},"edits":[ITEM]}]TAIL}"#
+    let rng = r#""range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}}"#
+    for (item, tail, valid) in [
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0"}}"#, "", true),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":""}}"#, "", true),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"${1:x}"},"annotationId":"a"}"#,
+            r#","changeAnnotations":{"a":{"label":"A","needsConfirmation":true}}"#, true),
+        // Missing both or having both (even with null).
+        (r#"{RNG}"#, "", false),
+        (r#"{RNG,"newText":"x","snippet":{"kind":"snippet","value":"x"}}"#, "", false),
+        (r#"{RNG,"newText":"x","snippet":null}"#, "", false),
+        (r#"{RNG,"newText":null,"snippet":{"kind":"snippet","value":"x"}}"#, "", false),
+        (r#"{RNG,"newText":null}"#, "", false),
+        // Damaged snippet value shapes.
+        (r#"{RNG,"snippet":null}"#, "", false),
+        (r#"{RNG,"snippet":"$0"}"#, "", false),
+        (r#"{RNG,"snippet":1}"#, "", false),
+        (r#"{RNG,"snippet":[]}"#, "", false),
+        (r#"{RNG,"snippet":{}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"plaintext","value":"$0"}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"snippet"}}"#, "", false),
+        (r#"{RNG,"snippet":{"value":"$0"}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":null}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":1}}"#, "", false),
+        // Duplicate fields including escaped duplicates.
+        (r#"{RNG,"snippet":{"kind":"snippet","kind":"snippet","value":"$0"}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0","\u0076alue":"$1"}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0"},"snippet":{"kind":"snippet","value":"$1"}}"#, "", false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0"},"\u0073nippet":{"kind":"snippet","value":"$1"}}"#, "", false),
+        // Damaged or unknown annotation on a snippet edit.
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0"},"annotationId":"missing"}"#,
+            r#","changeAnnotations":{"a":{"label":"A"}}"#, false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0"},"annotationId":null}"#,
+            r#","changeAnnotations":{"a":{"label":"A"}}"#, false),
+        (r#"{RNG,"snippet":{"kind":"snippet","value":"$0"}}"#,
+            r#","changeAnnotations":{"a":{"label":"A","needsConfirmation":true}}"#, false),
+    ] {
+        let json = base.replace("ITEM", item.replace("RNG", rng)).replace("TAIL", tail)
+        assert (try std.json.Cursor.new(json).decode<PreparedEdit>()).is_ok() == valid
+    }
+
+    // A null-version SnippetTextEdit after CreateFile must never fold into Create.contents.
+    let create_snippet = r#"{"documentChanges":[{"kind":"create","uri":"file:///x"},{"textDocument":{"uri":"file:///x","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"snippet":{"kind":"snippet","value":"$0"}}]}]}"#
+    assert (try std.json.Cursor.new(create_snippet).decode<PreparedEdit>()).is_err()
+    // Neither a valid nor a null snippet can hide behind valid newText
+    // during the special handling of the initial contents of a new file.
+    let mixed_create = create_snippet.replace(r#""snippet":"#, r#""newText":"new","snippet":"#)
+    assert (try std.json.Cursor.new(mixed_create).decode<PreparedEdit>()).is_err()
+    let null_create = mixed_create.replace(r#"{"kind":"snippet","value":"$0"}"#, "null")
+    assert null_create.contains(r#""snippet":null"#)
+    assert (try std.json.Cursor.new(null_create).decode<PreparedEdit>()).is_err()
+}
+
+test "TestClient refuses to apply snippet edits directly and leaves documents untouched" {
+    let c = TestClient.with_options(echo_server(), move TestOptions { profile: .Modern })?
+    c.open("file:///a", "test", "hello")?
+    let doc = c.workspace().documents.get("file:///a").get()?
+    let edit = doc.edit(snippet_range(0, 1), "H")
+    edit.add_snippets(doc, move [SnippetTextEdit.new(snippet_range(1, 2), r#"${1:E}"#)])
+    let prepared = c.workspace().prepare_edit(move edit)?
+    assert (try c.apply(move prepared.clone())) is .Err(.Unexpected { message }) && message.contains("snippet")
+    assert (try c.apply_reviewed(move prepared.clone(), |_n: ChangeAnnotation| -> bool { true })) is .Err(.Unexpected)
+    let action = CodeActionResult { title: "Stub", kind: "quickfix", edit: prepared.clone() }
+    assert (try c.apply_action(action)) is .Err(.Unexpected)
+    let closed = c.workspace().closed_document("file:///b", "world")?
+    let ext = WorkspaceEdit.new()
+    ext.add_closed_snippets(closed, move [SnippetTextEdit.new(snippet_range(0, 1), "$1")])
+    let p_ext = c.workspace().prepare_edit(move ext)?
+    assert (try c.apply_external(move p_ext.clone(), [closed.clone()])) is .Err(.Unexpected)
+    assert (try c.apply_external_reviewed(move p_ext, [closed], |_n: ChangeAnnotation| -> bool { true })) is .Err(.Unexpected)
+    assert c.workspace().documents.get("file:///a").get()?.text() == "hello" && c.messages().is_empty()
+    c.shutdown()?
+}
+
+test "only Modern profile advertises snippetEditSupport, failureHandling and normalizesLineEndings" {
+    for profile in [TestProfile.Minimal, .Standard, .Modern] {
+        let c = TestClient.with_options(echo_server(), move TestOptions { profile })?
+        let got = c.workspace().workspace_edit_support()
+        match profile {
+            .Minimal => assert got == WorkspaceEditSupport {},
+            .Standard => assert got == WorkspaceEditSupport {
+                document_changes: true
+                resources: ResourceSupport { create: true, rename: true, delete: true }
+            },
+            .Modern => assert got == WorkspaceEditSupport {
+                document_changes: true
+                resources: ResourceSupport { create: true, rename: true, delete: true }
+                failure_handling: .Some(.Transactional)
+                normalizes_line_endings: true
+                annotations: AnnotationSupport {
+                    annotations: true, file_confirmations: true, groups_on_label: true
+                    honored_in_renames: true, honored_in_code_actions: true
+                }
+                metadata_support: true
+                snippet_edits: true
+            },
+        }
+        assert c.workspace().snippet_edit_support() == (profile is .Modern)
+        c.shutdown()?
+    }
+}
+
+test "unsupported snippet code actions are omitted without demoting safe siblings" {
+    let server = Server.new(move Index {}, move Handlers<Index> {
+        code_actions: .Some({ mut _s, ctx, range, _req, mut _client =>
+            let safe = CodeAction.quick_fix("Safe", ctx.document.edit(range, "SAFE"))
+            safe.is_preferred = true
+            let strict_snip = CodeAction.quick_fix("Snippet", ctx.document.snippet_edit(range, r#"${1:SAFE}"#))
+            let fallback_snip = CodeAction.quick_fix("Fallback", ctx.document.snippet_edit_or_plain(range, r#"${1:ALT}"#, "ALT"))
+            .Value([move strict_snip, move safe, move fallback_snip])
+        })
+    })
+    let std_client = TestClient.new(server.clone())?
+    std_client.open("file:///a", "test", "hello")?
+    let std_actions = std_client.code_actions("file:///a", snippet_range(0, 5))?.get()?
+    assert std_actions.len() == 2 && std_client.messages().is_empty()
+    assert std_actions[0].title == "Safe" && std_actions[0].is_preferred == .Some(true)
+    assert std_actions[1].title == "Fallback" && !std_actions[1].edit.has_snippets()
+    std_client.shutdown()?
+
+    let mod_client = TestClient.with_options(move server, move TestOptions { profile: .Modern })?
+    mod_client.open("file:///a", "test", "hello")?
+    let mod_actions = mod_client.code_actions("file:///a", snippet_range(0, 5))?.get()?
+    assert mod_actions.len() == 3 && mod_actions[0].title == "Snippet" && mod_actions[0].edit.has_snippets()
+    assert mod_actions[1].title == "Safe" && mod_actions[1].is_preferred == .Some(true)
+    assert mod_actions[2].title == "Fallback" && mod_actions[2].edit.has_snippets()
+    mod_client.shutdown()?
+}
+
+priv struct MixedSample {
+    byte_start: u64
+    byte_end: u64
+    first_kind: u64
+    second_kind: u64
+    rep_kind: u64
+    first_text: str
+    second_text: str
+    rep_text: str
+}
+
+@tag("property")
+test "mixed plain, annotated and snippet edits preserve order and wire parity across encodings" (seed: u64, mut t: std.Tape) {
+    let atoms = ["é", "猫", "🔬", "a", "\r\n", "\n", "$1", r#"${1:x}"#]
+    let original = std.bytes.Bytes.new()
+    let samples: Vec<MixedSample> = []
+    for _ in 0..(1 + t.pick(8)) {
+        for _ in 0..t.pick(3) { original.push_str(atoms[t.pick(atoms.len())]) }
+        let byte_start = original.len()
+        for _ in 0..(1 + t.pick(2)) { original.push_str(atoms[t.pick(atoms.len())]) }
+        samples.push(MixedSample {
+            byte_start, byte_end: original.len()
+            first_kind: t.pick(4), second_kind: t.pick(4), rep_kind: t.pick(4)
+            first_text: atoms[t.pick(atoms.len())].clone()
+            second_text: atoms[t.pick(atoms.len())].clone()
+            rep_text: atoms[t.pick(atoms.len())].clone()
+        })
+    }
+    original.push_str(atoms[t.pick(atoms.len())])
+    let text = original.to_str()?
+    let note_a = ChangeAnnotation { label: "Group A", needs_confirmation: true }
+    let note_b = ChangeAnnotation { label: "Group B" }
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let c = TestClient.with_options(echo_server(), move TestOptions { profile: .Modern, encoding: enc })?
+        c.open("file:///prop", "test", text)?
+        let doc = c.workspace().documents.get("file:///prop").get()?
+        let edit = WorkspaceEdit.new()
+        let expected_plain: u64 = 0
+        let expected_ann: u64 = 0
+        let expected_snip: u64 = 0
+        let expected_wire_texts: Vec<str> = []
+        let expected_is_snip: Vec<bool> = []
+        let plain_batch: Vec<TextEdit> = []
+        // Pass 1: non-plain inserts (reverse sample order to exercise sorting).
+        for n in 0..samples.len() {
+            let part = samples[samples.len() - n - 1]
+            let range = doc.range(part.byte_start, part.byte_end).get()?
+            let point = Range { start: range.start, end: range.start }
+            for (kind, body) in [(part.first_kind, part.first_text.clone()), (part.second_kind, part.second_text.clone())] {
+                match kind {
+                    1 => {
+                        edit.add_annotated(doc, move [TextEdit { range: point, new_text: body.clone() }], note_a)
+                        expected_ann += 1
+                    },
+                    2 => {
+                        edit.add_snippets(doc, move [SnippetTextEdit.new(point, body.clone())])
+                        expected_snip += 1
+                    },
+                    3 => {
+                        edit.add_snippets_annotated(doc, move [SnippetTextEdit.new(point, body.clone())], note_b)
+                        expected_snip += 1
+                    },
+                    _ => (),
+                }
+            }
+        }
+        // Pass 2: single plain add (inserts before replacement at each start).
+        for part in samples {
+            let range = doc.range(part.byte_start, part.byte_end).get()?
+            let point = Range { start: range.start, end: range.start }
+            if part.first_kind == 0 {
+                plain_batch.push(TextEdit { range: point, new_text: part.first_text.clone() })
+                expected_plain += 1
+            }
+            if part.second_kind == 0 {
+                plain_batch.push(TextEdit { range: point, new_text: part.second_text.clone() })
+                expected_plain += 1
+            }
+            if part.rep_kind == 0 {
+                plain_batch.push(TextEdit { range, new_text: part.rep_text.clone() })
+                expected_plain += 1
+            }
+        }
+        if !plain_batch.is_empty() { edit.add(doc, move plain_batch) }
+        // Pass 3: non-plain replacements (reverse sample order).
+        for n in 0..samples.len() {
+            let part = samples[samples.len() - n - 1]
+            let range = doc.range(part.byte_start, part.byte_end).get()?
+            match part.rep_kind {
+                1 => {
+                    edit.add_annotated(doc, move [TextEdit { range, new_text: part.rep_text.clone() }], note_a)
+                    expected_ann += 1
+                },
+                2 => {
+                    edit.add_snippets(doc, move [SnippetTextEdit.new(range, part.rep_text.clone())])
+                    expected_snip += 1
+                },
+                3 => {
+                    edit.add_snippets_annotated(doc, move [SnippetTextEdit.new(range, part.rep_text.clone())], note_b)
+                    expected_snip += 1
+                },
+                _ => (),
+            }
+        }
+        // Compute expected protocol order independently.
+        for part in samples {
+            if part.first_kind != 0 {
+                expected_wire_texts.push(part.first_text.clone())
+                expected_is_snip.push(part.first_kind >= 2)
+            }
+            if part.second_kind != 0 {
+                expected_wire_texts.push(part.second_text.clone())
+                expected_is_snip.push(part.second_kind >= 2)
+            }
+            if part.first_kind == 0 {
+                expected_wire_texts.push(part.first_text.clone())
+                expected_is_snip.push(false)
+            }
+            if part.second_kind == 0 {
+                expected_wire_texts.push(part.second_text.clone())
+                expected_is_snip.push(false)
+            }
+            expected_wire_texts.push(part.rep_text.clone())
+            expected_is_snip.push(part.rep_kind >= 2)
+        }
+        let prepared = c.workspace().prepare_edit(move edit)?
+        let change = prepared.changes[0]
+        assert change.edits.len() == expected_plain && change.annotated.len() == expected_ann &&
+            change.snippets.len() == expected_snip
+        assert prepared.has_snippets() == (expected_snip > 0)
+        let wire = std.json.encode(prepared)
+        let decoded = std.json.Cursor.new(wire).decode<PreparedEdit>()?
+        assert std.json.encode(decoded) == wire
+        // Verify exact emitted edit array order and shape on the wire.
+        let edits_cursor = std.json.Cursor.new(wire).field("documentChanges")?.index(0)?.field("edits")?
+        let idx: u64 = 0
+        while edits_cursor.next_elem()? is .Some(elem) {
+            if expected_is_snip[idx] {
+                assert elem.get_field("newText")?.is_none()
+                let snip = elem.field("snippet")?
+                assert snip.field("kind")?.as_str()? == "snippet"
+                assert snip.field("value")?.as_str()? == expected_wire_texts[idx]
+            } else {
+                assert elem.get_field("snippet")?.is_none()
+                assert elem.field("newText")?.as_str()? == expected_wire_texts[idx]
+            }
+            idx += 1
+        }
+        assert idx == expected_wire_texts.len()
+        c.shutdown()?
+    }
+}

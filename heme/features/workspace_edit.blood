@@ -35,12 +35,14 @@ impl std.Json for VersionedDocument {
     }
 }
 
-/// The plain edits of one document. Annotated edits are kept apart, so code
-/// that reads only edits can never apply one without its confirmation.
+/// The plain edits of one document. Annotated and snippet edits are kept
+/// apart, so code that reads only edits can never apply one without its
+/// confirmation or snippet handling.
 pub struct TextDocumentEdit {
     pub document: VersionedDocument
     pub edits: Vec<TextEdit>
     pub annotated: Vec<AnnotatedTextEdit> = []
+    pub snippets: Vec<PreparedSnippetEdit> = []
 }
 
 /// Checked wire form. Text changes only target open, versioned documents.
@@ -59,17 +61,28 @@ pub fn PreparedEdit.is_empty(edit: PreparedEdit) -> bool {
 }
 
 /// Whether the plain edits in changes describe the entire edit. False if it
-/// has a file operation, an annotated text edit or an edit of a closed file.
+/// has a file operation, an annotated or snippet text edit or an edit of a
+/// closed file.
 pub fn PreparedEdit.is_text_only(edit: PreparedEdit) -> bool {
     if !edit.resources.is_empty() || !edit.external.is_empty() { return false }
-    for change in edit.changes { if !change.annotated.is_empty() { return false } }
+    for change in edit.changes { if !change.annotated.is_empty() || !change.snippets.is_empty() { return false } }
     true
 }
 
+priv enum EditInput {
+    Plain(Vec<TextEdit>)
+    Snippets(Vec<SnippetTextEdit>)
+}
+
+priv struct OpenEdits {
+    document: VersionedDocument
+    edits: EditInput
+}
+
 priv enum EditStep {
-    Text { change: TextDocumentEdit, note: Option<ChangeAnnotation> }
+    Text { change: OpenEdits, note: Option<ChangeAnnotation> }
     Resource { operation: ResourceOperation, note: Option<ChangeAnnotation> }
-    Closed { source: ClosedDocument, edits: Vec<TextEdit>, note: Option<ChangeAnnotation> }
+    Closed { source: ClosedDocument, edits: EditInput, note: Option<ChangeAnnotation> }
 }
 
 /// Gather steps in the order the editor should apply them. Text edits come
@@ -81,9 +94,13 @@ pub struct WorkspaceEdit {
 
 pub fn WorkspaceEdit.new() -> WorkspaceEdit { WorkspaceEdit {} }
 
-pub fn WorkspaceEdit.add(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>) {
+priv fn add_open(mut edit: WorkspaceEdit, doc: Document, move edits: EditInput, move note: Option<ChangeAnnotation>) {
     let document = VersionedDocument { uri: doc.uri.clone(), version: doc.version, revision: doc.revision }
-    edit.steps.push(.Text { change: TextDocumentEdit { document, edits }, note: .None })
+    edit.steps.push(.Text { change: OpenEdits { document, edits }, note })
+}
+
+pub fn WorkspaceEdit.add(mut edit: WorkspaceEdit, doc: Document, move edits: Vec<TextEdit>) {
+    add_open(mut edit, doc, .Plain(move edits), .None)
 }
 
 pub fn Document.edits(doc: Document, move edits: Vec<TextEdit>) -> WorkspaceEdit from {} {
@@ -100,7 +117,7 @@ pub fn Document.edit(doc: Document, range: Range, move new_text: str) -> Workspa
 pub enum EditError {
     Stale, DuplicateDocument, Empty, InvalidRange, Overlap, TooLarge
     /// The editor did not offer one of the file operations, or edits of
-    /// closed files.
+    /// closed files, or required snippet edits.
     Unsupported
     /// A file operation needs an absolute URI below its root.
     InvalidUri
@@ -181,11 +198,61 @@ pub fn Document.apply_edits(doc: Document, move edits: Vec<TextEdit>) -> str fro
     process_edits(doc, mut edits, true)?
 }
 
-// The groups collected so far for one entry of PreparedEdit.changes.
+// Resolve optional capabilities once per proposal, only when needed.
+@derive(Copy)
+priv struct EditPolicy {
+    route: EditRoute
+    annotations: Option<AnnotationSupport> = .None
+    snippets: Option<bool> = .None
+}
+
+priv fn prepare_note(mut policy: EditPolicy, workspace: Workspace, move note: Option<ChangeAnnotation>)
+    -> Option<ChangeAnnotation> from {} fails { EditError } {
+    if note.is_none() { return .None }
+    if policy.annotations.is_none() { policy.annotations = .Some(workspace.annotation_support()) }
+    settle_annotation(move note, policy.annotations ?? AnnotationSupport {}, policy.route)?
+}
+
+priv fn empty_group(edits: EditInput) -> bool {
+    match edits {
+        .Plain(items) => items.is_empty(),
+        .Snippets(items) => items.is_empty(),
+    }
+}
+
 priv struct TextTarget {
-    plain: bool
-    // One entry per edit once the document has an annotated group.
-    notes: Vec<Option<ChangeAnnotation>> = []
+    // A document takes at most one unannotated group of ordinary edits.
+    plain: bool = false
+    mixed: Vec<MixedEdit> = []
+}
+
+priv fn collect_group(mut target: TextTarget, mut change: TextDocumentEdit, move edits: EditInput,
+    move note: Option<ChangeAnnotation>, workspace: Workspace, mut policy: EditPolicy) fails { EditError } {
+    let plain = note.is_none() && edits is .Plain(_)
+    if plain { target.plain = true }
+    let kept = prepare_note(mut policy, workspace, move note)?
+    // An earlier plain group now needs to be ordered with other edits.
+    for item in move std.mem.take(mut change.edits) {
+        target.mixed.push(MixedEdit { edit: move item })
+    }
+    match move edits {
+        .Plain(items) => {
+            // The common case moves the entire vector into the result.
+            if plain && target.mixed.is_empty() {
+                change.edits = move items
+                return
+            }
+            for item in move items {
+                target.mixed.push(MixedEdit { edit: move item, note: kept.clone() })
+            }
+        },
+        .Snippets(items) => {
+            if policy.snippets.is_none() { policy.snippets = .Some(workspace.snippet_edit_support()) }
+            for item in move items {
+                target.mixed.push(resolve_snippet(move item, policy.snippets ?? false, kept.clone())?)
+            }
+        },
+    }
 }
 
 /// Check every step without side effects. One invalid step rejects them all.
@@ -200,7 +267,7 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
     let targets: Vec<TextTarget> = []
     let plan: Option<ResourcePlan> = .None
     let closed: Option<ClosedPlan> = .None
-    let support: Option<AnnotationSupport> = .None
+    let policy = EditPolicy { route }
     for step in move edit.steps {
         match move step {
             .Text { change, note } => {
@@ -210,7 +277,7 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
                 }
                 let .Some(doc) = workspace.documents.get(uri) else { fail EditError.Stale }
                 if doc.version != change.document.version || doc.revision != change.document.revision { fail EditError.Stale }
-                let plain = note.is_none()
+                let plain = note.is_none() && change.edits is .Plain(_)
                 let index = result.changes.len()
                 if multiple {
                     if seen.lookup(uri) is .Some(found) {
@@ -218,26 +285,15 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
                         index = found
                     } else { seen.insert(uri.clone(), index) }
                 }
-                if plain && index == targets.len() {
-                    let _ = process_edits(doc, mut change.edits, false)?
-                    targets.push(TextTarget { plain: true })
-                    result.changes.push(move change)
-                    continue
-                }
-                // Other groups of this document can follow. Check it at the end.
-                if change.edits.is_empty() { fail EditError.Empty }
-                if !plain && support.is_none() { support = .Some(workspace.annotation_support()) }
-                let kept = settle_annotation(move note, support ?? AnnotationSupport {}, route)?
-                let edits = std.mem.take(mut change.edits)
+                if empty_group(change.edits) { fail EditError.Empty }
                 if index == targets.len() {
-                    targets.push(TextTarget { plain: false })
-                    result.changes.push(move change)
+                    targets.push(TextTarget {})
+                    result.changes.push(TextDocumentEdit { document: move change.document, edits: [] })
                 }
-                while targets[index].notes.len() < result.changes[index].edits.len() { targets[index].notes.push(.None) }
-                if plain { targets[index].plain = true }
-                for item in move edits {
-                    result.changes[index].edits.push(move item)
-                    targets[index].notes.push(kept.clone())
+                collect_group(mut targets[index], mut result.changes[index], move change.edits,
+                    move note, workspace, mut policy)?
+                if targets[index].mixed.is_empty() {
+                    let _ = process_edits(doc, mut result.changes[index].edits, false)?
                 }
             },
             .Resource { operation, note } => {
@@ -253,29 +309,27 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
                 let may_decline = note is .Some(label) && label.needs_confirmation
                 plan_resource(mut files, operation, may_decline)?
                 plan = .Some(move files)
-                if note.is_some() && support.is_none() { support = .Some(workspace.annotation_support()) }
-                let annotation = settle_annotation(move note, support ?? AnnotationSupport {}, route)?
+                let annotation = prepare_note(mut policy, workspace, move note)?
                 result.resources.push(PreparedResource { after: result.changes.len(), operation, annotation })
             },
             .Closed { source, edits, note } => {
-                if note.is_some() && support.is_none() { support = .Some(workspace.annotation_support()) }
                 let pending = std.mem.replace(mut closed, .None) ?? ClosedPlan {
                     open: workspace.closed_files(), supported: workspace.can_edit_closed()
                 }
-                plan_closed(mut pending, workspace, result, move source, move edits, move note, support ?? AnnotationSupport {}, route)?
+                plan_closed(mut pending, workspace, result, move source, move edits, move note, mut policy)?
                 closed = .Some(move pending)
             },
         }
     }
     for i in 0..targets.len() {
-        if targets[i].notes.is_empty() { continue }
+        if targets[i].mixed.is_empty() { continue }
         let .Some(doc) = workspace.documents.get(result.changes[i].document.uri) else { fail EditError.Stale }
-        separate_edits(doc, mut result.changes[i], std.mem.take(mut targets[i].notes))?
+        separate_edits(doc, mut result.changes[i], std.mem.take(mut targets[i].mixed))?
     }
     if move closed is .Some(pending) { result.external = finish_closed(move pending)? }
     // Refusing annotated text can still leave an unrelated create, rename
     // or delete active. Inspect the complete plan in either operation order.
-    if !result.resources.is_empty() && support is .Some(caps) && !caps.can_confirm_files(route) &&
+    if !result.resources.is_empty() && policy.annotations is .Some(caps) && !caps.can_confirm_files(route) &&
         result.needs_confirmation() { fail EditError.ConfirmationUnsupported }
     result
 }

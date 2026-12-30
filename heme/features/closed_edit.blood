@@ -22,6 +22,7 @@ pub struct ExternalTextEdit {
     pub uri: str
     pub edits: Vec<TextEdit>
     pub annotated: Vec<AnnotatedTextEdit> = []
+    pub snippets: Vec<PreparedSnippetEdit> = []
     /// The number of entries in PreparedEdit.changes that come before it.
     pub after_changes: u64 = 0
     /// The number of entries in PreparedEdit.resources that come before it.
@@ -61,13 +62,13 @@ pub fn ClosedFiles.document(files: ClosedFiles, uri: view str, move text: str)
 /// Add text edits for a closed file. A file takes one plain call and any
 /// number of annotated groups, all from the same contents.
 pub fn WorkspaceEdit.add_closed(mut edit: WorkspaceEdit, closed: ClosedDocument, move edits: Vec<TextEdit>) {
-    edit.steps.push(.Closed { source: closed.clone(), edits, note: .None })
+    edit.steps.push(.Closed { source: closed.clone(), edits: .Plain(move edits), note: .None })
 }
 
 /// Like add_closed, with an annotation.
 pub fn WorkspaceEdit.add_closed_annotated(mut edit: WorkspaceEdit, closed: ClosedDocument, move edits: Vec<TextEdit>,
     annotation: ChangeAnnotation) {
-    edit.steps.push(.Closed { source: closed.clone(), edits, note: .Some(annotation.clone()) })
+    edit.steps.push(.Closed { source: closed.clone(), edits: .Plain(move edits), note: .Some(annotation.clone()) })
 }
 
 priv fn is_drive_segment(part: str) -> bool {
@@ -307,9 +308,8 @@ priv fn unclear_open(files: ClosedFiles, key: str) -> bool {
 priv struct ClosedTarget {
     key: str
     source: ClosedDocument
-    plain: bool = false
     change: TextDocumentEdit
-    notes: Vec<Option<ChangeAnnotation>> = []
+    groups: TextTarget = TextTarget {}
     after_changes: u64
     after_resources: u64
 }
@@ -323,9 +323,8 @@ priv struct ClosedPlan {
 }
 
 priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: PreparedEdit, move source: ClosedDocument,
-    move edits: Vec<TextEdit>, move note: Option<ChangeAnnotation>, support: AnnotationSupport, route: EditRoute)
-    fails { EditError } {
-    let plain = note.is_none()
+    move edits: EditInput, move note: Option<ChangeAnnotation>, mut policy: EditPolicy) fails { EditError } {
+    let plain = note.is_none() && edits is .Plain(_)
     if !plan.supported { fail EditError.Unsupported }
     if source.seen != workspace.documents.revision || source.document.encoding != workspace.encoding { fail EditError.Stale }
     let uri = source.document.uri
@@ -334,12 +333,12 @@ priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: Prepar
     // another branch of a cloned server can have the same counter.
     if maybe_open(plan.open, key) { fail EditError.Stale }
     if touched_before(mut plan.touched, prepared.resources, key) { fail EditError.LateTextEdit }
-    if edits.is_empty() { fail EditError.Empty }
+    if empty_group(edits) { fail EditError.Empty }
     let at = plan.targets.len()
     if plan.index.lookup(key) is .Some(found) {
         // Two spellings, or two readings, cannot describe one original text.
         let known = plan.targets[found].source.document
-        if known.uri != uri || (plain && plan.targets[found].plain) { fail EditError.DuplicateDocument }
+        if known.uri != uri || (plain && plan.targets[found].groups.plain) { fail EditError.DuplicateDocument }
         if known.text != source.document.text { fail EditError.Stale }
         at = found
     } else {
@@ -352,21 +351,17 @@ priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: Prepar
     }
     // As for open files, stale or empty edits are provider errors even
     // when the editor could not confirm an otherwise valid action.
-    let kept = settle_annotation(move note, support, route)?
-    if plain { plan.targets[at].plain = true }
-    for item in move edits {
-        plan.targets[at].change.edits.push(move item)
-        plan.targets[at].notes.push(kept.clone())
-    }
+    collect_group(mut plan.targets[at].groups, mut plan.targets[at].change, move edits,
+        move note, workspace, mut policy)?
 }
 
 priv fn finish_closed(move plan: ClosedPlan) -> Vec<ExternalTextEdit> from {} fails { EditError } {
     let result: Vec<ExternalTextEdit> = []
     for target in move plan.targets {
-        separate_edits(target.source.document, mut target.change, std.mem.take(mut target.notes))?
+        separate_edits(target.source.document, mut target.change, move target.groups.mixed)?
         result.push(ExternalTextEdit {
             uri: move target.change.document.uri, edits: move target.change.edits
-            annotated: move target.change.annotated
+            annotated: move target.change.annotated, snippets: move target.change.snippets
             after_changes: target.after_changes, after_resources: target.after_resources
         })
     }
@@ -441,7 +436,7 @@ priv fn closed_at_pending(prepared: PreparedEdit, pending: PendingFiles) -> bool
 priv fn put_external(mut out: [u8], mut at: u64, item: ExternalTextEdit, table: AnnotationTable) {
     put_member(mut out, mut at, r#"{"textDocument":{"uri":"#, item.uri)
     std.json.put(mut out, mut at, r#","version":null}"#)
-    put_text_edits(mut out, mut at, item.edits, item.annotated, table)
+    put_text_edits(mut out, mut at, item.edits, item.annotated, item.snippets, table)
 }
 
 // Write the entries that belong before the next change or operation.
@@ -471,6 +466,7 @@ priv fn receive_external(mut result: PreparedEdit, uri: str, move edits: Vec<Wir
     let change = receive_edits(move VersionedDocument { uri: uri.clone(), version: 0 }, move edits, mut received, at)?
     result.external.push(ExternalTextEdit {
         uri: move change.document.uri, edits: move change.edits, annotated: move change.annotated
+        snippets: move change.snippets
         after_changes: result.changes.len(), after_resources: result.resources.len()
     })
 }

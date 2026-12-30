@@ -52,6 +52,10 @@ pub fn Workspace.resource_support(workspace: Workspace) -> ResourceSupport {
     let edits = project_section(project_section(caps, "workspace"), "workspaceEdit")
     // Operations can only be written in documentChanges.
     if !project_flag(edits, "documentChanges") { return ResourceSupport {} }
+    parse_resource_support(edits)
+}
+
+priv fn parse_resource_support(edits: std.json.Cursor) -> ResourceSupport {
     let .Some(list) = optional_member(edits, "resourceOperations") ?? .None else { return ResourceSupport {} }
     let .Ok(names) = try list.decode<Vec<str>>() else { return ResourceSupport {} }
     ResourceSupport {
@@ -337,7 +341,7 @@ priv struct WireFileOptions {
 }
 
 @derive(std.Json)
-priv struct WireEditTarget { uri: str, @std.Json(raw: true, omit_empty: true) version: str = "" }
+priv struct WireEditTarget { uri: str, version: std.FieldPatch<i32> = .Unchanged }
 
 @derive(std.Json)
 priv struct WireStep {
@@ -384,21 +388,39 @@ priv fn wire_operation(move step: WireStep, at: u64) -> ResourceOperation from {
 
 // Fold the null version Heme writes directly after a create into its contents.
 // Both halves carry the same annotation, or none.
-priv fn fold_contents(mut result: PreparedEdit, uri: str, edits: Vec<WireTextEdit>, note: Option<ChangeAnnotation>) -> bool {
+priv fn fold_contents(mut result: PreparedEdit, uri: str, mut edits: Vec<WireTextEdit>, note: Option<ChangeAnnotation>) -> bool {
     if result.resources.is_empty() || edits.len() != 1 { return false }
     let last = result.resources.len() - 1
     let start = Position { line: 0, character: 0 }
+    if !edits[0].snippet.is_unchanged() { return false }
+    let .Set(text) = edits[0].new_text else { return false }
     if result.resources[last].after != result.changes.len() || edits[0].range.start != start ||
-        edits[0].range.end != start || edits[0].new_text.is_empty() || result.resources[last].annotation != note {
+        edits[0].range.end != start || text.is_empty() || result.resources[last].annotation != note {
         return false
     }
-    let text = edits[0].new_text.clone()
     if result.resources[last].operation is .Create { uri: created, if_exists, contents } &&
         created == uri && if_exists is .Fail && contents.is_empty() {
-        result.resources[last].operation = .Create { uri: uri.clone(), if_exists: .Fail, contents: move text }
+        let .Set(contents) = std.mem.replace(mut edits[0].new_text, .Unchanged) else { return false }
+        result.resources[last].operation = .Create { uri: uri.clone(), if_exists: .Fail, contents: move contents }
         return true
     }
     false
+}
+
+// Size the three result lists separately. Initial contents may later fold
+// into a preceding create, so the closed count is an upper bound.
+priv fn edit_capacity(steps: Vec<WireStep>) -> PreparedEdit from {} {
+    let files: u64 = 0
+    let closed: u64 = 0
+    for step in steps {
+        if step.kind.is_some() { files += 1 }
+        else if step.document is .Some(doc) && doc.version is .Clear { closed += 1 }
+    }
+    PreparedEdit {
+        changes: Vec.with_capacity<TextDocumentEdit>(steps.len() - files - closed)
+        resources: Vec.with_capacity<PreparedResource>(files)
+        external: Vec.with_capacity<ExternalTextEdit>(closed)
+    }
 }
 
 impl std.Json for PreparedEdit {
@@ -437,8 +459,8 @@ impl std.Json for PreparedEdit {
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> PreparedEdit fails { std.json.Bad } {
         let start = at
         let wire: WireSteps = std.Json.from_json_at(bytes, mut at, depth)?
-        let result = PreparedEdit { changes: [] }
         let received = receive_annotations(wire.annotations, start)?
+        let result = edit_capacity(wire.steps)
         let external = Set.new<str>()
         let touched = TouchedFiles {}
         let previous_operation = false
@@ -458,16 +480,15 @@ impl std.Json for PreparedEdit {
             let .Some(document) = move step.document else { fail bad_step(start, "textDocument") }
             let .Some(edits) = move step.edits else { fail bad_step(start, "edits") }
             // A missing version is damage. Only an explicit null is a promise.
-            if document.version.is_empty() { fail bad_step(start, "a document version") }
-            if document.version != "null" {
-                let version = std.json.Cursor.new(document.version).decode<i32>()?
+            if document.version.is_unchanged() { fail bad_step(start, "a document version") }
+            if document.version is .Set(version) {
                 let target = VersionedDocument { uri: move document.uri, version }
                 result.changes.push(receive_edits(move target, move edits, mut received, start)?)
                 continue
             }
             let inserted: Option<ChangeAnnotation> = .None
             if edits.len() == 1 { inserted = find_annotation(mut received, edits[0].annotation, start)? }
-            if adjacent && fold_contents(mut result, document.uri, edits, inserted) { continue }
+            if adjacent && fold_contents(mut result, document.uri, mut edits, inserted) { continue }
             receive_external(mut result, document.uri, move edits, mut received, mut external, mut touched, start)?
         }
         // Check both wire orders in one pass. A versioned buffer cannot
@@ -488,4 +509,4 @@ impl std.Json for PreparedEdit {
     }
 }
 
-priv const UNSUPPORTED_FILES: str = "The editor does not support these file operations or edits of closed files"
+priv const UNSUPPORTED_FILES: str = "The editor does not support a required file operation, closed-file edit or snippet edit"
