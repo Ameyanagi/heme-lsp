@@ -1,0 +1,401 @@
+namespace heme
+
+// Larger than a JavaScript number can represent exactly.
+priv const SYMBOL_ID: u64 = 18446744073709551615
+
+@derive(std.Json)
+priv struct SymbolRef { id: u64, name: str }
+
+priv struct Lazy {
+    items: u64 = 0
+    actions: u64 = 0
+    reply: str = ""
+    hints: Vec<DeferredField> = []
+}
+
+priv fn offer_items(mut lazy: Lazy, ctx: Context, point: Position, _trigger: CompletionTrigger) -> Answer<CompletionList> {
+    lazy.hints.clear()
+    for field in [DeferredField.Detail, DeferredField.Documentation, DeferredField.AdditionalEdits, DeferredField.ActionEdit] {
+        if ctx.can_defer(field) { lazy.hints.push(field) }
+    }
+    let edit = TextEdit { range: Range { start: pos(1, 0), end: point }, new_text: "Map" }
+    let item = CompletionItem {
+        label: "Map", kind: .Class, filter_text: .Some("map"), sort_text: .Some("01")
+        insert_text: .Some("Map"), text_edit: .Some(edit)
+    }
+    item.set_data(SymbolRef { id: SYMBOL_ID, name: "std.Map 🔬" })
+    .Value(CompletionList { items: [move item, CompletionItem { label: "now", detail: .Some("eager") }] })
+}
+
+priv fn finish_item(mut lazy: Lazy, ctx: Context, item: CompletionItem) -> Answer<CompletionResolution> {
+    lazy.items += 1
+    let .Ok(.Some(symbol)) = try item.data<SymbolRef>() else { return .Error { code: INVALID_PARAMS, message: "Bad symbol" } }
+    if symbol.id != SYMBOL_ID || symbol.name != "std.Map 🔬" { return .Error { code: INVALID_PARAMS, message: "Wrong symbol" } }
+    let edits: Vec<TextEdit> = match lazy.reply {
+        "empty" => return .Empty,
+        "error" => return .Error { code: REQUEST_FAILED, message: "Index is not ready" },
+        "none" => return .Value(CompletionResolution {}),
+        "overlap" => [TextEdit { range: Range { start: pos(1, 0), end: pos(1, 1) }, new_text: "x" }],
+        "same start" => [replacement(0, 0, "a"), replacement(0, 0, "b")],
+        "outside" => [TextEdit { range: Range { start: pos(9, 0), end: pos(9, 0) }, new_text: "x" }],
+        _ => [replacement(0, 0, "import ${symbol.name}\n")],
+    }
+    .Value(CompletionResolution {
+        detail: .Some("class ${item.label}"), documentation: .Some("From ${ctx.document.uri()}"), additional_edits: move edits
+    })
+}
+
+priv fn offer_fixes(mut _lazy: Lazy, ctx: Context, range: Range, _request: CodeActionContext) -> Answer<Vec<CodeAction>> {
+    let later = CodeAction.deferred("Fix later", range)
+    later.is_preferred = true
+    later.diagnostics.push(Diagnostic { range, message: "Problem" })
+    let off = CodeAction.deferred("Unavailable", range)
+    off.disabled_reason = .Some("Read-only draft")
+    .Value([
+        move later, move off
+        CodeAction { title: "Fix now", edit: ctx.document.edit(range, "N") }
+        CodeAction.deferred_for("refactor.rewrite", "Rewrite", range)
+    ])
+}
+
+priv fn finish_fix(mut lazy: Lazy, ctx: Context, action: DeferredAction) -> Answer<WorkspaceEdit> {
+    lazy.actions += 1
+    match lazy.reply {
+        "empty" => return .Empty,
+        "error" => return .Error { code: REQUEST_FAILED, message: "Index is not ready" },
+        "none" => return .Value(WorkspaceEdit.new()),
+        "outside" => return .Value(ctx.document.edit(Range { start: pos(9, 0), end: pos(9, 1) }, "x")),
+        "stale" => {
+            let old = Document.new(ctx.document.uri().to_owned(), "text", 0, "old", ctx.document.encoding())
+            return .Value(old.edit(replacement(0, 1, "").range, "x"))
+        },
+        _ => (),
+    }
+    let .Ok(.Some(range)) = try action.data<Range>() else { return .Error { code: INVALID_PARAMS, message: "Bad range" } }
+    .Value(ctx.document.edit(range, "L"))
+}
+
+priv fn lazy_handlers() -> Handlers<Lazy> {
+    Handlers<Lazy> {
+        completion: .Some(offer_items), resolve_completion: .Some(finish_item)
+        code_actions: .Some(offer_fixes), resolve_code_action: .Some(finish_fix)
+        code_action_kinds: ["quickfix", "refactor"]
+    }
+}
+
+priv const LAZY_CAPS: str = r#"{"workspace":{"workspaceEdit":{"documentChanges":true}},"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":["detail","documentation","additionalTextEdits"]}},"completionItemKind":{"valueSet":[7]}},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"disabledSupport":true,"isPreferredSupport":true,"dataSupport":true,"resolveSupport":{"properties":["edit"]}}}}"#
+priv const LAZY_TEXT: str = "\\nmap"
+
+// Return the advertised item and action resolution flags after a handshake.
+priv fn lazy_start(mut server: Server<Lazy>, caps: str) -> (bool, bool) fails { ProtocolError, std.json.Bad } {
+    let hello = server.handle(INIT.replace("{}", caps))?
+    let result = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let flags: Vec<bool> = []
+    for name in ["completionProvider", "codeActionProvider"] {
+        let on = false
+        if result.get_field(name)? is .Some(options) { on = options.bool_or("resolveProvider", false)? }
+        flags.push(on)
+    }
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", LAZY_TEXT))?
+    (flags[0], flags[1])
+}
+
+priv fn lazy_server(caps: str) -> Server<Lazy> fails { ProtocolError, std.json.Bad } {
+    let server = Server.new(move Lazy {}, move lazy_handlers())
+    let _ = lazy_start(mut server, caps)?
+    server
+}
+
+priv const ITEMS: str = r#"{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///a"},"position":{"line":1,"character":3}}}"#
+
+priv fn result_text(reply: Vec<std.bytes.Bytes>) -> str fails { std.json.Bad } {
+    let raw = std.json.Cursor.new(reply[0]).field("result")?.raw()?
+    raw.to_str() ?? ""
+}
+
+priv fn first_item(mut server: Server<Lazy>) -> str fails { ProtocolError, std.json.Bad } {
+    let list = result_text(server.handle(ITEMS)?)?
+    let raw = std.json.Cursor.new(list).field("items")?.index(0)?.raw()?
+    raw.to_str() ?? ""
+}
+
+priv fn offered_actions(mut server: Server<Lazy>) -> Vec<str> fails { ProtocolError, std.json.Bad } {
+    let list = result_text(server.handle(ACTION_REQUEST.replace(r#""line":0"#, r#""line":1"#))?)?
+    let actions: Vec<str> = []
+    let cursor = std.json.Cursor.new(list)
+    while cursor.next_elem()? is .Some(action) {
+        actions.push(action.raw()?.to_str() ?? "")
+    }
+    actions
+}
+
+priv fn resolve_call(kind: str, params: str) -> str {
+    let head = r#"{"jsonrpc":"2.0","id":"r-7","method":"KIND/resolve","params":"#.replace("KIND", kind)
+    "${head}${params}}"
+}
+
+priv fn error_message(reply: Vec<std.bytes.Bytes>) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(reply[0]).field("error")?.field("message")?.as_str()?
+}
+
+priv const CHANGE: str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{"text":"\nmap"}]}}"#
+
+test "resolution is advertised and routed only with a base provider, a resolver and client support" {
+    let s = Server.new(move Lazy {}, move lazy_handlers())
+    assert lazy_start(mut s, LAZY_CAPS)? == (true, true)
+    // The editor offers nothing useful, or an unusable declaration.
+    for caps in ["{}", LAZY_CAPS.replace("resolveSupport", "other").replace("completionItem\"", "unused\""),
+        LAZY_CAPS.replace(r#""properties":["#, r#""properties":[3,"#),
+        LAZY_CAPS.replace("properties", "names"),
+        LAZY_CAPS.replace(r#"["edit"]"#, r#"["command"]"#).replace(r#"["detail","documentation","additionalTextEdits"]"#, r#"["command"]"#)] {
+        let off = Server.new(move Lazy {}, move lazy_handlers())
+        assert lazy_start(mut off, caps)? == (false, false)
+        for kind in ["completionItem", "codeAction"] {
+            assert error_code(off.handle(resolve_call(kind, r#"{"label":"a","title":"a"}"#))?)? == -32601
+            assert error_code(off.handle(resolve_call(kind, "[]"))?)? == -32601
+        }
+        assert off.service.items == 0 && off.service.actions == 0
+    }
+    // Lazy edits need the complete base capability and preserved data.
+    for caps in [LAZY_CAPS.replace(r#""dataSupport":true"#, r#""dataSupport":false"#),
+        LAZY_CAPS.replace(r#""documentChanges":true"#, r#""documentChanges":false"#),
+        LAZY_CAPS.replace("codeActionLiteralSupport", "old")] {
+        let items_only = Server.new(move Lazy {}, move lazy_handlers())
+        assert lazy_start(mut items_only, caps)? == (true, false)
+    }
+    // A resolver alone does nothing, and a provider alone stays immediate.
+    let orphan = Server.new(move Lazy {}, move Handlers<Lazy> {
+        resolve_completion: .Some(finish_item), resolve_code_action: .Some(finish_fix)
+    })
+    assert lazy_start(mut orphan, LAZY_CAPS)? == (false, false)
+    let eager = Server.new(move Lazy {}, move Handlers<Lazy> { completion: .Some(offer_items), code_actions: .Some(offer_fixes) })
+    assert lazy_start(mut eager, LAZY_CAPS)? == (false, false)
+    let no_kinds = lazy_handlers()
+    no_kinds.code_action_kinds = ["bad kind"]
+    let disabled = Server.new(move Lazy {}, move no_kinds)
+    assert lazy_start(mut disabled, LAZY_CAPS)? == (true, false)
+    for server_kind in ["completionItem", "codeAction"] {
+        assert error_code(orphan.handle(resolve_call(server_kind, "{}"))?)? == -32601
+        assert error_code(eager.handle(resolve_call(server_kind, "{}"))?)? == -32601
+    }
+    assert error_code(disabled.handle(resolve_call("codeAction", "{}"))?)? == -32601
+}
+
+test "providers see exactly the properties this editor can resolve" {
+    let all = lazy_server(LAZY_CAPS)?
+    let _ = first_item(mut all)?
+    assert all.service.hints == [DeferredField.Detail, DeferredField.Documentation, DeferredField.AdditionalEdits, DeferredField.ActionEdit]
+    // Before 3.16 detail and documentation were implicit.
+    let old = lazy_server(r#"{"textDocument":{"completion":{"completionItem":{}}}}"#)?
+    let _ = first_item(mut old)?
+    assert old.service.hints == [DeferredField.Detail, DeferredField.Documentation]
+    let docs = lazy_server(r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":["documentation"]}}}}}"#)?
+    let item = first_item(mut docs)?
+    assert docs.service.hints == [DeferredField.Documentation]
+    let reply = docs.handle(resolve_call("completionItem", item))?
+    assert reply.len() == 2 && reply[0].to_str()?.contains("window/logMessage")
+    let resolved = std.json.Cursor.new(reply[1]).field("result")?
+    assert resolved.field("documentation")?.as_str()? == "From file:///a"
+    assert resolved.get_field("detail")?.is_none() && resolved.get_field("additionalTextEdits")?.is_none()
+    let none = lazy_server("{}")?
+    assert !first_item(mut none)?.contains(r#""data""#)
+    assert none.service.hints.is_empty()
+}
+
+test "an item resolves with its immutable fields, sealed data and unknown properties intact" {
+    let s = lazy_server(LAZY_CAPS)?
+    let item = first_item(mut s)?
+    assert item.contains("18446744073709551615")
+    let sent = item.replace(r#"{"label":"Map""#, r#"{ "future\u0031":[1.0,{"x":null}],"detail":"old","label":"Map""#)
+    let call = resolve_call("completionItem", sent)
+    for _ in 0..2 {
+        let reply = s.handle(call)?
+        assert reply.len() == 1
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+        let result = std.json.Cursor.new(reply[0]).field("result")?
+        let before = std.json.Cursor.new(sent)
+        for name in ["label", "kind", "filterText", "sortText", "insertText", "textEdit", "data", "future1"] {
+            assert result.field(name)?.raw()? == before.field(name)?.raw()?
+        }
+        assert std.text.count(reply[0].to_str()?, r#""detail""#) == 1
+        assert result.field("detail")?.as_str()? == "class Map"
+        assert result.field("documentation")?.as_str()? == "From file:///a"
+        let edits = result.field("additionalTextEdits")?.decode<Vec<TextEdit>>()?
+        assert edits.len() == 1 && edits[0].new_text == "import std.Map 🔬\n"
+    }
+    assert s.service.items == 2
+    // Some editors rebuild an item from its effective edit.
+    let rebuilt = item.replace(r#","insertText":"Map""#, "")
+    assert rebuilt != item
+    assert s.handle(resolve_call("completionItem", rebuilt))?[0].to_str()?.contains("class Map")
+    s.service.reply = "none"
+    assert result_text(s.handle(resolve_call("completionItem", item))?)? == item
+    s.service.reply = "empty"
+    assert result_text(s.handle(call)?)? == sent
+    s.service.reply = "error"
+    assert error_code(s.handle(call)?)? == REQUEST_FAILED.to_i64()
+}
+
+test "immediate items come back unchanged without a provider call" {
+    let s = lazy_server(LAZY_CAPS)?
+    for item in [r#"{"label":"now","detail":"eager"}"#, r#"{"label":"now","data":null}"#] {
+        assert result_text(s.handle(resolve_call("completionItem", item))?)? == item
+    }
+    assert s.service.items == 0
+}
+
+test "altered, foreign and malformed items never reach the resolver" {
+    let s = lazy_server(LAZY_CAPS)?
+    let item = first_item(mut s)?
+    for (old, new) in [
+        (r#""label":"Map""#, r#""label":"Mop""#), (r#""kind":7"#, r#""kind":8"#),
+        (r#""filterText":"map""#, r#""filterText":"x""#), (r#""sortText":"01""#, r#""sortText":"02""#),
+        (r#""newText":"Map""#, r#""newText":"rm""#), (r#""character":3"#, r#""character":2"#),
+        ("18446744073709551615", "18446744073709551614"), (r#""check":""#, r#""check":"0"#),
+        (r#""label":"Map""#, r#""label":3"#), (r#""label":"Map","#, ""),
+        (r#""label":"Map""#, r#""label":"Map","label":"Map""#), (r#""data":{"#, r#""data":null,"data":{"#),
+        (r#""data":{"#, r#""data":{"revision":1,"#), (r#""version":1"#, r#""version":99999999999"#)
+    ] {
+        let bad = item.replace(old, new)
+        assert bad != item
+        let reply = s.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    }
+    for params in ["[]", "{}", r#"{"label":"x","data":7}"#, r#"{"label":"x","data":{"id":1}}"#, r#"{"label":"x","data":[]}"#] {
+        assert error_code(s.handle(resolve_call("completionItem", params))?)? == -32602
+    }
+    assert error_code(s.handle(r#"{"jsonrpc":"2.0","id":1,"method":"completionItem/resolve"}"#)?)? == -32602
+    // An action seal cannot stand in for a completion seal.
+    let action = std.json.Cursor.new(offered_actions(mut s)?[0]).field("data")?.raw()?.to_str()?
+    let own = std.json.Cursor.new(item).field("data")?.raw()?.to_str()?
+    assert error_code(s.handle(resolve_call("completionItem", item.replace(own, action)))?)? == -32602
+    assert s.service.items == 0
+    assert s.handle(resolve_call("completionItem", item))?[0].to_str()?.contains("class Map")
+}
+
+test "edits, closes and reopens invalidate offers even at the same version and text" {
+    for reopen in [false, true] {
+        let s = lazy_server(LAZY_CAPS)?
+        let item = resolve_call("completionItem", first_item(mut s)?)
+        let action = resolve_call("codeAction", offered_actions(mut s)?[0])
+        // Another document is irrelevant.
+        let _ = s.handle(OPEN.replace("file:///a", "file:///b"))?
+        assert s.handle(item)?[0].to_str()?.contains("class Map")
+        if reopen {
+            let _ = s.handle(CLOSE)?
+            assert error_code(s.handle(item)?)? == CONTENT_MODIFIED.to_i64()
+            let _ = s.handle(OPEN.replace("hello", LAZY_TEXT))?
+        } else { let _ = s.handle(CHANGE)? }
+        for call in [item, action] {
+            let reply = s.handle(call)?
+            assert reply.len() == 1 && error_code(reply)? == CONTENT_MODIFIED.to_i64()
+            assert !error_message(reply)?.contains("file:")
+        }
+        assert s.service.items == 1 && s.service.actions == 0
+        assert s.handle(resolve_call("completionItem", first_item(mut s)?))?[0].to_str()?.contains("class Map")
+    }
+}
+
+test "additional edits must be exact and separate from the primary edit" {
+    let s = lazy_server(LAZY_CAPS)?
+    let call = resolve_call("completionItem", first_item(mut s)?)
+    for reply in ["overlap", "same start", "outside"] {
+        s.service.reply = reply.clone()
+        let out = s.handle(call)?
+        assert out.len() == 1 && error_code(out)? == -32603
+    }
+}
+
+test "a deferred action omits its edit, then resolves to a versioned edit" {
+    let s = lazy_server(LAZY_CAPS)?
+    let actions = offered_actions(mut s)?
+    assert actions.len() == 4 && s.service.actions == 0
+    let first = std.json.Cursor.new(actions[0])
+    assert first.get_field("edit")?.is_none() && first.field("isPreferred")?.as_bool()?
+    let reply = s.handle(resolve_call("codeAction", actions[0]))?
+    let result = std.json.Cursor.new(reply[0]).field("result")?
+    for name in ["title", "kind", "data", "isPreferred", "diagnostics"] {
+        assert result.field(name)?.raw()? == first.field(name)?.raw()?
+    }
+    let change = result.field("edit")?.field("documentChanges")?.index(0)?
+    assert change.field("textDocument")?.raw()?.to_str()? == r#"{"uri":"file:///a","version":1}"#
+    assert change.field("edits")?.index(0)?.field("newText")?.as_str()? == "L"
+    // Resolving the result again replaces its edit.
+    let again = s.handle(resolve_call("codeAction", result.raw()?.to_str()?))?
+    assert result_text(again)? == result.raw()?.to_str()?
+    assert s.service.actions == 2
+    // Immediate and disabled choices carry no data and do no work.
+    for i in [1u64, 2] {
+        assert std.json.Cursor.new(actions[i]).get_field("data")?.is_none()
+        assert result_text(s.handle(resolve_call("codeAction", actions[i]))?)? == actions[i]
+    }
+    assert std.json.Cursor.new(actions[1]).field("disabled")?.field("reason")?.as_str()? == "Read-only draft"
+    let disabled = actions[0].replace(r#"{"title""#, r#"{"disabled":{"reason":"x"},"title""#)
+    let forged = [disabled, actions[0].replace("Fix later", "Fix never"), actions[0].replace(r#""kind":"quickfix""#, r#""kind":"refactor""#),
+        actions[0].replace(r#""kind":"quickfix","#, ""), actions[0].replace(r#""title":"Fix later""#, r#""title":[]"#), "[]", "{}"]
+    for bad in forged {
+        assert bad != actions[0]
+        assert error_code(s.handle(resolve_call("codeAction", bad))?)? == -32602
+    }
+    assert s.service.actions == 2
+    for (mode, code) in [("empty", -32803i64), ("error", -32803i64), ("none", -32603i64), ("outside", -32603i64), ("stale", -32801i64)] {
+        s.service.reply = mode.clone()
+        let failed = s.handle(resolve_call("codeAction", actions[0]))?
+        assert failed.len() == 1 && error_code(failed)? == code
+    }
+}
+
+test "an editor without lazy edits gets deferred actions with their edits" {
+    let s = lazy_server(LAZY_CAPS.replace(r#""dataSupport":true"#, r#""dataSupport":false"#))?
+    let actions = offered_actions(mut s)?
+    // Only the two enabled deferred choices run the resolver.
+    assert actions.len() == 4 && s.service.actions == 2
+    for i in [0u64, 3] {
+        let action = std.json.Cursor.new(actions[i])
+        assert action.get_field("data")?.is_none()
+        assert action.field("edit")?.decode<PreparedEdit>()?.changes[0].edits[0].new_text == "L"
+    }
+    let filtered = ACTION_REQUEST.replace(r#""diagnostics":[]"#, r#""diagnostics":[],"only":["refactor"]"#)
+    let _ = s.handle(filtered)?
+    assert s.service.actions == 3
+    s.service.reply = "empty"
+    assert offered_actions(mut s)?.len() == 2
+    s.service.reply = "error"
+    let partial = s.handle(ACTION_REQUEST)?
+    assert partial.len() == 2 && partial[0].to_str()?.contains("Index is not ready")
+}
+
+test "resolution notifications are silent and lifecycle rules still apply" {
+    let s = lazy_server(LAZY_CAPS)?
+    let item = resolve_call("completionItem", first_item(mut s)?)
+    let action = resolve_call("codeAction", offered_actions(mut s)?[0])
+    for call in [item.clone(), action, resolve_call("codeAction", "[]")] {
+        assert s.handle(call.replace(r#""id":"r-7","#, ""))?.is_empty()
+    }
+    assert s.service.items == 0 && s.service.actions == 0
+    let numbered = s.handle(item.replace(r#""r-7""#, "-41"))?
+    assert std.json.Cursor.new(numbered[0]).field("id")?.as_i64()? == -41
+    let _ = s.handle(STOP)?
+    assert error_code(s.handle(item)?)? == -32600
+}
+
+test "the typed client resolves completions and applies a resolved action once" {
+    let c = TestClient.new(Server.new(move Lazy {}, move lazy_handlers()))?
+    let uri = "untitled:lazy"
+    c.open(uri, "text", "\nmap")?
+    let items = c.completion(uri, pos(1, 3))?.get()?.items
+    assert c.resolve_completion(items[0])?.documentation == .Some("From untitled:lazy")
+    assert c.resolve_completion(items[1])?.detail == .Some("eager")
+    let actions = c.code_actions(uri, Range { start: pos(1, 0), end: pos(1, 1) })?.get()?
+    assert actions[0].is_deferred() && !actions[1].is_deferred() && !actions[2].is_deferred()
+    assert (try c.apply_action(actions[0])) is .Err(.Unexpected)
+    let ready = c.resolve_action(actions[0])?
+    assert !ready.is_deferred()
+    c.apply_action(ready)?
+    assert c.workspace().documents.get(uri).get()?.text() == "\nLap"
+    assert (try c.resolve_action(actions[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    assert (try c.resolve_completion(items[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    c.shutdown()?
+}
