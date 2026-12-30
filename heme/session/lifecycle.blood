@@ -1,0 +1,119 @@
+namespace heme
+
+/// Refuse a connection from the initialize hook. The server keeps waiting for
+/// another initialize request. Set retry to tell the editor whether offering
+/// the user another attempt makes sense.
+@derive(Eq, Show)
+pub struct InitializeError {
+    pub message: str
+    pub code: i32 = REQUEST_FAILED
+    pub retry: Option<bool> = .None
+}
+
+/// Report failed cleanup from the shutdown hook. The session still ends.
+@derive(Eq, Show)
+pub struct ShutdownError {
+    pub message: str
+    pub code: i32 = REQUEST_FAILED
+}
+
+/// Optional additions to the initialization result. Standard capabilities
+/// always follow from the registered handlers.
+pub struct InitializeReply {
+    /// Starts as Handlers.server_info. Replace it for a runtime version.
+    pub server_info: Option<ServerInfo> = .None
+    priv experimental: str = ""
+}
+
+/// Advertise application-specific data under capabilities.experimental.
+pub fn InitializeReply.set_experimental<T: std.Json>(mut reply: InitializeReply, value: T) {
+    reply.experimental = std.json.encode(value)
+}
+
+/// Decode the experimental data only when the server advertised some.
+pub fn ServerCapabilities.experimental<T: std.Json>(caps: ServerCapabilities) -> Option<T> from {}
+    fails { std.json.Bad } {
+    if caps.experimental.is_empty() || caps.experimental == "null" { return .None }
+    .Some(std.json.Cursor.new(caps.experimental).decode<T>()?)
+}
+
+/// Decode initializationOptions in an initialize hook. Omitted and null options
+/// are None. A mismatch becomes an InvalidParams rejection naming the field.
+pub fn Settings.checked_options<T: std.Json>(settings: Settings) -> Result<Option<T>, InitializeError> from {} {
+    match try settings.options<T>() {
+        .Ok(options) => .Ok(options),
+        .Err(bad) => {
+            let message = if bad.field is .Some(name) {
+                if bad.found is .Missing {
+                    "Missing initialization option '$name'"
+                } else {
+                    "Invalid initialization option '$name': expected ${bad.expected}"
+                }
+            } else {
+                "Invalid initialization options: expected ${bad.expected}"
+            }
+            .Err(InitializeError { message, code: INVALID_PARAMS })
+        },
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct RetryData { retry: bool }
+
+priv fn encode_hook_error(id: jsonrpc.Id, code: i32, message: str, fallback: str, data: Option<str>,
+    mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let text = if message.is_empty() { fallback.clone() } else { message.clone() }
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: text, data: data.clone() }, mut out)
+    if out.len() - start > MAX_MESSAGE_BYTES {
+        out.truncate(start)
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Lifecycle error exceeds maximum message size", mut out)
+    }
+}
+
+// Let the service judge the offered settings before the session keeps any of
+// them. Returns None after writing a rejection.
+priv fn run_initialize<S: std.Storable>(mut server: Server<S>, settings: Settings, encoding: Encoding,
+    id: jsonrpc.Id, mut out: std.bytes.Bytes) -> Option<InitializeReply> from {} {
+    let reply = InitializeReply { server_info: server.handlers.server_info.clone() }
+    let .Some(callback) = server.handlers.initialize else { return .Some(reply) }
+    let workspace = workspace_view(server.documents, settings, encoding)
+    if callback(mut server.service, workspace, mut reply) is .Err(error) {
+        let data: Option<str> = if error.retry is .Some(retry) {
+            .Some(std.json.encode(RetryData { retry }))
+        } else { .None }
+        encode_hook_error(id, error.code, error.message, "Initialization failed", data, mut out)
+        return .None
+    }
+    .Some(reply)
+}
+
+// Experimental data comes from application encoders. The typed encoder would
+// silently turn broken JSON into null, so refuse to start a session instead.
+priv fn encode_initialize(id: jsonrpc.Id, move result: InitializeResult, move reply: InitializeReply,
+    mut out: std.bytes.Bytes) -> bool {
+    let start = out.len()
+    if reply.experimental.is_empty() || (complete_json(reply.experimental) ?? false) {
+        result.server_info = move reply.server_info
+        result.capabilities.experimental = move reply.experimental
+        jsonrpc.encode_result_into(id, result, mut out)
+        if out.len() - start <= MAX_MESSAGE_BYTES { return true }
+        out.truncate(start)
+    }
+    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid initialization result", mut out)
+    false
+}
+
+// The caller has already entered Shutdown. Cleanup runs once and still sees
+// the final settings and every open document.
+priv fn run_shutdown<S: std.Storable>(mut server: Server<S>, id: jsonrpc.Id, mut out: std.bytes.Bytes,
+    mut client: Client) {
+    if server.handlers.shutdown is .Some(callback) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding)
+        if callback(mut server.service, workspace, mut client) is .Err(error) {
+            encode_hook_error(id, error.code, error.message, "Shutdown failed", .None, mut out)
+            return
+        }
+    }
+    jsonrpc.encode_result_null_into(id, mut out)
+}

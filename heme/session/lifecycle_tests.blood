@@ -1,0 +1,244 @@
+namespace heme
+
+@derive(std.Json)
+priv struct GateOptions {
+    limit: u64
+    @std.Json(omit_empty: true) mode: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct GateExperimental { limit: u64 }
+
+priv struct Gate {
+    limit: u64 = 0
+    starts: u64 = 0
+    ready: u64 = 0
+    stops: u64 = 0
+    open: u64 = 0
+    root: Option<str> = .None
+    seen: str = ""
+}
+
+priv fn start_gate(mut gate: Gate, workspace: Workspace, mut reply: InitializeReply) -> Result<(), InitializeError> {
+    gate.starts += 1
+    gate.seen = workspace.encoding.name().clone()
+    assert workspace.documents.len() == 0
+    let options = workspace.settings.checked_options<GateOptions>()? ?? GateOptions { limit: 1 }
+    if options.mode == .Some("offline") {
+        return .Err(InitializeError { message: "License server unavailable", retry: .Some(true) })
+    }
+    if options.mode == .Some("banned") {
+        return .Err(InitializeError { message: "", code: 77, retry: .Some(false) })
+    }
+    if options.limit == 0 { return .Err(InitializeError { message: "limit must be positive" }) }
+    gate.limit = options.limit
+    if options.limit > 1 {
+        reply.set_experimental(GateExperimental { limit: options.limit })
+        reply.server_info = .Some(ServerInfo { name: "Gate", version: .Some("2") })
+    }
+    .Ok(())
+}
+
+priv fn gate_ready(mut gate: Gate, _workspace: Workspace, mut _client: Client) { gate.ready += 1 }
+
+priv fn stop_gate(mut gate: Gate, workspace: Workspace, mut client: Client) -> Result<(), ShutdownError> {
+    gate.stops += 1
+    gate.open = workspace.documents.len()
+    gate.root = workspace.settings.root_uri.clone()
+    client.log_message(.Info, "cleanup")
+    if gate.limit == 13 { return .Err(ShutdownError { message: "Could not flush the index" }) }
+    if gate.limit == 14 { return .Err(ShutdownError { message: "", code: 9 }) }
+    .Ok(())
+}
+
+priv fn gate_server() -> Server<Gate> {
+    Server.new(move Gate {}, server_info: .Some(ServerInfo { name: "Gate" }), initialize: .Some(start_gate),
+        initialized: .Some(gate_ready), shutdown: .Some(stop_gate))
+}
+
+// Give the whole request a string id and options supplied as raw JSON.
+priv fn init_with(options: str) -> str {
+    INIT.replace(r#""capabilities":{}"#,
+        r#""capabilities":{"general":{"positionEncodings":["utf-8"]}},"rootUri":"file:///w","initializationOptions":OPTIONS"#
+            .replace("OPTIONS", options))
+}
+
+priv const GATE_CAPS: str = r#""textDocumentSync":{"openClose":true,"change":2},"positionEncoding":"utf-8""#
+
+test "an unset lifecycle hook leaves the exact default exchange unchanged" {
+    let s = Server.new(move Gate {}, server_info: .Some(ServerInfo { name: "Gate" }))
+    let init = s.handle(init_with(r#"{"limit":0}"#))?
+    assert init.len() == 1
+    assert init[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"capabilities":{CAPS},"serverInfo":{"name":"Gate"}},"id":"1"}"#
+        .replace("CAPS", GATE_CAPS)
+    let stop = s.handle(STOP)?
+    assert stop.len() == 1 && stop[0].to_str()? == r#"{"jsonrpc":"2.0","result":null,"id":2}"#
+    assert s.service.starts == 0 && s.service.stops == 0
+}
+
+test "an initialize hook can extend the exact result without replacing inferred capabilities" {
+    let s = gate_server()
+    let init = s.handle(init_with(r#"{"limit":5}"#))?
+    assert init.len() == 1
+    assert init[0].to_str()? == r#"{"jsonrpc":"2.0","result":{"capabilities":{CAPS,"experimental":{"limit":5}},"serverInfo":{"name":"Gate","version":"2"}},"id":"1"}"#
+        .replace("CAPS", GATE_CAPS)
+    assert s.service.limit == 5 && s.service.seen == "utf-8" && s.service.ready == 0
+    assert error_code(s.handle(INIT)?)? == -32600
+    assert s.service.starts == 1
+    assert s.handle(READY)?.is_empty()
+    assert s.service.ready == 1
+    // Omitted and null options are both absent.
+    for request in [INIT.clone(), init_with("null")] {
+        let plain = gate_server()
+        let reply = plain.handle(request)?
+        assert !reply[0].to_str()?.contains("experimental")
+        assert plain.service.limit == 1
+    }
+}
+
+test "a rejected initialize reports an exact error and commits nothing before a retry" {
+    let s = gate_server()
+    let cases = [
+        (r#"{"limit":1,"mode":"offline"}"#,
+            r#"{"code":-32803,"message":"License server unavailable","data":{"retry":true}}"#),
+        (r#"{"limit":1,"mode":"banned"}"#, r#"{"code":77,"message":"Initialization failed","data":{"retry":false}}"#),
+        (r#"{"limit":0}"#, r#"{"code":-32803,"message":"limit must be positive"}"#),
+        (r#"{}"#, r#"{"code":-32602,"message":"Missing initialization option 'limit'"}"#),
+    ]
+    for (options, expected) in cases {
+        let reply = s.handle(init_with(options))?
+        assert reply.len() == 1
+        assert reply[0].to_str()? == r#"{"jsonrpc":"2.0","error":ERROR,"id":"1"}"#.replace("ERROR", expected)
+        let kept = s.workspace()
+        assert kept.settings.root_uri.is_none() && kept.encoding == Encoding.Utf16
+        assert kept.settings.options<GateOptions>()?.is_none()
+        // The server is still waiting for initialize.
+        assert s.handle(READY)?.is_empty()
+        assert s.handle(OPEN)?.is_empty()
+        assert s.documents().len() == 0
+        assert error_code(s.handle(HOVER)?)? == -32002
+        assert error_code(s.handle(STOP)?)? == -32002
+    }
+    for options in [r#"{"limit":"many"}"#, r#"{"limit":-1}"#, "7", "[]"] {
+        let reply = s.handle(init_with(options))?
+        assert error_code(reply)? == -32602
+        assert reply[0].to_str()?.contains("nitialization option")
+    }
+    assert s.service.starts == 8 && s.service.limit == 0 && s.service.ready == 0 && s.service.stops == 0
+    assert s.handle(init_with(r#"{"limit":3}"#))?[0].to_str()?.contains(r#""experimental":{"limit":3}"#)
+    assert s.workspace().settings.root_uri == .Some("file:///w") && s.workspace().encoding == Encoding.Utf8
+    assert s.handle(READY)?.is_empty()
+    assert s.handle(OPEN)?.is_empty()
+    assert s.documents().len() == 1 && s.service.ready == 1
+}
+
+test "malformed initialize requests never reach the hook" {
+    let s = gate_server()
+    for bad in [
+        INIT.replace(r#""capabilities":{}"#, r#""capabilities":4"#),
+        INIT.replace(r#""capabilities":{}"#, ""),
+        INIT.replace(r#""capabilities":{}"#, r#""capabilities":{},"rootUri":4"#)
+    ] {
+        assert error_code(s.handle(bad)?)? == -32602
+    }
+    assert s.handle(INIT.replace(r#""id":"1","#, ""))?.is_empty()
+    assert s.service.starts == 0
+    assert s.handle(EXIT)?.is_empty()
+    assert s.exit_code() == .Some(1) && s.service.stops == 0
+}
+
+test "shutdown cleanup sees open documents and settings before its exact reply" {
+    let s = gate_server()
+    let _ = s.handle(init_with(r#"{"limit":2}"#))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///b"))?
+    let stop = s.handle(STOP)?
+    assert stop.len() == 2
+    assert stop[0].to_str()? == r#"{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"cleanup"}}"#
+    assert stop[1].to_str()? == r#"{"jsonrpc":"2.0","result":null,"id":2}"#
+    assert s.service.stops == 1 && s.service.open == 2 && s.service.root == .Some("file:///w")
+    assert error_code(s.handle(STOP)?)? == -32600
+    assert s.service.stops == 1
+    let _ = s.handle(EXIT)?
+    assert s.exit_code() == .Some(0)
+}
+
+test "failed cleanup reports an exact error once and still ends the session" {
+    for (limit, expected) in [
+        ("13", r#"{"code":-32803,"message":"Could not flush the index"}"#),
+        ("14", r#"{"code":9,"message":"Shutdown failed"}"#),
+    ] {
+        let s = gate_server()
+        let _ = s.handle(init_with(r#"{"limit":N}"#.replace("N", limit)))?
+        let _ = s.handle(READY)?
+        let stop = s.handle(STOP)?
+        assert stop.len() == 2
+        assert stop[1].to_str()? == r#"{"jsonrpc":"2.0","error":ERROR,"id":2}"#.replace("ERROR", expected)
+        assert error_code(s.handle(STOP)?)? == -32600
+        assert error_code(s.handle(HOVER)?)? == -32600
+        assert s.handle(OPEN)?.is_empty()
+        assert s.service.stops == 1 && s.documents().len() == 0
+        assert s.handle(EXIT)?.is_empty()
+        assert s.exit_code() == .Some(0)
+    }
+}
+
+test "cleanup runs before initialized but not on refused shutdowns or an abrupt exit" {
+    let early = gate_server()
+    let _ = early.handle(INIT)?
+    assert early.handle(STOP)?.len() == 2
+    assert early.service.stops == 1 && early.service.ready == 0 && early.service.open == 0
+    let abrupt = gate_server()
+    let _ = abrupt.handle(INIT)?
+    let _ = abrupt.handle(READY)?
+    let envelope = r#"{"jsonrpc":"2.0","method":"shutdown","id":1,"params":null,"params":{}}"#
+    assert error_code(abrupt.handle(envelope)?)? == -32600
+    assert abrupt.handle(r#"{"jsonrpc":"2.0","method":"shutdown"}"#)?.is_empty()
+    let _ = abrupt.handle(EXIT)?
+    assert abrupt.exit_code() == .Some(1) && abrupt.service.stops == 0
+}
+
+// A faulty application encoder must not reach the wire.
+@derive(Copy)
+priv struct Broken {}
+
+impl std.Json for Broken {
+    fn to_json(_x: Self, mut out: [u8], mut at: u64) {
+        let text = "{oops"
+        for i in 0..text.len() {
+            if at < out.len() { out[at] = text.byte(i) }
+            at += 1
+        }
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> Broken fails { std.json.Bad } { Broken {} }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> Broken fails { std.json.Bad } { Broken {} }
+    fn absent() -> Broken fails { std.json.Bad } { Broken {} }
+}
+
+priv fn start_broken(mut gate: Gate, _workspace: Workspace, mut reply: InitializeReply) -> Result<(), InitializeError> {
+    gate.starts += 1
+    if gate.starts == 1 { reply.set_experimental(Broken {}) }
+    .Ok(())
+}
+
+test "unencodable experimental data is an internal error that leaves initialize available" {
+    let s = Server.new(move Gate {}, initialize: .Some(start_broken))
+    let bad = s.handle(init_with("null"))?
+    assert bad.len() == 1
+    assert bad[0].to_str()? == r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Invalid initialization result"},"id":"1"}"#
+    assert s.workspace().settings.root_uri.is_none()
+    assert s.handle(INIT)?[0].to_str()?.contains(r#""result":"#)
+}
+
+priv fn refuse_loudly(mut _gate: Gate, _workspace: Workspace, mut _reply: InitializeReply)
+    -> Result<(), InitializeError> {
+    .Err(InitializeError { message: "x".repeat(MAX_MESSAGE_BYTES) })
+}
+
+@tag("native")
+test "an oversized hook error is replaced by a bounded one" {
+    let s = Server.new(move Gate {}, initialize: .Some(refuse_loudly))
+    let reply = s.handle(INIT)?
+    assert reply.len() == 1 && reply[0].len() < 200 && error_code(reply)? == -32603
+}
