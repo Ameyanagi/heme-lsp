@@ -61,7 +61,7 @@ Source mutations of [the queue](../heme/execution/execution.blood) check the rec
 blood test --frozen -k 'a running cancellation with a reused id'
 ```
 
-Blood must decide every history within 200,000 configurations. An exhausted budget fails the test.
+Blood must decide every history within 200,000 configurations. An exhausted budget fails the test. For a history that should pass, Blood can use up to 32 replays to simplify an unexpected counterexample. The negative controls already supply a specific fault. They run the same search and require a linearizability violation, then skip the extra replays that would minimize that expected failure.
 
 ## Limits
 
