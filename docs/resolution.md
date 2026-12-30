@@ -28,7 +28,7 @@ priv fn describe(mut _state: Index, _ctx: heme.Context, item: heme.CompletionIte
 }
 ```
 
-Set `completion: .Some(complete)` and `resolve_completion: .Some(describe)` in `Handlers<Index>`. A resolver can return `detail`, `documentation`, `markdown`, `additional_edits` and `command`. See [rich completion items](completion.md) for their fallbacks. Its return type has no label, filter, order or primary edit because the protocol forbids changing them. An omitted property keeps its current value. `.Empty` returns the whole item unchanged.
+Set `completion: .Some(complete)` and `resolve_completion: .Some(describe)` in `Handlers<Index>`. A resolver can return `detail`, `documentation`, `markdown`, `additional_edits` and `command`. See [rich completion items](completion.md) for their fallbacks. Its return type has no label, filter, order or primary edit because the protocol forbids changing them. An omitted property keeps its current value. A nonempty `additional_edits` replaces the edits offered earlier, which the resolver receives in `item.additional_edits`. Include them again if they still apply. `.Empty` returns the whole item unchanged.
 
 Additional edits change other parts of the same document, for example to add an import. They must use exact positions, and must not overlap or share a start with each other or with `text_edit`. Without a `text_edit`, only the editor knows the primary range, so Heme checks just the additional edits. These rules also apply to `additional_edits` in an immediate item.
 
@@ -56,13 +56,13 @@ A resolve request does not name its document. Heme wraps provider data with the 
 | Response | Cause |
 | --- | --- |
 | `-32801` | The original document changed, closed or was reopened, or an action's edit target is stale |
-| `-32602` | A field is missing, duplicated, malformed or different from the offer, or the data did not come from this feature |
+| `-32602` | A field is missing, duplicated, malformed or different from the offer, the returned additional edits are not valid for the document, or the data did not come from this feature |
 | `-32803` | A deferred action is no longer available |
 | `-32603` | The resolver returned an invalid edit |
 
 An entry without data is returned byte for byte. Resolved responses keep unknown properties and data byte for byte too.
 
-The checksum detects stale, mixed-up and altered fields. It is **not a signature**, because a client can compute it. Detail, documentation, diagnostics and the preferred flag are not covered. Treat decoded data as untrusted input, and check it against `ctx.document`. Never use it to authorize access to a file or another resource.
+The checksum detects stale, mixed-up and altered fields. It is **not a signature**, because a client can compute it. Detail, documentation, additional edits, diagnostics and the preferred flag are not covered. Heme checks returned additional edits against the document before calling the resolver. Treat decoded data as untrusted input, and check it against `ctx.document`. Never use it to authorize access to a file or another resource.
 
 Any later edit makes an offer stale, including typing that an editor uses to filter an open completion list. Set `is_incomplete: true` if documentation must remain available while the user types. The editor then asks for a new list.
 
