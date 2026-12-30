@@ -103,6 +103,21 @@ Run the public protocol models with `blood test --frozen --tag model`. The lifec
 
 This is exhaustive for the declared abstraction. It does not prove arbitrary handlers correct, cover all JSON values or establish real transport liveness. Keep differential, native and editor tests alongside it. When introducing a new lifecycle event, update the model, negative example and graph counts together after reviewing the newly reachable behavior.
 
+## Compare semantic token edits with a reference editor
+
+Run `blood test -k 'semantic splice replay'` to [test semantic token edits](../heme/features/semantic_splice_tests.blood).
+Blood's `verify.check_compare` draws 512 batches using a fixed seed.
+Heme sorts the edits once. The reference editor visits every gap in the
+original integer array and scans all edits there. They must reject the same
+inputs or compute the same array. The reference also applies the outgoing
+edits and checks that no two start at the same index.
+
+The test requires `.Sampled` with every trial accepted. It then bypasses
+the grouping step and requires `verify.breaks` to find a difference.
+Blood shrinks a disagreement and prints a replay token on failure. These
+samples exercise edit arithmetic, including edits inside a token. They
+do not count toward graph coverage or validate document positions.
+
 ## When two lines look the same to the model
 
 The [edit refinement](../verification/refinement_tests.blood) describes two lines. Each can be empty or contain text. The four abstract states have eleven possible edits each. A shortest path to a non-empty line inserts `a`. A bug limited to the line break after an emoji could pass all 44 of those checks.

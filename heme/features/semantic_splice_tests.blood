@@ -1,0 +1,102 @@
+namespace heme
+
+// Compare the sort-and-splice implementation with a simple editor that
+// looks for every edit at every gap in the original array. A trial checks
+// the integer splice protocol, independent of legends and document text.
+@derive(Show)
+priv struct SpliceTrial {
+    base: Vec<u64>
+    edits: Vec<SemanticTokensEdit>
+}
+
+@derive(Eq, Show)
+priv struct SpliceResult {
+    data: Option<Vec<u64>> = .None
+    wire_ok: bool = true
+}
+
+priv fn draw_splices(mut t: std.Tape) -> SpliceTrial from {} {
+    let size = 5 * t.pick(6)
+    let sample = SpliceTrial { base: [], edits: [] }
+    for i in 0..size { sample.base.push(i) }
+    // Valid insert groups, replacements within a token, and malformed
+    // multi-edit inputs all need to occur frequently enough to shrink.
+    let mode = t.pick(4)
+    for _ in 0..(1 + t.pick(6)) {
+        let start = t.pick(size + 1)
+        if mode == 0 {
+            for _ in 0..5 {
+                sample.edits.push(SemanticTokensEdit { start, delete_count: 0, data: [t.pick(32)] })
+            }
+            continue
+        }
+        let count = t.pick(std.num.min(5, size - start + 1))
+        let edit = SemanticTokensEdit { start, delete_count: count }
+        for _ in 0..count { edit.data.push(t.pick(32)) }
+        if mode == 2 { edit.data.push(t.pick(32)) }
+        if mode == 3 {
+            match t.pick(5) {
+                0 => edit.start = std.u64.MAX,
+                1 => edit.delete_count = std.u64.MAX,
+                2 => edit.data.push(2147483648),
+                3 => sample.base.push(0),
+                _ => (),
+            }
+        }
+        sample.edits.push(move edit)
+    }
+    sample
+}
+
+priv fn at_gaps(base: [u64], edits: [SemanticTokensEdit]) -> Option<Vec<u64>> from {} {
+    if base.len() % 5 != 0 { return .None }
+    for e in edits { if e.start > base.len() { return .None } }
+    let result: Vec<u64> = []
+    let deleted_until: u64 = 0
+    for i in 0..(base.len() + 1) {
+        for edit in edits {
+            if edit.start != i { continue }
+            if i < deleted_until || edit.delete_count > base.len() - i { return .None }
+            for value in edit.data {
+                if value >= 2147483648 { return .None }
+                result.push(value)
+            }
+            deleted_until = i + edit.delete_count
+        }
+        if i < base.len() && i >= deleted_until { result.push(base[i]) }
+    }
+    if result.len() % 5 != 0 { return .None }
+    .Some(move result)
+}
+
+priv fn reference_splices(x: SpliceTrial) -> SpliceResult from {} {
+    SpliceResult { data: at_gaps(x.base, x.edits) }
+}
+
+priv fn send_splices(x: SpliceTrial, merge: bool) -> SpliceResult from {} {
+    let base = SemanticTokens { data: x.base.clone() }
+    let delta = SemanticTokensDelta { edits: x.edits.clone() }
+    let order: Vec<u64> = []
+    let .Some(applied) = replay_token_edits(delta, base, mut order) else { return SpliceResult {} }
+    let wire = if merge { unique_delta_starts(move delta, order) } else { move delta }
+    let seen = Set.new<u64>()
+    let unique = for edit in wire.edits {
+        if !seen.insert(edit.start) { break false }
+    } else { true }
+    let data = Option.Some(move applied.data)
+    let wire_ok = unique && at_gaps(x.base, wire.edits) == data
+    SpliceResult { data, wire_ok }
+}
+
+test "semantic splice replay and wire normalization agree with an independent gap scan" {
+    let options = verify.TrialOptions { name: "semantic-splices", seed: 721, trials: 512 }
+    let checked = verify.check_compare<SpliceTrial, SpliceResult>(options, draw_splices,
+        { x: SpliceTrial => send_splices(x, true) }, reference_splices)
+    checked.assert_ok()
+    assert checked is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+
+    // Passing tied starts through unchanged must produce a real disagreement.
+    let fault = verify.check_compare<SpliceTrial, SpliceResult>(options, draw_splices,
+        { x: SpliceTrial => send_splices(x, false) }, reference_splices)
+    verify.breaks("unstable editor order", fault, .{ kind: .Some(.DiffDiverge) }).assert_caught()
+}
