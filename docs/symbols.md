@@ -54,6 +54,8 @@ An unlisted newer kind gets the same replacement. An unlisted kind from the orig
 
 Always return a tree. An editor without `hierarchicalDocumentSymbolSupport` receives `SymbolInformation[]` in depth-first order. Each location is the symbol's `selection_range`, and `containerName` is the parent's name. The flat form has no `detail`.
 
+Heme validates every `DocumentSymbol` `range` and `selection_range` endpoint at every depth against the immutable document snapshot used by the provider, across serial handlers, inline reads and worker reads, for both hierarchical and flat output, and before emitting any partial result batch. Endpoints must fall on exact scalar boundaries in the negotiated position encoding (`utf-8`, `utf-16` or `utf-32`), stay within each line excluding line terminators such as CRLF and within valid LSP coordinate bounds, and respect `range` containing `selection_range`. Empty ranges at valid positions (including `(0, 0)..(0, 0)` on an empty document) are allowed. Any invalid endpoint rejects the whole request with an internal error and sends no partial results.
+
 ## Label
 
 An editor may show several outlines for one document. `document_symbol_label` names yours. Heme advertises it only to an editor with `labelSupport`, and other editors see `documentSymbolProvider: true`. With [work-done progress](work-done.md), the options combine.

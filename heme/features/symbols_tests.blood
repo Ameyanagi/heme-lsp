@@ -6,7 +6,7 @@ priv fn symbols_span(line: u64, end: u64) -> Range {
 
 priv fn symbols_entry(name: str, tags: Vec<SymbolTag>) -> DocumentSymbol {
     DocumentSymbol {
-        name: name.clone(), kind: .Struct, range: symbols_span(0, 5), selection_range: symbols_span(0, 1), tags: tags.clone()
+        name: name.clone(), kind: .Struct, range: symbols_span(0, 4), selection_range: symbols_span(0, 1), tags: tags.clone()
     }
 }
 
@@ -243,5 +243,408 @@ test "workspace symbol batches follow every eager range and stay empty after an 
     for query in ["lost", " "] {
         let s = symbols_index(1, "{}")?
         assert project_test_error(s.handle(project_test_request("workspace/symbol", params.replace("\"q\"", "\"$query\"")))?)? != 0
+    }
+}
+
+priv struct SymbolBox {
+    items: Vec<DocumentSymbol> = []
+}
+
+priv fn symbol_box_outline(mut state: SymbolBox, _ctx: Context, mut _client: Client) -> Answer<Vec<DocumentSymbol>> {
+    .Value(std.mem.replace(mut state.items, move []))
+}
+
+priv fn symbol_box_ask(encoding: Encoding, hierarchical: bool, batch: u64, text: str,
+    move items: Vec<DocumentSymbol>, request: str) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    let handlers = Handlers<SymbolBox> {
+        document_symbols: .Some(symbol_box_outline)
+        document_symbol_batch_size: batch
+    }
+    let s = Server.new(move SymbolBox { items: move items }, move handlers)
+    let hier = if hierarchical { "true" } else { "false" }
+    let caps = r#"{"general":{"positionEncodings":["ENC"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":HIER}}}"#
+        .replace("ENC", encoding.name()).replace("HIER", hier)
+    let _ = s.handle(INIT.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","version":1,"text":TEXT,"languageId":"test"}}}"#
+        .replace("TEXT", std.json.encode(text))
+    let _ = s.handle(open)?
+    s.handle(request)?
+}
+
+priv fn symbol_item(name: str, range: Range, selection_range: Range, move children: Vec<DocumentSymbol> = []) -> DocumentSymbol {
+    DocumentSymbol { name: name.clone(), kind: .Function, range, selection_range, children: move children }
+}
+
+priv fn symbol_range(sl: u64, sc: u64, el: u64, ec: u64) -> Range {
+    Range { start: Position { line: sl, character: sc }, end: Position { line: el, character: ec } }
+}
+
+test "document symbols reject out-of-bounds, negative, CRLF and split scalar ranges in every encoding" {
+    let text = "aé水🔬b\r\ncd\r\n"
+    let ok_sel = symbol_range(0, 0, 0, 1)
+    let bad_utf8: Vec<(Range, Range)> = [
+        // Split 2-byte, 3-byte, and 4-byte UTF-8 scalars in range or selection.
+        (symbol_range(0, 2, 0, 3), symbol_range(0, 2, 0, 3)),
+        (symbol_range(0, 4, 0, 6), symbol_range(0, 4, 0, 6)),
+        (symbol_range(0, 7, 0, 10), symbol_range(0, 7, 0, 10)),
+        (symbol_range(0, 0, 0, 2), ok_sel),
+        (symbol_range(0, 0, 0, 5), ok_sel),
+        (symbol_range(0, 0, 0, 9), ok_sel),
+        (symbol_range(0, 0, 0, 11), symbol_range(0, 8, 0, 10)),
+        (symbol_range(0, 0, 0, 11), symbol_range(0, 0, 0, 4)),
+        (symbol_range(0, 0, 0, 11), symbol_range(0, 7, 0, 7)),
+        // CRLF terminator and out-of-bounds columns/lines (including valid selection inside invalid range).
+        (symbol_range(0, 0, 0, 12), ok_sel),
+        (symbol_range(0, 0, 0, 13), ok_sel),
+        (symbol_range(1, 0, 1, 3), symbol_range(1, 0, 1, 2)),
+        (symbol_range(2, 0, 2, 1), symbol_range(2, 0, 2, 0)),
+        (symbol_range(0, 0, 3, 0), ok_sel),
+        (symbol_range(3, 0, 3, 0), symbol_range(3, 0, 3, 0)),
+        // Wrapped negative / > i32::MAX coordinates.
+        (symbol_range(0, 0, 0, 2147483648), ok_sel),
+        (symbol_range(0, 0, 2147483648, 0), ok_sel),
+        (symbol_range(0, 0, 0, std.u64.MAX), ok_sel),
+        (symbol_range(0, 0, std.u64.MAX, 0), ok_sel),
+    ]
+    let bad_utf16: Vec<(Range, Range)> = [
+        // Split UTF-16 surrogate pair for '🔬' at column 4.
+        (symbol_range(0, 4, 0, 6), symbol_range(0, 4, 0, 6)),
+        (symbol_range(0, 0, 0, 4), ok_sel),
+        (symbol_range(0, 0, 0, 6), symbol_range(0, 4, 0, 5)),
+        (symbol_range(0, 0, 0, 6), symbol_range(0, 0, 0, 4)),
+        (symbol_range(0, 0, 0, 6), symbol_range(0, 4, 0, 4)),
+        // CRLF terminator and out-of-bounds columns/lines.
+        (symbol_range(0, 0, 0, 7), ok_sel),
+        (symbol_range(0, 0, 0, 8), ok_sel),
+        (symbol_range(1, 0, 1, 3), symbol_range(1, 0, 1, 2)),
+        (symbol_range(2, 0, 2, 1), symbol_range(2, 0, 2, 0)),
+        (symbol_range(0, 0, 3, 0), ok_sel),
+        (symbol_range(0, 0, 0, std.u64.MAX), ok_sel),
+    ]
+    let bad_utf32: Vec<(Range, Range)> = [
+        // Column 6 is valid in UTF-16 for "aé水🔬b", but out of bounds in UTF-32 (5 scalars).
+        (symbol_range(0, 0, 0, 6), ok_sel),
+        (symbol_range(0, 5, 0, 6), symbol_range(0, 5, 0, 5)),
+        (symbol_range(1, 0, 1, 3), symbol_range(1, 0, 1, 2)),
+        (symbol_range(2, 0, 2, 1), symbol_range(2, 0, 2, 0)),
+        (symbol_range(3, 0, 3, 0), symbol_range(3, 0, 3, 0)),
+        (symbol_range(0, 0, 2147483648, 0), ok_sel),
+    ]
+    for hierarchical in [true, false] {
+        for pair in bad_utf8 {
+            let replies = symbol_box_ask(.Utf8, hierarchical, 0, text, [symbol_item("bad", pair.0, pair.1)], SYMBOLS)?
+            assert replies.len() == 1 && error_code(replies)? == -32603
+        }
+        for pair in bad_utf16 {
+            let replies = symbol_box_ask(.Utf16, hierarchical, 0, text, [symbol_item("bad", pair.0, pair.1)], SYMBOLS)?
+            assert replies.len() == 1 && error_code(replies)? == -32603
+        }
+        for pair in bad_utf32 {
+            let replies = symbol_box_ask(.Utf32, hierarchical, 0, text, [symbol_item("bad", pair.0, pair.1)], SYMBOLS)?
+            assert replies.len() == 1 && error_code(replies)? == -32603
+        }
+        // Invalid nested child range under a valid parent must fail in both hierarchical and flat output.
+        let nested = symbol_item("root", symbol_range(0, 0, 2, 0), ok_sel, [
+            symbol_item("good", symbol_range(0, 0, 0, 3), symbol_range(0, 0, 0, 1)),
+            symbol_item("bad_child", symbol_range(0, 3, 0, 4), symbol_range(0, 3, 0, 4)),
+        ])
+        let replies = symbol_box_ask(.Utf16, hierarchical, 0, text, [move nested], SYMBOLS)?
+        assert replies.len() == 1 && error_code(replies)? == -32603
+    }
+}
+
+test "a later invalid document symbol or child range prevents every partial result batch" {
+    let text = "ab🔬\r\ncd\r\n"
+    let good1 = symbol_range(0, 0, 0, 1)
+    let good2 = symbol_range(0, 1, 0, 2)
+    let good3 = symbol_range(0, 2, 0, 4)
+    for hierarchical in [true, false] {
+        // Positive control: valid symbols stream in batches and end with an empty array.
+        let ok = symbol_box_ask(.Utf16, hierarchical, 1, text, [
+            symbol_item("a", good1, good1), symbol_item("b", good2, good2), symbol_item("c", good3, good3)
+        ], SYMBOLS_STREAM)?
+        assert ok.len() == 4
+        assert std.json.Cursor.new(ok[3]).field("result")?.raw()?.to_str()? == "[]"
+
+        // Later top-level invalid symbol (mid-surrogate column 3) sends zero partial notifications.
+        let bad_tail = symbol_box_ask(.Utf16, hierarchical, 1, text, [
+            symbol_item("a", good1, good1),
+            symbol_item("b", good2, good2),
+            symbol_item("c", symbol_range(0, 0, 0, 3), good1),
+        ], SYMBOLS_STREAM)?
+        assert bad_tail.len() == 1 && error_code(bad_tail)? == -32603
+
+        // Later nested child invalid range (CRLF column 3 on line 1) sends zero partial notifications.
+        let parent = symbol_item("p", symbol_range(0, 0, 1, 2), good1, [
+            symbol_item("ok_child", good2, good2),
+            symbol_item("bad_child", symbol_range(1, 0, 1, 3), symbol_range(1, 0, 1, 2)),
+        ])
+        let bad_child = symbol_box_ask(.Utf16, hierarchical, 1, text, [
+            symbol_item("a", good1, good1), move parent
+        ], SYMBOLS_STREAM)?
+        assert bad_child.len() == 1 && error_code(bad_child)? == -32603
+
+        // Unordered tree with a later out-of-bounds symbol exercises the sort+sweep fallback without partial output.
+        let bad_unordered = symbol_box_ask(.Utf16, hierarchical, 1, text, [
+            symbol_item("late", symbol_range(1, 0, 1, 2), symbol_range(1, 0, 1, 1)),
+            symbol_item("early_bad", symbol_range(0, 0, 0, 5), good1),
+        ], SYMBOLS_STREAM)?
+        assert bad_unordered.len() == 1 && error_code(bad_unordered)? == -32603
+    }
+}
+
+test "document symbols preserve empty answers, empty documents and empty ranges at valid boundaries" {
+    let origin = symbol_range(0, 0, 0, 0)
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        for hierarchical in [true, false] {
+            // Empty document accepts (0,0)..(0,0) and rejects (0,0)..(0,1) and (0,0)..(1,0).
+            let ok_empty = symbol_box_ask(encoding, hierarchical, 0, "", [symbol_item("empty", origin, origin)], SYMBOLS)?
+            assert ok_empty.len() == 1 && std.json.Cursor.new(ok_empty[0]).field("result")?.index(0)?.field("name")?.as_str()? == "empty"
+            for bad in [symbol_range(0, 0, 0, 1), symbol_range(0, 0, 1, 0)] {
+                let err = symbol_box_ask(encoding, hierarchical, 0, "", [symbol_item("bad", bad, origin)], SYMBOLS)?
+                assert err.len() == 1 && error_code(err)? == -32603
+            }
+
+            // Empty ranges and empty selections at valid boundaries, empty intermediate lines and trailing CRLF line.
+            let text = "a🔬\r\n\nb\r\n"
+            let line0_end: u64 = match encoding { .Utf8 => 5, .Utf16 => 3, .Utf32 => 2 }
+            let end0 = symbol_range(0, line0_end, 0, line0_end)
+            let mid_empty = symbol_range(1, 0, 1, 0)
+            let tail_empty = symbol_range(3, 0, 3, 0)
+            let items: Vec<DocumentSymbol> = [
+                symbol_item("at_start", origin, origin),
+                symbol_item("sel_start", symbol_range(0, 0, 0, line0_end), origin),
+                symbol_item("sel_end", symbol_range(0, 0, 0, line0_end), end0),
+                symbol_item("at_end0", end0, end0),
+                symbol_item("blank_line", mid_empty, mid_empty),
+                symbol_item("after_crlf", tail_empty, tail_empty),
+            ]
+            let replies = symbol_box_ask(encoding, hierarchical, 0, text, move items, SYMBOLS)?
+            assert replies.len() == 1 && std.json.Cursor.new(replies[0]).field("result")?.index(5)?.field("name")?.as_str()? == "after_crlf"
+        }
+    }
+}
+
+priv fn common_provider_outline(mut _s: Index, ctx: Context, mut _client: Client) -> Answer<Vec<DocumentSymbol>> {
+    let doc = ctx.document
+    let cursor = doc.positions()
+    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let .Some(name) = doc.line_range(0, 3, "fn aé".len()) else { return .Empty }
+    let line1_start = doc.line_start(1) ?? 0
+    let .Some(body) = cursor.range(line1_start + 2, line1_start + 2 + "水🔬".len()) else { return .Empty }
+    let .Some(tail) = doc.line_range(3, 0, 0) else { return .Empty }
+    .Value([
+        DocumentSymbol {
+            name: "aé", kind: .Function, range: whole, selection_range: name
+            children: [DocumentSymbol { name: "水🔬", kind: .Variable, range: body, selection_range: body }]
+        },
+        DocumentSymbol { name: "eof", kind: .Null, range: tail, selection_range: tail },
+    ])
+}
+
+test "common document symbol providers succeed across encodings, CRLF, shapes and batches" {
+    let text = "fn aé() {\r\n  水🔬\r\n}\r\n"
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let expect_name_end: u64 = match encoding { .Utf8 => 6, .Utf16 => 5, .Utf32 => 5 }
+        let expect_body_end: u64 = match encoding { .Utf8 => 9, .Utf16 => 5, .Utf32 => 4 }
+        // Modern (hierarchical) via TestClient
+        let modern = TestClient.with_options(
+            Server.new(move Index {}, move Handlers<Index> { document_symbols: .Some(common_provider_outline) }),
+            move TestOptions { profile: .Modern, encoding }
+        )?
+        modern.open("file:///a", "test", text)?
+        let tree = modern.symbols("file:///a")?.get()?
+        assert tree.len() == 2 && tree[0].selection_range.end == pos(0, expect_name_end)
+        assert tree[0].children[0].range.end == pos(1, expect_body_end)
+        assert tree[1].range == symbol_range(3, 0, 3, 0)
+        modern.shutdown()?
+
+        // Minimal (flat) via TestClient
+        let minimal = TestClient.with_options(
+            Server.new(move Index {}, move Handlers<Index> { document_symbols: .Some(common_provider_outline) }),
+            move TestOptions { profile: .Minimal, encoding }
+        )?
+        minimal.open("file:///a", "test", text)?
+        let flat = minimal.flat_symbols("file:///a")?.get()?
+        assert flat.len() == 3 && flat[0].location.range.end == pos(0, expect_name_end)
+        assert flat[1].container == .Some("aé") && flat[1].location.range.end == pos(1, expect_body_end)
+        assert flat[2].location.range == symbol_range(3, 0, 3, 0)
+        minimal.shutdown()?
+
+        // Auto-batched partial results in both hierarchical and flat modes.
+        for hier in ["true", "false"] {
+            let handlers = Handlers<Index> { document_symbols: .Some(common_provider_outline), document_symbol_batch_size: 1 }
+            let s = Server.new(move Index {}, move handlers)
+            let caps = r#"{"general":{"positionEncodings":["ENC"]},"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":HIER}}}"#
+                .replace("ENC", encoding.name()).replace("HIER", hier)
+            let _ = s.handle(INIT.replace("{}", caps))?
+            let _ = s.handle(READY)?
+            let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///a","version":1,"text":TEXT,"languageId":"test"}}}"#
+                .replace("TEXT", std.json.encode(text))
+            let _ = s.handle(open)?
+            let streamed = s.handle(SYMBOLS_STREAM)?
+            let expected_msgs: u64 = if hier == "true" { 3 } else { 4 }
+            assert streamed.len() == expected_msgs
+            assert std.json.Cursor.new(streamed[expected_msgs - 1]).field("result")?.raw()?.to_str()? == "[]"
+        }
+    }
+}
+
+@tag("native")
+test "document symbol range checks sweep long Unicode lines without allocating per symbol" {
+    let count: u64 = 4096
+    let doc = fixture("🔬x".repeat(count), .Utf16)
+    let flat = Vec.with_capacity<DocumentSymbol>(count)
+    for i in 0..count {
+        let span = symbol_range(0, i * 3, 0, i * 3 + 2)
+        flat.push(symbol_item("s", span, span))
+    }
+    let before = std.perf.heap_bytes()
+    let ok_flat = valid_symbol_ranges(doc, flat)
+    let cost_flat = std.perf.heap_bytes() - before
+    assert ok_flat && cost_flat == 0
+
+    // Nested tree in document order also validates without allocating.
+    let children = Vec.with_capacity<DocumentSymbol>(count - 1)
+    for i in 1..count {
+        let span = symbol_range(0, i * 3, 0, i * 3 + 2)
+        children.push(symbol_item("c", span, span))
+    }
+    let nested = [symbol_item("root", symbol_range(0, 0, 0, count * 3), symbol_range(0, 0, 0, 2), move children)]
+    let before_nested = std.perf.heap_bytes()
+    let ok_nested = valid_symbol_ranges(doc, nested)
+    let cost_nested = std.perf.heap_bytes() - before_nested
+    assert ok_nested && cost_nested == 0
+
+    // Reversed order triggers the sort + single-sweep fallback and still catches a split surrogate.
+    flat.reverse()
+    assert valid_symbol_ranges(doc, flat)
+    flat[count - 1].selection_range = symbol_range(0, 0, 0, 1)
+    assert !valid_symbol_ranges(doc, flat)
+    nested[0].children[count - 2].range.end = pos(0, (count - 1) * 3 + 1)
+    assert !valid_symbol_ranges(doc, nested)
+}
+
+// Independent scalar-by-scalar oracle: splits lines directly from raw bytes and
+// walks each line one UTF-8 scalar at a time without using Document's line table,
+// SIMD blocks, resolve_column, EditCursor or structure_endpoints.
+priv fn symbol_oracle_lines(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '\r' || raw[i] == '\n' {
+            lines.push(text[start..i].clone())
+            if raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n' { i += 2 } else { i += 1 }
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    lines.push(text[start..raw.len()].clone())
+    lines
+}
+
+priv fn symbol_oracle_point(lines: [str], encoding: Encoding, pos: Position) -> bool {
+    if pos.line > 2147483647 || pos.character > 2147483647 || pos.line >= lines.len() { return false }
+    let line: [u8] = lines[pos.line]
+    let i: u64 = 0
+    let units: u64 = 0
+    loop {
+        if units == pos.character { return true }
+        if i >= line.len() { return false }
+        let .Ok(scalar) = try std.bytes.decode_utf8_at(line, i) else { return false }
+        units += match encoding {
+            .Utf8 => scalar.len,
+            .Utf16 => if scalar.c > 0xffff { 2 } else { 1 },
+            .Utf32 => 1,
+        }
+        i += scalar.len
+        if units > pos.character { return false }
+    }
+}
+
+priv fn symbol_oracle_tree(lines: [str], encoding: Encoding, symbols: [DocumentSymbol]) -> bool {
+    for symbol in symbols {
+        if !symbol.range.valid() || !symbol.selection_range.valid() { return false }
+        if !symbol_oracle_point(lines, encoding, symbol.range.start) ||
+            !symbol_oracle_point(lines, encoding, symbol.range.end) ||
+            !symbol_oracle_point(lines, encoding, symbol.selection_range.start) ||
+            !symbol_oracle_point(lines, encoding, symbol.selection_range.end) {
+            return false
+        }
+        if !symbol_oracle_tree(lines, encoding, symbol.children) { return false }
+    }
+    true
+}
+
+priv fn symbol_gen_point(doc: Document, text: str, mut t: std.Tape, corrupt: bool) -> Position {
+    if !corrupt {
+        let offset = text.floor_char_boundary(t.pick(text.len() + 1))
+        return doc.position_at(offset) ?? pos(0, 0)
+    }
+    match t.pick(5) {
+        0 => pos(t.pick(doc.line_count() + 2), t.pick(text.len() + 3)),
+        1 => {
+            let offset = text.floor_char_boundary(t.pick(text.len() + 1))
+            let p = doc.position_at(offset) ?? pos(0, 0)
+            pos(p.line, p.character + 1)
+        },
+        2 => pos(doc.line_count(), 0),
+        3 => pos(0, 2147483648),
+        _ => pos(std.u64.MAX, 0),
+    }
+}
+
+priv fn symbol_gen_range(doc: Document, text: str, mut t: std.Tape, corrupt: bool) -> Range {
+    let corrupt_a = corrupt && t.pick(2) == 0
+    let a = symbol_gen_point(doc, text, mut t, corrupt_a)
+    let b = symbol_gen_point(doc, text, mut t, corrupt)
+    if a.at_or_before(b) { Range { start: a, end: b } } else { Range { start: b, end: a } }
+}
+
+priv fn symbol_gen_tree(doc: Document, text: str, mut t: std.Tape, depth: u64, corrupt_chance: u64) -> Vec<DocumentSymbol> {
+    let count = t.pick(if depth == 0 { 6 } else { 3 })
+    let out: Vec<DocumentSymbol> = []
+    for _ in 0..count {
+        let corrupt = corrupt_chance > 0 && t.pick(corrupt_chance) == 0
+        let span = symbol_gen_range(doc, text, mut t, corrupt)
+        let sel = if t.pick(3) == 0 {
+            span
+        } else if t.pick(2) == 0 {
+            Range { start: span.start, end: span.start }
+        } else {
+            let inner = symbol_gen_range(doc, text, mut t, corrupt)
+            if span.contains_range(inner) { inner } else { Range { start: span.end, end: span.end } }
+        }
+        let children: Vec<DocumentSymbol> = if depth < 3 && t.pick(2) == 0 {
+            symbol_gen_tree(doc, text, mut t, depth + 1, corrupt_chance)
+        } else { [] }
+        out.push(symbol_item("s", span, sel, move children))
+    }
+    out
+}
+
+@tag("property")
+test "document symbol range validation matches an independent scalar oracle" (seed: u64, mut t: std.Tape) {
+    let parts = ["a", "bb", "é", "水", "🔬", "𐐀", "é", "\r", "\n", "\r\n", "abcdefghij"]
+    let text = ""
+    // Include empty docs and long (>32 byte) lines that trigger SIMD blocks.
+    let pieces = if t.pick(8) == 0 { 0 } else { t.pick(40) }
+    for _ in 0..pieces { text.push(parts[t.pick(parts.len())]) }
+    let lines = symbol_oracle_lines(text)
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let doc = fixture(text.clone(), encoding)
+        // First check an all-valid generated tree (ordered, overlapping, nested, empty ranges).
+        let valid_tree = symbol_gen_tree(doc, text, mut t, 0, 0)
+        assert valid_symbol_ranges(doc, valid_tree)
+        assert symbol_oracle_tree(lines, encoding, valid_tree)
+        // Then check a generated tree with randomly injected invalid endpoints.
+        let mixed_tree = symbol_gen_tree(doc, text, mut t, 0, 4)
+        let actual = valid_symbol_ranges(doc, mixed_tree)
+        let expected = symbol_oracle_tree(lines, encoding, mixed_tree)
+        assert actual == expected
     }
 }

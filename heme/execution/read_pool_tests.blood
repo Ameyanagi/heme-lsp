@@ -547,3 +547,116 @@ test "a stop outside the queue settles running, waiting, held and queued reads" 
         assert sent(rig.x)?.is_empty() && rig.x.read_load().snapshots == 0
     }
 }
+
+priv fn rev_symbols(ctx: ReadContext) -> Answer<Vec<DocumentSymbol>> {
+    let text = ctx.document.text()
+    // Fixed synthetic ranges keyed by document tag so tests can verify validation
+    // against the exact immutable revision the worker ran on.
+    let (span, sel) = match text {
+        "valid_rev1:ab🔬" => (
+            Range { start: pos(0, 0), end: pos(0, 15) },
+            Range { start: pos(0, 11), end: pos(0, 15) }
+        ),
+        "bad_rev1:x" => (
+            Range { start: pos(0, 0), end: pos(0, 15) },
+            Range { start: pos(0, 0), end: pos(0, 1) }
+        ),
+        "ab" | "🔬" => (
+            Range { start: pos(0, 0), end: pos(0, 1) },
+            Range { start: pos(0, 0), end: pos(0, 1) }
+        ),
+        "bad_crlf\r\n" => (
+            Range { start: pos(0, 0), end: pos(0, 9) },
+            Range { start: pos(0, 0), end: pos(0, 1) }
+        ),
+        _ => {
+            let .Some(whole) = ctx.document.range(0, text.len()) else { return .Empty }
+            (whole, whole)
+        },
+    }
+    .Value([DocumentSymbol { name: text.to_owned(), kind: .String, range: span, selection_range: sel }])
+}
+
+priv fn rev_reads() -> Reads { Reads { document_symbols: .Some(rev_symbols) } }
+
+priv fn read_symbol_server(caps: str, initial: str) -> Server<Probe> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Probe {}, move Handlers<Probe> {})
+    server.register_reads(rev_reads)?
+    let _ = server.handle(START.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":TEXT}}}"#
+        .replace("TEXT", std.json.encode(initial))
+    let _ = server.handle(open)?
+    server
+}
+
+@tag("native")
+test "document symbol range validation uses the provider revision across serial, inline and worker reads" {
+    let hier = r#"{"textDocument":{"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}}"#
+    // Serial handler, inline Read and worker Read agree on valid and invalid symbol ranges in both shapes.
+    for caps in ["{}", hier.clone()] {
+        for text in ["valid_rev1:ab🔬", "ab", "🔬", "bad_rev1:x", "bad_crlf\r\n"] {
+            let serial = Server.new(move Probe {}, move Handlers<Probe> {
+                document_symbols: .Some({ mut _s, ctx, mut _c => rev_symbols(ReadContext { document: ctx.document }) })
+            })
+            let _ = serial.handle(START.replace("{}", caps))?
+            let _ = serial.handle(READY)?
+            let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":TEXT}}}"#
+                .replace("TEXT", std.json.encode(text))
+            let _ = serial.handle(open)?
+            let want = [bytes.to_str() ?? "" for bytes in serial.handle(OUTLINE_READ)?]
+            let is_bad = text == "🔬" || text == "bad_rev1:x" || text == "bad_crlf\r\n"
+            assert want.len() == 1
+            let cursor = std.json.Cursor.new(want[0])
+            assert cursor.get_field("error")?.is_some() == is_bad
+            if is_bad { assert cursor.field("error")?.field("code")?.as_i64()? == -32603 }
+
+            let inline = read_symbol_server(caps, text)?
+            let direct = [bytes.to_str() ?? "" for bytes in inline.handle(OUTLINE_READ)?]
+            assert direct == want
+
+            let pooled = read_symbol_server(caps, text)?
+            let rig = new_rig(ReadLimits { workers: 1 })
+            defer close_rig(move rig)
+            assert accepted(rig.x, OUTLINE_READ)
+            let _ = settle_service(mut rig, mut pooled)?
+            assert begin(mut rig)
+            finish(mut rig, 0, 0, rev_reads())
+            assert bodies(rig.x) == want
+        }
+    }
+
+    // Worker Reads validate against their captured immutable revision even after a newer edit commits.
+    let cases: Vec<(str, str, bool)> = [
+        // Valid in rev 1 (UTF-16 len 15), out of bounds in rev 2 (len 1) -> must succeed.
+        ("valid_rev1:ab🔬", "x", true),
+        // Out of bounds in rev 1 (len 10), valid in rev 2 (len 20) -> must fail.
+        ("bad_rev1:x", "01234567890123456789", false),
+        // Valid in rev 1 ("ab" col 1), split surrogate in rev 2 ("🔬" col 1) -> must succeed.
+        ("ab", "🔬", true),
+        // Split surrogate in rev 1 ("🔬" col 1), valid in rev 2 ("ab" col 1) -> must fail.
+        ("🔬", "ab", false),
+    ]
+    for caps in ["{}", hier] {
+        for item in cases {
+            let server = read_symbol_server(caps, item.0)?
+            let rig = new_rig(ReadLimits { workers: 1 })
+            defer close_rig(move rig)
+            assert accepted(rig.x, OUTLINE_READ)
+            assert accepted(rig.x, change_body(2, item.1))
+            assert settle_service(mut rig, mut server)? == 2
+            assert server.documents.get("untitled:a").get()?.text() == item.1
+            assert begin(mut rig)
+            finish(mut rig, 0, 0, rev_reads())
+            let out = bodies(rig.x)
+            assert out.len() == 1
+            let root = std.json.Cursor.new(out[0])
+            if item.2 {
+                assert root.get_field("error")?.is_none()
+                assert root.field("result")?.index(0)?.field("name")?.as_str()? == item.0
+            } else {
+                assert root.field("error")?.field("code")?.as_i64()? == -32603
+            }
+        }
+    }
+}
