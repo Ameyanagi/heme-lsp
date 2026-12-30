@@ -1,0 +1,68 @@
+namespace heme
+
+// An analysis that lets workers answer reads while an alarm comes due and the
+// host posts. The service notes what each step has left in line.
+priv struct OfferDesk { log: Vec<str> = [] }
+
+priv fn desk_line(x: Execution) -> str {
+    let load = x.load()
+    "${x.read_load().waiting} for workers, ${load.queued} queued, ${load.events} posted"
+}
+
+// Everything here arrives during one callback, long after the time of "check".
+priv fn desk_analyze(mut s: OfferDesk, ctx: Context, mut client: Client) {
+    let .Some(x) = hook_execution(ctx.workspace) else { return }
+    let now = 5 * TICK
+    s.log.push("offered ${ctx.offer_reads()}")
+    let _ = client.set_alarm("later", 60000)
+    let before = client.alarms[1].due.is_some()
+    ctx.flush(mut client)
+    s.log.push("started $before then ${client.alarms[1].due.is_some()}, still open ${offer_window_open(x)}")
+    let _ = arrive(x, offer_hover_msg("1", "untitled:a"), now)
+    s.log.push(desk_line(x))
+    let _ = post_name(x, "news", now)
+    let _ = arrive(x, offer_hover_msg("2", "untitled:a"), now)
+    s.log.push(desk_line(x))
+    s.log.push("offered ${ctx.offer_reads()}")
+}
+
+priv fn desk_note(mut s: OfferDesk, workspace: Workspace, name: str) {
+    let offered = if workspace.context("untitled:a") is .Some(ctx) { ctx.offer_reads() } else { true }
+    s.log.push("$name offered $offered")
+}
+
+// A read of the open text gives the same answer before and after an alarm. A
+// host event keeps its exact place all the same.
+@tag("native")
+test "offered reads pass alarms but never a host event" {
+    let server = Server.checked_with_reads(move OfferDesk {}, text_reads, analyze: .Some(desk_analyze),
+        host_event: .Some({ mut s, w, event, mut _c => desk_note(mut s, w, event.name) }),
+        alarm: .Some({ mut s, w, key, mut _c => desk_note(mut s, w, key) }))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(offer_open_msg("untitled:a", "one"))?
+    offer_alarms(mut server)
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert server.client.set_alarm("check", 1)
+    start_limits(mut server.client, 0)
+    // The edit came before the time of the alarm, so it goes first.
+    assert arrive(rig.x, offer_change_msg("untitled:a", 2, "two"), TICK - 1)
+    loop {
+        start_limits(mut server.client, 5 * TICK)
+        let next = next_timed(server.client)
+        if !(advance(rig.x, mut server, mut rig.held, next, 5 * TICK)? is .Ran) { break }
+    }
+    assert server.service.log == [
+        "offered true", "started false then true, still open true"
+        "1 for workers, 0 queued, 0 posted"
+        "1 for workers, 1 queued, 1 posted"
+        "offered false"
+        "check offered false", "news offered false"
+    ]
+    assert desk_line(rig.x) == "2 for workers, 0 queued, 0 posted"
+    finish_all(mut rig)
+    let replies = bodies(rig.x)
+    assert replies.len() == 2 && replies[0].contains("\"two\"") && replies[1].contains("\"two\"")
+    assert rig.x.read_load().snapshots == 0 && server.client.cancel_alarm("later")
+}

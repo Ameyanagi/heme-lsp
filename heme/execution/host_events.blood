@@ -1,0 +1,128 @@
+namespace heme
+
+// Values that other threads bring into a session. They wait in a list of their
+// own, so a busy host never takes space from the editor's messages. Each one
+// remembers the last message admitted before it, which gives it an exact place
+// among them without a clock.
+
+/// How many host events can wait for the service at the same time. Their size is
+/// limited by ExecutionLimits.bytes, apart from the messages.
+pub const MAX_HOST_EVENTS: u64 = 64
+
+/// A value from the host for Handlers.host_event. Execution.post sends one from
+/// another thread. The editor can never produce it.
+pub struct HostEvent {
+    pub name: str
+    priv data: str
+}
+
+/// Decode the complete value. Fails if T differs from the type that was posted.
+pub fn HostEvent.decode<T: std.Json>(event: HostEvent) -> T fails { std.json.Bad } {
+    std.json.Cursor.new(event.data).decode<T>()?
+}
+
+/// Why a host event was refused. Nothing was queued.
+@derive(Copy, Eq, Show)
+pub enum PostError {
+    /// The session is over, or has answered shutdown. No later post can succeed.
+    Closed
+    /// Too many events are waiting. Try again later.
+    Full
+    /// The name is empty or longer than 4096 bytes.
+    InvalidName
+    /// The encoded value is larger than 16 MiB.
+    TooLarge
+}
+
+// Runs once every message up to this number has left the queue. The time orders
+// it against deadlines.
+priv struct PostedEvent { event: HostEvent, after: u64, at: u64 }
+
+priv fn new_host_event<T: std.Json>(name: str, value: T) -> HostEvent fails { PostError } {
+    if name.is_empty() || name.len() > MAX_CLIENT_NAME_BYTES { fail .InvalidName }
+    let data = std.json.encode(value)
+    if data.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
+    // Format the copy. Blood ties a clone to the text that the caller lends.
+    HostEvent { name: "$name", data }
+}
+
+priv fn event_size(event: HostEvent) -> u64 { event.name.len() + event.data.len() }
+
+/// Run Handlers.host_event with this value on the thread that owns the service,
+/// even if the editor is silent. Any thread that borrows the execution can call
+/// this. It never waits and never runs the handler itself.
+///
+/// The event takes its turn like a message. It runs after every message
+/// admitted before it and before every later one, so it sees exactly the
+/// document text of that moment. Events posted before initialized wait until
+/// the session has started. No event replaces another.
+///
+/// An accepted event runs exactly once unless the session ends first. It is
+/// discarded without a callback when shutdown is answered or exit is handled
+/// before its turn, when the grace period after a disconnect ends, or when the
+/// connection fails.
+pub fn Execution.post<T: std.Json>(execution: Execution, name: str, value: T) fails { PostError } {
+    let event = new_host_event(name, value)?
+    post_at(execution, move event, std.perf.now_ns())?
+}
+
+priv fn post_at(execution: Execution, move event: HostEvent, now: u64) fails { PostError } {
+    let size = event_size(event)
+    let refused: Option<PostError> = execution.traffic.with { mut t => {
+        if t.ended || t.departed || t.closed || t.events_closed { return .Some(PostError.Closed) }
+        // The same rule as for messages. One large event may wait alone.
+        let crowded = t.events.len() >= t.max_events ||
+            (!t.events.is_empty() && t.event_bytes + size > t.limits.bytes)
+        if crowded { return .Some(PostError.Full) }
+        t.event_bytes += size
+        t.events.push(PostedEvent { event: move event, after: t.next_seq, at: now })
+        .None
+    } }
+    if refused is .Some(error) { fail error }
+    wake(execution.work)
+}
+
+// True if an event goes before the first message in the queue. While a session
+// is starting, its events wait and hold up nothing.
+priv fn event_next(t: Traffic) -> bool {
+    t.takes_events && !t.events.is_empty() && (t.queue.is_empty() || t.queue[0].seq > t.events[0].after)
+}
+
+priv fn take_event(mut t: Traffic) -> Option<HostEvent> {
+    if !event_next(t) { return .None }
+    let .Some(posted) = t.events.try_remove(0) else { return .None }
+    let PostedEvent { event, .. } = move posted
+    t.event_bytes -= event_size(event)
+    .Some(move event)
+}
+
+priv fn discard_events(mut t: Traffic) {
+    t.events.clear()
+    t.event_bytes = 0
+}
+
+// Shutdown was answered, so nothing can start any more. Refuse what the host
+// still sends instead of keeping it until exit.
+priv fn close_events(mut t: Traffic) {
+    t.events_closed = true
+    discard_events(mut t)
+}
+
+priv fn run_host_event<S: std.Storable>(mut server: Server<S>, event: HostEvent, mut client: Client,
+    runtime: Option<view CallbackRuntime>) {
+    let .Some(handle) = server.handlers.host_event else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+    handle(mut server.service, workspace, event, mut client)
+}
+
+/// Run Handlers.host_event now and return its messages, for a host that calls
+/// Server.handle itself. Fails with Closed unless the editor has sent
+/// initialized and has not asked to shut down.
+pub fn Server.post<S: std.Storable, T: std.Json>(mut server: Server<S>, name: str, value: T)
+    -> Vec<std.bytes.Bytes> from {} fails { PostError, ProtocolError } {
+    if !(server.phase is .Ready) { fail PostError.Closed }
+    let event = new_host_event(name, value)?
+    let client = take_client(mut server)
+    run_host_event(mut server, event, mut client, .None)
+    flush_client(mut server, move client)?
+}

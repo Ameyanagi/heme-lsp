@@ -21,9 +21,12 @@ pub struct ExecutionLoad {
     pub running: bool
     pub output_messages: u64
     pub output_bytes: u64
+    /// Host events waiting for the service.
+    pub events: u64 = 0
 }
 
 // The arrival time orders input against the time limits on editor requests.
+// Host events take their places by seq, which numbers the admitted messages.
 // A callback that saw a progress cancellation has set polled.
 priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0, polled: bool = false, seq: u64 = 0 }
 
@@ -72,6 +75,13 @@ priv linear struct Traffic {
     shutdowns: u64 = 0
     expired: bool = false
     reads: ReadPool
+    events: Vec<PostedEvent> = []
+    event_bytes: u64 = 0
+    // Lower only in tests.
+    max_events: u64 = MAX_HOST_EVENTS
+    // Set by the service thread between initialized and shutdown.
+    takes_events: bool = false
+    events_closed: bool = false
 }
 
 // How soon to look again when only the executor can restore a deadline.
@@ -83,7 +93,7 @@ priv enum Step { Run { job: Job }, ReadDone { done: CompletedRead }, Idle, Done 
 /// one thread for each role. An input thread calls offer, announce, wait_room,
 /// expire, relieve and end_input. The thread that owns the service calls run.
 /// An output thread calls next_output. With read limits, more threads call
-/// run_reads.
+/// run_reads. Any thread can call post.
 /// The heme_concurrent package does this for stdio.
 pub struct Execution {
     priv traffic: std.sync.Mutex<Traffic>
@@ -161,6 +171,7 @@ pub fn Execution.load(execution: Execution) -> ExecutionLoad {
     execution.traffic.with { mut t => ExecutionLoad {
         queued: t.queue.len(), queued_bytes: t.bytes, running: t.busy
         output_messages: t.output.len() + t.writing, output_bytes: t.output_bytes + t.writing_bytes
+        events: t.events.len()
     } }
 }
 
@@ -408,6 +419,7 @@ pub fn Execution.abort(execution: Execution) {
         t.blocked = .None
         t.unseen.clear()
         t.queue.clear()
+        discard_events(mut t)
         t.shutdowns = 0
         t.bytes = 0
         settle_reads(mut t, execution.read_flags, .None)
@@ -423,10 +435,12 @@ pub fn Execution.abort(execution: Execution) {
     execution.wake_all()
 }
 
-// A due time limit takes its turn among the queued messages.
-priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u64 = 0) -> Step {
+// A due time limit takes its turn among the queued messages. Host events do the
+// same once the session is ready for them.
+priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u64 = 0, ready: bool = false) -> Step {
     let step: Step = execution.traffic.with { mut t => {
         if t.aborted { return Step.Done }
+        t.takes_events = ready
         if !t.reads.completions.is_empty() {
             if (try t.reads.completions.remove(0)) is .Ok(done) {
                 t.busy = true
@@ -441,9 +455,12 @@ priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u
             t.queue.retain({ job => is_lifecycle(job.work) || job.id.is_some() })
             t.bytes = 0
             for job in t.queue { t.bytes += job.size }
+            discard_events(mut t)
         }
         let job = if overdue_call(t, limit, now) is .Some(id) {
             Job { work: .Overdue(id), id: .None, size: 0 }
+        } else if take_event(mut t) is .Some(event) {
+            Job { work: .Posted(event), id: .None, size: 0 }
         } else {
             if waits_for_reads(t) { return Step.Idle }
             let .Ok(next) = try t.queue.remove(0) else { return if t.ended { Step.Done } else { Step.Idle } }
@@ -478,6 +495,7 @@ priv fn complete_at(execution: Execution, request: bool, shutdown: bool, refused
         renew_grace(mut t, now)
         note_progress(mut t, now)
         if shutdown && t.shutdowns > 0 { t.shutdowns -= 1 }
+        if shutdown && !refused { close_events(mut t) }
         if shutdown && refused && !t.departed {
             t.stopping = .None
             t.expired = false
@@ -544,6 +562,7 @@ priv fn Execution.finish_output(execution: Execution) {
         settle_at_end(mut t)
         t.ended = true
         t.closed = true
+        discard_events(mut t)
         clear_idle_indexes(mut t.reads)
         for i in 0..execution.read_flags.len() { execution.read_flags[i].cancel() }
     } }
@@ -565,12 +584,13 @@ priv fn run_ordered_service<S: std.Storable>(execution: Execution, mut server: S
     defer execution.finish_output()
     defer close_client(mut server.client)
     defer server.waiting.clear()
+    offer_alarms(mut server)
     let held: Option<Job> = .None
     loop {
         // Everything sent so far has reached the output queue.
         let now = std.perf.now_ns()
         start_limits(mut server.client, now)
-        let limit = next_limit(server.client)
+        let limit = next_timed(server.client)
         match advance_with(execution, mut server, mut held, limit, now, route)? {
             .Ran => (),
             .Idle => if !wait_for_work(execution, limit, now) { return server.exit_code() ?? 1u8 },
@@ -643,7 +663,7 @@ priv fn advance_with<S: std.Storable>(execution: Execution, mut server: Server<S
     let retry = held.is_some()
     let waiting = std.mem.replace(mut held, move Option<Job>.None)
     let job = if move waiting is .Some(old) { move old } else {
-        match next_job(execution, limit, now) {
+        match next_job(execution, limit, now, server.phase is .Ready) {
             .Run(next) => move next,
             .ReadDone(done) => return run_read_completion(execution, mut server, done, now),
             .Idle => return .Idle,

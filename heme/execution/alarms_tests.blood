@@ -1,0 +1,276 @@
+namespace heme
+
+// The service notes every callback. Alarms are named by their keys, replies by
+// a "#" and their id, host events by their names and edits by their text.
+priv struct Ringer { log: Vec<str> = [], refused: u64 = 0 }
+
+// Set an alarm, or cancel it without a time. "ask" sends the editor a request
+// with a limit instead.
+@derive(std.Json)
+priv struct Order { key: str, ms: Option<u64> = .None }
+
+priv fn after(ms: u64, key: str) -> Order { Order { key: key.clone(), ms: .Some(ms) } }
+
+priv fn ringer_event(mut s: Ringer, _w: Workspace, event: HostEvent, mut client: Client) {
+    s.log.push(event.name.clone())
+    for order in event.decode<Vec<Order>>() ?? [] {
+        if order.key == "ask" {
+            let id = client.send_request_no_params("test/ask") ?? 0
+            let _ = client.set_timeout(id, order.ms ?? 0)
+            continue
+        }
+        let done = if order.ms is .Some(ms) { client.set_alarm(order.key, ms) } else { client.cancel_alarm(order.key) }
+        if !done { s.refused += 1 }
+    }
+}
+
+// "again" sets itself once more. "look" also notes what it could give up for.
+priv fn ringer_alarm(mut s: Ringer, workspace: Workspace, key: str, mut client: Client) {
+    s.log.push(key.clone())
+    if key == "again" && !client.set_alarm(key, 1) { s.refused += 1 }
+    if key != "look" { return }
+    if workspace.context("untitled:a") is .Some(ctx) && ctx.has_pending_change() { s.log.push("edit follows") }
+    if workspace.is_cancelled() { s.log.push("stopped") }
+}
+
+priv fn ringer(reads: bool = false) -> Server<Ringer> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Ringer {}, move Handlers<Ringer> {
+        analyze: .Some({ mut s, ctx, mut _client => s.log.push(ctx.document.text().to_owned()) })
+        response: .Some({ mut s, _w, reply, mut _client => s.log.push("#${reply.id}") })
+        host_event: .Some(ringer_event)
+        alarm: .Some(ringer_alarm)
+    })
+    if reads { server.register_reads(text_reads)? }
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server.service = Ringer {}
+    offer_alarms(mut server)
+    server
+}
+
+priv fn set_at(x: Execution, orders: Vec<Order>, now: u64) -> bool {
+    let .Ok(event) = try new_host_event("set", orders) else { return false }
+    (try post_at(x, move event, now)).is_ok()
+}
+
+// Turns of Execution.run at one moment, until the service would sleep.
+priv fn run_at(x: Execution, mut server: Server<Ringer>, now: u64) -> Vec<str> fails { ProtocolError } {
+    let held: Option<Job> = .None
+    server.service.log.clear()
+    loop {
+        start_limits(mut server.client, now)
+        if !(advance(x, mut server, mut held, next_timed(server.client), now)? is .Ran) { break }
+    }
+    server.service.log.clone()
+}
+
+@tag("native")
+test "alarms that came due during a slow callback run in the order of their times" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    // The last alarm to be set is the first to come due.
+    assert set_at(x, [after(1, "a"), after(5, "late"), after(3, "early")], 0)
+    assert run_at(x, mut server, 0)? == ["set"]
+    assert run_at(x, mut server, 9 * TICK)? == ["a"]
+    assert run_at(x, mut server, 9 * TICK + 1)? == ["early"]
+    assert run_at(x, mut server, 9 * TICK + 2)? == ["late"]
+    assert run_at(x, mut server, 99 * TICK)?.is_empty() && server.client.alarms.is_empty()
+}
+
+@tag("native")
+test "alarms with one time run in the order they were set and after a late reply" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    // Setting "b" again gives up its place before "c".
+    assert set_at(x, [after(2, "b"), after(2, "c"), after(2, "b"), after(2, "ask")], 0)
+    assert run_at(x, mut server, 0)? == ["set"]
+    assert run_at(x, mut server, 2 * TICK - 1)?.is_empty()
+    assert run_at(x, mut server, 2 * TICK)? == ["#1", "c"]
+    assert run_at(x, mut server, 2 * TICK + 1)? == ["b"]
+}
+
+// The replay model never lets two things happen at once.
+@tag("native")
+test "whatever arrives exactly at the time of an alarm goes after it" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "a")], 0) && run_at(x, mut server, 0)? == ["set"]
+    assert arrive(x, change_body(2, "before"), TICK - 1)
+    assert arrive(x, change_body(3, "same"), TICK) && set_at(x, [], TICK)
+    assert run_at(x, mut server, TICK)? == ["before", "a", "same", "set"]
+    // An event is no different if no message is ahead of it.
+    assert set_at(x, [after(1, "a")], TICK) && run_at(x, mut server, TICK)? == ["set"]
+    assert set_at(x, [], 2 * TICK - 1) && set_at(x, [], 2 * TICK)
+    assert run_at(x, mut server, 2 * TICK)? == ["set", "a", "set"]
+}
+
+@tag("native")
+test "a repeating alarm lets waiting input and other alarms have their turns" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "again"), after(2, "b")], 0) && run_at(x, mut server, 0)? == ["set"]
+    // Every turn comes far too late, so something is always overdue.
+    assert arrive(x, change_body(2, "one"), 5 * TICK) && arrive(x, change_body(3, "two"), 5 * TICK)
+    assert run_at(x, mut server, 10 * TICK)? == ["again", "one", "two"]
+    assert run_at(x, mut server, 20 * TICK)? == ["b"]
+    assert run_at(x, mut server, 30 * TICK)? == ["again"]
+    assert run_at(x, mut server, 40 * TICK)? == ["again"]
+    assert server.service.refused == 0 && server.client.alarms.len() == 1
+}
+
+test "an alarm is refused whenever nothing would ring it" {
+    let ignore = Handlers<Ringer> { alarm: .Some(ringer_alarm) }
+    let server = Server.new(move Ringer {}, move ignore)
+    // Neither before the session starts nor on a host without a clock.
+    offer_alarms(mut server)
+    assert !server.client.set_alarm("a", 1)
+    let _ = server.handle(START)?
+    assert !server.client.set_alarm("a", 1)
+    let _ = server.handle(READY)?
+    server.client.has_clock = false
+    assert !server.client.set_alarm("a", 1)
+    offer_alarms(mut server)
+    assert server.client.set_alarm("a", 1) && server.client.cancel_alarm("a") && !server.client.cancel_alarm("a")
+    let long = "k".repeat(MAX_CLIENT_NAME_BYTES)
+    assert !server.client.set_alarm("", 1) && server.client.set_alarm(long, 1)
+    assert !server.client.set_alarm("${long}k", 1) && server.client.cancel_alarm(long)
+    // A full table still accepts another time for an alarm that it has.
+    for i in 0..MAX_ALARMS { assert server.client.set_alarm("$i", 1) }
+    assert !server.client.set_alarm("one more", 1) && server.client.set_alarm("0", 2)
+    assert server.client.cancel_alarm("1") && server.client.set_alarm("one more", 1)
+    assert server.client.alarms.len() == MAX_ALARMS
+    let _ = server.handle(STOP_NAMED)?
+    assert server.client.alarms.is_empty() && !server.client.set_alarm("a", 1)
+
+    let deaf = Server.new(move Ringer {}, move Handlers<Ringer> {})
+    let _ = deaf.handle(START)?
+    let _ = deaf.handle(READY)?
+    offer_alarms(mut deaf)
+    assert !deaf.client.set_alarm("a", 1)
+}
+
+@tag("native")
+test "the largest time never comes and does not disturb others" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(std.u64.MAX, "never"), after(0, "soon")], 0)
+    // Zero counts as one.
+    assert run_at(x, mut server, 5)? == ["set"] && run_at(x, mut server, TICK + 4)?.is_empty()
+    assert run_at(x, mut server, TICK + 5)? == ["soon"]
+    assert next_timed(server.client) is .Some(ReplyLimit { at: std.u64.MAX, .. })
+    assert run_at(x, mut server, std.u64.MAX - 1)?.is_empty()
+}
+
+// Alarms stop with the peer, as limits on its replies do. Messages and events
+// that were accepted before still run.
+@tag("native")
+test "alarms end with the peer or with shutdown while accepted input still runs" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "a"), after(1, "ask")], 0) && run_at(x, mut server, 0)? == ["set"]
+    assert set_at(x, [after(1, "b")], 5 * TICK) && arrive(x, change_body(2, "last"), 5 * TICK)
+    x.peer_departed()
+    assert run_at(x, mut server, 9 * TICK)? == ["set", "last"]
+    assert x.load().events == 0 && server.client.alarms.len() == 2
+    x.end_input()
+    assert x.run(mut server)? == 1
+    assert server.client.alarms.is_empty() && server.service.log == ["set", "last"]
+
+    let other = ringer()?
+    let y = Execution.new(ExecutionLimits {})
+    defer Execution.close(move y)
+    assert set_at(y, [after(1, "a")], 0) && run_at(y, mut other, 0)? == ["set"]
+    // The shutdown was there first, so the alarm loses.
+    assert arrive(y, STOP_NAMED, TICK - 1) && run_at(y, mut other, 9 * TICK)?.is_empty()
+    assert other.client.alarms.is_empty() && next_timed(other.client).is_none()
+}
+
+@tag("native")
+test "an alarm can tell that an edit follows unless something goes first" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "look")], 0) && run_at(x, mut server, 0)? == ["set"]
+    assert arrive(x, change_body(2, "two"), 2 * TICK)
+    assert run_at(x, mut server, 3 * TICK)? == ["look", "edit follows", "two"]
+    assert set_at(x, [after(1, "look")], 3 * TICK) && run_at(x, mut server, 3 * TICK)? == ["set"]
+    assert set_at(x, [], 5 * TICK) && arrive(x, change_body(3, "three"), 5 * TICK)
+    assert run_at(x, mut server, 5 * TICK)? == ["look", "set", "three"]
+}
+
+// The parked read is answered before the edit behind it. An alarm that gave up
+// its work for that edit would leave the read with an old result.
+@tag("native")
+test "an alarm beside a parked read hears nothing of the edit behind it" {
+    let server = ringer(true)?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    assert fill_pool(mut rig, mut server, 0)? && set_at(rig.x, [after(1, "look")], 0)
+    assert advance(rig.x, mut server, mut rig.held)? is .Ran
+    start_limits(mut server.client, 0)
+    assert arrive(rig.x, hover_body("9"), 1) && advance(rig.x, mut server, mut rig.held)? is .Idle && rig.held.is_some()
+    assert arrive(rig.x, change_body(2, "two"), TICK)
+    assert advance(rig.x, mut server, mut rig.held, next_timed(server.client), TICK)? is .Ran
+    assert server.service.log == ["set", "look"] && rig.held.is_some()
+}
+
+// Rebuilding an index after a pause is a usual job for an alarm. The first read
+// already has a worker's place and keeps the index of its turn.
+@tag("native")
+test "a parked read uses the index that an alarm has just rebuilt" {
+    let server = snap_server()?
+    let _ = server.handle(open_msg("file:///a", "file:///a"))?
+    server.handlers.alarm = .Some({ mut s, _w, _key, mut _client => {
+        s.epoch += 1
+        s.defs.insert("file:///a", "rebuilt")
+    } })
+    offer_alarms(mut server)
+    let rig = new_snap_rig<ProjectSnap>(ReadLimits { workers: 1, waiting: 1 })
+    defer close_snap_rig(move rig)
+    assert server.client.set_alarm("index", 1)
+    start_limits(mut server.client, 0)
+    for id in ["1", "2"] { assert snap_accept(rig, hover_msg(id, "file:///a")) }
+    assert settle_snap_service(mut rig, mut server)? == 1 && rig.held.is_some()
+    let x: view SnapshotExecution<ProjectSnap> = rig.x
+    let limit = next_timed(server.client)
+    assert advance_with(x.execution, mut server, mut rig.held, limit, TICK) { mut session, job =>
+        route_snapshot_read(x, mut session, job)
+    }? is .Ran
+    assert server.service.epoch == 2 && rig.held.is_some()
+    // The worker takes the first read, which makes room for the second.
+    assert begin_snap(mut rig) && settle_snap_service(mut rig, mut server)? == 1 && rig.held.is_none()
+    finish_snap(mut rig, 0)
+    assert begin_snap(mut rig)
+    finish_snap(mut rig, 0)
+    let replies = snap_bodies(rig)
+    assert replies.len() == 2 && replies[0].contains("e1:file:///a") && replies[1].contains("e2:rebuilt")
+}
+
+// The input line is full and nothing finishes, so the callback in the way has
+// to give up. That includes one that no message has asked for.
+@tag("native")
+test "a stalled input tells a running alarm to stop but not the next one" {
+    let server = ringer()?
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert set_at(x, [after(1, "look")], 0) && run_at(x, mut server, 0)? == ["set"]
+    start_limits(mut server.client, TICK)
+    let .Run(job) = next_job(x, next_timed(server.client), TICK, true) else { assert false; return }
+    assert arrive(x, change_body(2, "two"), TICK) && !arrive(x, change_body(3, "three"), TICK)
+    announce_at(x, incoming(change_body(3, "three")), TICK)
+    assert relieve_at(x, TICK + 9, 10) is .Some(1) && !x.current.is_cancelled()
+    let _ = relieve_at(x, TICK + 10, 10)
+    assert x.current.is_cancelled()
+    assert perform_job(x, mut server, move job)?
+    assert server.service.log == ["set", "look", "edit follows", "stopped"]
+    assert run_at(x, mut server, TICK + 20)? == ["two"]
+    assert set_at(x, [after(1, "look")], 2 * TICK) && run_at(x, mut server, 2 * TICK)? == ["set"]
+    assert run_at(x, mut server, 4 * TICK)? == ["look"]
+}

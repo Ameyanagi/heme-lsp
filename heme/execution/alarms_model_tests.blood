@@ -1,0 +1,688 @@
+namespace heme
+
+// Edits, host events, two alarms and a read without room share one service
+// thread. Whatever happens takes the next place in one line: a message when it
+// is admitted, an event when it is posted and an alarm when its time has come.
+// The model says who goes next and when the thread may sleep.
+//
+// Every edit sets both alarms, "check" for one tick and "index" for two. The
+// host event cancels "index". The read pool starts full.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum BenchItem {
+    // Alarm callbacks that ran since a message or an event took its place.
+    Edit { passed: u8 }
+    Read { passed: u8 }
+    Nudge { passed: u8 }
+    Check, Index
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Bell {
+    Off
+    // A callback has set it. The next turn starts its time.
+    Set
+    Running { left: u8 }
+    // Its time has come and it has a place in line.
+    Due
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Reader {
+    Absent, InLine
+    // Held by the service. Counts the alarms that ran after a worker was free.
+    Parked { passed: u8 }
+    Admitted
+}
+
+@derive(Eq, std.Hash, Show)
+priv struct Bench {
+    line: Vec<BenchItem> = []
+    check: Bell = .Off
+    index: Bell = .Off
+    // An alarm ran last, so the other one lets everything in line go first.
+    rang: bool = false
+    read: Reader = .Absent
+    room: bool = false
+    asleep: bool = true
+    // The last check saw the current text.
+    checked: bool = true
+    typing: bool = true
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum BenchEvent {
+    Tick, Edit, AskRead
+    // Post the host event. The action names the answer that the host expects.
+    Nudge { accepted: bool }
+    // A running read returns and the waiting one takes its worker.
+    Return
+    // The editor has nothing more to change.
+    Settle
+    // One turn of the loop. For a sleeping service this is a leftover wake.
+    Serve
+}
+
+// Mistakes that the invariants have to notice by themselves.
+@derive(Copy, Eq)
+priv enum BenchSlip { Nothing, SilentPost, RingOn, SleepAfterParking, ForgetTimer }
+
+@derive(Copy)
+priv struct BenchModel { slip: BenchSlip = .Nothing }
+
+priv const BENCH_MESSAGES: u64 = 2
+priv const BENCH_EVENTS: u64 = 1
+priv const CHECK_TICKS: u8 = 1
+priv const INDEX_TICKS: u8 = 2
+
+priv fn is_alarm(item: BenchItem) -> bool { item is .Check | .Index }
+
+priv fn messages_in(s: Bench) -> u64 {
+    let count: u64 = 0
+    for item in s.line { if item is .Edit(_) | .Read(_) { count += 1 } }
+    count
+}
+
+priv fn events_in(s: Bench) -> u64 {
+    let count: u64 = 0
+    for item in s.line { if item is .Nudge(_) { count += 1 } }
+    count
+}
+
+priv fn alarm_first(s: Bench) -> bool { !s.line.is_empty() && is_alarm(s.line[0]) }
+
+priv fn join_line(mut s: Bench, item: BenchItem) {
+    s.line.push(item)
+    s.asleep = false
+}
+
+// Setting or cancelling an alarm gives up its place in line.
+priv fn put_check(mut s: Bench, next: Bell) {
+    s.line = [item for item in s.line if !(item is .Check)]
+    s.check = next
+}
+
+priv fn put_index(mut s: Bench, next: Bell) {
+    s.line = [item for item in s.line if !(item is .Index)]
+    s.index = next
+}
+
+priv fn passed_by(item: BenchItem) -> BenchItem {
+    match item {
+        .Edit(n) => .Edit(n + 1),
+        .Read(n) => .Read(n + 1),
+        .Nudge(n) => .Nudge(n + 1),
+        _ => item,
+    }
+}
+
+priv fn leave_line(mut s: Bench) -> BenchItem {
+    let first = s.line[0]
+    let _ = s.line.try_remove(0)
+    first
+}
+
+priv fn ring(mut s: Bench) {
+    if leave_line(mut s) is .Check { s.check = .Off; s.checked = true } else { s.index = .Off }
+    s.rang = true
+    s.line = [passed_by(item) for item in s.line]
+    if s.read is .Parked(n) && s.room { s.read = .Parked(n + 1) }
+}
+
+// The alarm that is not due yet keeps its time. One already in line goes behind
+// everything that is waiting. True if that happened, which costs a short nap.
+priv fn let_others_pass(m: BenchModel, mut s: Bench) -> bool {
+    let late = [item for item in s.line if is_alarm(item)]
+    if !s.rang || m.slip is .RingOn { return false }
+    s.rang = false
+    s.line = [item for item in s.line if !is_alarm(item)]
+    for item in late { s.line.push(item) }
+    !late.is_empty()
+}
+
+priv fn bench_turn(m: BenchModel, mut s: Bench) {
+    s.asleep = false
+    let napped = let_others_pass(m, mut s)
+    if !(m.slip is .ForgetTimer) {
+        if s.check is .Set { s.check = .Running(CHECK_TICKS) }
+        if s.index is .Set { s.index = .Running(INDEX_TICKS) }
+    }
+    if s.read is .Parked(_) {
+        // An alarm runs beside a parked read unless something came before it.
+        if alarm_first(s) && !napped { ring(mut s); return }
+        if s.room { s.read = .Admitted } else { s.asleep = !napped }
+        return
+    }
+    if s.line.is_empty() || (alarm_first(s) && napped) { s.asleep = !napped; return }
+    if alarm_first(s) { ring(mut s); return }
+    match leave_line(mut s) {
+        .Edit(_) => {
+            put_check(mut s, .Set)
+            put_index(mut s, .Set)
+            s.checked = false
+        },
+        .Nudge(_) => put_index(mut s, .Off),
+        .Read(_) => {
+            if s.room { s.read = .Admitted; return }
+            s.read = .Parked(0)
+            // This read may have been the only thing ahead of an alarm.
+            s.asleep = m.slip is .SleepAfterParking || !(napped || alarm_first(s))
+        },
+        _ => (),
+    }
+}
+
+priv fn counted_down(bell: Bell) -> Bell {
+    if bell is .Running(left) { if left > 1 { .Running(left - 1) } else { .Due } } else { bell }
+}
+
+// Alarms join in the order of their times. A sleeping service has set its timer
+// for the earliest alarm only, and for none if that one is already in line.
+priv fn bench_tick(mut s: Bench) {
+    let timer = !(s.check is .Due || s.index is .Due)
+    let (check, index) = (counted_down(s.check), counted_down(s.index))
+    if check is .Due && !(s.check is .Due) { s.line.push(.Check); if timer { s.asleep = false } }
+    if index is .Due && !(s.index is .Due) { s.line.push(.Index); if timer { s.asleep = false } }
+    s.check = check
+    s.index = index
+}
+
+impl verify.Named<BenchEvent> for BenchModel {
+    fn action_name(_m: Self, event: BenchEvent) -> str { "$event" }
+}
+
+impl verify.Model<Bench, BenchEvent> for BenchModel {
+    fn init(_m: Self, mut out: Vec<Bench>) { out.push(Bench {}) }
+
+    fn actions(_m: Self, s: Bench, mut out: Vec<BenchEvent>) {
+        out.push(.Serve)
+        out.push(.Tick)
+        out.push(.Nudge(events_in(s) < BENCH_EVENTS))
+        if messages_in(s) < BENCH_MESSAGES {
+            if s.typing { out.push(.Edit) }
+            if s.read is .Absent { out.push(.AskRead) }
+        }
+        if !s.room { out.push(.Return) }
+        if s.typing { out.push(.Settle) }
+    }
+
+    fn step(m: Self, s: Bench, event: BenchEvent) -> Option<Bench> {
+        let after = s.clone()
+        match event {
+            .Serve => bench_turn(m, mut after),
+            .Tick => bench_tick(mut after),
+            .Edit => join_line(mut after, .Edit(0)),
+            .AskRead => { after.read = .InLine; join_line(mut after, .Read(0)) },
+            .Nudge(accepted) => if accepted {
+                join_line(mut after, .Nudge(0))
+                if m.slip is .SilentPost { after.asleep = s.asleep }
+            },
+            .Return => { after.room = true; after.asleep = false },
+            .Settle => { after.typing = false },
+        }
+        .Some(after)
+    }
+
+    // Duties stated apart from the order of a turn.
+    fn check(_m: Self, s: Bench, mut broken: Vec<verify.FailureId>) {
+        let parked = s.read is .Parked(_)
+        if s.asleep && (if parked { s.room || alarm_first(s) } else { !s.line.is_empty() }) {
+            broken.push(verify.FailureId.invariant("bench", .Custom("asleep beside work it could do")))
+        }
+        if s.asleep && (s.check is .Set || s.index is .Set) {
+            broken.push(verify.FailureId.invariant("bench", .Custom("asleep beside an alarm whose time never started")))
+        }
+        // Applied text is checked, or an alarm is still going to check it.
+        if !s.checked && s.check is .Off {
+            broken.push(verify.FailureId.invariant("bench", .Custom("an edit nobody will check")))
+        }
+        for item in s.line {
+            if item is .Edit(n) | .Read(n) | .Nudge(n) && n > 1 {
+                broken.push(verify.FailureId.invariant("bench", .Custom("two alarms ran before a waiting message")))
+            }
+        }
+        if s.read is .Parked(n) && n > 1 {
+            broken.push(verify.FailureId.invariant("bench", .Custom("two alarms ran before a read with room")))
+        }
+    }
+}
+
+// The service sets the alarms on every edit and drops one for the host event.
+@derive(Copy)
+priv struct Bencher { edits: u8 = 0, seen: u8 = 0, rings: u64 = 0 }
+
+priv fn bench_server() -> Server<Bencher> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Bencher {}, move Handlers<Bencher> {
+        analyze: .Some({ mut s, _ctx, mut client =>
+            s.edits += 1
+            let _ = client.set_alarm("check", CHECK_TICKS.to_u64())
+            let _ = client.set_alarm("index", INDEX_TICKS.to_u64())
+        })
+        host_event: .Some({ mut _s, _w, _event, mut client => { let _ = client.cancel_alarm("index") } })
+        alarm: .Some({ mut s, workspace, key, mut _client =>
+            s.rings += 1
+            if key == "check" && workspace.documents.get("untitled:a").is_some() { s.seen = s.edits }
+        })
+    })
+    server.register_reads(text_reads)?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server.service = Bencher {}
+    // From here on Execution.run would keep the time.
+    offer_alarms(mut server)
+    server
+}
+
+// Mistakes put into the real session. The replay has to notice each of them.
+@derive(Copy, Eq)
+priv enum BenchFault { Nothing, ForgetsPlace, KeepsOldTime, RingsOn }
+
+// Every step happens a little later than the one before, so no two times are
+// ever equal. A tick is far longer than all other steps together.
+priv const BENCH_STEP_NS: u64 = 10
+
+// Plays the loop of Execution.run around the production turn, the timer of its
+// sleep, the editor and the thread of the host.
+priv struct BenchHost {
+    place: view std.sync.Mutex<Option<Rig>>
+    base: Server<Bencher>
+    server: Server<Bencher>
+    fault: BenchFault = .Nothing
+    now: u64 = 0
+    asleep: bool = true
+    // When a sleeping service wakes by itself, as wait_for_work decides.
+    timer: Option<u64> = .None
+    version: u64 = 1
+    typing: bool = true
+    asked: bool = false
+    returned: bool = false
+    // Alarm callbacks before each admitted message, before the waiting event and
+    // before the parked read could have gone.
+    before: Vec<u64> = []
+    before_event: u64 = 0
+    before_read: u64 = 0
+    faulty: bool = false
+}
+
+priv fn BenchHost.sleep(mut host: BenchHost, x: Execution) {
+    let _ = x.work.try_recv()
+    host.asleep = true
+    host.timer = if next_timed(host.server.client) is .Some(next) && next.at > host.now { .Some(next.at) } else { .None }
+}
+
+priv fn put_back(mut client: Client, times: [Option<u64>]) {
+    for i in 0..std.num.min(times.len(), client.alarms.len()) { client.alarms[i].due = times[i] }
+}
+
+priv fn BenchHost.serve(mut host: BenchHost, mut rig: Rig) -> bool {
+    if host.fault is .RingsOn { host.server.client.rang = false }
+    let old = [alarm.due for alarm in host.server.client.alarms]
+    start_limits(mut host.server.client, host.now)
+    let limit = next_timed(host.server.client)
+    let parked = rig.held.is_some()
+    let edits = host.server.service.edits
+    let .Ok(progress) = try advance(rig.x, mut host.server, mut rig.held, limit, host.now) else { return false }
+    if host.fault is .KeepsOldTime && host.server.service.edits > edits { put_back(mut host.server.client, old) }
+    if !parked && rig.held.is_some() { host.before_read = host.server.service.rings }
+    match progress {
+        .Ran => { host.asleep = false },
+        .Idle => host.sleep(rig.x),
+        .Done => return false,
+    }
+    true
+}
+
+priv fn BenchHost.admit(mut host: BenchHost, rig: Rig, body: str) -> bool {
+    host.before.push(host.server.service.rings)
+    arrive(rig.x, body, host.now)
+}
+
+priv fn BenchHost.drive(mut host: BenchHost, mut rig: Rig, event: BenchEvent) -> bool {
+    host.now += BENCH_STEP_NS
+    if event is .Serve { return host.serve(mut rig) }
+    let _ = rig.x.work.try_recv()
+    let sound = match event {
+        .Tick => {
+            host.now += TICK
+            if host.asleep && host.timer is .Some(at) && host.now >= at { host.asleep = false }
+            true
+        },
+        .Edit => { host.version += 1; host.admit(rig, change_body(host.version, "text ${host.version}")) },
+        .AskRead => { host.asked = true; host.admit(rig, hover_body("9")) },
+        .Nudge(accepted) => {
+            let .Ok(note) = try new_host_event("nudge", true) else { return false }
+            let result = try post_at(rig.x, move note, host.now)
+            if accepted { host.before_event = host.server.service.rings }
+            if host.fault is .ForgetsPlace {
+                rig.x.traffic.with { mut t => { for i in 0..t.events.len() { t.events[i].after = 0 } } }
+            }
+            if accepted { result.is_ok() } else { result is .Err(.Full) }
+        },
+        .Return => {
+            finish(mut rig, 0, host.now)
+            host.before_read = host.server.service.rings
+            host.returned = true
+            begin(mut rig)
+        },
+        .Settle => { host.typing = false; true },
+        .Serve => true,
+    }
+    // Only a sleeping thread is sure to receive a signal. Forget older ones.
+    if rig.x.work.try_recv().is_ok() { host.asleep = false }
+    sound
+}
+
+priv fn due_of(client: Client, key: str) -> Option<Option<u64>> {
+    for alarm in client.alarms { if alarm.key == key { return .Some(alarm.due) } }
+    .None
+}
+
+// The time left in whole ticks.
+priv fn BenchHost.bell(host: BenchHost, key: str) -> Bell {
+    let .Some(at) = due_of(host.server.client, key) else { return .Off }
+    let .Some(due) = at else { return .Set }
+    if due <= host.now { .Due } else { .Running(((due - host.now + TICK - 1) / TICK).to_u8()) }
+}
+
+priv fn observe_bench(host: BenchHost, rig: Rig) -> Bench {
+    let service = host.server.service
+    let client = host.server.client
+    let s = Bench {
+        check: host.bell("check"), index: host.bell("index"), rang: client.rang, room: host.returned
+        asleep: host.asleep && !(host.timer is .Some(at) && at <= host.now + 1)
+        checked: service.seen == service.edits, typing: host.typing, broken: host.faulty
+    }
+    // Times decide the order, as they do for the service.
+    let places: Vec<(u64, BenchItem)> = []
+    for (key, item) in [("check", BenchItem.Check), ("index", BenchItem.Index)] {
+        let .Some(.Some(due)) = due_of(client, key) else { continue }
+        // One that lets others pass takes its new place just after the turn.
+        if due <= host.now { places.push((std.num.max(due, client.alarms_from), item)) }
+    }
+    let (waiting, read): (Vec<(u64, BenchItem)>, Option<Reader>) = rig.x.traffic.with { mut t => {
+        let found: Vec<(u64, BenchItem)> = []
+        let at: Option<Reader> = if host.asked { .None } else { .Some(.Absent) }
+        // Messages leave only from the front here, so the last ones admitted wait.
+        let gone = host.before.len() - t.queue.len()
+        for i in 0..t.queue.len() {
+            let job = t.queue[i]
+            let passed = (service.rings - host.before[gone + i]).to_u8()
+            let reads = same_id(job.id, jsonrpc.Id.Int(9))
+            found.push((job.at, if reads { .Read(passed) } else { .Edit(passed) }))
+            if reads { at = .Some(.InLine) }
+        }
+        for posted in t.events { found.push((posted.at, .Nudge((service.rings - host.before_event).to_u8()))) }
+        if rig.held.is_some() {
+            at = .Some(.Parked(if host.returned { (service.rings - host.before_read).to_u8() } else { 0 }))
+        }
+        for job in t.reads.waiting { if job.id is .Int(9) { at = .Some(.Admitted) } }
+        (move found, at)
+    } }
+    for place in waiting { places.push(place) }
+    places.sort_by { a, b => a.0.cmp(b.0) }
+    s.line = [item for (_, item) in places]
+    if read is .Some(at) { s.read = at } else { s.broken = true }
+    s
+}
+
+impl verify.Sut<Bench, BenchEvent> for BenchHost {
+    // The pool is full and the service sleeps without a timer.
+    fn reset(mut host: Self) {
+        drop_rig(move swap_rig(host.place, .None))
+        host.server = host.base.clone()
+        host.now = 0
+        host.version = 1
+        host.typing = true
+        host.asked = false
+        host.returned = false
+        host.before = [0, 0]
+        host.before_event = 0
+        host.before_read = 0
+        let rig = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: BENCH_MESSAGES })
+        rig.x.traffic.with { mut t => { t.max_events = BENCH_EVENTS } }
+        host.faulty = !(fill_pool(mut rig, mut host.server, 0) ?? false)
+        host.sleep(rig.x)
+        drop_rig(move swap_rig(host.place, .Some(move rig)))
+    }
+
+    fn apply(mut host: Self, event: BenchEvent) fails { verify.Refused } {
+        let inside = swap_rig(host.place, .None)
+        if move inside is .Some(rig) {
+            if !host.drive(mut rig, event) { host.faulty = true }
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        } else { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> Bench {
+        let inside = swap_rig(host.place, .None)
+        let seen = Bench { broken: true }
+        if move inside is .Some(rig) {
+            seen = observe_bench(host, rig)
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        }
+        seen
+    }
+}
+
+priv fn takes_first(s: Bench, t: Bench) -> bool { !s.line.is_empty() && t.line.len() < s.line.len() && !is_alarm(s.line[0]) }
+
+priv fn rings_index(s: Bench, t: Bench) -> bool { t.rang && s.index is .Due && t.index is .Off }
+
+priv fn rings_check(s: Bench, t: Bench) -> bool { t.rang && s.check is .Due && t.check is .Off }
+
+/// Test-only. Replays every reachable step of the alarm model on the real
+/// queue, client, read pool and service turn.
+pub fn alarm_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { ProtocolError, ReadsError } {
+    let spec = verify.spec<BenchModel, Bench, BenchEvent>(BenchModel {})
+    let found = spec.explore(.{ name: "alarms beside edits and a parked read" })
+    assert found.is_exhausted()
+    assert found.states_len() == 6534 && found.generated_edges() == 27388
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let base = bench_server()?
+    let host = BenchHost { place, server: base.clone(), base: move base }
+    heme_verify.replay_graph("alarms beside edits and a parked read", spec, found, mut host, [
+        ("an alarm wakes a sleeping service", { s, e, t => e is .Tick && s.asleep && !t.asleep }),
+        ("a host event wakes a sleeping service", { s, e, t => e is .Nudge(_) && s.asleep && !t.asleep }),
+        ("a full list refuses a host event without any effect", { s, e, t => e is .Nudge(false) && s == t }),
+        ("another edit restarts the time of an alarm", { s, e, t =>
+            e is .Serve && s.index is .Running(1) && t.index is .Set }),
+        ("an earlier edit takes back an alarm whose time had come", { s, e, t =>
+            e is .Serve && s.check is .Due && takes_first(s, t) && t.check is .Set }),
+        ("an earlier host event cancels an alarm whose time had come", { s, e, t =>
+            e is .Serve && s.index is .Due && takes_first(s, t) && t.index is .Off }),
+        ("a message from after the due time waits for the alarm", { s, e, t =>
+            e is .Serve && rings_check(s, t) && t.line == [.Edit(1)] }),
+        ("one check covers two edits", { s, e, t =>
+            e is .Serve && s.line == [.Edit(0), .Check] && !s.checked && t.check is .Set }),
+        ("a message goes between two alarms", { s, e, t =>
+            e is .Serve && s.rang && s.line.len() == 2 && s.line[0] is .Index && t.line == [.Index] }),
+        ("two alarms run in a row if nothing else waits", { s, e, t =>
+            e is .Serve && s.rang && s.line == [.Index] && s.read is .Admitted && t.line == s.line && !t.rang && !t.asleep }),
+        ("an alarm runs beside a parked read", { s, e, t =>
+            e is .Serve && s.read is .Parked(_) && t.read is .Parked(_) && rings_check(s, t) }),
+        ("a parked read gets its worker between two alarms", { s, e, t =>
+            e is .Serve && s.rang && s.read is .Parked(1) && s.index is .Due && t.read is .Admitted && t.index is .Due }),
+        ("an alarm waits behind the message that a parked read holds back", { _s, e, t =>
+            e is .Serve && t.asleep && t.read is .Parked(_) && t.index is .Due && t.line[0] is .Nudge(_) }),
+        ("parking the last earlier message leaves a due alarm to run", { s, e, t =>
+            e is .Serve && s.read is .InLine && t.read is .Parked(_) && !t.asleep && alarm_first(t) }),
+        ("the index is settled after the last check", { s, e, t =>
+            e is .Serve && rings_index(s, t) && t.checked && !t.typing && t.line.is_empty() }),
+        ("a leftover wake changes nothing", { s, e, t => e is .Serve && s.asleep && s == t }),
+    ])
+}
+
+@tag("model", "native")
+@timeout(ms: 120000)
+test "alarms agree with the model beside edits, host events and a parked read" {
+    let _ = alarm_coverage()?
+}
+
+// The invariants have to reject each mistake without the correct rule at hand.
+@tag("model")
+test "a silent post, back to back alarms and lost sleep each break the alarm model" {
+    let mistakes: Vec<(BenchSlip, str, Vec<BenchEvent>)> = [
+        (.SilentPost, "asleep beside work it could do", [.Nudge(true)]),
+        (.RingOn, "two alarms ran before a waiting message",
+            [.Edit, .Serve, .Serve, .Tick, .Tick, .Nudge(true), .Serve, .Serve]),
+        (.SleepAfterParking, "asleep beside work it could do", [.Edit, .Serve, .Serve, .AskRead, .Tick, .Serve]),
+        (.ForgetTimer, "asleep beside an alarm whose time never started", [.Edit, .Serve, .Serve]),
+    ]
+    for (slip, duty, path) in mistakes {
+        let wrong = verify.spec<BenchModel, Bench, BenchEvent>(BenchModel { slip })
+        let found = wrong.try_explore(.{ name: duty.clone() })
+        let .Violated { id, witness: verify.Witness.Trace { steps, .. }, .. } = found.verdict else {
+            std.test.fail_msg("The model accepts a mistake: $duty")
+            continue
+        }
+        assert id.kind == .Custom(duty.clone())
+        assert steps == path
+        verify.breaks(duty, found.verdict, .{}).assert_caught()
+    }
+}
+
+// The same mistakes inside the queue and the timers, seen only by the replay.
+@tag("model", "native")
+@timeout(ms: 60000)
+test "the alarm replay notices a lost place, an old due time and a missing pause" {
+    let spec = verify.spec<BenchModel, Bench, BenchEvent>(BenchModel {})
+    let found = spec.explore(.{ name: "alarm faults" })
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let base = bench_server()?
+    let host = BenchHost { place, server: base.clone(), base: move base }
+    let faults: Vec<(BenchFault, str, Vec<BenchEvent>)> = [
+        (.ForgetsPlace, "an event overtakes an edit", [.Edit, .Nudge(true), .Serve]),
+        (.KeepsOldTime, "an edit does not restart the time", [.Edit, .Serve, .Serve, .Edit, .Serve]),
+        (.RingsOn, "nothing goes between two alarms", [.Edit, .Serve, .Serve, .Tick, .Serve, .Tick, .Serve]),
+    ]
+    for (fault, name, path) in faults {
+        host.fault = fault
+        let proof = spec.try_conform(found, mut host, .{ name: name.clone() })
+        let .Violated { witness: verify.Witness.Edge { steps, .. }, .. } = proof else {
+            std.test.fail_msg("The replay accepts a fault: $name")
+            continue
+        }
+        assert steps == path
+        verify.breaks(name, proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
+
+// Who has to act for the work to finish. The host owes nothing. It may post
+// events forever.
+@derive(Copy, Eq, Show)
+priv enum BenchMover { Service, Clock, Worker, Typist }
+
+priv const BENCH_MOVERS: [BenchMover; 4] = [.Service, .Clock, .Worker, .Typist]
+
+// Each promise holds eventually and from then on.
+@derive(Copy, Eq, Show)
+priv enum BenchPromise { TextChecked, IndexSettled, ReadAdmitted }
+
+priv const BENCH_PROMISES: [BenchPromise; 3] = [.TextChecked, .IndexSettled, .ReadAdmitted]
+
+impl verify.Temporal<Bench, BenchEvent, BenchPromise, BenchMover> for BenchModel {
+    fn holds(_m: Self, p: BenchPromise, s: Bench) -> bool {
+        match p {
+            .TextChecked => {
+                for item in s.line { if item is .Edit(_) { return false } }
+                s.checked
+            },
+            .IndexSettled => s.index is .Off,
+            .ReadAdmitted => s.read is .Absent | .Admitted,
+        }
+    }
+
+    fn law(_m: Self, event: BenchEvent) -> Option<BenchMover> {
+        match event {
+            .Serve => .Some(.Service), .Tick => .Some(.Clock), .Return => .Some(.Worker), .Settle => .Some(.Typist),
+            .Edit | .AskRead | .Nudge(_) => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: BenchMover) -> u8 {
+        match law { .Service => 0, .Clock => 1, .Worker => 2, .Typist => 3 }
+    }
+}
+
+// One step of Heme, which must land where the model does.
+priv fn follow_bench(m: BenchModel, mut host: BenchHost, event: BenchEvent) needs { std.test.Asserts } {
+    let expected = verify.Model.step(m, host.observe(), event)
+    assert (try host.apply(event)).is_ok()
+    assert expected == .Some(host.observe())
+}
+
+// Repeat a counterexample against Heme. It returns to the same broken promise
+// each time round, and finishes once everybody acts again.
+priv fn replay_bench_stall(m: BenchModel, mut host: BenchHost, missing: BenchMover, promise: BenchPromise,
+    stem: Vec<BenchEvent>, cycle: Vec<BenchEvent>) needs { std.test.Asserts } {
+    host.reset()
+    for event in stem { follow_bench(m, mut host, event) }
+    let stuck = host.observe()
+    for _ in 0..2 {
+        let kept = true
+        for event in cycle {
+            assert verify.Temporal.law(m, event) != .Some(missing)
+            follow_bench(m, mut host, event)
+            if !verify.Temporal.holds(m, promise, host.observe()) { kept = false }
+        }
+        assert !kept && host.observe() == stuck
+    }
+    let moving = true
+    while moving {
+        let before = host.observe()
+        for event in [BenchEvent.Settle, .Return, .Tick, .Serve] {
+            if (event is .Settle && !host.observe().typing) || (event is .Return && host.observe().room) { continue }
+            follow_bench(m, mut host, event)
+        }
+        moving = host.observe() != before
+    }
+    for each in BENCH_PROMISES { assert verify.Temporal.holds(m, each, host.observe()) }
+}
+
+pub fn alarm_liveness() -> heme_verify.LivenessCoverage needs { std.test.Asserts } fails { ProtocolError, ReadsError } {
+    let m = BenchModel {}
+    let spec = verify.spec<BenchModel, Bench, BenchEvent>(m)
+    let space = spec.explore(.{ name: "alarm schedule", deadlock: true })
+    let report = heme_verify.liveness_graph("Alarms beside edits and a parked read",
+        "Edited text is checked, alarms settle and a parked read is admitted, however often the host posts", spec, space,
+        [(p, "$p") for p in BENCH_PROMISES], [(by, "$by") for by in BENCH_MOVERS])
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let base = bench_server()?
+    let host = BenchHost { place, server: base.clone(), base: move base }
+    let stalls: Vec<(BenchMover, Vec<BenchPromise>)> = [
+        (.Service, [.TextChecked, .IndexSettled, .ReadAdmitted]),
+        (.Clock, [.TextChecked, .IndexSettled]),
+        (.Worker, [.TextChecked, .IndexSettled, .ReadAdmitted]),
+        // Typing that never pauses keeps restarting the time.
+        (.Typist, [.TextChecked, .IndexSettled]),
+    ]
+    for (missing, expected) in stalls {
+        let rest: Vec<verify.Fairness<BenchMover>> = [.Weak { law } for law in BENCH_MOVERS if law != missing]
+        let broken: Vec<BenchPromise> = []
+        for promise in BENCH_PROMISES {
+            let one: Vec<verify.Property<BenchPromise>> = [.EventuallyAlways { pred: promise }]
+            let result = spec.try_liveness_of(space, one, rest, .{ name: "without $missing" })
+            if result is .Proved { .. } { continue }
+            let .Violated { id, witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = result else {
+                std.test.fail_msg("No verdict on $promise without $missing")
+                continue
+            }
+            assert id.kind is .Liveness && !cycle.is_empty()
+            replay_bench_stall(m, mut host, missing, promise, stem, cycle)
+            report.record("Without $missing", "$promise", move ["$a" for a in stem], move ["$a" for a in cycle])
+            broken.push(promise)
+        }
+        assert broken == expected
+    }
+    report
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "alarms and a parked read finish however often the host posts" {
+    let _ = alarm_liveness()?
+}

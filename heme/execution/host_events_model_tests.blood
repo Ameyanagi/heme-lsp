@@ -1,0 +1,573 @@
+namespace heme
+
+// One editor session and a host that posts from another thread. The editor
+// sends a fixed script and may exit or hang up at any moment, the host posts
+// whenever it likes and the service takes one thing at a time. The model says
+// which events run, after which edits, and which ones the end of the session may
+// discard. No thread or clock is involved.
+//
+// The first shutdown comes before initialize, so the server refuses it.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Line { EarlyStop, Initialize, Initialized, Open, Ask, Change, Stop, Exit }
+
+priv const SCRIPT: [Line; 7] = [.EarlyStop, .Initialize, .Initialized, .Open, .Ask, .Change, .Stop]
+priv const VISIT_POSTS: u64 = 3
+priv const VISIT_EVENTS: u64 = 2
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Fate {
+    // Accepted after this many edits had been admitted.
+    Waiting { after: u8 }
+    // The handler saw this many edits.
+    Ran { after: u8, edits: u8 }
+    // The session ended first.
+    Lost
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum VisitItem { Message { line: Line }, Event { n: u8 } }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Visiting { New, Started, Ready, Stopped, Exited }
+
+@derive(Eq, std.Hash, Show)
+priv struct Visit {
+    sent: u8 = 0
+    line: Vec<VisitItem> = []
+    events: Vec<Fate> = []
+    edits: u8 = 0
+    phase: Visiting = .New
+    // The editor has asked to exit.
+    quit: bool = false
+    // Input has ended without an exit.
+    left: bool = false
+    expired: bool = false
+    // The service loop has returned.
+    over: bool = false
+    asleep: bool = true
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum PostAnswer { Taken, Full, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum VisitEvent {
+    // The next line of the script.
+    Send
+    // Take back the request while it waits in line.
+    Cancel
+    Quit
+    // The action names the answer that the host expects.
+    Post { answer: PostAnswer }
+    Leave
+    // The grace period ends.
+    Expire
+    Serve
+}
+
+@derive(Copy, Eq)
+priv enum VisitSlip { Nothing, EventsFirst, DropEarly, DeafAfterStop }
+
+@derive(Copy)
+priv struct VisitModel { slip: VisitSlip = .Nothing }
+
+// The two edits among the first lines of the script.
+priv fn script_edits(sent: u8) -> u8 { if sent > 5 { 2 } else if sent > 3 { 1 } else { 0 } }
+
+priv fn departed(s: Visit) -> bool { s.left || s.quit }
+
+priv fn waiting_events(s: Visit) -> u64 {
+    let count: u64 = 0
+    for fate in s.events { if fate is .Waiting(_) { count += 1 } }
+    count
+}
+
+// A shutdown starts the grace period on admission. Refusing it takes that back.
+priv fn stopping(s: Visit) -> bool {
+    if departed(s) || s.phase is .Stopped { return true }
+    for item in s.line { if item is .Message(line) && line is .EarlyStop | .Stop { return true } }
+    false
+}
+
+priv fn answer_to_post(m: VisitModel, s: Visit) -> PostAnswer {
+    let stopped = s.phase is .Stopped && !(m.slip is .DeafAfterStop)
+    if departed(s) || stopped || s.over { return .Closed }
+    if waiting_events(s) >= VISIT_EVENTS { .Full } else { .Taken }
+}
+
+// A request that nobody has started is answered at once and leaves the line.
+priv fn take_back(mut s: Visit) { s.line = [item for item in s.line if item != .Message(.Ask)] }
+
+// Everything the host still waits for is lost with the session.
+priv fn lose_events(mut s: Visit) {
+    s.line = [item for item in s.line if !(item is .Event(_))]
+    s.events = [if fate is .Waiting(_) { Fate.Lost } else { fate } for fate in s.events]
+}
+
+priv fn take_message(m: VisitModel, mut s: Visit, line: Line) {
+    match line {
+        // Refused, and nobody else has asked to stop.
+        .EarlyStop => if !departed(s) { s.expired = false },
+        .Initialize => { s.phase = .Started },
+        .Initialized => if s.phase is .Started { s.phase = .Ready },
+        .Open | .Change => if s.phase is .Ready { s.edits += 1 },
+        .Ask => (),
+        .Stop => {
+            if s.phase is .New { if !departed(s) { s.expired = false }; return }
+            s.phase = .Stopped
+            if !(m.slip is .DeafAfterStop) { lose_events(mut s) }
+        },
+        .Exit => {
+            s.phase = .Exited
+            s.over = true
+            lose_events(mut s)
+        },
+    }
+}
+
+priv fn visit_turn(m: VisitModel, mut s: Visit) {
+    s.asleep = false
+    if s.expired && departed(s) {
+        // Only messages that decide the exit status still matter.
+        lose_events(mut s)
+        s.line = [item for item in s.line if !(item is .Message(line) && line is .Initialize | .Open | .Change)]
+    }
+    // Events wait for the session to start and otherwise keep their place.
+    let at: u64 = 0
+    if m.slip is .EventsFirst && s.phase is .Ready {
+        while at < s.line.len() && !(s.line[at] is .Event(_)) { at += 1 }
+        if at == s.line.len() { at = 0 }
+    }
+    if !(s.phase is .Ready) {
+        if m.slip is .DropEarly { lose_events(mut s) }
+        while at < s.line.len() && s.line[at] is .Event(_) { at += 1 }
+    }
+    if at >= s.line.len() {
+        if departed(s) { s.over = true; lose_events(mut s) } else { s.asleep = true }
+        return
+    }
+    let next = s.line[at]
+    let _ = s.line.try_remove(at)
+    match next {
+        .Message(line) => take_message(m, mut s, line),
+        .Event(n) => if s.events[n.to_u64()] is .Waiting(after) {
+            s.events[n.to_u64()] = .Ran { after, edits: s.edits }
+        },
+    }
+}
+
+impl verify.Named<VisitEvent> for VisitModel {
+    fn action_name(_m: Self, event: VisitEvent) -> str { "$event" }
+}
+
+impl verify.Model<Visit, VisitEvent> for VisitModel {
+    fn init(_m: Self, mut out: Vec<Visit>) { out.push(Visit {}) }
+
+    fn actions(m: Self, s: Visit, mut out: Vec<VisitEvent>) {
+        let answer = answer_to_post(m, s)
+        if !(answer is .Taken) || s.events.len() < VISIT_POSTS { out.push(.Post(answer)) }
+        if s.over { return }
+        out.push(.Serve)
+        if !departed(s) {
+            if s.sent.to_u64() < SCRIPT.len() { out.push(.Send) }
+            if s.line.contains(.Message(.Ask)) { out.push(.Cancel) }
+            out.push(.Quit)
+            out.push(.Leave)
+        }
+        if stopping(s) && !s.expired { out.push(.Expire) }
+    }
+
+    fn step(m: Self, s: Visit, event: VisitEvent) -> Option<Visit> {
+        let after = s.clone()
+        match event {
+            .Send => {
+                after.line.push(.Message(SCRIPT[s.sent.to_u64()]))
+                after.sent += 1
+                after.asleep = false
+            },
+            .Cancel => { take_back(mut after); after.asleep = false },
+            .Quit => {
+                after.line.push(.Message(.Exit))
+                after.quit = true
+                after.asleep = false
+            },
+            .Post(answer) => if answer is .Taken {
+                after.line.push(.Event(s.events.len().to_u8()))
+                after.events.push(.Waiting(script_edits(s.sent)))
+                after.asleep = false
+            },
+            .Leave => { after.left = true; after.asleep = false },
+            .Expire => { after.expired = true; after.asleep = false; take_back(mut after) },
+            .Serve => visit_turn(m, mut after),
+        }
+        .Some(after)
+    }
+
+    // What the host was promised, whatever the order of a turn.
+    fn check(_m: Self, s: Visit, mut broken: Vec<verify.FailureId>) {
+        for item in s.line {
+            if s.asleep && (item is .Message(_) || s.phase is .Ready) {
+                broken.push(verify.FailureId.invariant("visit", .Custom("asleep beside work it could do")))
+            }
+        }
+        let open = !s.over && s.phase is .New | .Started | .Ready
+        let earlier = false
+        for fate in s.events {
+            match fate {
+                .Waiting(_) => {
+                    earlier = true
+                    if !open { broken.push(verify.FailureId.invariant("visit", .Custom("an event waits after the end"))) }
+                },
+                .Ran { after, edits } => {
+                    if after != edits { broken.push(verify.FailureId.invariant("visit", .Custom("an event left its place among the edits"))) }
+                    if earlier { broken.push(verify.FailureId.invariant("visit", .Custom("an event overtook another"))) }
+                },
+                .Lost => if open && !s.expired {
+                    broken.push(verify.FailureId.invariant("visit", .Custom("an event was lost in an open session")))
+                },
+            }
+        }
+        if waiting_events(s) > VISIT_EVENTS {
+            broken.push(verify.FailureId.invariant("visit", .Custom("too many events wait")))
+        }
+    }
+}
+
+// The service notes how many edits it had seen when an event ran.
+@derive(Copy, Eq)
+priv struct Heard { n: u8, edits: u8 }
+
+priv struct Guestbook { edits: u8 = 0, heard: Vec<Heard> = [] }
+
+priv fn guest_server() -> Server<Guestbook> {
+    Server.new(move Guestbook {}, move Handlers<Guestbook> {
+        analyze: .Some({ mut s, _ctx, mut _client => s.edits += 1 })
+        host_event: .Some({ mut s, _w, event, mut _client =>
+            s.heard.push(Heard { n: event.decode<u8>() ?? 255, edits: s.edits })
+        })
+    })
+}
+
+priv const LAST_STOP: str = r#"{"jsonrpc":"2.0","id":"last","method":"shutdown"}"#
+
+priv fn script_body(line: Line) -> str {
+    match line {
+        .EarlyStop => STOP_NAMED,
+        .Initialize => START,
+        .Initialized => READY,
+        .Open => OPEN.replace("file:///a", "untitled:a"),
+        .Ask => hover_body("9"),
+        .Change => change_body(2, "two"),
+        .Stop => LAST_STOP,
+        .Exit => EXIT,
+    }
+}
+
+priv fn line_of(work: Work) -> Option<Line> {
+    match work {
+        .Message(.Request(request)) => match request.method {
+            "initialize" => .Some(.Initialize),
+            "shutdown" => .Some(if request.id == jsonrpc.Id.Str("last") { .Stop } else { .EarlyStop }),
+            "textDocument/hover" => .Some(.Ask),
+            _ => .None,
+        },
+        .Message(.Notification(note)) => match note.method {
+            "initialized" => .Some(.Initialized),
+            "textDocument/didOpen" => .Some(.Open),
+            "textDocument/didChange" => .Some(.Change),
+            "exit" => .Some(.Exit),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+// Mistakes put into the real queue. The replay has to notice each of them.
+@derive(Copy, Eq)
+priv enum VisitFault { Nothing, ForgetsPlace, LetsOneMorePass, LosesWake, ReopensAfterStop }
+
+// Plays the loop of Execution.run and the thread of the host around the
+// production queue. It keeps only what those two would know.
+priv struct VisitHost {
+    place: view std.sync.Mutex<Option<Rig>>
+    server: Server<Guestbook>
+    fault: VisitFault = .Nothing
+    now: u64 = 0
+    sent: u8 = 0
+    // The number of edits admitted before each accepted event.
+    after: Vec<u8> = []
+    quit: bool = false
+    left: bool = false
+    over: bool = false
+    asleep: bool = true
+    faulty: bool = false
+}
+
+priv fn VisitHost.serve(mut host: VisitHost, mut rig: Rig) -> bool {
+    start_limits(mut host.server.client, host.now)
+    let limit = next_timed(host.server.client)
+    let .Ok(progress) = try advance(rig.x, mut host.server, mut rig.held, limit, host.now) else { return false }
+    host.asleep = progress is .Idle
+    // Only a sleeping thread is sure to receive a signal. Forget older ones.
+    if host.asleep { let _ = rig.x.work.try_recv() }
+    if progress is .Done {
+        // Nothing is left to run, so this only does what follows the loop.
+        host.over = true
+        if (try rig.x.run(mut host.server)).is_err() { return false }
+    }
+    if host.fault is .ReopensAfterStop { rig.x.traffic.with { mut t => { t.events_closed = false } } }
+    limit.is_none()
+}
+
+priv fn VisitHost.post(mut host: VisitHost, rig: Rig, answer: PostAnswer) -> bool {
+    let n = host.after.len().to_u8()
+    let .Ok(event) = try new_host_event("visit", n) else { return false }
+    let result = try post_at(rig.x, move event, host.now)
+    if host.fault is .ForgetsPlace {
+        rig.x.traffic.with { mut t => { for i in 0..t.events.len() { t.events[i].after = 0 } } }
+    }
+    if host.fault is .LosesWake { let _ = rig.x.work.try_recv() }
+    match result {
+        .Ok(_) => { host.after.push(script_edits(host.sent)); answer is .Taken },
+        .Err(.Full) => answer is .Full,
+        .Err(.Closed) => answer is .Closed,
+        .Err(_) => false,
+    }
+}
+
+priv fn VisitHost.drive(mut host: VisitHost, mut rig: Rig, event: VisitEvent) -> bool {
+    host.now += 10
+    if event is .Serve { return host.serve(mut rig) }
+    let _ = rig.x.work.try_recv()
+    let sound = match event {
+        .Send => {
+            let body = script_body(SCRIPT[host.sent.to_u64()])
+            host.sent += 1
+            let taken = arrive(rig.x, body, host.now)
+            if host.fault is .LetsOneMorePass {
+                rig.x.traffic.with { mut t => { for i in 0..t.events.len() { t.events[i].after = t.next_seq } } }
+            }
+            taken
+        },
+        .Cancel => arrive(rig.x, cancel_body("9"), host.now),
+        .Quit => { host.quit = true; arrive(rig.x, EXIT, host.now) },
+        .Post(answer) => host.post(rig, answer),
+        .Leave => { host.left = true; rig.x.end_input(); true },
+        .Expire => { let _ = expire_at(rig.x, host.now, 0); true },
+        .Serve => true,
+    }
+    if rig.x.work.try_recv().is_ok() { host.asleep = false }
+    sound
+}
+
+// An accepted event that is neither waiting nor heard was discarded.
+priv fn VisitHost.fate(host: VisitHost, n: u64, waiting: Vec<u8>) -> Option<Fate> {
+    let after = host.after[n]
+    let ran = [item for item in host.server.service.heard if item.n.to_u64() == n]
+    let waits = [item for item in waiting if item.to_u64() == n]
+    if ran.len() + waits.len() > 1 { return .None }
+    if waits.len() == 1 { return .Some(.Waiting(after)) }
+    if ran.len() == 1 { .Some(.Ran { after, edits: ran[0].edits }) } else { .Some(.Lost) }
+}
+
+priv fn observe_visit(host: VisitHost, rig: Rig) -> Visit {
+    let s = Visit {
+        sent: host.sent, edits: host.server.service.edits, quit: host.quit, left: host.left, over: host.over
+        asleep: host.asleep, broken: host.faulty
+        phase: match host.server.phase {
+            .New => .New, .Initializing => .Started, .Ready => .Ready, .Shutdown => .Stopped, .Exited(_) => .Exited,
+        }
+    }
+    let (line, waiting, sound, expired): (Vec<VisitItem>, Vec<u8>, bool, bool) = rig.x.traffic.with { mut t => {
+        let found: Vec<VisitItem> = []
+        let numbers: Vec<u8> = []
+        let good = true
+        let size: u64 = 0
+        let next: u64 = 0
+        for i in 0..t.events.len() + 1 {
+            // An event names the last message that was admitted before it.
+            while next < t.queue.len() && (i == t.events.len() || t.queue[next].seq <= t.events[i].after) {
+                if line_of(t.queue[next].work) is .Some(line) { found.push(.Message(line)) } else { good = false }
+                next += 1
+            }
+            if i == t.events.len() { break }
+            let n = t.events[i].event.decode<u8>() ?? 255
+            size += event_size(t.events[i].event)
+            numbers.push(n)
+            found.push(.Event(n))
+        }
+        (move found, move numbers, good && size == t.event_bytes, t.expired)
+    } }
+    s.line = move line
+    s.expired = expired
+    if !sound || host.server.service.heard.len() + waiting.len() > host.after.len() { s.broken = true }
+    for n in 0..host.after.len() {
+        if host.fate(n, waiting) is .Some(fate) { s.events.push(fate) } else { s.broken = true }
+    }
+    s
+}
+
+impl verify.Sut<Visit, VisitEvent> for VisitHost {
+    fn reset(mut host: Self) {
+        drop_rig(move swap_rig(host.place, .None))
+        host.server = guest_server()
+        host.now = 0
+        host.sent = 0
+        host.after.clear()
+        host.quit = false
+        host.left = false
+        host.over = false
+        host.asleep = true
+        host.faulty = false
+        let rig = new_rig(ReadLimits { workers: 1 })
+        rig.x.traffic.with { mut t => { t.max_events = VISIT_EVENTS } }
+        drop_rig(move swap_rig(host.place, .Some(move rig)))
+    }
+
+    fn apply(mut host: Self, event: VisitEvent) fails { verify.Refused } {
+        let inside = swap_rig(host.place, .None)
+        if move inside is .Some(rig) {
+            if !host.drive(mut rig, event) { host.faulty = true }
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        } else { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> Visit {
+        let inside = swap_rig(host.place, .None)
+        let seen = Visit { broken: true }
+        if move inside is .Some(rig) {
+            seen = observe_visit(host, rig)
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        }
+        seen
+    }
+}
+
+priv fn heard_events(s: Visit) -> u64 {
+    let count: u64 = 0
+    for fate in s.events { if fate is .Ran { .. } { count += 1 } }
+    count
+}
+
+priv fn message_next(s: Visit, line: Line) -> bool { !s.line.is_empty() && s.line[0] == .Message(line) }
+
+priv fn runs_event(s: Visit, e: VisitEvent, t: Visit) -> bool { e is .Serve && heard_events(t) > heard_events(s) }
+
+priv fn drops_events(s: Visit, e: VisitEvent, t: Visit) -> bool {
+    e is .Serve && waiting_events(t) == 0 && heard_events(t) == heard_events(s) && waiting_events(s) > 0
+}
+
+/// Test-only. Replays every reachable step of one session on the real queue
+/// and service turn while a host posts at any moment.
+pub fn host_event_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<VisitModel, Visit, VisitEvent>(VisitModel {})
+    let found = spec.explore(.{ name: "host events in a session" })
+    assert found.is_exhausted()
+    assert found.states_len() == 6312 && found.generated_edges() == 19776
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let host = VisitHost { place, server: guest_server() }
+    heme_verify.replay_graph("host events in a session", spec, found, mut host, [
+        ("a post wakes a sleeping service", { s, e, t => e is .Post(.Taken) && s.asleep && !t.asleep }),
+        ("a full list refuses a post without any effect", { s, e, t => e is .Post(.Full) && s == t }),
+        ("the service sleeps beside an event until the session has started", { _s, e, t =>
+            e is .Serve && t.asleep && waiting_events(t) > 0 }),
+        ("a message passes an event that waits for the session to start", { s, e, t =>
+            e is .Serve && t.phase is .Ready && !(s.phase is .Ready) && s.line[0] is .Event(_) }),
+        ("an event from before the start runs before the first document opens", { s, e, t =>
+            runs_event(s, e, t) && t.edits == 0 && message_next(t, .Open) }),
+        ("an event runs between two edits", { s, e, t =>
+            runs_event(s, e, t) && t.edits == 1 && message_next(t, .Change) }),
+        ("an event waits for both edits before it", { _s, e, t =>
+            e is .Serve && t.edits == 1 && t.line == [.Message(.Change), .Event(0)] }),
+        ("a request that is taken back leaves an event before the next edit", { s, e, t =>
+            e is .Cancel && s.line == [.Message(.Ask), .Event(0), .Message(.Change)] &&
+                t.line == [.Event(0), .Message(.Change)] }),
+        ("a grace period that ends answers a request ahead of an event", { s, e, t =>
+            e is .Expire && !departed(s) && t.line.len() < s.line.len() && s.line[s.line.len() - 1] is .Event(_) }),
+        ("a refused shutdown keeps a waiting event", { s, e, t =>
+            e is .Serve && message_next(s, .EarlyStop) && waiting_events(t) > 0 }),
+        ("an event runs before a later shutdown", { s, e, t =>
+            runs_event(s, e, t) && !departed(s) && message_next(t, .Stop) }),
+        ("an answered shutdown drops later events", { s, e, t =>
+            drops_events(s, e, t) && t.phase is .Stopped && !departed(s) }),
+        ("no post is accepted after an answered shutdown", { s, e, t =>
+            e is .Post(.Closed) && s.phase is .Stopped && !departed(s) && s == t }),
+        ("an event runs before a later exit", { s, e, t => runs_event(s, e, t) && t.line == [.Message(.Exit)] }),
+        ("no post is accepted once the editor has asked to exit", { s, e, t =>
+            e is .Post(.Closed) && s.quit && !s.over && s == t }),
+        ("an event still runs after the editor has left", { s, e, t => runs_event(s, e, t) && s.left }),
+        ("the end of the grace period drops events once the editor has left", { s, e, t =>
+            drops_events(s, e, t) && s.phase is .Ready && s.left && s.expired }),
+        ("events still run after a grace period that ends while the editor stays", { s, e, t =>
+            runs_event(s, e, t) && s.expired && !departed(s) }),
+        ("an exit before the start drops events that never had a turn", { s, e, t =>
+            drops_events(s, e, t) && t.phase is .Exited && s.phase is .Started && !s.expired }),
+        ("a session that never starts drops its events at the end", { s, e, t =>
+            drops_events(s, e, t) && t.over && s.phase is .New && s.left && !s.expired }),
+    ])
+}
+
+@tag("model", "native")
+@timeout(ms: 120000)
+test "host events agree with the model from before initialize until after exit" {
+    let _ = host_event_coverage()
+}
+
+// The first lines of the script, each served before the next, and what follows.
+priv fn after_lines(count: u64, rest: Vec<VisitEvent>) -> Vec<VisitEvent> {
+    let steps: Vec<VisitEvent> = []
+    for _ in 0..count { steps.push(.Send); steps.push(.Serve) }
+    for event in rest { steps.push(event) }
+    steps
+}
+
+// The promises to the host have to reject each mistake by themselves.
+@tag("model")
+test "early, dropped and deaf host events each break the session model" {
+    let mistakes: Vec<(VisitSlip, str, Vec<VisitEvent>)> = [
+        (.EventsFirst, "an event left its place among the edits",
+            after_lines(3, [.Send, .Post(.Taken), .Serve])),
+        (.DropEarly, "an event was lost in an open session", [.Post(.Taken), .Serve]),
+        (.DeafAfterStop, "an event waits after the end", after_lines(6, [.Send, .Post(.Taken), .Serve])),
+    ]
+    for (slip, duty, path) in mistakes {
+        let wrong = verify.spec<VisitModel, Visit, VisitEvent>(VisitModel { slip })
+        let found = wrong.try_explore(.{ name: duty.clone() })
+        let .Violated { id, witness: verify.Witness.Trace { steps, .. }, .. } = found.verdict else {
+            std.test.fail_msg("The model accepts a mistake: $duty")
+            continue
+        }
+        assert id.kind == .Custom(duty.clone())
+        assert steps == path
+        verify.breaks(duty, found.verdict, .{}).assert_caught()
+    }
+}
+
+// The same kind of mistake inside the queue, seen only by the replay.
+@tag("model", "native")
+@timeout(ms: 60000)
+test "the session replay notices a wrong place, a lost wake and a reopened list" {
+    let spec = verify.spec<VisitModel, Visit, VisitEvent>(VisitModel {})
+    let found = spec.explore(.{ name: "host event faults" })
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let host = VisitHost { place, server: guest_server() }
+    let faults: Vec<(VisitFault, str, Vec<VisitEvent>)> = [
+        (.ForgetsPlace, "an event overtakes a message", [.Send, .Post(.Taken)]),
+        (.LetsOneMorePass, "a later message overtakes an event", [.Post(.Taken), .Send]),
+        (.LosesWake, "a post does not wake the service", [.Post(.Taken)]),
+        (.ReopensAfterStop, "a post is accepted after shutdown", after_lines(7, [.Post(.Closed)])),
+    ]
+    for (fault, name, path) in faults {
+        host.fault = fault
+        let proof = spec.try_conform(found, mut host, .{ name: name.clone() })
+        let .Violated { witness: verify.Witness.Edge { steps, .. }, .. } = proof else {
+            std.test.fail_msg("The replay accepts a fault: $name")
+            continue
+        }
+        assert steps == path
+        verify.breaks(name, proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}

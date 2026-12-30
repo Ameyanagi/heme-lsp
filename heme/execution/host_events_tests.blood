@@ -1,0 +1,273 @@
+namespace heme
+
+// The service notes what it hears and what the document said at that moment.
+priv struct Listener { heard: Vec<str> = [] }
+
+priv fn listener_event(mut s: Listener, workspace: Workspace, event: HostEvent, mut client: Client) {
+    let text = if workspace.context("untitled:a") is .Some(ctx) {
+        "${ctx.document.text()}${if ctx.has_pending_change() { "+" } else { "" }}"
+    } else { "closed" }
+    s.heard.push("${event.name} $text${if workspace.is_cancelled() { " stopped" } else { "" }}")
+    client.log_message(.Info, event.name)
+    if event.name == "ask" {
+        let id = client.send_request_no_params("test/ask") ?? 0
+        let _ = client.set_timeout(id, 1)
+    }
+    // What a value that cannot be encoded leaves behind. It ends the session.
+    if event.name == "spoil" { client.error = .Some(.InvalidOutput) }
+}
+
+priv fn listener() -> Server<Listener> {
+    Server.new(move Listener {}, move Handlers<Listener> {
+        host_event: .Some(listener_event)
+        response: .Some({ mut s, _w, reply, mut _client => s.heard.push("#${reply.id}") })
+    })
+}
+
+priv fn listening() -> Server<Listener> fails { ProtocolError } {
+    let server = listener()
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server
+}
+
+priv fn post_name(x: Execution, name: str, now: u64) -> Result<(), PostError> {
+    let .Ok(event) = try new_host_event(name, true) else { return .Err(PostError.InvalidName) }
+    try post_at(x, move event, now)
+}
+
+// Turns of Execution.run at one moment, until the service would sleep.
+priv fn listen_at(x: Execution, mut server: Server<Listener>, now: u64) -> Vec<str> fails { ProtocolError } {
+    let held: Option<Job> = .None
+    server.service.heard.clear()
+    loop {
+        start_limits(mut server.client, now)
+        if !(advance(x, mut server, mut held, next_timed(server.client), now)? is .Ran) { break }
+    }
+    server.service.heard.clone()
+}
+
+@tag("native")
+test "a host event sees the text of its place in line and sends messages from there" {
+    let server = listening()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert post_name(x, "first", 0).is_ok() && arrive(x, change_body(2, "two"), 0) && arrive(x, hover_body("1"), 0)
+    assert post_name(x, "second", 0).is_ok() && post_name(x, "third", 0).is_ok()
+    assert arrive(x, change_body(3, "three"), 0) && x.load().events == 3 && x.load().queued == 3
+    // Only the last event has the edit right behind it.
+    assert listen_at(x, mut server, 0)? == ["first hello+", "second two", "third two+"]
+    assert sent(x)? == ["window/logMessage", "1 -32601", "window/logMessage", "window/logMessage"]
+    assert x.load().events == 0 && x.load().queued == 0
+}
+
+@derive(std.Json, Eq)
+priv struct BuildDone { target: str, warnings: u32 }
+
+test "a host event decodes to the type that was posted and to no other" {
+    let event = new_host_event("build", BuildDone { target: "läuft\n\"now\"", warnings: 3 })?
+    assert event.name == "build"
+    assert event.decode<BuildDone>()? == (BuildDone { target: "läuft\n\"now\"", warnings: 3 })
+    assert (try event.decode<Vec<u64>>()).is_err() && (try event.decode<bool>()).is_err()
+    assert new_host_event("none", Option<u64>.None)?.decode<Option<u64>>()?.is_none()
+}
+
+@tag("native")
+test "a refused post names its reason and leaves both lines alone" {
+    let x = Execution.new(ExecutionLimits { messages: 1, bytes: 100 })
+    defer Execution.close(move x)
+    x.traffic.with { mut t => { t.max_events = 2 } }
+    let long = "n".repeat(MAX_CLIENT_NAME_BYTES)
+    assert (try x.post("", true)) is .Err(.InvalidName) && (try x.post("${long}n", true)) is .Err(.InvalidName)
+    assert (try x.post("big", "b".repeat(MAX_MESSAGE_BYTES))) is .Err(.TooLarge)
+    assert x.load().events == 0 && x.work.try_recv().is_err()
+    // One event may exceed the bytes, but only alone.
+    x.post(long, true)?
+    assert x.work.try_recv().is_ok() && (try x.post("a", true)) is .Err(.Full) && x.load().events == 1
+    assert x.work.try_recv().is_err()
+    x.traffic.with { mut t => discard_events(mut t) }
+    x.post("a", "a".repeat(40))?
+    assert (try x.post("b", "b".repeat(80))) is .Err(.Full)
+    x.post("b", true)?
+    assert (try x.post("c", true)) is .Err(.Full) && x.load().events == 2
+    // Neither line takes space from the other.
+    assert arrive(x, START, 0) && !arrive(x, READY, 0) && x.load().queued_bytes == START.len()
+}
+
+@tag("native")
+test "an event list never has room for less than one event" {
+    let x = Execution.new(ExecutionLimits { bytes: 0 })
+    defer Execution.close(move x)
+    x.post("only", true)?
+    assert (try x.post("more", true)) is .Err(.Full)
+}
+
+priv fn job_name(work: Work) -> str {
+    match work {
+        .Message(.Request(request)) => request.method.clone(),
+        .Message(.Notification(note)) => note.method.clone(),
+        .Posted(event) => event.name.clone(),
+        .CancelProgress(token) => if token is .String(name) { name.clone() } else { "?" },
+        _ => "?",
+    }
+}
+
+// Whatever leaves this list closes its gap. Messages leave from the middle when
+// a request or an old progress cancellation is dropped.
+@tag("native", "interleaving")
+test "host events keep their places while messages around them come and go" (seed: u64, mut t: std.Tape) {
+    let x = Execution.new(ExecutionLimits { messages: 12 })
+    defer Execution.close(move x)
+    let line: Vec<str> = []
+    for n in 0..80 {
+        let at = t.pick(line.len() + 1)
+        let token = if t.pick(2) == 0 { "one" } else { "two" }
+        match t.pick(9) {
+            0 | 1 => {
+                let taken = arrive(x, r#"{"jsonrpc":"2.0","id":ID,"method":"ask/ID"}"#.replace("ID", "$n"), 0)
+                if taken { line.push("ask/$n") }
+            },
+            2 => if arrive(x, r#"{"jsonrpc":"2.0","method":"note/ID"}"#.replace("ID", "$n"), 0) { line.push("note/$n") },
+            3 => {
+                let body = r#"{"jsonrpc":"2.0","method":"window/workDoneProgress/cancel","params":{"token":"ID"}}"#
+                if arrive(x, body.replace("ID", token), 0) { line.push(token.clone()) }
+            },
+            4 | 5 => if post_name(x, "event/$n", 0).is_ok() { line.push("event/$n") },
+            // Mostly a request that still waits.
+            6 => if at < line.len() && line[at].starts_with("ask/") {
+                assert arrive(x, cancel_body(line[at]["ask/".len()..]), 0)
+                let _ = line.remove(at)?
+            },
+            7 => {
+                x.traffic.with { mut all => { queue_creation(mut all, .String(token.clone())); all.unseen.clear() } }
+                line = [name.clone() for name in line if name != token]
+            },
+            _ => match next_job(x, .None, 0, true) {
+                .Run(job) => {
+                    assert !line.is_empty() && job_name(job.work) == line[0]
+                    let _ = line.remove(0)?
+                    let _ = complete_at(x, job.id.is_some(), false, false, 0)
+                },
+                _ => { assert line.is_empty() },
+            },
+        }
+        let load = x.load()
+        assert load.queued + load.events == line.len()
+    }
+    for name in line {
+        let .Run(job) = next_job(x, .None, 0, true) else { assert false; return }
+        assert job_name(job.work) == name
+        let _ = complete_at(x, job.id.is_some(), false, false, 0)
+    }
+    let left = x.traffic.with { mut all => all.bytes + all.event_bytes }
+    assert left == 0
+}
+
+// Deadlines and events take their turns by time. An event that cannot run yet
+// holds nothing up.
+@tag("native")
+test "an event goes before a later deadline but not while it waits for the start" {
+    let server = listening()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert post_name(x, "ask", 0).is_ok() && listen_at(x, mut server, 0)? == ["ask hello"]
+    assert post_name(x, "early", TICK - 1).is_ok() && post_name(x, "same", TICK).is_ok()
+    assert listen_at(x, mut server, 9 * TICK)? == ["early hello", "#1", "same hello"]
+
+    let starting = Server.new(move Listener {}, move Handlers<Listener> {
+        initialize: .Some({ mut _s, _w, mut _reply, mut client => {
+            let id = client.show_message_request(.Info, "Ready?", [MessageActionItem { title: "Yes" }]) ?? 0
+            let _ = client.set_timeout(id, 1)
+            .Ok(())
+        } })
+        host_event: .Some(listener_event)
+        response: .Some({ mut s, _w, reply, mut _client => s.heard.push("#${reply.id}") })
+    })
+    let y = Execution.new(ExecutionLimits {})
+    defer Execution.close(move y)
+    assert post_name(y, "waits", 0).is_ok() && arrive(y, START.replace("{}", CLIENT_CAPS), 0)
+    assert listen_at(y, mut starting, 0)?.is_empty() && starting.client.pending.len() == 1
+    assert listen_at(y, mut starting, TICK)? == ["#1"]
+    assert arrive(y, READY, 2 * TICK) && listen_at(y, mut starting, 2 * TICK)? == ["waits closed"]
+}
+
+@tag("native")
+test "a running event hears about a stop and the next callback does not" {
+    let server = listening()?
+    let x = Execution.new(ExecutionLimits { messages: 1 })
+    defer Execution.close(move x)
+    assert post_name(x, "slow", 0).is_ok() && post_name(x, "next", 0).is_ok()
+    let .Run(job) = next_job(x, .None, 0, true) else { assert false; return }
+    assert x.load().running && x.load().events == 1
+    assert arrive(x, hover_body("1"), 0) && !arrive(x, hover_body("2"), 0)
+    // A cancellation of some request is none of its business.
+    assert arrive(x, cancel_body("1"), 0) && arrive(x, hover_body("1"), 0) && !x.current.is_cancelled()
+    announce_at(x, incoming(hover_body("2")), 0)
+    let _ = relieve_at(x, 10, 10)
+    assert x.current.is_cancelled() && perform_job(x, mut server, move job)?
+    assert listen_at(x, mut server, 20)? == ["next hello"]
+}
+
+@tag("native")
+@timeout(ms: 5000)
+test "every end of a session refuses later posts and forgets the waiting ones" {
+    for ending in ["abort", "error", "exit", "hangup", "waiting exit", "lost peer"] {
+        let server = listening()?
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        assert post_name(x, "first", 0).is_ok()
+        if ending == "error" { assert post_name(x, "spoil", 0).is_ok() }
+        if ending == "exit" { assert arrive(x, EXIT, 0) }
+        if ending == "hangup" { x.end_input() }
+        // The input thread knows of the end before it can hand it over.
+        if ending == "waiting exit" { announce_at(x, incoming(EXIT), 0) }
+        if ending == "lost peer" { x.peer_departed() }
+        if ending == "abort" { x.abort(); assert x.load().events == 0 }
+        if ending != "error" { assert post_name(x, "late", 0) is .Err(.Closed) } else {
+            assert post_name(x, "behind", 0).is_ok()
+        }
+        if ending == "waiting exit" || ending == "lost peer" { x.end_input() }
+        let result = try x.run(mut server)
+        assert (result is .Err(.InvalidOutput)) == (ending == "error")
+        assert (server.service.heard.len() == 0) == (ending == "abort")
+        assert post_name(x, "after", 0) is .Err(.Closed) && x.load().events == 0
+    }
+}
+
+@tag("native")
+test "a server without a handler ignores events and stays opted out" {
+    let server = probe_server()?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, hover_body("1")) && post_name(x, "nobody", 0).is_ok() && accepted(x, hover_body("2"))
+    offer_alarms(mut server)
+    assert !server.client.has_clock
+    x.end_input()
+    assert x.run(mut server)? == 1 && sent(x)? == ["1 ok", "2 ok"] && server.service.calls == 2
+}
+
+priv fn posted(mut server: Server<Listener>, name: str) -> str {
+    let replies = try { server.post(name, true)? } catch {
+        PostError.Closed => return "closed",
+        PostError.InvalidName => return "name",
+        PostError.Full | PostError.TooLarge => return "size",
+        ProtocolError.InvalidOutput => return "output",
+    }
+    "${replies.len()}"
+}
+
+// A host that calls handle itself has no other thread to wait for.
+test "a synchronous host posts between initialized and shutdown" {
+    let server = listener()
+    assert posted(mut server, "early") == "closed"
+    let _ = server.handle(START)?
+    assert posted(mut server, "early") == "closed"
+    let _ = server.handle(READY)?
+    assert posted(mut server, "now") == "1" && posted(mut server, "") == "name"
+    assert server.service.heard == ["now closed"]
+    let _ = server.handle(STOP_NAMED)?
+    assert posted(mut server, "late") == "closed" && server.service.heard.len() == 1
+    let broken = listening()?
+    assert posted(mut broken, "spoil") == "output"
+}

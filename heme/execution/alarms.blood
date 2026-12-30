@@ -1,0 +1,101 @@
+namespace heme
+
+// Alarms share one timeline with the limits on editor replies, so both obey the
+// same rules about earlier input, parked reads, sleep and the end of a session.
+//
+// A connection has few alarms. They are kept in the order they were set.
+// Requests count up from 1, so ReplyLimit and Work.Overdue name an alarm by its
+// place in this list, counting down from -1. No alarm moves between the two.
+priv struct Alarm { key: str, wait_ns: u64, due: Option<u64> = .None }
+
+/// How many alarms one connection can have set at the same time.
+pub const MAX_ALARMS: u64 = 256
+
+/// Run Handlers.alarm with this key once after this many milliseconds. Setting
+/// a key again replaces its alarm and restarts the time, so a series of calls
+/// runs the handler once, after the last of them. Zero counts as one. The time
+/// starts when this callback returns, or on a flush.
+///
+/// Any callback with a Client can set or cancel an alarm. No input is delayed
+/// while one is pending. When its time comes, everything that arrived earlier
+/// runs first and can still cancel it or set it again. Alarms never run back to
+/// back while something else is waiting, so a message waits for at most one.
+///
+/// Returns false if nothing would ever run the handler. Do the work at once in
+/// that case. It happens without Handlers.alarm, outside the time between
+/// initialized and shutdown, with 256 other alarms set, with an empty key or
+/// one longer than 4096 bytes, and on hosts without a clock. Execution.run has
+/// one. Server.handle, Server.serve_stdio and TestClient do not.
+///
+/// The end of the session discards every alarm without a callback.
+pub fn Client.set_alarm(mut client: Client, key: str, ms: u64) -> bool {
+    if !client.has_clock || !(client.phase is .Ready) { return false }
+    if key.is_empty() || key.len() > MAX_CLIENT_NAME_BYTES { return false }
+    let _ = client.cancel_alarm(key)
+    if client.alarms.len() >= MAX_ALARMS { return false }
+    // Format the copy. Blood ties a clone in the list to the text that the caller lends.
+    client.alarms.push(Alarm { key: "$key", wait_ns: std.num.max(ms, 1).saturating_mul(1000000) })
+    true
+}
+
+/// Forget an alarm. Returns false if none is set for this key. Its handler can
+/// no longer run, even if its time has already come.
+pub fn Client.cancel_alarm(mut client: Client, key: str) -> bool {
+    for i in 0..client.alarms.len() {
+        if client.alarms[i].key == key { return client.alarms.try_remove(i).is_some() }
+    }
+    false
+}
+
+// Only a host that keeps time may promise an alarm.
+priv fn offer_alarms<S: std.Storable>(mut server: Server<S>) {
+    server.client.has_clock = server.handlers.alarm.is_some()
+}
+
+// Several alarms can come due during one slow callback. Whatever is waiting when
+// one of them has finished goes before the next, so they cannot hold up edits
+// one after the other. That includes a parked read, which needs a turn to notice
+// a free worker. One nanosecond is enough, since this turn cannot run them.
+priv fn start_alarms(mut client: Client, now: u64) {
+    if client.rang {
+        client.rang = false
+        client.alarms_from = now.saturating_add(1)
+    }
+    for i in 0..client.alarms.len() {
+        if client.alarms[i].due.is_some() { continue }
+        client.alarms[i].due = .Some(now.saturating_add(client.alarms[i].wait_ns))
+    }
+}
+
+// What the service has to do next at a certain time. Alarms with the same time
+// run in the order they were set. A reply limit goes first if it is no later.
+priv fn next_timed(client: Client) -> Option<ReplyLimit> {
+    let limit = next_limit(client)
+    let first: Option<ReplyLimit> = .None
+    let id: i64 = 0
+    for alarm in client.alarms {
+        id -= 1
+        let .Some(at) = alarm.due else { continue }
+        if first is .Some(best) && best.at <= at { continue }
+        first = .Some(ReplyLimit { id, at })
+    }
+    let .Some(alarm) = first else { return limit }
+    let at = std.num.max(alarm.at, client.alarms_from)
+    if limit is .Some(reply) && reply.at <= at { return limit }
+    .Some(ReplyLimit { id: alarm.id, at })
+}
+
+// Forget the alarm first, so that the handler can set it again.
+priv fn ring_alarm<S: std.Storable>(mut server: Server<S>, id: i64, mut client: Client,
+    runtime: Option<view CallbackRuntime>) {
+    let .Some(alarm) = client.alarms.try_remove((-1 - id).to_u64()) else { return }
+    let .Some(ring) = server.handlers.alarm else { return }
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
+    ring(mut server.service, workspace, alarm.key, mut client)
+}
+
+// Something on the timeline has come due.
+priv fn run_due<S: std.Storable>(mut server: Server<S>, id: i64, mut client: Client,
+    runtime: Option<view CallbackRuntime>) {
+    if id < 0 { ring_alarm(mut server, id, mut client, runtime) } else { time_out_call(mut server, id, mut client, runtime) }
+}
