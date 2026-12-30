@@ -1,0 +1,438 @@
+namespace heme
+
+// Three hovers and one edit, with every order of service turns, worker starts,
+// cancellations and provider returns. The first two hovers both use id 1. The
+// second one arrives once the first has its reply, even if the first provider
+// is still running. The third uses the string "1", which is a different id.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Invocation { First, Reused, Other }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Wording { Before, After }
+
+// What became of one invocation. See replied for the stages with a reply.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Stage {
+    Absent
+    Queued
+    // The service holds the read because the pool has no room.
+    Held
+    // Cancelled while held. The service has not looked at it since.
+    Dropped
+    Waiting { text: Wording }
+    Running { text: Wording }
+    // Cancelled while running. The provider has not returned.
+    Stale { text: Wording }
+    // A stale provider returned and its result was thrown away.
+    Retired
+    Cancelled
+    Answered { text: Wording }
+    // The implementation lost a reply, sent an extra one or sent a wrong one.
+    Broken
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Queued { Read { who: Invocation }, Edit }
+
+@derive(Eq, std.Hash, Show)
+priv struct PoolState {
+    first: Stage = .Absent
+    reused: Stage = .Absent
+    other: Stage = .Absent
+    queue: Vec<Queued> = []
+    edit_sent: bool = false
+    text: Wording = .Before
+    // Readers of the snapshot of each text. Zero means that it was released.
+    before_readers: u64 = 0
+    after_readers: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+priv enum PoolEvent { Ask { who: Invocation }, Edit, Cancel, Serve, Start, Return { who: Invocation } }
+
+// Two workers and one waiting place. A tight pool holds one snapshot.
+@derive(Copy)
+priv struct PoolModel { tight: bool = false }
+
+priv const POOL_WORKERS: u64 = 2
+priv const INVOCATIONS: [Invocation; 3] = [.First, .Reused, .Other]
+
+priv fn stage(s: PoolState, who: Invocation) -> Stage {
+    match who { .First => s.first, .Reused => s.reused, .Other => s.other }
+}
+
+priv fn set_stage(mut s: PoolState, who: Invocation, next: Stage) {
+    match who { .First => { s.first = next }, .Reused => { s.reused = next }, .Other => { s.other = next } }
+}
+
+// The invocation that a cancellation of the number 1 refers to.
+priv fn numbered(s: PoolState) -> Invocation { if s.reused is .Absent { .First } else { .Reused } }
+
+priv fn occupies(at: Stage) -> bool { at is .Running(_) || at is .Stale(_) }
+
+priv fn replied(at: Stage) -> bool {
+    match at { .Dropped | .Stale(_) | .Retired | .Cancelled | .Answered(_) => true, _ => false }
+}
+
+priv fn snapshot_of(at: Stage) -> Option<Wording> {
+    match at { .Waiting(text) | .Running(text) | .Stale(text) => .Some(text), _ => .None }
+}
+
+priv fn readers(s: PoolState, text: Wording) -> u64 {
+    let count: u64 = 0
+    for who in INVOCATIONS { if snapshot_of(stage(s, who)) == .Some(text) { count += 1 } }
+    count
+}
+
+priv fn busy(s: PoolState) -> u64 {
+    let count: u64 = 0
+    for who in INVOCATIONS { if occupies(stage(s, who)) { count += 1 } }
+    count
+}
+
+priv fn waiting_read(s: PoolState) -> Option<Invocation> {
+    for who in INVOCATIONS { if stage(s, who) is .Waiting(_) { return .Some(who) } }
+    .None
+}
+
+priv fn held_read(s: PoolState) -> Option<Invocation> {
+    for who in INVOCATIONS { if stage(s, who) is .Held || stage(s, who) is .Dropped { return .Some(who) } }
+    .None
+}
+
+priv fn admits(m: PoolModel, s: PoolState) -> bool {
+    if waiting_read(s).is_some() { return false }
+    !m.tight || readers(s, if s.text is .Before { .After } else { .Before }) == 0
+}
+
+priv fn serve_pool(m: PoolModel, mut s: PoolState) {
+    let who = if held_read(s) is .Some(held) { held } else {
+        if s.queue.is_empty() { return }
+        let head = s.queue[0]
+        s.queue = [s.queue[i] for i in 1..s.queue.len()]
+        let .Read(next) = head else { s.text = .After; return }
+        next
+    }
+    if stage(s, who) is .Dropped { set_stage(mut s, who, .Cancelled); return }
+    set_stage(mut s, who, if admits(m, s) { .Waiting(s.text) } else { .Held })
+}
+
+impl verify.Named<PoolEvent> for PoolModel {
+    fn action_name(_m: Self, event: PoolEvent) -> str { "$event" }
+}
+
+impl verify.Model<PoolState, PoolEvent> for PoolModel {
+    fn init(_m: Self, mut out: Vec<PoolState>) { out.push(PoolState {}) }
+
+    // A blocked turn or start and a pointless cancellation stay on offer.
+    // They have to leave the implementation unchanged.
+    fn actions(_m: Self, s: PoolState, mut out: Vec<PoolEvent>) {
+        if s.first is .Absent { out.push(.Ask(.First)) }
+        if replied(s.first) && s.reused is .Absent { out.push(.Ask(.Reused)) }
+        if s.other is .Absent { out.push(.Ask(.Other)) }
+        if !s.edit_sent { out.push(.Edit) }
+        for event in [PoolEvent.Cancel, PoolEvent.Serve, PoolEvent.Start] { out.push(event) }
+        for who in INVOCATIONS { if occupies(stage(s, who)) { out.push(.Return(who)) } }
+    }
+
+    fn step(m: Self, s: PoolState, event: PoolEvent) -> Option<PoolState> {
+        let after = s.clone()
+        match event {
+            .Ask(who) => {
+                set_stage(mut after, who, .Queued)
+                after.queue.push(.Read(who))
+            },
+            .Edit => {
+                after.edit_sent = true
+                after.queue.push(.Edit)
+            },
+            .Cancel => {
+                let who = numbered(s)
+                match stage(s, who) {
+                    .Queued => {
+                        after.queue = [item for item in s.queue if item != Queued.Read(who)]
+                        set_stage(mut after, who, .Cancelled)
+                    },
+                    .Held => set_stage(mut after, who, .Dropped),
+                    .Waiting(_) => set_stage(mut after, who, .Cancelled),
+                    .Running(text) => set_stage(mut after, who, .Stale(text)),
+                    _ => (),
+                }
+            },
+            .Serve => serve_pool(m, mut after),
+            .Start => if waiting_read(s) is .Some(who) && busy(s) < POOL_WORKERS {
+                if snapshot_of(stage(s, who)) is .Some(text) { set_stage(mut after, who, .Running(text)) }
+            },
+            .Return(who) => match stage(s, who) {
+                .Running(text) => set_stage(mut after, who, .Answered(text)),
+                .Stale(_) => set_stage(mut after, who, .Retired),
+                _ => return .None,
+            },
+        }
+        after.before_readers = readers(after, .Before)
+        after.after_readers = readers(after, .After)
+        .Some(after)
+    }
+
+    fn check(m: Self, s: PoolState, mut broken: Vec<verify.FailureId>) {
+        let waiting: u64 = 0
+        for who in INVOCATIONS { if stage(s, who) is .Waiting(_) { waiting += 1 } }
+        if waiting > 1 || busy(s) > POOL_WORKERS { broken.push(verify.FailureId.invariant("pool", .Custom("over a limit"))) }
+        if m.tight && s.before_readers > 0 && s.after_readers > 0 {
+            broken.push(verify.FailureId.invariant("pool", .Custom("two snapshots in a tight pool")))
+        }
+        if !(s.reused is .Absent) && !replied(s.first) {
+            broken.push(verify.FailureId.invariant("pool", .Custom("id reused before its reply")))
+        }
+    }
+}
+
+// Remembers what an editor and the worker threads would know, and nothing
+// about the state inside Execution.
+priv struct PoolHost {
+    // Rig is linear and a Sut is not, so the host borrows a place for it.
+    place: view std.sync.Mutex<Option<Rig>>
+    limits: ReadLimits
+    server: Server<Probe>
+    // Which revision the first text has. The edit creates the only other one.
+    original: u64 = 0
+    asked: Vec<Invocation> = []
+    edit_sent: bool = false
+    // Every read that a worker started, and those not returned, as in Rig.taken.
+    started: Vec<Invocation> = []
+    taken: Vec<Invocation> = []
+    // Whose job is in Rig.held. Its id alone is ambiguous after a reuse.
+    holding: Option<Invocation> = .None
+    // Replies in arrival order, for the number 1 and for the string.
+    numbers: Vec<Stage> = []
+    strings: Vec<Stage> = []
+    garbled: bool = false
+}
+
+priv fn pool_id(who: Invocation) -> str { if who is .Other { "\"1\"" } else { "1" } }
+
+priv fn PoolHost.owner(host: PoolHost, id: jsonrpc.Id) -> Invocation {
+    if !(id is .Int(_)) { return .Other }
+    if host.asked.contains(.Reused) { .Reused } else { .First }
+}
+
+priv fn PoolHost.wording(host: PoolHost, revision: u64) -> Wording {
+    if revision == host.original { .Before } else { .After }
+}
+
+priv fn PoolHost.receive(mut host: PoolHost, body: str) fails { std.json.Bad } {
+    let message = std.json.Cursor.new(body)
+    if message.get_field("method")?.is_some() { return }
+    let reply = if message.get_field("error")? is .Some(error) {
+        if error.field("code")?.as_i64()? == REQUEST_CANCELLED.to_i64() { Stage.Cancelled } else { Stage.Broken }
+    } else {
+        match message.field("result")?.field("contents")?.field("value")?.as_str()? {
+            "one" => Stage.Answered(.Before),
+            "two" => Stage.Answered(.After),
+            _ => Stage.Broken,
+        }
+    }
+    match std.text.from_utf8_slice(message.field("id")?.raw()?) ?? "" {
+        "1" => host.numbers.push(reply),
+        "\"1\"" => host.strings.push(reply),
+        _ => { host.garbled = true },
+    }
+}
+
+priv fn pool_document(server: Server<Probe>) -> u64 {
+    if server.documents.get("untitled:a") is .Some(doc) { doc.revision } else { 0 }
+}
+
+// Where the implementation still owes a reply to this invocation.
+priv fn PoolHost.places(host: PoolHost, rig: Rig, t: Traffic, who: Invocation) -> Vec<Stage> {
+    let found: Vec<Stage> = []
+    for job in t.queue { if job.id is .Some(id) && host.owner(id) == who { found.push(.Queued) } }
+    if t.running is .Some(id) && host.owner(id) == who {
+        found.push(if host.holding == .Some(who) { .Held } else { .Broken })
+    }
+    for job in t.reads.waiting { if host.owner(job.id) == who { found.push(.Waiting(host.wording(job.revision))) } }
+    for i in 0..t.reads.slots.len() {
+        let slot = t.reads.slots[i]
+        if slot.id is .Some(id) && host.owner(id) == who {
+            let told = rig.x.read_flags[i].is_cancelled()
+            found.push(if slot.busy && !told && host.taken.contains(who) { .Running(host.wording(slot.revision)) } else { .Broken })
+        }
+    }
+    found
+}
+
+priv fn PoolHost.observed(host: PoolHost, rig: Rig, t: Traffic, who: Invocation) -> Stage {
+    if !host.asked.contains(who) { return .Absent }
+    let replies = if who is .Other { host.strings } else { host.numbers }
+    let turn: u64 = if who is .Reused { 1 } else { 0 }
+    let places = host.places(rig, t, who)
+    if turn >= replies.len() { return if places.len() == 1 { places[0] } else { .Broken } }
+    if !places.is_empty() { return .Broken }
+    if !(replies[turn] is .Cancelled) { return replies[turn] }
+    if host.holding == .Some(who) { return .Dropped }
+    for i in 0..host.taken.len() {
+        if host.taken[i] != who { continue }
+        // The worker keeps its place and its provider can see the cancellation.
+        let at = rig.taken[i].slot
+        let slot = t.reads.slots[at]
+        return if slot.busy && rig.x.read_flags[at].is_cancelled() { .Stale(host.wording(slot.revision)) } else { .Broken }
+    }
+    if host.started.contains(who) { .Retired } else { .Cancelled }
+}
+
+priv fn observe_pool(host: PoolHost, rig: Rig) -> PoolState {
+    rig.x.traffic.with { mut t => {
+        let s = PoolState { edit_sent: host.edit_sent, text: host.wording(pool_document(host.server)) }
+        for who in INVOCATIONS { set_stage(mut s, who, host.observed(rig, t, who)) }
+        for job in t.queue { s.queue.push(if job.id is .Some(id) { .Read(host.owner(id)) } else { .Edit }) }
+        let working: u64 = 0
+        for slot in t.reads.slots { if slot.busy { working += 1 } }
+        let sound = !host.garbled && working == host.taken.len() && t.reads.snapshots.len() <= 2
+        for snapshot in t.reads.snapshots {
+            if snapshot.readers == 0 { sound = false }
+            if host.wording(snapshot.revision) is .Before { s.before_readers += snapshot.readers } else { s.after_readers += snapshot.readers }
+        }
+        let numbered: u64 = 0
+        for who in host.asked { if !(who is .Other) { numbered += 1 } }
+        if host.numbers.len() > numbered || host.strings.len() > host.asked.len() - numbered { sound = false }
+        if !sound { s.first = .Broken }
+        s
+    } }
+}
+
+priv fn swap_rig(place: std.sync.Mutex<Option<Rig>>, move next: Option<Rig>) -> Option<Rig> {
+    place.with { mut inside => std.mem.replace(mut inside, move next) }
+}
+
+priv fn drop_rig(move old: Option<Rig>) { if move old is .Some(rig) { close_rig(move rig) } }
+
+// Drive one step through the production queue, service turn or worker half.
+priv fn PoolHost.drive(mut host: PoolHost, mut rig: Rig, event: PoolEvent) -> bool {
+    match event {
+        .Ask(who) => {
+            host.asked.push(who)
+            accepted(rig.x, hover_body(pool_id(who)))
+        },
+        .Edit => {
+            host.edit_sent = true
+            accepted(rig.x, change_body(2, "two"))
+        },
+        .Cancel => accepted(rig.x, cancel_body("1")),
+        .Serve => {
+            if (try advance(rig.x, mut host.server, mut rig.held)).is_err() { return false }
+            if rig.held is .Some(job) && job.id is .Some(id) {
+                if host.holding.is_none() { host.holding = .Some(host.owner(id)) }
+            } else { host.holding = .None }
+            true
+        },
+        .Start => {
+            if begin(mut rig) {
+                let who = host.owner(rig.taken[rig.taken.len() - 1].job.id)
+                host.started.push(who)
+                host.taken.push(who)
+            }
+            true
+        },
+        .Return(who) => {
+            let .Ok(at) = try host.taken.index_of(who) else { return false }
+            let _ = host.taken.try_remove(at)
+            finish(mut rig, at)
+            true
+        },
+    }
+}
+
+impl verify.Sut<PoolState, PoolEvent> for PoolHost {
+    fn reset(mut host: Self) {
+        drop_rig(move swap_rig(host.place, .Some(move new_rig(host.limits))))
+        let fresh: Option<Server<Probe>> = try read_server()
+        if move fresh is .Some(server) { host.server = move server }
+        host.original = pool_document(host.server)
+        host.asked = []
+        host.edit_sent = false
+        host.started = []
+        host.taken = []
+        host.holding = .None
+        host.numbers = []
+        host.strings = []
+        host.garbled = false
+    }
+
+    fn apply(mut host: Self, event: PoolEvent) fails { verify.Refused } {
+        let inside = swap_rig(host.place, .None)
+        let done = false
+        if move inside is .Some(rig) {
+            done = host.drive(mut rig, event)
+            for body in bodies(rig.x) { if (try host.receive(body)).is_err() { host.garbled = true } }
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        }
+        if !done { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> PoolState {
+        let inside = swap_rig(host.place, .None)
+        let seen = PoolState { first: .Broken }
+        if move inside is .Some(rig) {
+            seen = observe_pool(host, rig)
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        }
+        seen
+    }
+}
+
+priv fn pool_graph(name: str, model: PoolModel, states: u64, edges: u64,
+    goals: Vec<(str, fn(PoolState, PoolEvent, PoolState) -> bool)>) -> ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<PoolModel, PoolState, PoolEvent>(model)
+    let found = spec.explore(.{ name: name.clone() })
+    assert found.is_exhausted()
+    assert found.states_len() == states && found.generated_edges() == edges
+    // An empty budget still admits any number of readers of one snapshot.
+    let limits = ReadLimits { workers: POOL_WORKERS, waiting: 1, snapshot_bytes: if model.tight { 0 } else { 4096 } }
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let host = PoolHost { place, limits, server: Server.new(move Probe {}, move Handlers<Probe> {}) }
+    replay_graph(name, spec, found, mut host, goals)
+}
+
+pub fn read_pool_coverage() -> ReplayCoverage needs { std.test.Asserts } {
+    pool_graph("read pool", PoolModel {}, 1215, 4990, [
+        ("an old snapshot answers after the edit", { s, e, t =>
+            e is .Return(who) && s.text is .After && stage(t, who) == Stage.Answered(.Before) }),
+        ("two revisions run at once", { s, e, t =>
+            e is .Start && s != t && s.before_readers > 0 && busy(t) == 2 && t.after_readers > 0 }),
+        ("the last reader releases a snapshot", { s, e, t =>
+            e is .Return(_) && s.before_readers == 1 && t.before_readers == 0 }),
+        ("cancelling a running read keeps its worker", { s, e, t =>
+            e is .Cancel && s.first is .Running(_) && t.first is .Stale(_) && busy(t) == busy(s) }),
+        ("a reused id runs beside the read it replaced", { s, e, t =>
+            e is .Start && s.first is .Stale(_) && t.reused is .Running(_) }),
+        ("a stale result leaves the reused id waiting for its own", { s, e, t =>
+            e is .Return(.First) && s.first is .Stale(_) && !replied(s.reused) && !(s.reused is .Absent) && t.first is .Retired }),
+        ("a cancellation after the answer is silent", { s, e, t =>
+            e is .Cancel && stage(s, numbered(s)) is .Answered(_) && s == t }),
+        ("no read starts while every worker is busy", { s, e, t =>
+            e is .Start && s == t && waiting_read(s).is_some() && busy(s) == POOL_WORKERS }),
+        ("a read without room keeps the edit behind it", { s, e, t =>
+            e is .Serve && s == t && held_read(s).is_some() && s.queue.contains(.Edit) }),
+        ("a held read is cancelled before it is admitted", { s, e, t =>
+            e is .Serve && s.first is .Dropped && t.first is .Cancelled }),
+    ])
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "every order of the read pool agrees with the model" { let _ = read_pool_coverage() }
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "a tight snapshot budget agrees with the model in every order" {
+    let _ = pool_graph("tight read pool", PoolModel { tight: true }, 1127, 4585, [
+        ("a stale provider still fills the budget", { s, e, t =>
+            e is .Serve && s == t && held_read(s) is .Some(who) && stage(s, who) is .Held && waiting_read(s).is_none() &&
+            busy(s) == 1 && s.first is .Stale(_) }),
+        ("a returning stale provider makes room", { s, e, t =>
+            e is .Return(_) && !admits(PoolModel { tight: true }, s) && admits(PoolModel { tight: true }, t) }),
+        ("readers of one text share the budget", { s, e, t =>
+            e is .Serve && s.before_readers == 1 && t.before_readers == 2 }),
+    ])
+}
