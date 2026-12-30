@@ -10,7 +10,7 @@ priv enum PartialRule {
     Goto { links: bool }
     Highlights
     Folds
-    DocumentLinks { lazy: bool }
+    DocumentLinks { lazy: bool, tooltips: bool }
     CodeLenses { lazy: bool }
 }
 
@@ -106,7 +106,8 @@ impl PartialItem for FoldingRange {
 
     // rangeLimit counts the folds of a document, not those of one message.
     fn fit(mut items: Vec<FoldingRange>, ctx: Context, mut state: PartialItems) -> bool {
-        if !fit_folds(mut items, ctx.document, folding_support(ctx.workspace.settings), state.folds) { return false }
+        let .Some(.Folding(support)) = ctx.input else { return false }
+        if !fit_folds(mut items, ctx.document, support, state.folds) { return false }
         state.folds += items.len()
         true
     }
@@ -117,10 +118,11 @@ impl PartialItem for FoldingRange {
 }
 
 impl PartialItem for DocumentLink {
-    fn belongs(rule: PartialRule) -> bool { rule is .DocumentLinks(_) }
+    fn belongs(rule: PartialRule) -> bool { rule is .DocumentLinks }
 
     fn fit(mut items: Vec<DocumentLink>, ctx: Context, mut state: PartialItems) -> bool {
-        fit_links(mut items, ctx.document, ctx.workspace.settings, state.rule is .DocumentLinks(true))
+        let .DocumentLinks { lazy, tooltips } = state.rule else { return false }
+        fit_links(mut items, ctx.document, tooltips, lazy)
     }
 
     fn put(item: DocumentLink, _rule: PartialRule, mut out: [u8], mut at: u64) {
@@ -213,12 +215,16 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
     let room = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
     // Only these two rules can change the vector in fit. They only remove
     // fields or items, so the original size bounds a single adapted batch.
-    if more && (state.rule is .Folds | .DocumentLinks(_)) && items_size(items, state.rule) + frame > room {
+    if more && (state.rule is .Folds | .DocumentLinks) && items_size(items, state.rule) + frame > room {
         return false
     }
+    let first = !state.begun
     state.begun = true
     state.invalid = !PartialItem.fit<T>(mut items, ctx, mut state)
     if state.invalid || items.is_empty() { client.partial_items = state; return true }
+    // A folding limit or line-only display may reduce the final answer to
+    // a single batch. No earlier page obliges us to stream it.
+    if !more && first && items.len() <= state.batch { return false }
     if limit == 0 { return false }
     let .Some(plan) = item_batches(items, state.rule, limit, frame, room) else { return false }
     let token = offered.clone()
@@ -243,6 +249,7 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
 pub fn Client.stream<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>) {
     if items.is_empty() || !PartialItem.belongs<T>(client.partial_items.rule) || ctx.is_cancelled() { return }
     if ctx.document.revision != client.partial_items.source { return }
+    if client.partial_items.rule is .Folds && !(ctx.input is .Some(.Folding)) { return }
     if !queue_items(mut client, ctx, mut items, true) { return }
     items.clear()
     ctx.flush(mut client)
@@ -268,7 +275,7 @@ priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client, se
     }
     if state.invalid {
         let problem = match state.rule {
-            .DocumentLinks(_) => "Invalid document link",
+            .DocumentLinks { .. } => "Invalid document link",
             .CodeLenses(_) => "Invalid code lens",
             _ => "Invalid structure provider result",
         }
@@ -280,9 +287,17 @@ priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client, se
     true
 }
 
+// A stopped request needs no further work, even for a large returned list.
+// Once a streamed page failed validation a later provider error cannot hide it.
+priv fn list_stopped(id: jsonrpc.Id, ctx: Context, mut out: std.bytes.Bytes, client: Client) -> bool {
+    if ctx.is_cancelled() { reject(id, REQUEST_CANCELLED, "Request cancelled", mut out); return true }
+    client.partial_items.invalid && close_items(id, mut out, client, true)
+}
+
 // Returns false with the items in answer if one complete reply is due.
 priv fn finish_items<T: PartialItem + std.Json + std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<T>>, ctx: Context,
     mut out: std.bytes.Bytes, mut client: Client) -> bool {
+    if list_stopped(id, ctx, mut out, client) { return true }
     let count = if answer is .Value(items) { items.len() } else { 0u64 }
     if !answers_in_parts(client, count) { return false }
     let sent = true
@@ -299,6 +314,7 @@ priv fn finish_items<T: PartialItem + std.Json + std.Storable>(id: jsonrpc.Id, m
 
 priv fn finish_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context, mut out: std.bytes.Bytes,
     mut client: Client) -> bool {
+    if list_stopped(id, ctx, mut out, client) { return true }
     let count = if answer is .Value(found) {
         match found { .Location(_) => 1u64, .Locations(items) => items.len(), .Links(items) => items.len() }
     } else { 0u64 }

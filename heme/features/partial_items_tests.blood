@@ -659,7 +659,7 @@ test "a refused page keeps unsupported link tooltips and folds for the provider"
     let client = boundary_client(ctx, .Integer(1), 1)
     let link = DocumentLink { range: page_span(0), target: .Some("file:///z"), tooltip: .Some("keep") }
     let links: Vec<DocumentLink> = [move link]
-    begin_items(mut client, ctx.document, .DocumentLinks(false))
+    begin_items(mut client, ctx.document, .DocumentLinks { lazy: false, tooltips: false })
     client.stream(ctx, mut links)
     assert links.len() == 1 && links[0].tooltip == .Some("keep")
     let fold = FoldingRange.lines(0, 1)
@@ -669,4 +669,69 @@ test "a refused page keeps unsupported link tooltips and folds for the provider"
     client.stream(ctx, mut folds)
     assert folds.len() == 1 && folds[0].collapsed_text == .Some("keep")
     assert client.messages.is_empty() && !client.partial_items.begun && client.partial_items.folds == 0
+}
+
+test "an invalid page fails even if the provider later reports another error" {
+    let server = page_server(page_handlers(1))?
+    for method in PAGE_METHODS {
+        server.service = Pages { sizes: [1, 1, 1], bad: .Some(1), failure: .Some("search stopped") }
+        let out = server.handle(page_request(method, "7"))?
+        assert out.len() == 2
+        let (code, _) = page_failure(out)?
+        assert code == -32603
+        // No page was handed to Heme without a token. The provider's error stands.
+        server.service = Pages { sizes: [1, 1, 1], bad: .Some(1), failure: .Some("no index") }
+        let ordinary = server.handle(page_request(method, ""))?
+        let (original, reason) = page_failure(ordinary)?
+        assert ordinary.len() == 1 && original == REQUEST_FAILED.to_i64() && reason == "no index"
+    }
+}
+
+test "automatic folding batches use the visible list length after adaptation" {
+    for limit in [0u64, 1, 2, 3, 4] {
+        let caps = r#"{"textDocument":{"foldingRange":{"rangeLimit":LIMIT}}}"#.replace("LIMIT", "$limit")
+        let server = page_server(page_handlers(2), caps)?
+        let request = page_request("textDocument/foldingRange", "7")
+        page_search(mut server, [], 4)
+        let visible = page_values(server.handle(request)?)?
+        let expected: Vec<u64> = if limit <= 2 { [limit] } else { [2, limit - 2, 0] }
+        assert page_counts(visible)? == expected
+        server.service = Pages { rest: 4, bad: .Some(3) }
+        let broken = server.handle(request)?
+        let (code, _) = page_failure(broken)?
+        assert code == -32603 && broken.len() == 1
+    }
+    let handlers = page_handlers(1)
+    handlers.structure.folding_range = .Some({ mut _s, _ctx, _support, mut _client =>
+        .Value([FoldingRange.from_range(page_span(0)), FoldingRange.lines(1, 2)])
+    })
+    let server = page_server(move handlers, r#"{"textDocument":{"foldingRange":{"lineFoldingOnly":true}}}"#)?
+    let result = page_values(server.handle(page_request("textDocument/foldingRange", "7"))?)?
+    assert page_counts(result)? == [1u64]
+}
+
+test "a cancelled search leaves its returned items unvisited with or without batching" {
+    let server = page_server(page_handlers(0))?
+    let runtime = cancelled_runtime()
+    let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
+    let .Some(ctx) = workspace.context("file:///a") else { assert false; return }
+    for token in [false, true] {
+        let client = Client {}
+        if token { client.partial_token = .Some(.Integer(17)) }
+        client.partial_items.batch = 1
+        let out = std.bytes.Bytes.new()
+        let id = jsonrpc.Id.Str("waiting")
+        let places = [page_location(ctx.document, i) for i in 0..64]
+        let answer = Answer.Value(places.clone())
+        begin_items(mut client, ctx.document, .References)
+        assert finish_items(id, mut answer, ctx, mut out, mut client)
+        assert answer is .Value(kept) && kept.len() == 64 && client.messages.is_empty()
+        assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32800
+        out.clear()
+        begin_items(mut client, ctx.document, .Goto(true))
+        let targets = Answer.Value(GotoResult.Locations(move places))
+        assert finish_goto(id, mut targets, ctx, mut out, mut client)
+        assert targets is .Value(.Locations(kept)) && kept.len() == 64 && client.messages.is_empty()
+        assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32800
+    }
 }

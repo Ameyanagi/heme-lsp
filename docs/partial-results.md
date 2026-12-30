@@ -86,7 +86,7 @@ let handlers = heme.Handlers<Notes> {
 }
 ```
 
-Heme checks the complete list before it sends the first batch. A list of up to 500 items stays an ordinary reply. Batches do not make the first match appear before the provider returns.
+Heme checks the complete list before it sends the first batch. A list of up to 500 visible items stays an ordinary reply. Heme counts folds after applying the editor’s line and range limits. Batches do not make the first match appear before the provider returns.
 
 One size applies to all nine methods. It also splits a longer list passed to `stream`. Zero, the default, turns it off. `Server.checked` rejects a batch size if no registered handler can use it.
 
@@ -110,8 +110,8 @@ These lists have a batch size of their own: [symbols](symbols.md#partial-results
 - **Same items.** The parts, appended in order, equal the list that an editor without a token would get.
 - **An empty end.** After the first part the reply is `[]`, even if the provider returns `.Empty`. LSP requires an empty result, and null would mean that nothing was found.
 - **One shape.** A request sends locations or links and never both. A provider that mixes them fails the request.
-- **Checked items.** Every part passes the checks of a complete reply. After an invalid item Heme sends no further parts and answers with `-32603`. The provider can go on, but nothing it finds is used.
-- **Errors.** `.Error` after some parts keeps its code, message and data. [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#partialResults) tells the editor to discard the parts of a failed request. After a cancellation it may show them as incomplete.
+- **Checked items.** Every part passes the checks of a complete reply. After an invalid item Heme sends no further parts and answers with `-32603`. A subsequent provider error cannot hide the validation failure.
+- **Errors.** `.Error` after valid parts keeps its code, message and data. [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#partialResults) tells the editor to discard the parts of a failed request. After a cancellation it may show them as incomplete.
 - **Cancellation.** `stream` sends nothing once the request is cancelled. Parts that are still queued are dropped.
 
 The outgoing queue allows 256 messages and 16 MiB per batch of checked sends. Heme counts the encoded bytes of each page, including the escaped token. It combines small batches to fit and reserves one message for any remaining matches. An early flush in the concurrent runner frees the queue for the next page.
@@ -120,7 +120,7 @@ When there is no room for the first page, the provider can still return a single
 
 ## What it costs
 
-A request without a token takes the same path as before. A [test](../heme/features/partial_items_performance_tests.blood) holds the extra check to zero allocations, however long the list. A part is written from your vector into one buffer of the exact size, without a copy of any item.
+A request without a token takes the same path as before. A [test](../heme/features/partial_items_performance_tests.blood) holds the extra check to zero allocations, however long the list. A part is written from your vector into one buffer of the exact size, without a copy of any item. Fold kinds and link tooltip preferences are read at initialization and reused across requests and pages.
 
 ```sh
 blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50
