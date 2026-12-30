@@ -562,17 +562,48 @@ priv fn optional_value<T: std.Json>(object: std.json.Cursor, name: str) -> Optio
     .Some(value.decode<T>()?)
 }
 
+priv fn check_unique_keys(object: std.json.Cursor) fails { std.json.Bad } {
+    let fields = object
+    let seen = Set.new<str>()
+    while fields.next_field()? is .Some(member) {
+        let key = member.key_str()?
+        if !seen.insert(key.clone()) {
+            fail std.json.Bad { at: fields.offset(), field: .Some(move key), expected: "a unique field", found: .Str }
+        }
+    }
+}
+
+priv fn decode_completion_seal(data: std.json.Cursor) -> (SealedData, DeferredCompletion) fails { std.json.Bad } {
+    check_unique_keys(data)?
+    if unique_member(data, "defers")?.is_some() {
+        fail std.json.Bad { at: data.offset(), field: .Some("defers"), expected: "completion seal", found: .Str }
+    }
+    let fields = if unique_member(data, "fields")? is .Some(raw_fields) {
+        let bits = raw_fields.as_u64()?
+        let .Some(parsed) = bit_fields(bits) else {
+            fail std.json.Bad { at: raw_fields.offset(), field: .Some("fields"), expected: "1..15", found: .Number }
+        }
+        parsed
+    } else {
+        DeferredCompletion { detail: true, documentation: true }
+    }
+    let sealed = data.decode<SealedData>()?
+    (move sealed, fields)
+}
+
 // Editors can convert presentation fields to markup. Those are hints here
 // and a different representation must not prevent resolution. Edits change
 // the document and commands run, so a damaged one is an error and never
 // looks absent. The reply would otherwise repeat it.
 priv fn returned_item(params: std.json.Cursor) -> CompletionItem fails { std.json.Bad } {
+    check_unique_keys(params)?
     let item = CompletionItem { label: required_member(params, "label")?.as_str()? }
     if optional_member(params, "kind")? is .Some(kind) { item.kind = kind.decode<CompletionKind>()? }
     item.filter_text = optional_text(params, "filterText")?
     item.sort_text = optional_text(params, "sortText")?
     item.insert_text = optional_text(params, "insertText")?
     let edit: Option<IncomingEdit> = if optional_member(params, "textEdit")? is .Some(value) {
+        if value.kind()? is .Object { check_unique_keys(value)? }
         .Some(value.decode<IncomingEdit>()?)
     } else { .None }
     let format: Option<u64> = if optional_member(params, "insertTextFormat")? is .Some(value) {
@@ -580,11 +611,28 @@ priv fn returned_item(params: std.json.Cursor) -> CompletionItem fails { std.jso
     } else { .None }
     receive_primary(mut item, move edit, format)?
     item.detail = optional_text(params, "detail") ?? .None
-    receive_documentation(mut item, optional_value<SignatureDocumentation>(params, "documentation") ?? .None)
+    if optional_member(params, "documentation")? is .Some(docs) {
+        if docs.kind()? is .Object { check_unique_keys(docs)? }
+        if (try docs.decode<SignatureDocumentation>()) is .Ok(value) {
+            receive_documentation(mut item, .Some(move value))
+        }
+    }
     item.command = optional_value<Command>(params, "command")?
-    item.label_details = optional_value<CompletionLabelDetails>(params, "labelDetails") ?? .None
+    if optional_member(params, "command")? is .Some(cmd) && cmd.kind()? is .Object {
+        check_unique_keys(cmd)?
+    }
+    if optional_member(params, "labelDetails")? is .Some(details) {
+        if details.kind()? is .Object { check_unique_keys(details)? }
+        if (try details.decode<CompletionLabelDetails>()) is .Ok(value) {
+            item.label_details = .Some(move value)
+        }
+    }
     item.insert_text_mode = optional_value<InsertTextMode>(params, "insertTextMode") ?? .None
-    item.additional_edits = optional_value<Vec<TextEdit>>(params, "additionalTextEdits")? ?? []
+    if optional_member(params, "additionalTextEdits")? is .Some(raw_edits) {
+        item.additional_edits = raw_edits.decode<Vec<TextEdit>>()?
+        let entries = raw_edits
+        while entries.next_elem()? is .Some(entry) { check_unique_keys(entry)? }
+    }
     item
 }
 
@@ -650,9 +698,8 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
         encode_resolved(req.id, raw, mut out)
         return true
     }
-    let sealed = data.decode<SealedData>()?
+    let (sealed, fields) = decode_completion_seal(data)?
     let .Some(doc) = sealed_document(workspace.documents, sealed, req.id, mut out) else { return true }
-    let fields = bit_fields(sealed.fields ?? TEXT_FIELDS) ?? DeferredCompletion {}
     item.defers = fields
     if sealed.check != item_check(doc, item, sealed.value) {
         reject(req.id, INVALID_PARAMS, "Completion fields do not match the offered item", mut out)

@@ -1,0 +1,339 @@
+namespace heme
+
+priv struct WireProbe {
+    items: Vec<CompletionItem>
+    resolved: u64 = 0
+}
+
+priv fn wire_list(mut s: WireProbe, _ctx: Context, _at: Position, _why: CompletionTrigger, mut _client: Client)
+    -> Answer<CompletionList> {
+    .Value(CompletionList { items: s.items.clone() })
+}
+
+priv fn wire_resolve(mut s: WireProbe, _ctx: Context, item: CompletionItem, mut _client: Client)
+    -> Answer<CompletionResolution> {
+    s.resolved += 1
+    .Value(CompletionResolution {
+        detail: if item.defers.detail { .Some("d:${item.label}") } else { .None }
+        documentation: if item.defers.documentation { .Some("plain:${item.label}") } else { .None }
+        markdown: if item.defers.documentation { .Some("**md:${item.label}**") } else { .None }
+        additional_edits: if item.defers.additional_edits { [replacement(0, 0, "import ${item.label}\n")] } else { [] }
+        command: if item.defers.command { .Some(Command { title: "Run", command: "wire.${item.label}" }) } else { .None }
+    })
+}
+
+priv fn wire_server(move items: Vec<CompletionItem>, caps: str, with_resolver: bool = true)
+    -> (Server<WireProbe>, str) fails { ProtocolError, std.json.Bad } {
+    let server = Server.new(move WireProbe { items }, move Handlers<WireProbe> {
+        completion: .Some(wire_list)
+        resolve_completion: if with_resolver { .Some(wire_resolve) } else { .None }
+    })
+    let hello = server.handle(INIT.replace("{}", caps))?
+    let init_caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.raw()?.to_str() ?? ""
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+    (move server, init_caps)
+}
+
+priv fn wire_rich_item(label: str) -> CompletionItem {
+    let item = CompletionItem {
+        label: label.clone(), kind: .TypeParameter
+        text_edit: .Some(TextEdit { range: word(2), new_text: label.clone() })
+        replace_range: .Some(word(5)), snippet: .Some("${label}($${1:x})")
+        documentation: .Some("Plain"), markdown: .Some("**Rich**")
+        label_details: .Some(CompletionLabelDetails { detail: .Some("(x)"), description: .Some("pkg") })
+        deprecated: true, preselect: true, commit_characters: ["("]
+        insert_text_mode: .Some(.AsIs)
+    }
+    item.resolve_with(label, .{ documentation: true })
+    item
+}
+
+priv const WIRE_FULL_CAPS: str = r#"{"textDocument":{"completion":{"completionItem":{"snippetSupport":true,"insertReplaceSupport":true,"labelDetailsSupport":true,"commitCharactersSupport":true,"preselectSupport":true,"deprecatedSupport":true,"tagSupport":{"valueSet":[1]},"documentationFormat":["markdown","plaintext"],"resolveSupport":{"properties":["detail","documentation","additionalTextEdits","command"]},"insertTextModeSupport":{"valueSet":[1,2]}},"completionItemKind":{"valueSet":[25]},"completionList":{"itemDefaults":["commitCharacters","editRange","insertTextFormat","insertTextMode","data"],"applyKindSupport":true}}}}"#
+
+test "completion resolve rejects duplicate keys and escaped duplicates before callbacks" {
+    let item = wire_rich_item("Map")
+    item.additional_edits = [replacement(0, 0, "import Map\n")]
+    item.command = .Some(Command { title: "Run", command: "wire.run" })
+    let (s, _) = wire_server([move item], WIRE_FULL_CAPS)?
+    let raw = std.json.Cursor.new(result_text(s.handle(MENU)?)?).field("items")?.index(0)?.raw()?.to_str()?
+
+    let dup_prefixes = [
+        r#""detail":"one","detail":"two","#
+        r#""detail":"one","\u0064etail":"two","#
+        r#""detail":null,"detail":"two","#
+        r#""documentation":"a","documentation":"b","#
+        r#""documentation":"a","doc\u0075mentation":"b","#
+        r#""labelDetails":{"detail":"a"},"labelDetails":{"detail":"b"},"#
+        r#""labelDetails":{"detail":"a"},"label\u0044etails":null,"#
+        r#""insertTextMode":1,"insertTextMode":2,"#
+        r#""insertTextMode":1,"insertText\u004dode":2,"#
+        r#""preselect":true,"preselect":false,"#
+        r#""deprecated":true,"deprecated":false,"#
+        r#""tags":[1],"tags":[],"#
+        r#""commitCharacters":["("],"commitCharacters":[")"],"#
+        r#""textEditText":"a","textEditText":"b","#
+        r#""future1":1,"future\u0031":2,"#
+    ]
+    for prefix in dup_prefixes {
+        let bad = raw.replace(r#"{"label":"Map""#, "{${prefix}\"label\":\"Map\"")
+        assert bad != raw
+        let reply = s.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+        assert s.handle(resolve_call("completionItem", bad).replace(r#""id":"r-7","#, ""))?.is_empty()
+    }
+
+    // Nested duplicate keys inside presentation, edit, command and seal objects.
+    let nested_bad = [
+        raw.replace(r#""labelDetails":{"detail":"(x)","description":"pkg"}"#,
+            r#""labelDetails":{"detail":"(x)","detail":"(y)"}"#)
+        raw.replace(r#""labelDetails":{"detail":"(x)","description":"pkg"}"#,
+            r#""labelDetails":{"detail":"(x)","\u0064etail":"(y)"}"#)
+        raw.replace(r#""documentation":{"kind":"markdown","value":"**Rich**"}"#,
+            r#""documentation":{"kind":"markdown","value":"a","value":"b"}"#)
+        raw.replace(r#""documentation":{"kind":"markdown","value":"**Rich**"}"#,
+            r#""documentation":{"kind":"markdown","value":"a","\u0076alue":"b"}"#)
+        raw.replace(r#""textEdit":{"#, r#""textEdit":{"extra":1,"\u0065xtra":2,"#)
+        raw.replace(r#""command":{"title":"Run","command":"wire.run"}"#,
+            r#""command":{"title":"Run","command":"wire.run","extra":1,"\u0065xtra":2}"#)
+        raw.replace(r#""additionalTextEdits":[{"#, r#""additionalTextEdits":[{"extra":1,"\u0065xtra":2,"#)
+        raw.replace(r#""data":{"#, r#""data":{"extra":1,"\u0065xtra":2,"#)
+        raw.replace(r#""fields":2"#, r#""fields":2,"\u0066ields":2"#)
+    ]
+    for bad in nested_bad {
+        assert bad != raw
+        let reply = s.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    }
+
+    // Immediate items without data (or with data: null) must also reject duplicate keys instead of echoing them.
+    for bad in [
+        r#"{"label":"plain","detail":"a","detail":"b"}"#
+        r#"{"label":"plain","detail":"a","\u0064etail":"b"}"#
+        r#"{"label":"plain","data":null,"insertTextMode":1,"insertText\u004dode":2}"#
+        r#"{"label":"plain","labelDetails":{"detail":"a","detail":"b"}}"#
+        r#"{"label":"plain","documentation":{"kind":"markdown","value":"a","\u0076alue":"b"}}"#
+        r#"{"label":"plain","ext":1,"\u0065xt":2}"#
+    ] {
+        let reply = s.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    }
+    assert s.service.resolved == 0
+
+    // Unregistered resolve handler still reports MethodNotFound even on duplicate keys.
+    let (no_res, _) = wire_server([CompletionItem { label: "plain" }], WIRE_FULL_CAPS, false)?
+    assert error_code(no_res.handle(resolve_call("completionItem", r#"{"label":"plain","detail":"a","detail":"b"}"#))?)? == -32601
+
+    // Valid item with a single escaped key and unique extension fields still resolves cleanly.
+    let ok_sent = raw.replace(r#"{"label":"Map""#, r#"{"\u0064etail":"old","future\u0031":[1],"label":"Map""#)
+        .replace(r#""data":{"#, r#""data":{"clientTag":"v1","#)
+    let ok_reply = s.handle(resolve_call("completionItem", ok_sent))?
+    assert ok_reply.len() == 1 && s.service.resolved == 1
+    let ok_wire = ok_reply[0].to_str()?
+    assert std.text.count(ok_wire, r#""documentation""#) == 1
+    assert ok_wire.contains(r#""value":"**md:Map**""#)
+}
+
+test "duplicate documentationFormat disables markdown in both list and resolve" {
+    let dup_formats = [
+        r#"{"textDocument":{"completion":{"completionItem":{"documentationFormat":["markdown"],"documentationFormat":["plaintext"],"resolveSupport":{"properties":["documentation"]}}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"documentationFormat":["markdown"],"documentation\u0046ormat":["plaintext"],"resolveSupport":{"properties":["documentation"]}}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"documentationFormat":["markdown"],"documentationFormat":null,"resolveSupport":{"properties":["documentation"]}}}}}"#
+        r#"{"textDocument":{"completion":{"completionItem":{"documentationFormat":["markdown"],"documentationFormat":["plaintext"]}}}}"#
+    ]
+    for caps in dup_formats {
+        let item = CompletionItem { label: "Map", documentation: .Some("Plain"), markdown: .Some("**Rich**") }
+        item.resolve_with("Map", .{ documentation: true })
+        let (s, init_caps) = wire_server([move item], caps)?
+        assert std.json.Cursor.new(init_caps).field("completionProvider")?.bool_or("resolveProvider", false)?
+        let list_raw = result_text(s.handle(MENU)?)?
+        assert !list_raw.contains(r#""kind":"markdown""#) && list_raw.contains(r#""documentation":"Plain""#)
+        let offered = std.json.Cursor.new(list_raw).field("items")?.index(0)?.raw()?.to_str()?
+        let res_raw = result_text(s.handle(resolve_call("completionItem", offered))?)?
+        assert !res_raw.contains(r#""kind":"markdown""#) && res_raw.contains(r#""documentation":"plain:Map""#)
+    }
+
+    // Legitimate single escaped documentationFormat keeps Markdown in both list and resolve.
+    let single_esc = r#"{"textDocument":{"completion":{"completionItem":{"documentation\u0046ormat":["markdown","plaintext"],"resolveSupport":{"properties":["documentation"]}}}}}"#
+    let item = CompletionItem { label: "Map", documentation: .Some("Plain"), markdown: .Some("**Rich**") }
+    item.resolve_with("Map", .{ documentation: true })
+    let (s, _) = wire_server([move item], single_esc)?
+    let list_raw = result_text(s.handle(MENU)?)?
+    assert list_raw.contains(r#""kind":"markdown""#)
+    let offered = std.json.Cursor.new(list_raw).field("items")?.index(0)?.raw()?.to_str()?
+    let res_raw = result_text(s.handle(resolve_call("completionItem", offered))?)?
+    assert res_raw.contains(r#""kind":"markdown""#) && res_raw.contains("**md:Map**")
+}
+
+test "duplicate completion and completionItem capabilities turn off consistently" {
+    let items: Vec<CompletionItem> = [
+        wire_rich_item("m0"), wire_rich_item("m1"), wire_rich_item("m2"), wire_rich_item("m3")
+    ]
+    // Duplicate textDocument or completion turns off both completion_support and client_resolution.
+    let dup_outer = [
+        WIRE_FULL_CAPS.replace(r#"{"textDocument":"#, r#"{"textDocument":{},"textDocument":"#)
+        WIRE_FULL_CAPS.replace(r#"{"textDocument":"#, r#"{"text\u0044ocument":{},"textDocument":"#)
+        WIRE_FULL_CAPS.replace(r#""completion":{"#, r#""completion":{},"completion":{"#)
+        WIRE_FULL_CAPS.replace(r#""completion":{"#, r#""compl\u0065tion":{},"completion":{"#)
+    ]
+    for caps in dup_outer {
+        let (s, init_caps) = wire_server(items.clone(), caps)?
+        let comp = std.json.Cursor.new(init_caps).field("completionProvider")?
+        assert !comp.bool_or("resolveProvider", false)? && comp.get_field("completionItem")?.is_none()
+        let raw = result_text(s.handle(MENU)?)?
+        assert !raw.contains("itemDefaults") && !raw.contains("applyKind")
+        let first = std.json.Cursor.new(raw).field("items")?.index(0)?
+        assert first.field("kind")?.as_u64()? == 6 // TypeParameter (25) falls back to Variable (6)
+        assert first.field("documentation")?.as_str()? == "Plain"
+        assert !raw.contains(r#""kind":"markdown""#)
+        for name in ["insertTextFormat", "labelDetails", "tags", "deprecated", "preselect", "commitCharacters", "insertTextMode", "data"] {
+            assert first.get_field(name)?.is_none()
+        }
+        assert first.field("textEdit")?.get_field("replace")?.is_none()
+        assert error_code(s.handle(resolve_call("completionItem", r#"{"label":"m0"}"#))?)? == -32601
+    }
+
+    // Duplicate completionItem turns off both completionItem presentation and lazy resolution.
+    let dup_item = [
+        WIRE_FULL_CAPS.replace(r#""completionItem":{"#, r#""completionItem":{},"completionItem":{"#)
+        WIRE_FULL_CAPS.replace(r#""completionItem":{"#, r#""completion\u0049tem":{},"completionItem":{"#)
+    ]
+    for caps in dup_item {
+        let (s, init_caps) = wire_server(items.clone(), caps)?
+        let comp = std.json.Cursor.new(init_caps).field("completionProvider")?
+        assert !comp.bool_or("resolveProvider", false)? && comp.get_field("completionItem")?.is_none()
+        let raw = result_text(s.handle(MENU)?)?
+        let defaults = std.json.Cursor.new(raw).field("itemDefaults")?
+        assert defaults.get_field("data")?.is_none()
+        assert defaults.field("editRange")?.get_field("replace")?.is_none()
+        let first = std.json.Cursor.new(raw).field("items")?.index(0)?
+        assert first.field("documentation")?.as_str()? == "Plain"
+        assert !raw.contains(r#""kind":"markdown""#)
+        for name in ["insertTextFormat", "labelDetails", "tags", "deprecated", "preselect", "commitCharacters", "insertTextMode", "data"] {
+            assert first.get_field(name)?.is_none()
+        }
+        assert error_code(s.handle(resolve_call("completionItem", r#"{"label":"m0"}"#))?)? == -32601
+    }
+
+    // Duplicate individual item capability flags turn off only the ambiguous property.
+    let dup_flags = WIRE_FULL_CAPS
+        .replace(r#""snippetSupport":true"#, r#""snippetSupport":true,"snippet\u0053upport":false"#)
+        .replace(r#""labelDetailsSupport":true"#, r#""labelDetailsSupport":true,"labelDetailsSupport":true"#)
+        .replace(r#""preselectSupport":true"#, r#""preselectSupport":true,"preselect\u0053upport":false"#)
+        .replace(r#""valueSet":[1,2]"#, r#""valueSet":[1,2],"value\u0053et":[1]"#)
+        .replace(r#""completionItemKind":{"valueSet":[25]}"#, r#""completionItemKind":{"valueSet":[25]},"completionItem\u004bind":{"valueSet":[25]}"#)
+    let (s, init_caps) = wire_server(items.clone(), dup_flags)?
+    let comp = std.json.Cursor.new(init_caps).field("completionProvider")?
+    assert comp.bool_or("resolveProvider", false)? && comp.get_field("completionItem")?.is_none()
+    let raw = result_text(s.handle(MENU)?)?
+    let first = std.json.Cursor.new(raw).field("items")?.index(0)?
+    assert first.field("kind")?.as_u64()? == 6
+    assert first.field("documentation")?.raw()?.to_str()? == r#"{"kind":"markdown","value":"**Rich**"}"#
+    assert first.get_field("insertTextFormat")?.is_none()
+    assert first.get_field("labelDetails")?.is_none()
+    assert first.get_field("preselect")?.is_none()
+    assert first.get_field("insertTextMode")?.is_none()
+    assert first.field("tags")?.decode<Vec<u64>>()? == [1u64]
+    assert std.json.Cursor.new(raw).decode<CompletionList>()?.items[0].commit_characters == ["("]
+}
+
+test "completion resolve rejects extraneous data.defers and invalid fields on unstamped and stamped seals" {
+    // 1. Unstamped set_data item (absent fields).
+    let single = CompletionItem { label: "Map" }
+    single.set_data("Map")
+    let (s, _) = wire_server([move single], WIRE_FULL_CAPS)?
+    let raw = std.json.Cursor.new(result_text(s.handle(MENU)?)?).field("items")?.index(0)?.raw()?.to_str()?
+    assert !raw.contains(r#""fields""#)
+
+    for extra in [
+        r#""defers":"command","#, r#""defers":"edit","#, r#""defers":"editOrCommand","#
+        r#""defers":null,"#, r#""defers":1,"#, r#""de\u0066ers":"command","#
+        r#""fields":0,"#, r#""fields":16,"#, r#""fields":18446744073709551615,"#
+        r#""fields":null,"#, r#""fields":-1,"#, r#""fields":"3","#
+        r#""\u0066ields":0,"#, r#""\u0066ields":16,"#
+    ] {
+        let bad = raw.replace(r#""data":{"#, "\"data\":{$extra")
+        assert bad != raw
+        let reply = s.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+        assert !error_message(reply)?.contains("not offered")
+    }
+    assert s.service.resolved == 0
+    // Legitimate absent-fields item resolves cleanly.
+    let ok = s.handle(resolve_call("completionItem", raw))?
+    assert ok.len() == 1 && result_text(ok)?.contains("d:Map") && s.service.resolved == 1
+
+    // Even after a document change, invalid seal fields/defers fail with -32602 rather than -32801.
+    let _ = s.handle(CHANGE)?
+    for extra in [r#""defers":"command","#, r#""fields":0,"#, r#""fields":16,"#] {
+        assert error_code(s.handle(resolve_call("completionItem", raw.replace(r#""data":{"#, "\"data\":{$extra")))?)? == -32602
+    }
+    assert error_code(s.handle(resolve_call("completionItem", raw))?)? == CONTENT_MODIFIED.to_i64()
+
+    // 2. Shared stamp with 4 set_data items (absent fields in stamp and items).
+    let text_items: Vec<CompletionItem> = []
+    for name in ["a", "b", "c", "d"] {
+        let it = CompletionItem { label: name.clone() }
+        it.set_data(name)
+        text_items.push(move it)
+    }
+    let (stamped_text, _) = wire_server(move text_items, WIRE_FULL_CAPS)?
+    let text_list_raw = result_text(stamped_text.handle(MENU)?)?
+    assert text_list_raw.contains(r#""applyKind":{"data":2}"#) && !text_list_raw.contains(r#""fields""#)
+    let merged_text = std.json.encode(std.json.Cursor.new(text_list_raw).decode<CompletionList>()?.items[0])
+    for extra in [r#""defers":"command","#, r#""defers":null,"#, r#""fields":0,"#, r#""fields":16,"#, r#""fields":null,"#] {
+        let reply = stamped_text.handle(resolve_call("completionItem", merged_text.replace(r#""data":{"#, "\"data\":{$extra")))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert !error_message(reply)?.contains("not offered")
+    }
+    assert stamped_text.service.resolved == 0
+    assert result_text(stamped_text.handle(resolve_call("completionItem", merged_text))?)?.contains("d:a")
+
+    // 3. Shared stamp with 4 ALL_FIELDS items (fields: 15 in shared stamp).
+    let rich_items: Vec<CompletionItem> = []
+    for name in ["a", "b", "c", "d"] {
+        let it = CompletionItem { label: name.clone() }
+        it.resolve_with(name, .{ detail: true, documentation: true, additional_edits: true, command: true })
+        rich_items.push(move it)
+    }
+    let (stamped_rich, _) = wire_server(move rich_items, WIRE_FULL_CAPS)?
+    let rich_list_raw = result_text(stamped_rich.handle(MENU)?)?
+    assert rich_list_raw.contains(r#""applyKind":{"data":2}"#) && std.text.count(rich_list_raw, r#""fields":15"#) == 1
+    let merged_rich = std.json.encode(std.json.Cursor.new(rich_list_raw).decode<CompletionList>()?.items[0])
+    for bad in [
+        merged_rich.replace(r#""fields":15"#, r#""fields":0"#)
+        merged_rich.replace(r#""fields":15"#, r#""fields":16"#)
+        merged_rich.replace(r#""fields":15"#, r#""fields":null"#)
+        merged_rich.replace(r#""fields":15"#, r#""fields":15,"defers":"edit""#)
+    ] {
+        let reply = stamped_rich.handle(resolve_call("completionItem", bad))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+    }
+    assert stamped_rich.service.resolved == 0
+    assert result_text(stamped_rich.handle(resolve_call("completionItem", merged_rich))?)?.contains("wire.a")
+
+    // 4. Mixed 4-item stamped list (one set_data + three ALL_FIELDS).
+    let mixed_items: Vec<CompletionItem> = []
+    let first_text = CompletionItem { label: "a" }
+    first_text.set_data("a")
+    mixed_items.push(move first_text)
+    for name in ["b", "c", "d"] {
+        let it = CompletionItem { label: name.clone() }
+        it.resolve_with(name, .{ detail: true, documentation: true, additional_edits: true, command: true })
+        mixed_items.push(move it)
+    }
+    let (stamped_mixed, _) = wire_server(move mixed_items, WIRE_FULL_CAPS)?
+    let mixed_raw = result_text(stamped_mixed.handle(MENU)?)?
+    assert mixed_raw.contains(r#""applyKind":{"data":2}"#) && std.text.count(mixed_raw, r#""fields""#) == 3
+    let mixed_list = std.json.Cursor.new(mixed_raw).decode<CompletionList>()?
+    let mixed_0 = std.json.encode(mixed_list.items[0])
+    let mixed_1 = std.json.encode(mixed_list.items[1])
+    assert error_code(stamped_mixed.handle(resolve_call("completionItem", mixed_0.replace(r#""data":{"#, r#""data":{"fields":0,"#)))?)? == -32602
+    assert error_code(stamped_mixed.handle(resolve_call("completionItem", mixed_1.replace(r#""fields":15"#, r#""fields":16"#)))?)? == -32602
+    assert result_text(stamped_mixed.handle(resolve_call("completionItem", mixed_0))?)?.contains("d:a")
+    assert result_text(stamped_mixed.handle(resolve_call("completionItem", mixed_1))?)?.contains("wire.b")
+}
