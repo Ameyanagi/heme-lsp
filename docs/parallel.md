@@ -1,6 +1,6 @@
 # Parallel reads
 
-By default every callback runs on one thread, in arrival order. A slow hover then delays the next edit. `heme_concurrent.serve_parallel` moves hovers and document symbols to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
+By default every callback runs on one thread, in arrival order. A slow hover then delays the next edit. `heme_concurrent.serve_registered` moves hovers and document symbols to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
 
 Use it when an answer needs only the text of one document and can take more than a few milliseconds. For fast providers `heme_concurrent.serve_stdio` is simpler and just as quick.
 
@@ -23,10 +23,18 @@ fn hover(ctx: heme.ReadContext, at: heme.Position) -> heme.Answer<heme.Hover> {
 
 fn reads() -> heme.Reads { heme.Reads { hover: .Some(hover) } }
 
+// Shared by main and the tests.
+fn server() -> heme.Server<State> fails { heme.RegistrationError } {
+    heme.Server.checked_with_reads(move State {}, reads,
+        server_info: .Some(heme.ServerInfo { name: "Outline" }))?
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let server = heme.Server.new(move State {}, move heme.Handlers<State> {})
-        heme_concurrent.serve_parallel(mut server, reads, heme_concurrent.ParallelOptions {}) ?? 1u8
+        let outline = try { server()? } catch {
+            heme.RegistrationError { message, .. } => { std.sys.Stdio.eprintln(message); return 1 },
+        }
+        heme_concurrent.serve_registered(mut outline, reads, heme_concurrent.ParallelOptions {}) ?? 1u8
     }
 }
 ```
@@ -35,35 +43,39 @@ The package needs the same `heme_concurrent` dependency and capabilities as an a
 
 A `ReadContext` holds one immutable document and a cancellation flag. It has no service state, no other documents and no `Client`, so a read cannot race with an edit, publish diagnostics or report progress. Register a provider that needs any of these in `Handlers`.
 
-Pass the named function `reads` itself. Blood does not let a record of function values cross threads, so each worker calls `reads` once to get its own. It must return the same providers every time. If a worker's record lacks a provider, the request gets an internal error.
+Pass the same named function `reads` to both calls. Blood does not let stored function values cross threads, so `serve_registered` cannot take it from the server. `checked_with_reads` calls `reads` once and each worker calls it once more. It must return the same providers every time. If a worker's record lacks a provider, the request gets an internal error. Heme cannot detect that you passed a different function with the same providers filled in.
 
-`serve_parallel` checks the setup before it reads any input:
+`checked_with_reads` makes every check of [`Server.checked`](registration.md) and also covers the reads. A `document_symbol_label` works with an outline from `reads`. A `RegistrationError` rejects an empty record, a provider registered in both places and an option that a read cannot honor.
+
+`serve_registered` checks the server before it reads any input. It fails with `Empty` if the server has no reads and `Started` if it has already been initialized.
+
+## Register reads separately
+
+`serve_parallel` takes a server without reads, adds them with `Server.register_reads` and then calls `serve_registered`. These setup errors come from `register_reads`:
 
 | `heme.ReadsError` | Cause |
 | --- | --- |
-| `Empty` | `reads` returned no providers. |
+| `Empty` | `reads` returned no providers, or `serve_registered` got a server without any. |
 | `Duplicate { method }` | `Handlers` already has a provider for this method. Heme never picks one silently. |
-| `AlreadyRegistered` | The server already has reads. `serve_parallel` registers them itself. |
+| `AlreadyRegistered` | The server already has reads. Use `serve_registered` for it. |
 | `Started` | The server has already been initialized. |
+
+`register_reads` does not check options. A batch size or progress entry that depends on a read is ignored. Prefer `checked_with_reads` for a new server.
 
 Reads and handlers can serve different methods of one server. Heme advertises both in the same way, and validates requests and results with the same code.
 
 ## Test without threads
 
-`Server.register_reads` adds the same providers to any server. Every host other than `serve_parallel` runs them inline and in order, so an ordinary portable test works:
+Every host other than the two parallel entry points runs reads inline and in order. An ordinary portable test can use the same `server()` as `main`:
 
 ```blood
 test "hover counts the characters before the cursor" {
-    let server = heme.Server.new(move State {}, move heme.Handlers<State> {})
-    server.register_reads(reads)?
-    let editor = heme.TestClient.new(move server)?
+    let editor = heme.TestClient.new(move server()?)?
     editor.open("untitled:a", "text", "hello")?
     let hover = editor.hover("untitled:a", heme.Position { line: 0, character: 2 })?
     assert hover.is_some()
 }
 ```
-
-If `main` and the tests share a function that builds the server, leave `register_reads` out of it.
 
 ## What the editor sees
 
@@ -97,8 +109,8 @@ Blood cannot stop a running thread. A provider that does not poll `ctx.is_cancel
 
 Only hover and document symbols can run in parallel. Diagnostics, queries across documents and handlers with state stay on the service thread.
 
-Parallel outlines follow the editor’s preferences for nesting, symbol kinds and deprecation tags. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches or a provider label](symbols.md).
+Parallel outlines follow the editor’s preferences for nesting, symbol kinds and deprecation tags. The worker sends one answer. Use `Handlers.document_symbols` for [partial batches](symbols.md) or progress. A provider label works with either.
 
 ## Other hosts
 
-A custom transport can create `heme.Execution.with_reads(limits, reads)`, call `register_reads` on the server and run `run_reads(reads)` on `read_workers()` threads next to the roles described in the [architecture](architecture.md#scheduling-boundary). Without those threads, reads never get a reply. `Execution.read_load()` reports the current load.
+A custom transport can create `heme.Execution.with_reads(limits, reads)`, build the server with `checked_with_reads`, confirm it with `require_reads()` and run `run_reads(reads)` on `read_workers()` threads next to the roles described in the [architecture](architecture.md#scheduling-boundary). Without those threads, reads never get a reply. `Execution.read_load()` reports the current load.

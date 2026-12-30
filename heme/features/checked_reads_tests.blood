@@ -1,0 +1,104 @@
+namespace heme
+
+// One builder for a test editor, a serial host and a parallel host.
+priv fn checked_outline_hover(ctx: ReadContext, at: Position) -> Answer<Hover> {
+    let .Some(line) = ctx.document.line(at.line) else { return .Empty }
+    .Value(Hover { text: line.to_owned() })
+}
+
+priv fn checked_outline_symbols(ctx: ReadContext) -> Answer<Vec<DocumentSymbol>> {
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([DocumentSymbol { name: "first", kind: .String, range, selection_range: range }])
+}
+
+priv fn checked_hover_only() -> Reads { Reads { hover: .Some(checked_outline_hover) } }
+priv fn checked_symbols_only() -> Reads { Reads { document_symbols: .Some(checked_outline_symbols) } }
+priv fn checked_outline_reads() -> Reads {
+    Reads { hover: .Some(checked_outline_hover), document_symbols: .Some(checked_outline_symbols) }
+}
+
+priv fn checked_echo_symbols(mut _s: Echo, _ctx: Context, mut _client: Client) -> Answer<Vec<DocumentSymbol>> { .Empty }
+
+priv fn checked_echo_hover(mut _s: Echo, _ctx: Context, _at: Position, mut _client: Client) -> Answer<Hover> { .Empty }
+
+priv fn refused_reads(move handlers: Handlers<Echo>, reads: fn() -> Reads) -> RegistrationError {
+    match try Server.checked_with_reads(move Echo {}, reads, move handlers) {
+        .Err(error) => error,
+        .Ok(_) => RegistrationError { field: "", message: "accepted" },
+    }
+}
+
+test "one checked server advertises labelled reads and answers them" {
+    let server = Server.checked_with_reads(move Echo {}, checked_outline_reads,
+        document_symbol_label: .Some("Outline"))?
+    server.require_reads()?
+    let client = TestClient.new(move server)?
+    assert client.capabilities().hover == .Some(true)
+    let .Some(provider) = client.capabilities().symbols else { assert false; return }
+    assert provider.label == .Some("Outline")
+    client.open("untitled:a", "x", "one\ntwo")?
+    assert client.hover("untitled:a", .{ line: 1, character: 0 })?.get()?.contents.value == "two"
+    assert client.symbols("untitled:a")?.get()?[0].name == "first"
+    client.shutdown()?
+}
+
+test "checked reads leave the other method and its options to handlers" {
+    let handlers = Handlers<Echo> {
+        document_symbols: .Some(checked_echo_symbols), document_symbol_batch_size: 2
+        work_done_progress: [.DocumentSymbols]
+    }
+    let client = TestClient.new(move Server.checked_with_reads(move Echo {}, checked_hover_only, move handlers)?)?
+    assert client.capabilities().hover == .Some(true) && client.capabilities().symbols.is_some()
+    assert client.reports_work_done(.DocumentSymbols)
+    let flipped = Handlers<Echo> { hover: .Some(checked_echo_hover), work_done_progress: [.Hover] }
+    let other_server = Server.checked_with_reads(move Echo {}, checked_symbols_only, move flipped)?
+    let other = TestClient.new(move other_server)?
+    assert other.reports_work_done(.Hover) && other.capabilities().symbols.is_some()
+}
+
+test "checked reads refuse an empty record and a provider registered twice" {
+    assert refused_reads(move Handlers<Echo> {}, { => Reads {} }).field == "reads"
+    let hover = refused_reads(move Handlers<Echo> { hover: .Some(checked_echo_hover) }, checked_outline_reads)
+    assert hover.field == "reads.hover" && hover.message.contains("Handlers")
+    let symbols = refused_reads(move Handlers<Echo> { document_symbols: .Some(checked_echo_symbols) }, checked_outline_reads)
+    assert symbols.field == "reads.document_symbols" && symbols.message.contains("Handlers")
+}
+
+test "checked reads refuse options that a read cannot honor" {
+    let batches = refused_reads(move Handlers<Echo> { document_symbol_batch_size: 1 }, checked_symbols_only)
+    assert batches.field == "document_symbol_batch_size" && batches.message.contains("reads.document_symbols")
+    let hover = refused_reads(move Handlers<Echo> { work_done_progress: [.Hover] }, checked_hover_only)
+    assert hover.field == "work_done_progress[0]" && hover.message.contains("reads.hover")
+    let handlers = Handlers<Echo> { hover: .Some(checked_echo_hover), work_done_progress: [.Hover, .DocumentSymbols] }
+    let symbols = refused_reads(move handlers, checked_symbols_only)
+    assert symbols.field == "work_done_progress[1]"
+    assert symbols.message.contains("reads.document_symbols")
+}
+
+test "an option without any provider is still refused beside unrelated reads" {
+    let label = refused_reads(move Handlers<Echo> { document_symbol_label: .Some("Outline") }, checked_hover_only)
+    assert label.field == "document_symbol_label" && label.message.contains("requires document_symbols")
+    let batches = refused_reads(move Handlers<Echo> { document_symbol_batch_size: 1 }, checked_hover_only)
+    assert batches.field == "document_symbol_batch_size" && batches.message.contains("requires document_symbols")
+    let progress = refused_reads(move Handlers<Echo> { work_done_progress: [.DocumentSymbols] }, checked_hover_only)
+    assert progress.field == "work_done_progress[0]" && progress.message.contains("requires document_symbols")
+    let blank = refused_reads(move Handlers<Echo> { document_symbol_label: .Some(" ") }, checked_symbols_only)
+    assert blank.field == "document_symbol_label" && blank.message.contains("non-blank")
+    // The ordinary checks still run.
+    assert refused_reads(move Handlers<Echo> { completion_triggers: ["."] }, checked_hover_only).field == "completion_triggers"
+}
+
+test "validation with a record agrees and leaves the plain check strict" {
+    let handlers = Handlers<Echo> { document_symbol_label: .Some("Outline") }
+    handlers.validate_with_reads(checked_outline_reads())?
+    let .Err(plain) = try handlers.validate() else { assert false; return }
+    assert plain.field == "document_symbol_label"
+    let .Err(empty) = try handlers.validate_with_reads(Reads {}) else { assert false; return }
+    assert empty.field == "reads"
+}
+
+test "a checked server refuses a second registration and keeps the first" {
+    let server = Server.checked_with_reads(move Echo {}, checked_hover_only, move Handlers<Echo> {})?
+    assert (try server.register_reads(checked_symbols_only)) is .Err(.AlreadyRegistered)
+    assert server.reads.hover.is_some() && server.reads.document_symbols.is_none()
+}

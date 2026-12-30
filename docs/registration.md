@@ -29,6 +29,8 @@ priv fn checked_explicit() -> heme.Server<State> fails { heme.RegistrationError 
 
 - `Handlers.validate()` borrows `Handlers<S>` and fails with `RegistrationError { field: str, message: str }` on the first static mistake.
 - `Server.checked(move service, move handlers)` calls `handlers.validate()?` before forwarding to `Server.new(move service, move handlers)`. Because `handlers` is the trailing struct parameter, Blood also accepts inline handler fields such as `heme.Server.checked(move State {}, hover: .Some(hover))?`.
+- `Server.checked_with_reads(move service, reads, move handlers)` also validates and adds [parallel read providers](parallel.md). It calls the named function `reads` once. Inline handler fields work here too, as in `heme.Server.checked_with_reads(move State {}, reads, document_symbol_label: .Some("Outline"))?`. Pass the result to `TestClient`, a serial host or `heme_concurrent.serve_registered`.
+- `Handlers.validate_with_reads(reads())` makes the same check without creating a server. It takes the record, not the function. `checked_with_reads` already includes it.
 - `RegistrationError.field` names the exact offending or missing field path (with `[index]` for invalid list entries, such as `completion_triggers[1]` or `project.will_create_files.filters[0].scheme`). `RegistrationError.message` states what is wrong and how to fix it.
 
 ## Rules checked
@@ -41,7 +43,8 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 | [Work-done progress](work-done.md) | A repeated entry in `work_done_progress` or an entry without its corresponding provider. |
 | Notebooks | Blank, padded or duplicate entries in `notebooks.notebook_types`, combining `"*"` with specific notebook types in `notebooks.notebook_types`, setting both `notebooks.notebook_types` and `notebooks.selectors`, a selector with neither a notebook nor cells, a filter without any property, `"*"` as a filter's `notebook_type` or a cell language, invalid schemes, globs or relative base URIs, a scheme that differs from the relative base, cell languages that are repeated or outside `language_ids`, and duplicate selectors |
 | Rename and formatting | `prepare_rename` without `rename`, `ranges_formatting` without `range_formatting`, `on_type_formatting` without `formatting_triggers`, `formatting_triggers` without `on_type_formatting`, multi-scalar, empty or duplicate triggers |
-| [Symbols](symbols.md) | `document_symbol_label` or positive `document_symbol_batch_size` without `document_symbols`, a blank or multi-line `document_symbol_label`, positive `project.workspace_symbol_batch_size` without `project.workspace_symbols` |
+| [Reads](parallel.md), only with `checked_with_reads` or `validate_with_reads` | No providers (`reads`), a provider also registered in `Handlers` (`reads.hover`, `reads.document_symbols`), positive `document_symbol_batch_size` with `reads.document_symbols`, `.Hover` or `.DocumentSymbols` in `work_done_progress` when that provider comes from reads |
+| [Symbols](symbols.md) | `document_symbol_label` without `document_symbols` in handlers or checked reads, positive `document_symbol_batch_size` without `document_symbols`, a blank or multi-line `document_symbol_label`, positive `project.workspace_symbol_batch_size` without `project.workspace_symbols` |
 | Code actions | `code_action_kinds`, `legacy_code_actions: true`, or `resolve_code_action` without `code_actions`, malformed or duplicate entries in `code_action_kinds` |
 | Completion | `completion_triggers` or `resolve_completion` without `completion`, multi-scalar, empty or duplicate entries in `completion_triggers` |
 | Semantic features | `semantic.semantic_tokens_full_delta` without `semantic.semantic_tokens_full`, invalid `semantic.legend` when `semantic_tokens_full` or `semantic_tokens_range` is registered, non-empty `semantic.legend` or positive `semantic.partial_batch_size` without a semantic tokens provider, `semantic.inlay_hint_resolve` without `semantic.inlay_hint` |
@@ -61,4 +64,5 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 ## Scope and limitations
 
 - Validation stops at the first `RegistrationError`.
-- Only static `Handlers<S>` wiring is checked. Custom method names are already validated when registered via `CustomMethods.request` and `CustomMethods.notification`. Client-dependent negotiation, runtime `initialize` hook replies, and provider return values are still checked during the session.
+- `Handlers.validate()` and `Server.checked` do not know about reads added later with `Server.register_reads`, so they reject a `document_symbol_label` meant for them. Use `checked_with_reads`.
+- Only static `Handlers<S>` and `Reads` wiring is checked. Custom method names are already validated when registered via `CustomMethods.request` and `CustomMethods.notification`. Client-dependent negotiation, runtime `initialize` hook replies, and provider return values are still checked during the session.
