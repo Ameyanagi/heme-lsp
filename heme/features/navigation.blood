@@ -338,15 +338,50 @@ priv fn encode_symbols(id: jsonrpc.Id, move answer: Answer<Vec<DocumentSymbol>>,
     }
 }
 
-priv fn encode_completion<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<CompletionList>, ctx: Context, point: Position,
-    mut service: S, handlers: Handlers<S>, prefs: Presentation, mut out: std.bytes.Bytes, mut client: Client) {
-    let result = move answer
-    answer = .Empty
+// Only negotiated options and the original snapshot are needed to check
+// and write a list. A serial handler can also resolve fields eagerly.
+@derive(Copy)
+priv struct CompletionPolicy {
+    items: ValueSet = ValueSet {}
+    completion: CompletionSupport = CompletionSupport {}
+    resolution: ResolutionSupport = ResolutionSupport {}
+    server_wide: bool = false
+    has_resolver: bool = false
+}
+
+priv fn completion_policy<S>(handlers: Handlers<S>, prefs: Presentation) -> CompletionPolicy {
+    CompletionPolicy {
+        items: prefs.items, completion: prefs.completion, resolution: prefs.resolution
+        server_wide: !handlers.completion_commit_characters.is_empty()
+        has_resolver: handlers.resolve_completion.is_some()
+    }
+}
+
+@derive(Copy)
+priv struct CompletionContext {
+    document: view Document
+    prefs: CompletionPolicy
+    runtime: Option<view CallbackRuntime> = .None
+}
+
+priv fn encode_completion<S: std.Storable>(id: jsonrpc.Id, move answer: Answer<CompletionList>, ctx: Context,
+    point: Position, mut service: S, handlers: Handlers<S>, prefs: Presentation, mut out: std.bytes.Bytes, mut client: Client) {
+    let reply = CompletionContext {
+        document: ctx.document, prefs: completion_policy(handlers, prefs), runtime: ctx.workspace.runtime
+    }
+    write_completion(id, move answer, reply, point, mut out) { mut items, mut stop =>
+        settle_items(mut service, handlers, ctx, mut items, mut stop, mut client)
+    }
+}
+
+priv fn write_completion(id: jsonrpc.Id, move result: Answer<CompletionList>, ctx: CompletionContext, point: Position,
+    mut out: std.bytes.Bytes, settle: |mut Vec<CompletionItem>, mut ListStop| -> bool) {
+    let prefs = ctx.prefs
     match move result {
         .Value(list) => {
             let checked = CheckedSpans {}
             for i in 0..list.items.len() {
-                if ctx.is_cancelled() { reject(id, REQUEST_CANCELLED, "Request cancelled", mut out); return }
+                if callback_stopped(ctx.runtime) { reject(id, REQUEST_CANCELLED, "Request cancelled", mut out); return }
                 if !has_kind(prefs.items, item_number(list.items[i].kind)) {
                     list.items[i].kind = legacy_item(list.items[i].kind)
                 }
@@ -354,19 +389,18 @@ priv fn encode_completion<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<Co
                     reject(id, jsonrpc.ERR_INTERNAL_ERROR, problem, mut out)
                     return
                 }
-                if handlers.resolve_completion.is_none() && field_bits(early_fields(list.items[i], ctx.resolution)) != 0 {
+                if !prefs.has_resolver && field_bits(early_fields(list.items[i], prefs.resolution)) != 0 {
                     reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Deferred completion item has no resolver", mut out)
                     return
                 }
             }
             let stop = ListStop {}
-            if !settle_items(mut service, handlers, ctx, mut list.items, mut stop, mut client) {
+            if !settle(mut list.items, mut stop) {
                 reject_answer(id, stop.code, stop.message, stop.data, mut out)
                 return
             }
-            let stamp = seal_items(mut list.items, ctx, prefs.completion)
-            let server_wide = !handlers.completion_commit_characters.is_empty()
-            let defaults = list_defaults(list.items, prefs.completion.lists, server_wide, stamp)
+            let stamp = seal_items(mut list.items, ctx.document, prefs.resolution, prefs.completion)
+            let defaults = list_defaults(list.items, prefs.completion.lists, prefs.server_wide, stamp)
             let estimate = completion_estimate(list.items)
             sized_result(id, CompletionReply { list, defaults }, estimate, mut out)
         },
@@ -389,26 +423,27 @@ priv fn completion_estimate(items: Vec<CompletionItem>) -> u64 {
 
 // Reduce each item to what the editor supports and seal its data. An item
 // with nothing left to resolve has no data. Return what the seals share.
-priv fn seal_items(mut items: Vec<CompletionItem>, ctx: Context, support: CompletionSupport) -> Option<DataStamp> {
+priv fn seal_items(mut items: Vec<CompletionItem>, doc: Document, resolution: ResolutionSupport,
+    support: CompletionSupport) -> Option<DataStamp> {
     let pending = false
     for i in 0..items.len() {
         adapt_item(mut items[i], support)
         if items[i].data_json.is_empty() { continue }
-        if field_bits(lazy_fields(declared_fields(items[i]), ctx.resolution)) == 0 {
+        if field_bits(lazy_fields(declared_fields(items[i]), resolution)) == 0 {
             items[i].data_json = ""
         } else { pending = true }
     }
     if !pending { return .None }
-    let stamp: Option<DataStamp> = if shares_stamp(items, support.lists) { .Some(data_stamp(ctx.document, items)) } else { .None }
+    let stamp: Option<DataStamp> = if shares_stamp(items, support.lists) { .Some(data_stamp(doc, items)) } else { .None }
     // Reuse the document identity and checksum storage across the list.
-    let buffer = check_prefix("completion", ctx.document)
+    let buffer = check_prefix("completion", doc)
     let prefix = buffer.len()
     for i in 0..items.len() {
         if items[i].data_json.is_empty() { continue }
         buffer.truncate(prefix)
         seal_text(mut buffer, items[i].data_json)
         append_item_fields(mut buffer, items[i])
-        let data = completion_data(ctx.document, stamp, items[i], std.hash.xxh64(buffer, 0))
+        let data = completion_data(doc, stamp, items[i], std.hash.xxh64(buffer, 0))
         items[i].data_json = move data
     }
     stamp
