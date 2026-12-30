@@ -20,7 +20,7 @@ The model offers twelve inputs across these groups.
 
 The first acceptance begins the stream inside the response handler. The second leaves it ready for a custom request. The rejection and cancellation handlers also try to use the token, and Heme must refuse.
 
-Each step checks the number and order of messages, the token type, request IDs and progress payloads. Probes on disposable server copies identify the stage and pending call. They also confirm that cancellation frees the token for a new creation in every stage after `initialized`.
+Each step checks the number and order of messages, the token type, request IDs and progress payloads. Each probe cancels work on a disposable server copy. The pending count and the presence of an end message distinguish a pending create, a ready token and an active stream. The next create must return a fresh ID after `initialized`. This checks token cleanup with two wire calls per observation.
 
 ## Negative controls
 
