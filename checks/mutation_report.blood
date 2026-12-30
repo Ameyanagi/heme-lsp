@@ -1,0 +1,90 @@
+namespace checks
+
+// Counts come from the Blood runner's JSON for the original program and
+// the same test after changing exactly one source site. Process exit status
+// is checked separately at the point of execution.
+@derive(std.Json, Eq)
+priv struct Detection {
+    fault: Mutation
+    baseline: Counts
+    altered: Counts
+}
+
+@derive(std.Json, Eq)
+priv struct MutationReport {
+    schema_version: u32 = 1
+    total: u64
+    shard: u64
+    shards: u64
+    detections: Vec<Detection> = []
+}
+
+// A timeout and a process crash both increment failed. Only a genuine
+// failed test on changed source can establish a detection.
+priv fn valid_trial(run: Counts, selector: str, altered: bool) -> bool {
+    let n: u64 = if altered { 1 } else { 0 }
+    if run.picked != 1 || run.executed != 1 || run.failed != n || run.passed != 1 - n ||
+        run.refused != 0 || run.skipped != 0 || run.choices.len() != 1 { return false }
+    let choice = run.choices[0]
+    let observation = choice.observation
+    !choice.cached && !choice.path.is_empty() && choice.name.contains(selector) &&
+        observation.ran > 0 && !observation.budget_reached &&
+        observation.stop == (if altered { "Failed" } else { "Complete" })
+}
+
+priv fn same_test(a: Counts, b: Counts) -> bool {
+    a.choices.len() == 1 && b.choices.len() == 1 && a.choices[0].name == b.choices[0].name &&
+        a.choices[0].path == b.choices[0].path
+}
+
+// An aggregate is the same report a single worker would produce. Reading
+// shards in a different order cannot change it. Check every original and
+// replacement against this revision instead of trusting a reported total.
+priv fn combine_mutations(cases: Vec<Mutation>, reports: Vec<MutationReport>) -> MutationReport from {}
+    fails { Failure } {
+    let count = reports.len()
+    expect(count > 0 && count <= cases.len(), "Missing mutation reports or too many reports")?
+    let order: Vec<u64> = [count for _ in 0..count]
+    for i in 0..count {
+        let part = reports[i]
+        expect(part.schema_version == 1 && part.total == cases.len() && part.shards == count,
+            "Mutation report belongs to a different suite")?
+        expect(part.shard > 0 && part.shard <= count, "Invalid mutation shard")?
+        let slot = part.shard - 1
+        expect(order[slot] == count, "Duplicate mutation shard ${part.shard}")?
+        order[slot] = i
+        let size = 1 + (cases.len() - part.shard) / count
+        expect(part.detections.len() == size, "Missing or extra tests in mutation shard ${part.shard}")?
+    }
+    let result = MutationReport { total: cases.len(), shard: 1, shards: 1 }
+    for i in 0..cases.len() {
+        let item = reports[order[i % count]].detections[i / count]
+        expect(item.fault == cases[i], "Missing or stale evidence for ${cases[i].name}")?
+        expect(valid_trial(item.baseline, item.fault.test_name, false) && valid_trial(item.altered, item.fault.test_name, true) &&
+            same_test(item.baseline, item.altered),
+            "Unexpected Blood counts for ${cases[i].name}")?
+        result.detections.push(item.clone())
+    }
+    result
+}
+
+priv fn report_mutations(output: str, paths: [str]) needs { std.sys.Fs, std.sys.Stdio }
+    fails { Failure, std.sys.IoError, std.json.Bad, std.Malformed } {
+    let parts: Vec<MutationReport> = []
+    for path in paths {
+        let raw = std.sys.Fs.read_text(path)?
+        parts.push(std.json.Cursor.new(raw).decode<MutationReport>()?)
+    }
+    let report = combine_mutations(mutation_cases(), parts)?
+    std.sys.Fs.write_atomic(output, std.json.encode(report))?
+    let sources: Vec<str> = []
+    let tests = Set.new<str>()
+    for item in report.detections {
+        if !sources.contains(item.fault.file) { sources.push(item.fault.file.clone()) }
+        let _ = tests.insert(item.baseline.choices[0].name.clone())
+    }
+    std.sys.Stdio.write_out("## Mutation checks\n\n")?
+    std.sys.Stdio.write_out("Blood detected **${report.detections.len()} of ${report.total}** deliberate faults in ${sources.len()} files. ")?
+    std.sys.Stdio.write_out("Each of the ${tests.len()} selected tests passed on unchanged source and failed when its fault was introduced. ")?
+    std.sys.Stdio.write_out("The mutation-coverage artifact records each replacement and both test results.\n")?
+}
