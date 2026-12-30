@@ -96,7 +96,7 @@ test "a note name stays one file name in the rename target" {
 
 - Heme knows only the open documents. The editor finds out whether a closed file exists. If an operation fails there, the editor's `failureHandling` strategy decides whether earlier steps are undone.
 - LSP has no version on a delete or rename. A document can change after Heme replies and before the editor acts.
-- `TargetMissing`, `LateTextEdit` and a repeated create treat different letter case as separate files. The check of a before callback against the pending files and `InvalidRename` compare URIs as text, apart from trailing slashes.
+- `TargetMissing` and a repeated create distinguish letter case. Heme also checks for conflicting paths on a disk that ignores case when it checks a late text edit, a rename into a parent or child, or a before callback against the pending files. Equivalent spellings such as `file://localhost/%61` and `file:///a` name the same file. Renaming one to the other fails with `InvalidRename`.
 - Heme never knows whether the disk ignores letter case. It refuses a step that would lose text on either kind, so with `Notes` open it does not create `notes` on Linux either.
 - A skipped or declined rename can leave a buffer under either name, so Heme protects both. An edit that would copy more than 100,000 possible buffer locations across the two disk policies fails with `TooLarge`. Heme checks the number of buffers under the source before copying a directory. Definite moves and known skips use none of this budget.
 - An open path containing `..` may name another directory through a link. Heme protects its lexical path, and any exact target with the same ending. It does not refuse to replace a folder that might contain it.
