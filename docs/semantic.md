@@ -147,6 +147,13 @@ test "an inserted line changes the first relative token integer" {
   the base ID, replays the edits and checks the reconstructed tokens. It
   recomputes the visible delta if filtering changed either array. The base
   is never serialized. Your service owns its association with the URI and ID.
+- Several insertions at one offset keep their original order. Only the last
+  edit there may delete integers. Heme combines the group into one edit
+  before sending it, including in partial results. This matters for
+  [editors that sort the edits](https://github.com/neovim/neovim/blob/v0.13.0/runtime/lua/vim/lsp/semantic_tokens.lua#L547-L564).
+  In Neovim 0.11.6 and 0.13.0, sending the five integers of a token as
+  separate insertions at offset zero lost the highlight. Sending them
+  together highlighted the intended three characters.
 - A positive `partial_batch_size` opts into [partial results](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/types/partialResults.md)
   when the request supplies `partialResultToken`. Heme validates the entire
   result before queuing `$/progress` batches of whole tokens or delta edits
