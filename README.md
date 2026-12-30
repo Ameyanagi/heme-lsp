@@ -4,7 +4,7 @@
 
 Build a Language Server Protocol server in Blood. Write a handler against a document, return a typed answer, and let Heme handle editor messages, Unicode positions, incremental edits and connection state. The library treats a programming language, a patent claim and a statute as text with a URI. Your service decides what that text means.
 
-**Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
+**Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. The [migration notes](docs/migration.md) cover changes since the prototype. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
 
 **Try the [six VS Code examples](docs/demo.md).** Run one server or all six together. US law, Japanese law, US patent claims and Japanese patent claims each have their own repository, executable and editor extension. Blood and Python examples demonstrate programming workflows. The [workflow study](docs/workflows.md) records what happened in real editor sessions.
 
@@ -34,8 +34,7 @@ priv fn hover(mut _state: Greeting, ctx: heme.Context, at: heme.Position, mut _c
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    let handlers = heme.Handlers<Greeting> { hover: .Some(hover) }
-    let server = heme.Server.new(move Greeting {}, move handlers)
+    let server = heme.Server.new(move Greeting {}, hover: .Some(hover))
     server.serve_stdio() ?? 1u8
 }
 ```
@@ -47,6 +46,8 @@ blood build --frozen --release greeting.main -o greeting-lsp
 
 Configure your editor to launch `greeting-lsp` over standard I/O. Hovering on a line reports its Unicode scalar count. The process waits for an LSP client. Keep stdout reserved for the protocol.
 
+`hover: .Some(hover)` registers the function. Heme then tells the editor that hover is available. Add a field for each further feature.
+
 ## Test the handler without launching an editor
 
 Save this sibling file as `main_tests.blood` and run `blood test --frozen`. The test client negotiates capabilities and feeds real messages through the same dispatcher that serves the editor.
@@ -55,20 +56,18 @@ Save this sibling file as `main_tests.blood` and run `blood test --frozen`. The 
 namespace greeting
 
 test "hover counts Unicode scalars after a change" {
-    let handlers = heme.Handlers<Greeting> { hover: .Some(hover) }
-    let server = heme.Server.new(move Greeting {}, move handlers)
+    let server = heme.Server.new(move Greeting {}, hover: .Some(hover))
     let client = heme.TestClient.new(move server)?
     let uri = "untitled:sample"
     client.open(uri, "greeting", "Hello")?
     client.replace(uri, "水🔬")?
-    let point = heme.Position { line: 0, character: 1 }
-    let result = client.hover(uri, point)?.get()?
+    let result = client.hover(uri, .{ line: 0, character: 1 })?.get()?
     assert result.contents.value == "This line contains 2 Unicode scalars."
     client.shutdown()?
 }
 ```
 
-Use `client.change` for sequential ranged edits. Inspect `client.messages()` or `client.diagnostics(uri)` immediately after an operation. They contain the side effects of **that operation**, so you can distinguish clearing the warnings from sending no update. With `TestClient.with_options` you can exercise a different position encoding, locale, client identity, root, workspace folders or initialization options. `TestOptions.set_capabilities` replaces the whole capability set for testing minimal editors. See the [typed examples](heme/testing/client_tests.blood).
+Use `client.change` for sequential ranged edits. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
 
 ## Try the included VS Code example
 
@@ -83,73 +82,154 @@ code --extensionDevelopmentPath="$PWD/editors/vscode" "$PWD/example/sample.notes
 
 Hover over `TODO` on the second line. Run **Quick Fix** (`Ctrl+.` on Linux) and choose **Mark task as done**. The warning clears and one Undo restores it. See the [server](example/main.blood), [client](editors/vscode/extension.cjs) and [editor test](editors/vscode/test.cjs). The example activates on `.notes` files. The extension itself uses the VS Code JavaScript API.
 
-## Add providers
+## Add a provider
 
-Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each connection owns a service value of type `S`. Use owned data in that value and borrow the current document or any other open document during a callback.
+A provider receives your state, the current document, the request's inputs and a client for messages. Add completion to `main.blood`.
 
-Every handler except `initialize` takes a [`mut client: heme.Client`](docs/client.md) last. Use it to log, report progress or send the editor a request from any provider. Messages leave in order before the response.
+```blood
+priv fn complete(mut _state: Greeting, ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger,
+    mut client: heme.Client) -> heme.Answer<heme.CompletionList> {
+    if ctx.document.text().is_empty() { return .Empty }
+    client.log_message(.Info, "Offering a greeting")
+    .Value(heme.CompletionList { items: [heme.CompletionItem { label: "hello" }] })
+}
+```
 
-| Handler | What your service receives or returns |
-| --- | --- |
-| `initialized` | A workspace with client capabilities, initialization options and folders, plus a client for messages |
-| `analyze` | A committed snapshot on open or change. Publish diagnostics including an empty list after a repair |
-| `removed` | URI, removal reason, remaining workspace and client. Drop cached analysis and refresh related files |
-| `hover` | Plain text with optional Markdown and a highlight range |
-| `definition` and `references` | Locations in the current or another document. References receive the include-declaration flag |
-| `document_symbols` | Names, ranges and optional child symbols for Outline. Heme flattens the result when required |
-| `code_actions` | A caret or selected range, optional kind filters and diagnostic hints. Return [versioned fixes](docs/actions.md) for the user to choose |
-| `completion` | Trigger information and a completion list. A text edit can replace the exact prefix under the cursor |
-| `prepare_rename` and `rename` | Select the name and propose [checked edits](docs/editing.md) across open documents |
-| `formatting`, `range_formatting`, `on_type_formatting` | Format a whole document, a selection or the area around a typed character |
-| `pull` | [Pull diagnostics](docs/pull.md) for one document or a workspace, including unchanged reports and partial results |
-| `resolve_completion` | A selected item with typed data. Return its [deferred detail, documentation or extra edits](docs/resolution.md) |
-| `resolve_code_action` | A selected action with typed data. Return its [deferred edit](docs/resolution.md#defer-an-actions-edit) |
+`Answer<T>` has three cases.
 
-Register [custom requests and notifications](docs/custom.md) on the same handler table. Their parameter and result types can use Blood’s `std.Json` derive.
+- `.Value(result)` sends a typed result.
+- `.Empty` sends a successful null.
+- `.Error { code: heme.REQUEST_FAILED, message: "Index is not ready" }` sends an application error.
 
-The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
+A request without a registered provider gets `MethodNotFound`. Name the client `_client` when you have nothing to send. Messages leave in order before the response.
 
-- Set `Handlers.language_ids` to the exact modes the server handles, for example `["uslaw"]`. An empty list accepts all modes. An excluded document stays outside the workspace even if a client sends it. Match the editor's language ID so unsaved documents work without a filename.
-- Use `ctx.offset_at(point)` or `ctx.line_prefix(point)` to reuse the editor caret's byte offset. Outside a callback the same operations are available on `Document`. A token's `range.contains(point)` excludes its end. For navigation just after a name, try `range.touches(point)` if no token contains the point.
-- Convert byte offsets with `doc.range(start, end)`. For a single line, `doc.line_range(line, start, end)` accepts byte columns. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
-- During analysis, `ctx.previous` borrows the last readable snapshot when one exists. Use `ctx.document.changes_since(old)` for the affected lines. Rebuild from the current snapshot on open or after a lost change.
-- Use `doc.location(range)` for an owned definition or reference. Use `ctx.workspace.documents.get(uri)` to consult another open file. The framework does not read paths from editor URIs.
-- Set `Handlers.server_info` to a `ServerInfo` with a name and optional version. Read `ctx.workspace.settings.client_info` and `locale` for editor metadata.
-- Add `RelatedInformation` to a [diagnostic](heme/features/diagnostics.blood) to link to another location. Heme only sends tags, related locations and documentation links the client supports. Call `client.diagnostic_support()` before constructing costly related locations. `diagnostic.set_data(value)` attaches typed data for supporting editors. For application-managed files outside the open overlay, use `client.publish_unversioned(uri, move diagnostics)`.
-- Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
-- When upgrading an earlier revision, add a final `mut _client: heme.Client` parameter to each request provider and resolver, including grouped ones and inline closures.
-- For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
+## Check the registration
 
-## Cancel long requests
+`Server.new` quietly turns off an incomplete feature, such as trigger characters without a completion provider. `Server.checked` takes the same arguments and fails with a [`RegistrationError`](docs/registration.md) that names the field. Replace `main` with these two functions. A test can then start the same server.
 
-`serve_stdio` handles one message at a time, so a cancellation arrives too late to matter. The optional `heme_concurrent` package keeps reading while a callback runs. Add it next to `heme`, using the same revision for both.
+```blood
+priv fn greeting_server() -> heme.Server<Greeting> fails { heme.RegistrationError } {
+    heme.Server.checked(move Greeting {}, hover: .Some(hover),
+        completion: .Some(complete), completion_triggers: ["@"])?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let .Ok(server) = try greeting_server() else { return 2 }
+    server.serve_stdio() ?? 1u8
+}
+```
+
+## Test different editors
+
+Heme offers a feature when you registered it and the editor supports what it needs. `TestProfile` selects what the test editor supports. `.Minimal` has no optional capabilities, `.Standard` is the default and `.Modern` enables most of what Heme can use. Add this to `main_tests.blood`.
+
+```blood
+@derive(Copy, std.Json)
+priv struct NoSettings { configuration: bool = false }
+
+test "a modern editor without settings support gets completions" {
+    let options = heme.TestOptions { profile: .Modern, encoding: .Utf8 }
+    options.patch_capability_group(.Workspace, NoSettings {})?
+    let client = heme.TestClient.with_options(move greeting_server()?, move options)?
+    assert client.capabilities().completion.is_some()
+    client.open("untitled:sample", "greeting", "@")?
+    let list = client.completion("untitled:sample", .{ line: 0, character: 1 })?.get()?
+    assert list.items[0].label == "hello"
+    client.shutdown()?
+}
+```
+
+The profiles describe groups of capabilities and do not imitate a particular editor. Options also set the locale, client identity, folders and initialization options. See [test profiles](docs/test-profiles.md) and the [typed examples](heme/testing/client_tests.blood).
+
+## Report progress and stop early
+
+This provider lists every line in the Outline. It reports progress if the request carries a progress token and stops if the editor cancels. Register it with `document_symbols: .Some(symbols)`.
+
+```blood
+priv fn symbols(mut _state: Greeting, ctx: heme.Context, mut client: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentSymbol>> {
+    let token = client.work_done_token()
+    if token is .Some(work) { let _ = try client.progress(work, "Reading lines") }
+    let found: Vec<heme.DocumentSymbol> = []
+    for i in 0..ctx.document.line_count() {
+        if ctx.is_cancelled() { return .Empty }
+        if i % 1000 == 0 { ctx.flush(mut client) }
+        let .Some(line) = ctx.document.line(i) else { break }
+        let .Some(range) = ctx.document.line_range(i, 0, line.len()) else { continue }
+        if line.trim().is_empty() { continue }
+        found.push(heme.DocumentSymbol { name: line.to_owned(), kind: .String, range, selection_range: range })
+    }
+    .Value(move found)
+}
+```
+
+`ctx.flush` sends queued progress and messages while the callback keeps running. Heme ends the progress before the response. See [progress and partial results](docs/client.md#work-done-progress) for percentages and work that outlives a request.
+
+Flushing and cancellation take effect under the optional `heme_concurrent` runner. `Server.serve_stdio` reads the next message only after a callback returns, so messages wait for the return and a cancellation arrives too late. Add the runner next to `heme`, using the same revision for both.
 
 ```sh
 blood pkg add https://github.com/Ameyanagi/heme-lsp.git \
   --name heme_concurrent --branch main --path runner --caps Stdio,Scheduler,Tty
 ```
 
-```text
+```blood
 pub fn main() -> u8 {
+    let .Ok(server) = try greeting_server() else { return 2 }
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let server = heme.Server.new(move Greeting {}, move handlers)
         heme_concurrent.serve_stdio(mut server, heme_concurrent.Options {}) ?? 1u8
     }
 }
 ```
 
-Poll the flag between units of work and return anything. The editor has already received the cancellation error.
+After a cancellation the editor gets its error at once and Heme discards whatever the callback returns.
 
-```text
-for section in sections {
-    if ctx.is_cancelled() { return .Empty }
-    inspect(section)
-}
-```
+**Callbacks never run in parallel.** Both runners call one at a time, in arrival order. Heme cannot interrupt a callback that never polls. It delays later messages and shutdown until it returns. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
 
-Callbacks still run one at a time, in order, on the calling thread. A callback that never polls cannot be interrupted. It delays later messages and shutdown until it returns. Blood 0.0.26 refuses to run atomics on its test VM, so test a provider that polls with the native engine. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
+The same handler works in `TestClient` on both the native engine and the VM. There `is_cancelled()` is always false and flushed messages stay buffered until the callback returns. A test that sets a `heme.Cancellation` itself needs the native engine.
 
-Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). Both runners process one callback at a time. Under the standard runner a long handler also delays reading later input. The current document store represents open documents only. The limit is 16 MiB per JSON body including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages).
+## Find a feature
+
+Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` is your state. Each connection owns one value of `S`.
+
+| To do this | Use | Guide |
+| --- | --- | --- |
+| Publish warnings as text changes | `analyze`, `removed` | [Notes example](example/main.blood) |
+| Answer requests for diagnostics | `pull` | [Pull diagnostics](docs/pull.md) |
+| Offer Quick Fixes | `code_actions` | [Quick Fixes](docs/actions.md) and [actions that run commands](docs/command-actions.md) |
+| Complete text | `completion` | [Completion items and snippets](docs/completion.md) |
+| Compute details or edits on demand | `resolve_completion`, `resolve_code_action` | [Lazy resolution](docs/resolution.md) |
+| Show inline suggestions | `inline_completion` | [Inline completion](docs/inline-and-ranges.md) |
+| Rename and format | `rename`, `formatting` and related fields | [Editing](docs/editing.md) and [multi-range formatting](docs/inline-and-ranges.md#multi-range-formatting) |
+| Create, rename or delete files in an edit | `WorkspaceEdit` | [File operations](docs/resource-edits.md) |
+| Navigate, outline and fold | `definition`, `references`, `document_symbols`, `structure` | [Navigation and structure](docs/structure.md) |
+| Color tokens and show inlay hints or debugger values | `semantic` | [Semantic features](docs/semantic.md) |
+| Show links, lenses, signatures and colors | `assists` | [Assists](docs/assists.md) |
+| Handle saves, commands, workspace symbols and file events | `project` | [Workspace providers](docs/project.md) |
+| Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
+| Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) |
+| Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
+| Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |
+| Add your own methods | `custom` | [Custom methods](docs/custom.md) |
+
+## Work with documents
+
+- Set `Handlers.language_ids` to the exact modes the server handles, for example `["uslaw"]`. An empty list accepts all modes. An excluded document stays outside the workspace even if a client sends it. Match the editor's language ID so unsaved documents work without a filename.
+- Use `ctx.offset_at(point)` or `ctx.line_prefix(point)` for the byte offset or text before the caret. A token's `range.contains(point)` excludes its end. For navigation just after a name, try `range.touches(point)`.
+- Convert byte offsets with `doc.range(start, end)` or `doc.line_range(line, start, end)`. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
+- Use `ctx.workspace.documents.get(uri)` to read another open file. Heme stores open documents only and never reads a path from an editor URI.
+- In `analyze`, publish an empty list after a repair to clear old warnings. `ctx.previous` holds the last readable snapshot if one exists. `ctx.document.changes_since(old)` finds the affected lines. Rebuild from the current snapshot on open or after a lost change.
+- In `removed`, drop cached analysis for both `.Closed` and `.Invalidated`.
+- [Diagnostics](heme/features/diagnostics.blood) can carry tags, related locations, documentation links and typed data. Heme omits those the editor does not support. Check `client.diagnostic_support()` before computing costly ones. Use `client.publish_unversioned(uri, move diagnostics)` for files that are not open.
+
+A JSON body may take up to 16 MiB including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages). To host Heme without stdio, call `server.handle(body)?`, send its outputs in order and watch `server.exit_code()`.
+
+## Protocol coverage
+
+Heme implements a subset of [LSP 3.18](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/). Its [conformance tests](verification/tower_conformance_tests.blood) exercise all 67 incoming methods of the `LanguageServer` trait in [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html), which are 51 requests and 16 notifications. Each test sends a small valid JSON-RPC message through the public `Server.handle` and checks that the matching callback ran once. Requests must also return the expected result. Further tests cover malformed parameters, missing providers and capabilities the editor lacks.
+
+This checks routing and basic results for those methods. It does not cover every parameter combination, Tower's client methods or its transport. Tower can run several handlers at once and Heme runs one.
+
+Heme also has inline completion, multi-range formatting, virtual documents and folding refresh, which are outside those 67 methods.
 
 ## Verify a change
 
@@ -161,7 +241,7 @@ blood lint
 scripts/verify.sh
 ```
 
-See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.
+Read the [workflow study](docs/workflows.md) before designing editor interactions. See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.
 
 ## License
 
