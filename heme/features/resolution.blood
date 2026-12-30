@@ -1,0 +1,398 @@
+namespace heme
+
+/// Properties a provider can leave out of its first answer.
+@derive(Copy, Eq, Show)
+pub enum DeferredField { Detail, Documentation, AdditionalEdits, ActionEdit }
+
+/// Lazy completion properties. Omitted values keep what the editor has.
+/// Label, filter, order and primary edit cannot change during resolution.
+pub struct CompletionResolution {
+    pub detail: Option<str> = .None
+    pub documentation: Option<str> = .None
+    pub additional_edits: Vec<TextEdit> = []
+}
+
+/// A choice whose edit is now needed. The data went through the editor, so
+/// check it against the current document like any other request parameter.
+pub struct DeferredAction {
+    pub title: str
+    pub kind: str
+    pub data_json: str
+}
+
+pub fn DeferredAction.data<T: std.Json>(action: DeferredAction) -> Option<T> fails { std.json.Bad } {
+    decode_data<T>(action.data_json)?
+}
+
+/// Keep typed data for the completion resolver. Heme omits it if the editor
+/// cannot resolve items. Data returned to the editor is sealed by Heme.
+pub fn CompletionItem.set_data<T: std.Json>(mut item: CompletionItem, value: T) {
+    item.data_json = std.json.encode(value)
+}
+
+/// Decode provider data inside a completion resolver.
+pub fn CompletionItem.data<T: std.Json>(item: CompletionItem) -> Option<T> fails { std.json.Bad } {
+    decode_data<T>(item.data_json)?
+}
+
+/// Offer a quick fix and compute its edit in Handlers.resolve_code_action.
+/// For an editor without lazy edits, Heme calls the resolver immediately.
+pub fn CodeAction.deferred<T: std.Json>(move title: str, data: T) -> CodeAction from {} {
+    CodeAction.deferred_for("quickfix", move title, data)
+}
+
+pub fn CodeAction.deferred_for<T: std.Json>(move kind: str, move title: str, data: T) -> CodeAction from {} {
+    CodeAction { title, kind, edit: WorkspaceEdit.new(), data_json: std.json.encode(data) }
+}
+
+/// Whether this connection can supply the property later. Compute it now
+/// when this returns false. Deferred action edits have an automatic fallback.
+pub fn Context.can_defer(ctx: Context, field: DeferredField) -> bool {
+    match field {
+        .Detail => ctx.resolution.detail,
+        .Documentation => ctx.resolution.documentation,
+        .AdditionalEdits => ctx.resolution.additional_edits,
+        .ActionEdit => ctx.resolution.action_edit,
+    }
+}
+
+priv fn decode_data<T: std.Json>(raw: str) -> Option<T> fails { std.json.Bad } {
+    if raw.is_empty() || raw == "null" { return .None }
+    .Some(std.json.Cursor.new(raw).decode<T>()?)
+}
+
+@derive(Copy)
+priv struct ResolutionSupport {
+    detail: bool = false
+    documentation: bool = false
+    additional_edits: bool = false
+    action_edit: bool = false
+}
+
+priv fn resolves_items(support: ResolutionSupport) -> bool {
+    support.detail || support.documentation || support.additional_edits
+}
+
+priv fn resolve_properties(options: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(support) = optional_member(options, "resolveSupport")? else { return .None }
+    .Some(required_member(support, "properties")?.decode<Vec<str>>()?)
+}
+
+priv fn item_support(text: std.json.Cursor) -> ResolutionSupport fails { std.json.Bad } {
+    let item = text.field("completion")?.field("completionItem")?
+    if !(item.kind()? is .Object) { return ResolutionSupport {} }
+    let .Some(names) = resolve_properties(item)? else {
+        // Before LSP 3.16 only these two properties could be lazy.
+        return ResolutionSupport { detail: true, documentation: true }
+    }
+    ResolutionSupport {
+        detail: names.contains("detail"), documentation: names.contains("documentation")
+        additional_edits: names.contains("additionalTextEdits")
+    }
+}
+
+priv fn lazy_action_support(caps: std.json.Cursor, text: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let options = text.field("codeAction")?
+    if !supports_document_changes(caps)? || !action_support(options)?.enabled { return false }
+    let names = resolve_properties(options)? ?? []
+    options.field("dataSupport")?.as_bool()? && names.contains("edit")
+}
+
+// An unusable optional capability turns off just the feature it describes.
+priv fn client_resolution(caps: std.json.Cursor) -> ResolutionSupport {
+    let .Ok(text) = try caps.field("textDocument") else { return ResolutionSupport {} }
+    let support = item_support(text) ?? ResolutionSupport {}
+    support.action_edit = lazy_action_support(caps, text) ?? false
+    support
+}
+
+// Advertisement, dispatch and provider hints all use this decision.
+priv fn enabled_resolution<S>(handlers: Handlers<S>, client: ResolutionSupport) -> ResolutionSupport {
+    let items = handlers.completion.is_some() && handlers.resolve_completion.is_some()
+    let actions = handlers.code_actions.is_some() && handlers.resolve_code_action.is_some()
+    ResolutionSupport {
+        detail: items && client.detail, documentation: items && client.documentation
+        additional_edits: items && client.additional_edits, action_edit: actions && client.action_edit
+    }
+}
+
+// The revision names one snapshot in this connection, including after a
+// close and reopen. The value is JSON inside a string, so an editor's number
+// and key-order conversions cannot alter it.
+@derive(std.Json)
+priv struct SealedData {
+    revision: u64
+    version: i32
+    check: str
+    value: str
+}
+
+priv fn seal_text(mut buffer: std.bytes.Bytes, text: str) {
+    buffer.push_u64_be(text.len())
+    buffer.push_str(text)
+}
+
+// Editors may drop an empty optional string during conversion.
+priv fn seal_optional(mut buffer: std.bytes.Bytes, text: Option<str>) {
+    if text is .Some(value) { seal_text(mut buffer, value) } else { seal_text(mut buffer, "") }
+}
+
+// This finds stale and mixed-up fields. It is not a signature: the editor has
+// no secret to prove. Authority always comes from the live document checks.
+priv fn begin_check(domain: str, doc: Document, value: str) -> std.bytes.Bytes from {} {
+    let buffer = std.bytes.Bytes.new()
+    seal_text(mut buffer, domain)
+    seal_text(mut buffer, doc.uri)
+    buffer.push_u64_be(doc.revision)
+    buffer.push_i64(doc.version.to_i64())
+    seal_text(mut buffer, value)
+    buffer
+}
+
+priv fn finish_check(buffer: std.bytes.Bytes) -> str from {} {
+    std.text.fmt_hex_u64(std.hash.xxh64(buffer, 0), 16)
+}
+
+priv fn item_check(doc: Document, item: CompletionItem, value: str) -> str from {} {
+    let buffer = begin_check("completion", doc, value)
+    seal_text(mut buffer, item.label)
+    buffer.push_u64_be(item_number(item.kind))
+    seal_optional(mut buffer, item.filter_text)
+    seal_optional(mut buffer, item.sort_text)
+    // A text edit takes precedence, and some editors then drop insertText.
+    if item.text_edit is .Some(edit) {
+        buffer.push_byte(1)
+        for point in [edit.range.start, edit.range.end] {
+            buffer.push_u64_be(point.line)
+            buffer.push_u64_be(point.character)
+        }
+        seal_text(mut buffer, edit.new_text)
+    } else {
+        buffer.push_byte(0)
+        seal_optional(mut buffer, item.insert_text)
+    }
+    finish_check(buffer)
+}
+
+priv fn action_check(doc: Document, title: str, kind: str, value: str) -> str from {} {
+    let buffer = begin_check("action", doc, value)
+    seal_text(mut buffer, title)
+    seal_text(mut buffer, kind)
+    finish_check(buffer)
+}
+
+priv fn sealed_data(doc: Document, move check: str, value: str) -> str from {} {
+    std.json.encode(SealedData { revision: doc.revision, version: doc.version, check, value: value.clone() })
+}
+
+priv fn sealed_document(documents: Documents, sealed: SealedData, id: jsonrpc.Id, mut out: std.bytes.Bytes)
+    -> Option<view Document> from { documents } {
+    for uri in documents.uris() {
+        if documents.get(uri) is .Some(doc) && doc.revision == sealed.revision && doc.version == sealed.version {
+            return .Some(doc)
+        }
+    }
+    reject(id, CONTENT_MODIFIED, "The original document changed or closed", mut out)
+    .None
+}
+
+// Additional edits cannot share a start or overlap with the primary edit.
+priv fn check_additional_edits(doc: Document, primary: Option<TextEdit>, edits: Vec<TextEdit>) fails { EditError } {
+    let all = edits.clone()
+    if primary is .Some(edit) { all.push(edit.clone()) }
+    let _ = process_edits(doc, mut all, false)?
+    for i in 1..all.len() {
+        if all[i - 1].range.start == all[i].range.start { fail EditError.Overlap }
+    }
+}
+
+// Replace only the members in the patch. Copy every other member exactly,
+// including sealed data and properties added by a newer protocol version.
+priv fn merge_members(original: str, patch: str) -> str from {} fails { std.json.Bad } {
+    let replaced: Vec<str> = []
+    let updates = std.json.Cursor.new(patch)
+    while updates.next_field()? is .Some(member) { replaced.push(member.key_str()?) }
+    let out = std.bytes.Bytes.with_capacity(original.len() + patch.len())
+    out.push_byte('{')
+    let first = true
+    let fields = std.json.Cursor.new(original)
+    while fields.next_field()? is .Some(member) {
+        if replaced.contains(member.key_str()?) { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_byte('"')
+        out.push_bytes(member.key_raw)
+        out.push_str("\":")
+        out.push_bytes(member.value.raw()?)
+    }
+    if !replaced.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str(patch[1..patch.len() - 1])
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_resolved(id: jsonrpc.Id, value: str, mut out: std.bytes.Bytes) {
+    let encoded = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_result_raw_into(id, value, mut encoded)).is_err() {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid resolved result", mut out)
+        return
+    }
+    out.push_bytes(encoded)
+}
+
+priv fn optional_text(object: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(value) = optional_member(object, name)? else { return .None }
+    .Some(value.as_str()?)
+}
+
+// Editors can convert presentation fields to markup. Those are hints here
+// and a different representation must not prevent resolution.
+priv fn returned_item(params: std.json.Cursor) -> CompletionItem fails { std.json.Bad } {
+    let item = CompletionItem { label: required_member(params, "label")?.as_str()? }
+    if optional_member(params, "kind")? is .Some(kind) { item.kind = kind.decode<CompletionKind>()? }
+    item.filter_text = optional_text(params, "filterText")?
+    item.sort_text = optional_text(params, "sortText")?
+    item.insert_text = optional_text(params, "insertText")?
+    if optional_member(params, "textEdit")? is .Some(edit) { item.text_edit = .Some(edit.decode<TextEdit>()?) }
+    item.detail = optional_text(params, "detail") ?? .None
+    item.documentation = optional_text(params, "documentation") ?? .None
+    item
+}
+
+@derive(std.Json)
+priv struct CompletionPatch {
+    @std.Json(omit_empty: true) detail: Option<str> = .None
+    @std.Json(omit_empty: true) documentation: Option<str> = .None
+    @std.Json(rename: "additionalTextEdits", omit_empty: true) additional_edits: Vec<TextEdit> = []
+}
+
+priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport,
+    workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool
+    fails { std.json.Bad } {
+    let .Some(run) = handlers.resolve_completion else { return false }
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    let item = returned_item(params)?
+    let .Some(data) = optional_member(params, "data")? else {
+        encode_resolved(req.id, raw, mut out)
+        return true
+    }
+    let sealed = data.decode<SealedData>()?
+    let .Some(doc) = sealed_document(workspace.documents, sealed, req.id, mut out) else { return true }
+    if sealed.check != item_check(doc, item, sealed.value) {
+        reject(req.id, INVALID_PARAMS, "Completion fields do not match the offered item", mut out)
+        return true
+    }
+    item.data_json = move sealed.value
+    let answer = run(mut service, Context { document: doc, workspace, resolution: support }, item)
+    match std.mem.replace(mut answer, .Empty) {
+        .Empty => encode_resolved(req.id, raw, mut out),
+        .Error { code, message } => reject(req.id, code, message, mut out),
+        .Value(resolved) => {
+            let patch = CompletionPatch {}
+            if support.detail { patch.detail = move resolved.detail }
+            if support.documentation { patch.documentation = move resolved.documentation }
+            if !resolved.additional_edits.is_empty() {
+                if !support.additional_edits {
+                    client.log_message(.Warning, "Skipped additional completion edits the editor cannot resolve.")
+                } else {
+                    if (try check_additional_edits(doc, item.text_edit, resolved.additional_edits)) is .Err(error) {
+                        reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid additional edits ($error)", mut out)
+                        return true
+                    }
+                    patch.additional_edits = move resolved.additional_edits
+                }
+            }
+            encode_resolved(req.id, merge_members(raw, std.json.encode(patch))?, mut out)
+        },
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct ActionPatch { edit: PreparedEdit }
+
+priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport,
+    workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool
+    fails { std.json.Bad } {
+    let .Some(run) = handlers.resolve_code_action else { return false }
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    let title = required_member(params, "title")?.as_str()?
+    let kind = optional_text(params, "kind")? ?? ""
+    let disabled = optional_member(params, "disabled")?.is_some()
+    let .Some(data) = optional_member(params, "data")? else {
+        encode_resolved(req.id, raw, mut out)
+        return true
+    }
+    let sealed = data.decode<SealedData>()?
+    if disabled {
+        reject(req.id, INVALID_PARAMS, "A disabled action has no edit to resolve", mut out)
+        return true
+    }
+    let .Some(doc) = sealed_document(workspace.documents, sealed, req.id, mut out) else { return true }
+    if sealed.check != action_check(doc, title, kind, sealed.value) {
+        reject(req.id, INVALID_PARAMS, "Action fields do not match the offered action", mut out)
+        return true
+    }
+    let action = DeferredAction { title, kind, data_json: move sealed.value }
+    let answer = run(mut service, Context { document: doc, workspace, resolution: support }, action)
+    match std.mem.replace(mut answer, .Empty) {
+        // An editor treats an action without an edit as a silent success.
+        .Empty => reject(req.id, REQUEST_FAILED, "This action is no longer available", mut out),
+        .Error { code, message } => reject(req.id, code, message, mut out),
+        .Value(edit) => {
+            let result = try checked_action_edit(workspace, move edit)
+            match move result {
+                .Err(problem) => reject(req.id, problem.code, problem.message, mut out),
+                .Ok(prepared) => {
+                    let patch = std.json.encode(ActionPatch { edit: prepared })
+                    encode_resolved(req.id, merge_members(raw, patch)?, mut out)
+                },
+            }
+        },
+    }
+    true
+}
+
+// Decide what to do with provider data before validating an action. Return
+// false if the fallback resolver finds that the choice is not available.
+priv fn settle_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx: Context,
+    request: CodeActionContext, mut action: CodeAction) -> bool fails { ActionFailure } {
+    if action.data_json.is_empty() { return true }
+    if action.disabled_reason.is_some() || !action.edit.proposals.is_empty() {
+        action.data_json = ""
+        return true
+    }
+    if ctx.resolution.action_edit || !request.allows(action.kind) { return true }
+    let .Some(run) = handlers.resolve_code_action else {
+        fail ActionFailure { message: "Deferred edit has no resolver" }
+    }
+    let deferred = DeferredAction {
+        title: action.title.clone(), kind: action.kind.clone(), data_json: std.mem.take(mut action.data_json)
+    }
+    let answer = run(mut service, ctx, deferred)
+    match std.mem.replace(mut answer, .Empty) {
+        .Value(edit) => { action.edit = move edit },
+        .Empty => return false,
+        .Error { code, message } => fail ActionFailure { code, message },
+    }
+    true
+}
+
+/// Handle a registered resolution request. False means the method is unknown
+/// or was not advertised. Parameter failures leave the output untouched.
+priv fn resolution_request<S: std.Storable>(mut service: S, handlers: Handlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    if req.method != "completionItem/resolve" && req.method != "codeAction/resolve" { return false }
+    let offered = client_resolution(std.json.Cursor.new(workspace.settings.capabilities))
+    let support = enabled_resolution(handlers, offered)
+    if req.method == "completionItem/resolve" {
+        if !resolves_items(support) { return false }
+        return resolve_item(mut service, handlers, support, workspace, req, mut out, mut client)?
+    }
+    if !support.action_edit { return false }
+    resolve_action(mut service, handlers, support, workspace, req, mut out)?
+}

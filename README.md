@@ -99,6 +99,8 @@ Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each 
 | `prepare_rename` and `rename` | Select the name and propose [checked edits](docs/editing.md) across open documents |
 | `formatting`, `range_formatting`, `on_type_formatting` | Format a whole document, a selection or the area around a typed character |
 | `pull` | [Pull diagnostics](docs/pull.md) for one document or a workspace, including unchanged reports and partial results |
+| `resolve_completion` | A selected item with typed data. Return its [deferred detail, documentation or extra edits](docs/resolution.md) |
+| `resolve_code_action` | A selected action with typed data. Return its [deferred edit](docs/resolution.md#defer-an-actions-edit) |
 
 The return type `Answer<T>` separates a value, an empty result and an application error. An unregistered request gets `MethodNotFound`. A missing answer from a registered provider is a successful null.
 
