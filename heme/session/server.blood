@@ -89,7 +89,7 @@ priv fn Server.request<S: std.Storable>(mut server: Server<S>, req: jsonrpc.Requ
     } else if req.method == "shutdown" {
         close_client(mut client)
         server.phase = .Shutdown
-        run_shutdown(mut server, req.id, mut out, mut client)
+        run_shutdown(mut server, req.id, mut out, mut client, cancellation)
     } else {
         try {
             if !dispatch_provider(mut server, req, cancellation, mut out, mut client)? {
@@ -136,25 +136,26 @@ priv fn Server.notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     }
 }
 
-priv fn reject_parse_error<S: std.Storable>(mut server: Server<S>) -> Vec<std.bytes.Bytes> from {}
+priv fn reject_parse_error<S: std.Storable>(mut server: Server<S>, cancellation: Option<view Cancellation>)
+    -> Vec<std.bytes.Bytes> from {}
     fails { ProtocolError } {
     let out = std.bytes.Bytes.new()
     reject(.Null, jsonrpc.ERR_PARSE_ERROR, "Parse error", mut out)
     let client = take_client(mut server)
     client.messages.push(move out)
-    invalidate_all(mut server, mut client, true)
+    invalidate_all(mut server, mut client, true, cancellation)
     flush_client(mut server, move client)?
 }
 
 // A malformed envelope can often still identify the affected document
 // or request. Only an unreadable message requires invalidating all overlays.
 priv fn reject_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], kind: jsonrpc.ErrorKind,
-    omitted_method: bool) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
-    if kind is .ParseError && !(complete_json(body) ?? false) { return reject_parse_error(mut server)? }
+    omitted_method: bool, cancellation: Option<view Cancellation>) -> Vec<std.bytes.Bytes> from {} fails { ProtocolError } {
+    if kind is .ParseError && !(complete_json(body) ?? false) { return reject_parse_error(mut server, cancellation)? }
     let invalid = classify_invalid(body, omitted_method) ?? InvalidInput.Request(.Null)
     if invalid is .Notification(change) {
         let client = take_client(mut server)
-        rejected_notification(mut server, body, change, mut client)
+        rejected_notification(mut server, body, change, mut client, cancellation)
         return flush_client(mut server, move client)?
     }
     let .Request(id) = invalid else { return [] }
@@ -190,16 +191,33 @@ priv fn dispatch<S: std.Storable>(mut server: Server<S>, move message: jsonrpc.M
 /// Dispatch a single unframed JSON-RPC payload, returning unframed messages in send order.
 pub fn Server.handle<S: std.Storable>(mut server: Server<S>, body: [u8]) -> Vec<std.bytes.Bytes> from {}
     fails { ProtocolError } {
-    if server.phase is .Exited { return [] }
+    let batch = handle_payload(mut server, body, .None)?
+    move batch.messages
+}
+
+// Keep polling the host atomic out of the portable VM dispatch path.
+priv struct ReplyBatch {
+    messages: Vec<std.bytes.Bytes> = []
+    request: Option<jsonrpc.Id> = .None
+}
+
+// Direct hosts already hold a complete payload. Inspect it in place, including
+// oversized input, without building a second owned frame for cancellation.
+priv fn handle_payload<S: std.Storable>(mut server: Server<S>, body: [u8], cancellation: Option<view Cancellation>)
+    -> ReplyBatch from {} fails { ProtocolError } {
+    if server.phase is .Exited { return ReplyBatch {} }
     if body.len() > MAX_MESSAGE_BYTES {
         let summary = EnvelopeSummary {}
         summarize(mut summary, body)
-        return skipped_message(mut server, summary)?
+        return ReplyBatch { messages: skipped_message(mut server, summary, cancellation)? }
     }
     let message = try {
         parse_input(body, true)?
     } catch {
-        jsonrpc.Error { kind, .. } => return reject_unreadable(mut server, body, kind, false)?,
+        jsonrpc.Error { kind, .. } => return ReplyBatch {
+            messages: reject_unreadable(mut server, body, kind, false, cancellation)?
+        },
     }
-    dispatch(mut server, move message, .None)?
+    let id: Option<jsonrpc.Id> = if cancellation.is_some() { cancellable_id(message) } else { .None }
+    ReplyBatch { messages: dispatch(mut server, move message, cancellation)?, request: move id }
 }
