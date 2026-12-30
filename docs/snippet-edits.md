@@ -51,6 +51,8 @@ You can mix plain `add`, `add_annotated`, `add_snippets` and `add_snippets_annot
 
 Inspect all LSP 3.18 [`WorkspaceEditClientCapabilities`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEditClientCapabilities) fields together with `workspace.workspace_edit_support()`, `ctx.workspace_edit_support()` or `settings.workspace_edit_support()`.
 
+Heme reads the editor's offer once during initialization. These accessors and the individual checks below read the same value without allocating. Application-specific fields remain available through `settings.capabilities<T>()`. File confirmation also depends on `settings.client_info`, so a Neovim session keeps its file-operation safeguards regardless of the order of the initialization fields.
+
 | Field on `WorkspaceEditSupport` | Client capability | Notes |
 | --- | --- | --- |
 | `document_changes` | `workspace.workspaceEdit.documentChanges` | Required for versioned edits, files, annotations and snippets |

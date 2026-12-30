@@ -360,6 +360,8 @@ Use [Blood benchmarks](../verification/edits_tests.blood) for single-line worksp
 
 The [initialization benchmarks](../heme/session/startup_performance_tests.blood) send complete, prebuilt requests from three editor profiles. The extension case adds 64 KiB of unrelated data under `textDocument`. The `flags` cases isolate client configuration. A [separate check](../heme/session/text_registration_tests.blood) compares the registration set with a list of expected methods across 512 combinations, including escaped and repeated keys. A step budget checks that unrelated options are skipped once during registration.
 
+The [workspace edit benchmarks](../heme/features/edit_support_cost_tests.blood) measure reading the negotiated permissions and preparing a small annotated snippet edit for the Modern profile. Both start after initialization. The combined permissions and individual helpers must pass a step budget without allocating, including when the editor lists file operations.
+
 The [transport latency test](../runner/net/performance_tests.blood) times a 1 MiB hover on socketpairs, a Unix-domain socket and TCP loopback. It is a test because `blood bench` does not time functions that need host services.
 
 ```sh

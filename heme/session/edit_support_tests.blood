@@ -1,0 +1,98 @@
+namespace heme
+
+priv fn decode_edit_settings(raw: str) -> Settings fails { std.json.Bad } {
+    std.json.Cursor.new(raw).decode<Settings>()?
+}
+
+test "settings preserve the original capabilities without serializing cached preferences" {
+    let caps = r#"{"experimental":true, "extension":[1.0,null,"\u4e00"], "workspace":{"workspaceEdit":{"documentChanges":true}}}"#
+    let settings = decode_edit_settings(r#"{"capabilities":CAPS}"#.replace("CAPS", caps))?
+    assert settings.workspace_edit_support().document_changes
+    assert settings.capabilities<ClientSupport>()?.experimental
+    assert settings.capabilities<JsonValue>()?.raw == caps
+    let encoded = std.json.encode(settings)
+    assert encoded.contains(caps) && !encoded.contains("document_changes")
+    let again = decode_edit_settings(encoded)?
+    assert again.capabilities<JsonValue>()?.raw == caps
+    assert again.workspace_edit_support() == settings.workspace_edit_support()
+
+    let missing = decode_edit_settings("{}")?
+    assert (try missing.capabilities<JsonValue>()).is_err()
+    assert !std.json.encode(missing).contains("capabilities")
+    let cleared = decode_edit_settings(r#"{"capabilities":null}"#)?
+    assert cleared.capabilities<JsonValue>()?.is_null()
+    assert std.json.encode(cleared).contains(r#""capabilities":null"#)
+    let other = decode_edit_settings(r#"{"capabilities":"future"}"#)?
+    assert other.capabilities<str>()? == "future"
+    assert other.workspace_edit_support() == WorkspaceEditSupport {}
+    assert (try decode_edit_settings(r#"{"capabilities":{},"capabil\u0069ties":{}}"#)).is_err()
+}
+
+test "file confirmations follow client identity in either initialization order and in copied settings" {
+    for wire in [
+        r#"{"clientInfo":{"name":" NVIM "},"capabilities":CAPS}"#,
+        r#"{"capabilities":CAPS,"clientInfo":{"name":"NeoVim"}}"#,
+    ] {
+        let settings = decode_edit_settings(wire.replace("CAPS", SNIPPET_CAPS))?
+        let caps = settings.workspace_edit_support()
+        assert caps.annotations.can_confirm(.Rename) && !caps.annotations.can_confirm_files(.Rename)
+        let other = settings.clone()
+        other.client_info = .Some(ClientInfo { name: "Example" })
+        assert other.workspace_edit_support().annotations.can_confirm_files(.Rename)
+        assert settings.workspace_edit_support() == caps
+    }
+}
+
+test "a rejected editor leaves no edit permissions for the next initialization" {
+    let s = Server.new(move Echo {}, initialize: .Some({ mut _s, w, mut _reply, mut client =>
+        if w.snippet_edit_support() && client.support().apply_edit {
+            return .Err(InitializeError { message: "Declined", retry: .Some(true) })
+        }
+        .Ok(())
+    }))
+    let rejected = s.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#).replace("CAPS", SNIPPET_CAPS))?
+    assert rejected.len() == 1 && rejected[0].to_str()?.contains("Declined")
+    assert s.workspace().workspace_edit_support() == WorkspaceEditSupport {}
+    assert !s.client.support().apply_edit && !s.client.support().edit_metadata
+    let accepted = s.handle(INIT)?
+    assert accepted.len() == 1 && accepted[0].to_str()?.contains("capabilities")
+    let _ = s.handle(READY)?
+    assert s.workspace().workspace_edit_support() == WorkspaceEditSupport {}
+    assert !s.client.support().apply_edit && !s.client.support().edit_metadata
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resource_permissions(options: str) -> ResourceSupport {
+    parse_resource_support(std.json.Cursor.new(options))
+}
+
+test "file permissions decode escaped operations and reject an invalid tail after all grants" {
+    let escaped = r#"{"resourceOperations":["cr\u0065ate","future","r\u0065name","delete","delete"]}"#
+    let all = ResourceSupport { create: true, rename: true, delete: true }
+    assert resource_permissions(escaped) == all
+    for suffix in ["false", "{}", "null", "42", "[]"] {
+        let invalid = r#"{"resourceOperations":["create","rename","delete",BAD]}"#.replace("BAD", suffix)
+        assert resource_permissions(invalid) == ResourceSupport {}
+    }
+    assert resource_permissions(r#"{"resourceOperations":["create","Rename","DELETE","future"]}"#) ==
+        ResourceSupport { create: true }
+    assert resource_permissions(r#"{"resourceOperations":["rename"],"resource\u004fperations":["delete"]}"#) ==
+        ResourceSupport {}
+    let long = r#"{"resourceOperations":["UNKNOWN","delete"]}"#.replace("UNKNOWN", "x".repeat(65536))
+    assert resource_permissions(long) == ResourceSupport { delete: true }
+}
+
+test "client apply edit and metadata use the same permissions as the workspace" {
+    for (fields, apply, metadata) in [
+        (r#""applyEdit":true,"workspaceEdit":{"documentChanges":true,"metadataSupport":true}"#, true, true),
+        (r#""applyEdit":true,"workspaceEdit":{"metadataSupport":true}"#, false, true),
+        (r#""applyEdit":false,"workspaceEdit":{"documentChanges":true,"metadataSupport":true}"#, false, true),
+        (r#""applyEdit":true,"workspaceEdit":{"documentChanges":true,"metadataSupport":false}"#, true, false),
+        (r#""applyEdit":true,"workspaceEdit":{"documentChanges":true},"workspace\u0045dit":{"metadataSupport":true}"#, false, false),
+    ] {
+        let server = snippet_server_with(r#"{"workspace":{FIELDS}}"#.replace("FIELDS", fields))?
+        assert server.client.support().apply_edit == apply
+        assert server.client.support().edit_metadata == metadata
+        assert server.workspace().workspace_edit_support().metadata_support == metadata
+    }
+}
