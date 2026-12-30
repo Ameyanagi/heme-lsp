@@ -1,0 +1,74 @@
+namespace downstream
+
+// The first three items are the examples in docs/file-uris.md. The first line
+// of a document names another file, relative to its own folder.
+priv struct Includes { flavor: std.path.PathFlavor }
+
+priv fn open_include(mut state: Includes, ctx: heme.Context, _at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.GotoResult> {
+    let flavor = state.flavor
+    // An unsaved document has no folder.
+    let .Ok(path) = try heme.file_path(ctx.document.uri(), flavor) else { return .Empty }
+    let .Ok(folder) = try std.path.parent_in(flavor, path) else { return .Empty }
+    let name = (ctx.document.line(0) ?? "").to_owned()
+    if name.is_empty() { return .Empty }
+    let target = std.path.normalize_in(flavor, std.path.join_in(flavor, folder, name))
+    let .Ok(uri) = try heme.file_uri(target, flavor) else { return .Empty }
+    let top = heme.Position { line: 0, character: 0 }
+    .Value(.Location(heme.Location { uri, range: heme.Range { start: top, end: top } }))
+}
+
+priv fn open_at_path(workspace: heme.Workspace, path: str, flavor: std.path.PathFlavor)
+    -> Option<view heme.Document> from { workspace } {
+    for uri in workspace.documents.uris() {
+        if (try heme.file_path(uri, flavor)) is .Ok(other) && other == path { return workspace.documents.get(uri) }
+    }
+    .None
+}
+
+test "an include finds a neighboring file on either kind of machine" {
+    for (flavor, open, name, wanted) in [
+        (std.path.PathFlavor.Posix, "file:///work/a%20b/main.txt", "../設計/notes (1).txt",
+            "file:///work/%E8%A8%AD%E8%A8%88/notes%20%281%29.txt"),
+        (std.path.PathFlavor.Windows, "file:///c%3A/work/main.txt", "lib\\100%.txt", "file:///c:/work/lib/100%25.txt"),
+        (std.path.PathFlavor.Windows, "file://files/team/main.txt", "defs.txt", "file://files/team/defs.txt")
+    ] {
+        let server = heme.Server.new(move Includes { flavor }, definition: .Some(open_include))
+        let client = heme.TestClient.new(move server)?
+        client.open(open, "example", name)?
+        let found = client.definition(open, .{ line: 0, character: 0 })?.get()?.locations()
+        assert found.len() == 1 && found[0].uri == wanted
+        // Unsaved text has no folder, and an empty line names no file.
+        client.open("untitled:draft", "example", name)?
+        client.open("file:///c:/work/empty.txt", "example", "")?
+        for other in ["untitled:draft", "file:///c:/work/empty.txt"] {
+            assert client.definition(other, .{ line: 0, character: 0 })?.is_none()
+        }
+        client.shutdown()?
+    }
+}
+
+test "a path finds an open document that the editor spelled differently" {
+    let client = heme.TestClient.new(heme.Server.new(move Includes { flavor: .Windows }, definition: .Some(open_include)))?
+    client.open("file:///c%3A/work/a%2Bb.txt", "example", "open")?
+    client.open("untitled:draft", "example", "unsaved")?
+    let path = "c:\\work\\a+b.txt"
+    assert client.workspace().documents.get(heme.file_uri(path, .Windows)?).is_none()
+    assert open_at_path(client.workspace(), path, .Windows).get()?.text() == "open"
+    assert open_at_path(client.workspace(), "c:\\work\\b.txt", .Windows).is_none()
+    client.shutdown()?
+}
+
+test "a scanned path can be edited while closed and an unsafe name is refused by reason" {
+    let client = heme.TestClient.new(heme.Server.new(move Includes { flavor: .Posix }, definition: .Some(open_include)))?
+    let closed = client.workspace().closed_document(heme.file_uri("/work/設計/100%.txt", .Posix)?, "draft")?
+    let edit = heme.WorkspaceEdit.new()
+    edit.add_closed(closed, move [heme.TextEdit { range: closed.document().range(0, 5).get()?, new_text: "final" }])
+    let prepared = client.workspace().prepare_edit(move edit)?
+    assert prepared.external[0].uri == "file:///work/%E8%A8%AD%E8%A8%88/100%25.txt"
+    client.shutdown()?
+    assert (try heme.file_path("untitled:draft", .Posix)) is .Err(heme.FileUriError.NotFile)
+    assert (try heme.file_path("file:///c:/a%5C..%5Cb", .Windows)) is .Err(heme.FileUriError.InvalidName)
+    assert (try heme.file_uri("../a", .Posix)) is .Err(heme.FileUriError.NotAbsolute)
+    assert (try heme.file_uri("\\\\localhost\\share\\a", .Windows)) is .Err(heme.FileUriError.InvalidHost)
+}

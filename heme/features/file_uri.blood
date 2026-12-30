@@ -1,0 +1,143 @@
+namespace heme
+
+/// Why a path or a file URI was refused. Converting it anyway could name
+/// another file.
+@derive(Copy, Eq, Show)
+pub enum FileUriError {
+    /// The URI has another scheme. Unsaved text and notebook cells have no
+    /// path.
+    NotFile
+    /// The URI is relative or damaged, has a query or a fragment, or its
+    /// authority is not a plain server name.
+    InvalidUri
+    /// A POSIX path starts with a slash. A Windows path starts with a drive
+    /// and a separator, or with a server and a share.
+    NotAbsolute
+    /// A POSIX path cannot name a server. A Windows path has no exact URI if
+    /// its server is localhost or if it starts with \\?\ or \\.\.
+    InvalidHost
+    /// An empty, "." or ".." segment. Normalize the path first.
+    NotNormalized
+    /// A name with a control character or an escaped separator, or one that
+    /// Windows takes for something else, such as "nul.txt" or "a.txt.".
+    InvalidName
+}
+
+/// Write an absolute path as a file URI. The flavor is that of the machine
+/// with the file. It can differ from the server's, so Heme never guesses it.
+/// Heme does not look at the disk either. file_path reads the result back as
+/// the same path, with backslashes on Windows.
+pub fn file_uri(path: str, flavor: std.path.PathFlavor) -> str from {} fails { FileUriError } {
+    let uri = std.text.with_capacity(path.len() + 8)
+    uri.push("file://")
+    let at = push_root(mut uri, path, flavor)?
+    check_names(path[at..], flavor)?
+    while at < path.len() {
+        let end = name_end(path, at, flavor)
+        // Only letters, digits and "-._~" stay as they are. For a POSIX path
+        // this is the spelling VS Code uses.
+        std.enc.push_percent(mut uri, path[at..end], .Component)
+        if end < path.len() { uri.push("/") }
+        at = end + 1
+    }
+    uri
+}
+
+/// Read the absolute path in a file URI, for a machine with this flavor. Each
+/// escape is decoded once and names keep their spelling. Keep the editor's URI
+/// to find its document. Several URIs can give one path, and Heme cannot tell
+/// whether two paths are the same file.
+pub fn file_path(uri: str, flavor: std.path.PathFlavor) -> str from {} fails { FileUriError } {
+    let .Some(parts) = file_parts(uri) else { fail uri_fault(uri) }
+    let FileParts { authority, host, path } = parts
+    // An escaped separator belongs to a name, but would divide it in a path.
+    if uri.contains("%2F") || uri.contains("%2f") || (flavor is .Windows && path.contains("\\")) { fail .InvalidName }
+    if flavor is .Posix {
+        if !host.is_empty() { fail .InvalidHost }
+        check_names(path[1..], flavor)?
+        return path
+    }
+    let native = if host.is_empty() {
+        if !has_drive(path[1..]) { fail .NotAbsolute }
+        check_names(path[4..], flavor)?
+        path[1..].clone()
+    } else {
+        if path == "/" { fail .NotAbsolute }
+        check_names(path[1..], flavor)?
+        let .Some(server) = percent_text(authority) else { fail .InvalidUri }
+        "//$server$path"
+    }
+    native.replace("/", "\\")
+}
+
+priv fn uri_fault(uri: str) -> FileUriError {
+    let .Ok(colon) = try uri.find(":") else { return .InvalidUri }
+    let scheme = uri[..colon]
+    if project_scheme(scheme) && !std.text.eq_ignore_ascii_case(scheme, "file") { .NotFile } else { .InvalidUri }
+}
+
+// Write the authority and the root. Returns where the names below it start.
+priv fn push_root(mut uri: str, path: str, flavor: std.path.PathFlavor) -> u64 fails { FileUriError } {
+    if flavor is .Posix {
+        if !path.starts_with("/") { fail .NotAbsolute }
+        uri.push("/")
+        return 1
+    }
+    if has_drive(path) {
+        uri.push("/${path[..2]}/")
+        return 3
+    }
+    let unc = path.len() > 1 && std.path.is_sep_in(flavor, path.byte(0)) && std.path.is_sep_in(flavor, path.byte(1))
+    if !unc { fail .NotAbsolute }
+    let end = name_end(path, 2, flavor)
+    let server = path[2..end]
+    // A path has no escapes. In a URI, localhost would drop the server.
+    if server.contains("%") || (normalize_host(server, true) ?? "").is_empty() { fail .InvalidHost }
+    if end + 1 >= path.len() { fail .NotAbsolute }
+    std.enc.push_percent(mut uri, server, .Component)
+    uri.push("/")
+    end + 1
+}
+
+// Without the separator, a drive path depends on the current folder there.
+priv fn has_drive(path: str) -> bool {
+    path.len() > 2 && std.text.is_ascii_alpha(path.byte(0)) && path.byte(1) == ':' && std.path.is_sep_in(.Windows, path.byte(2))
+}
+
+priv fn name_end(text: str, from: u64, flavor: std.path.PathFlavor) -> u64 {
+    std.text.skip_bytes(text, from, { b => !std.path.is_sep_in(flavor, b) })
+}
+
+// Both directions accept the same names, so each result converts back. The
+// text can end in a separator, which marks a folder.
+priv fn check_names(names: str, flavor: std.path.PathFlavor) fails { FileUriError } {
+    let at: u64 = 0
+    while at < names.len() {
+        let end = name_end(names, at, flavor)
+        let name = names[at..end]
+        if name.is_empty() || name == "." || name == ".." { fail .NotNormalized }
+        for c in name.chars() { if c < 32 || (c >= 127 && c <= 159) { fail .InvalidName } }
+        if flavor is .Windows && windows_reserved(name) { fail .InvalidName }
+        at = end + 1
+    }
+}
+
+// Device names. Windows ignores their letter case and extension.
+priv const WINDOWS_DEVICES: [str; 30] = [
+    "CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³"
+]
+
+// Windows drops a final dot or space, opens a stream after a colon, expands
+// wildcards and opens a device for names such as "nul.txt".
+priv fn windows_reserved(name: str) -> bool {
+    if name.ends_with(".") || name.ends_with(" ") { return true }
+    for c in name.chars() {
+        if c == '<' || c == '>' || c == ':' || c == '"' || c == '|' || c == '?' || c == '*' { return true }
+    }
+    let dot = std.text.skip_bytes(name, 0, { b => b != '.' })
+    let stem = name[..std.text.rskip_bytes(name, dot, { b => b == ' ' })]
+    for device in WINDOWS_DEVICES { if std.text.eq_ignore_ascii_case(stem, device) { return true } }
+    false
+}
