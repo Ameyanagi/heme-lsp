@@ -109,6 +109,17 @@ The `Modern` test profile advertises [change annotations](change-annotations.md)
 
 ## Check completion lists
 
+If your completion resolver only adds detail or documentation, keep
+`item.set_data(key)`. For an import and documentation, use
+`item.resolve_with(key, .{ additional_edits: true, documentation: true })`.
+Also declare `command: true` if the resolver supplies a command. Returning
+an undeclared edit or command on resolve can now produce `-32603`.
+
+Use `item.defers` inside the resolver to see which properties Heme needs
+on this call. An editor can require the command in the original list and
+ask for the import later. See [migrating from set_data](resolution.md#migrate-from-set_data)
+for the fallback rules.
+
 Providers can keep returning full items. Heme now [shares repeated item fields](completion.md) with editors that accept list defaults. The `Modern` profile advertises these capabilities. Tests that inspect the raw response may now find `itemDefaults` and `applyKind`. `TestClient` applies them before handing you each item.
 
 ## Optional changes
