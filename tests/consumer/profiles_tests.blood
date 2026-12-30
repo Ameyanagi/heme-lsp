@@ -1,0 +1,182 @@
+namespace downstream
+
+@derive(Copy, std.Json)
+priv struct ProfileConfigCap { configuration: bool }
+
+@derive(Copy, std.Json)
+priv struct ProfileWindowOnly {
+    @std.Json(rename: "workDoneProgress") work_done_progress: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct ProfileExtFlag { enabled: bool, tier: u32 }
+
+@derive(Copy, std.Json)
+priv struct ProfileCapsProbe {
+    @std.Json(omit_empty: true) experimental: Option<ProfileExtFlag> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct ProfileFoldingLimit {
+    @std.Json(rename: "lineFoldingOnly") line_folding_only: bool = true
+    @std.Json(rename: "rangeLimit") range_limit: u64 = 1
+}
+
+@derive(Copy, std.Json)
+priv struct ProfileTextFoldPatch {
+    @std.Json(rename: "foldingRange") folding_range: ProfileFoldingLimit = ProfileFoldingLimit {}
+}
+
+@derive(Copy, std.Json)
+priv struct ProfileRootPatch {
+    workspace: ProfileConfigCap
+    experimental: ProfileExtFlag
+}
+
+priv struct ConsumerRaw {
+    raw: str
+}
+
+impl std.Json for ConsumerRaw {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.raw)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> ConsumerRaw fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> ConsumerRaw fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let .Ok(raw) = try std.text.from_utf8_slice(bytes[start..at]) else {
+            fail std.json.Bad { at: start, field: .None, expected: "UTF-8", found: .Str }
+        }
+        ConsumerRaw { raw }
+    }
+
+    fn absent() -> ConsumerRaw fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "ConsumerRaw", found: .Missing }
+    }
+}
+
+@derive(Copy)
+priv struct ProfileConsumerState {
+    support: heme.ClientFeatures = heme.ClientFeatures {}
+    asked_config: bool = false
+}
+
+priv fn consumer_profile_init(mut state: ProfileConsumerState, _workspace: heme.Workspace, mut client: heme.Client) {
+    state.support = client.support()
+    let item = heme.ConfigurationItem { section: .Some("downstream") }
+    if (try client.configuration(move [move item])).is_ok() { state.asked_config = true }
+}
+
+priv fn consumer_profile_hover(mut _state: ProfileConsumerState, _ctx: heme.Context, _at: heme.Position)
+    -> heme.Answer<heme.Hover> {
+    .Value(heme.Hover { text: "plain", markdown: .Some("**markdown**") })
+}
+
+priv fn consumer_profile_definition(mut _state: ProfileConsumerState, ctx: heme.Context, _at: heme.Position)
+    -> heme.Answer<heme.GotoResult> {
+    let span = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 2 } }
+    .Value(.Links([ctx.document.location_link(span, span)]))
+}
+
+priv fn consumer_profile_folding(mut _state: ProfileConsumerState, _ctx: heme.Context, _support: heme.FoldingSupport)
+    -> heme.Answer<Vec<heme.FoldingRange>> {
+    let fold = heme.FoldingRange {
+        start_line: 0, start_character: .Some(0)
+        end_line: 1, end_character: .Some(2)
+        kind: .Some(.Region)
+        collapsed_text: .Some("summary")
+    }
+    .Value([move fold])
+}
+
+priv fn consumer_profile_server() -> heme.Server<ProfileConsumerState> {
+    let handlers = heme.Handlers<ProfileConsumerState> {
+        initialized: .Some(consumer_profile_init)
+        hover: .Some(consumer_profile_hover)
+        definition: .Some(consumer_profile_definition)
+        structure: heme.StructureHandlers { folding_range: .Some(consumer_profile_folding) }
+    }
+    heme.Server.new(move ProfileConsumerState {}, move handlers)
+}
+
+test "downstream authors can select minimal, standard and modern profiles without raw capability strings" {
+    let uri = "untitled:sample"
+    let text = "ab\ncd"
+    let origin = heme.Position { line: 0, character: 0 }
+
+    let minimal = heme.TestClient.with_options(
+        consumer_profile_server(),
+        move heme.TestOptions { profile: .Minimal }
+    )?
+    assert !minimal.state().asked_config
+    assert minimal.state().support == (heme.ClientFeatures {})
+    minimal.open(uri, "demo", text)?
+    assert minimal.hover(uri, origin)?.get()?.contents.kind == "plaintext"
+    assert minimal.definition(uri, origin)?.get()? is .Locations(_)
+    assert minimal.folding_range(uri)?.get()?[0].collapsed_text.is_none()
+    minimal.shutdown()?
+
+    let standard = heme.TestClient.new(consumer_profile_server())?
+    assert !standard.state().asked_config
+    assert standard.state().support.workspace_folders && !standard.state().support.configuration
+    standard.open(uri, "demo", text)?
+    assert standard.definition(uri, origin)?.get()? is .Locations(_)
+    standard.shutdown()?
+
+    let modern = heme.TestClient.with_options(
+        consumer_profile_server(),
+        move heme.TestOptions { profile: .Modern, encoding: .Utf8, prefer_markdown: true }
+    )?
+    assert modern.capabilities().encoding == "utf-8"
+    assert modern.state().asked_config
+    assert modern.state().support.configuration && modern.state().support.show_document && modern.state().support.apply_edit
+    modern.open(uri, "demo", text)?
+    assert modern.hover(uri, origin)?.get()?.contents.kind == "markdown"
+    assert modern.definition(uri, origin)?.get()? is .Links(_)
+    assert modern.folding_range(uri)?.get()?[0].collapsed_text == .Some("summary")
+    modern.shutdown()?
+}
+
+test "downstream authors can patch or replace one capability group, clone options and catch bad custom data" {
+    let options = heme.TestOptions { profile: .Modern, encoding: .Utf8 }
+    options.patch_capability_group(.TextDocument, ProfileTextFoldPatch {})?
+    options.set_capability_group(.Window, ProfileWindowOnly {})?
+    options.patch_capabilities(ProfileRootPatch {
+        workspace: ProfileConfigCap { configuration: false }
+        experimental: ProfileExtFlag { enabled: true, tier: 2 }
+    })?
+    options.remove_capability_group(.NotebookDocument)
+
+    let first = heme.TestClient.with_options(consumer_profile_server(), move options.clone())?
+    assert first.capabilities().encoding == "utf-8"
+    assert !first.state().asked_config && first.state().support.apply_edit
+    assert first.state().support.work_done_progress && !first.state().support.show_document
+    assert first.workspace().settings.capabilities<ProfileCapsProbe>()?.experimental ==
+        .Some(ProfileExtFlag { enabled: true, tier: 2 })
+    first.open("untitled:p", "demo", "ab\ncd")?
+    let folds = first.folding_range("untitled:p")?.get()?
+    assert folds.len() == 1 && folds[0].start_character.is_none() && folds[0].collapsed_text == .Some("summary")
+    assert first.definition("untitled:p", heme.Position { line: 0, character: 0 })?.get()? is .Links(_)
+    first.shutdown()?
+
+    // Explicit set_capabilities still performs a full override and clears prior patches.
+    options.set_capabilities(Minimal {})
+    let bare = heme.TestClient.with_options(consumer_profile_server(), move options)?
+    assert bare.capabilities().encoding == "utf-16"
+    assert bare.state().support == (heme.ClientFeatures {})
+    bare.shutdown()?
+
+    // Malformed, non-object and duplicate-key custom patches are rejected immediately.
+    let check = heme.TestOptions { profile: .Standard }
+    assert (try check.patch_capabilities(12u64)) is .Err(heme.TestError.Unexpected)
+    assert (try check.patch_capability_group(.Workspace, "invalid")) is .Err(heme.TestError.Unexpected)
+    assert (try check.patch_capabilities(ConsumerRaw { raw: r#"{"workspace":{"configuration":true,"configuratio\u006e":false}}"# }))
+        is .Err(heme.TestError.Unexpected)
+    assert (try check.set_capability_group(.Experimental, ConsumerRaw { raw: "{broken" }))
+        is .Err(heme.TestError.Unexpected)
+}

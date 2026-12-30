@@ -1,0 +1,818 @@
+namespace heme
+
+/// Built-in client capability profiles for TestOptions.
+///
+/// Profiles model LSP capability tiers rather than specific editors:
+/// - Minimal: bare client with no optional capabilities enabled.
+/// - Standard: backward-compatible default used by TestOptions {}.
+/// - Modern: opts in to mature LSP capabilities currently supported by Heme.
+@derive(Copy, Eq, Show)
+pub enum TestProfile {
+    Minimal
+    Standard
+    Modern
+}
+
+/// Top-level groups in LSP ClientCapabilities.
+@derive(Copy, Eq, Show)
+pub enum CapabilityGroup {
+    General
+    Window
+    Workspace
+    TextDocument
+    NotebookDocument
+    Experimental
+}
+
+@derive(Copy, Eq, Show)
+priv enum CapabilityPatchKind {
+    MergeRoot
+    MergeGroup { group: CapabilityGroup }
+    SetGroup { group: CapabilityGroup }
+    RemoveGroup { group: CapabilityGroup }
+}
+
+/// A validated capability customization applied when TestClient initializes.
+pub struct CapabilityPatch {
+    priv kind: CapabilityPatchKind
+    priv json: str
+}
+
+priv const MAX_CAPABILITY_DEPTH: u64 = 64
+
+priv fn capability_group_key(group: CapabilityGroup) -> str {
+    match group {
+        .General => "general",
+        .Window => "window",
+        .Workspace => "workspace",
+        .TextDocument => "textDocument",
+        .NotebookDocument => "notebookDocument",
+        .Experimental => "experimental",
+    }
+}
+
+priv fn is_object_group_key(key: str) -> bool {
+    key == "general" || key == "window" || key == "workspace" ||
+        key == "textDocument" || key == "notebookDocument"
+}
+
+priv fn validate_unique_json(cursor: std.json.Cursor, depth: u64) fails { TestError } {
+    if depth >= MAX_CAPABILITY_DEPTH {
+        fail TestError.Unexpected("Capability JSON exceeds maximum nesting depth")
+    }
+    let .Ok(kind) = try cursor.kind() else {
+        fail TestError.Unexpected("Capability value must be valid JSON")
+    }
+    match kind {
+        .Object => {
+            let seen = Set.new<str>()
+            let fields = cursor
+            loop {
+                let .Ok(next) = try fields.next_field() else {
+                    fail TestError.Unexpected("Capability JSON object is malformed")
+                }
+                let .Some(member) = next else { break }
+                let .Ok(key) = try member.key_str() else {
+                    fail TestError.Unexpected("Capability JSON key is malformed")
+                }
+                if !seen.insert(move key) {
+                    fail TestError.Unexpected("Capability JSON must not contain duplicate keys")
+                }
+                validate_unique_json(member.value, depth + 1)?
+            }
+        },
+        .Array => {
+            let elems = cursor
+            loop {
+                let .Ok(next) = try elems.next_elem() else {
+                    fail TestError.Unexpected("Capability JSON array is malformed")
+                }
+                let .Some(elem) = next else { break }
+                validate_unique_json(elem, depth + 1)?
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn validate_json_text(raw: str) -> std.json.Kind fails { TestError } {
+    if raw.len() > MAX_MESSAGE_BYTES {
+        fail TestError.Unexpected("Capability JSON exceeds 16 MiB")
+    }
+    if (try jsonrpc.validate_json_value_bytes(raw)).is_err() {
+        fail TestError.Unexpected("Capability value must be valid JSON")
+    }
+    let cursor = std.json.Cursor.new(raw)
+    validate_unique_json(cursor, 0)?
+    let .Ok(kind) = try cursor.kind() else {
+        fail TestError.Unexpected("Capability value must be valid JSON")
+    }
+    kind
+}
+
+priv fn validate_root_object(raw: str, check_groups: bool) fails { TestError } {
+    let kind = validate_json_text(raw)?
+    if !(kind is .Object) {
+        fail TestError.Unexpected("Capability patch must encode a JSON object")
+    }
+    if !check_groups { return }
+    let fields = std.json.Cursor.new(raw)
+    loop {
+        let .Ok(next) = try fields.next_field() else {
+            fail TestError.Unexpected("Capability patch object is malformed")
+        }
+        let .Some(member) = next else { break }
+        let .Ok(key) = try member.key_str() else {
+            fail TestError.Unexpected("Capability patch key is malformed")
+        }
+        if is_object_group_key(key) {
+            let .Ok(value_kind) = try member.value.kind() else {
+                fail TestError.Unexpected("Capability group value is malformed")
+            }
+            if !(value_kind is .Object || value_kind is .Null) {
+                fail TestError.Unexpected("Standard capability groups must encode a JSON object or null")
+            }
+        }
+    }
+}
+
+priv fn validate_group_value(group: CapabilityGroup, raw: str) fails { TestError } {
+    let kind = validate_json_text(raw)?
+    if !(group is .Experimental) && !(kind is .Object || kind is .Null) {
+        fail TestError.Unexpected("Capability group must encode a JSON object or null")
+    }
+}
+
+/// Deep-merge a typed JSON object into the resolved capabilities (RFC 7396:
+/// nested objects merge, arrays and primitives replace, null removes a key).
+/// Preserves untouched groups, encoding and Markdown preferences.
+pub fn TestOptions.patch_capabilities<T: std.Json>(mut options: TestOptions, patch: T) fails { TestError } {
+    let encoded = std.json.encode(patch)
+    validate_root_object(encoded, true)?
+    let json = raw_cursor_text(std.json.Cursor.new(encoded))?
+    options.capability_patches.push(CapabilityPatch { kind: .MergeRoot, json })
+}
+
+/// Deep-merge a typed value into one top-level capability group without
+/// losing other groups or untouched fields inside that group.
+pub fn TestOptions.patch_capability_group<T: std.Json>(mut options: TestOptions,
+    group: CapabilityGroup, patch: T) fails { TestError } {
+    let encoded = std.json.encode(patch)
+    validate_group_value(group, encoded)?
+    let json = raw_cursor_text(std.json.Cursor.new(encoded))?
+    options.capability_patches.push(CapabilityPatch { kind: .MergeGroup(group), json })
+}
+
+/// Replace one top-level capability group with a typed value without losing
+/// the remaining groups. Encoding null removes the group.
+pub fn TestOptions.set_capability_group<T: std.Json>(mut options: TestOptions,
+    group: CapabilityGroup, value: T) fails { TestError } {
+    let encoded = std.json.encode(value)
+    validate_group_value(group, encoded)?
+    let json = raw_cursor_text(std.json.Cursor.new(encoded))?
+    options.capability_patches.push(CapabilityPatch { kind: .SetGroup(group), json })
+}
+
+/// Remove one top-level capability group while preserving all other groups.
+pub fn TestOptions.remove_capability_group(mut options: TestOptions, group: CapabilityGroup) {
+    options.capability_patches.push(CapabilityPatch { kind: .RemoveGroup(group), json: "" })
+}
+
+priv struct PatchEntry {
+    key: str
+    raw: str
+    kind: std.json.Kind
+}
+
+priv fn raw_cursor_text(cursor: std.json.Cursor) -> str from {} fails { TestError } {
+    let .Ok(slice) = try cursor.raw() else {
+        fail TestError.Unexpected("Capability JSON value is malformed")
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(slice) else {
+        fail TestError.Unexpected("Capability JSON must be valid UTF-8")
+    }
+    text
+}
+
+priv fn push_json_member(mut out: std.bytes.Bytes, mut first: bool, key: str, value_raw: str) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_str(std.json.encode(key))
+    out.push_byte(':')
+    out.push_str(value_raw)
+}
+
+priv fn merge_json_objects(base_raw: str, patch_raw: str, depth: u64) -> str from {} fails { TestError } {
+    if depth >= MAX_CAPABILITY_DEPTH {
+        fail TestError.Unexpected("Merged capabilities exceed maximum nesting depth")
+    }
+    let entries: Vec<PatchEntry> = []
+    let index = Map.new<str, u64>()
+    let patch_fields = std.json.Cursor.new(patch_raw)
+    loop {
+        let .Ok(next) = try patch_fields.next_field() else {
+            fail TestError.Unexpected("Capability patch object is malformed")
+        }
+        let .Some(member) = next else { break }
+        let .Ok(key) = try member.key_str() else {
+            fail TestError.Unexpected("Capability patch key is malformed")
+        }
+        let .Ok(kind) = try member.value.kind() else {
+            fail TestError.Unexpected("Capability patch value is malformed")
+        }
+        let raw = raw_cursor_text(member.value)?
+        let idx = entries.len()
+        index.insert(key.clone(), idx)
+        entries.push(PatchEntry { key, raw, kind })
+    }
+    let consumed = Vec.filled<bool>(entries.len(), false)
+    let out = std.bytes.Bytes.with_capacity(base_raw.len() + patch_raw.len())
+    out.push_byte('{')
+    let first = true
+    let base_fields = std.json.Cursor.new(base_raw)
+    loop {
+        let .Ok(next) = try base_fields.next_field() else {
+            fail TestError.Unexpected("Base capabilities object is malformed")
+        }
+        let .Some(member) = next else { break }
+        let .Ok(key) = try member.key_str() else {
+            fail TestError.Unexpected("Base capabilities key is malformed")
+        }
+        if index.lookup(key) is .Some(idx) {
+            consumed[idx] = true
+            let entry = entries[idx]
+            if entry.kind is .Null { continue }
+            let .Ok(base_kind) = try member.value.kind() else {
+                fail TestError.Unexpected("Base capabilities value is malformed")
+            }
+            if entry.kind is .Object {
+                let target = if base_kind is .Object { raw_cursor_text(member.value)? } else { "{}" }
+                let merged = merge_json_objects(target, entry.raw, depth + 1)?
+                push_json_member(mut out, mut first, key, merged)
+            } else {
+                push_json_member(mut out, mut first, key, entry.raw)
+            }
+        } else {
+            let value_raw = raw_cursor_text(member.value)?
+            push_json_member(mut out, mut first, key, value_raw)
+        }
+    }
+    for i in 0..entries.len() {
+        if consumed[i] { continue }
+        let entry = entries[i]
+        if entry.kind is .Null { continue }
+        if entry.kind is .Object {
+            let cleaned = merge_json_objects("{}", entry.raw, depth + 1)?
+            push_json_member(mut out, mut first, entry.key, cleaned)
+        } else {
+            push_json_member(mut out, mut first, entry.key, entry.raw)
+        }
+    }
+    out.push_byte('}')
+    let result = out.into_str_lossy()
+    if result.len() > MAX_MESSAGE_BYTES {
+        fail TestError.Unexpected("Merged capabilities exceed 16 MiB")
+    }
+    result
+}
+
+priv fn set_root_member(base_raw: str, target_key: str, replacement: Option<str>) -> str from {} fails { TestError } {
+    let out = std.bytes.Bytes.with_capacity(base_raw.len() + (replacement ?? "").len() + target_key.len() + 4)
+    out.push_byte('{')
+    let first = true
+    let replaced = false
+    let base_fields = std.json.Cursor.new(base_raw)
+    loop {
+        let .Ok(next) = try base_fields.next_field() else {
+            fail TestError.Unexpected("Base capabilities object is malformed")
+        }
+        let .Some(member) = next else { break }
+        let .Ok(key) = try member.key_str() else {
+            fail TestError.Unexpected("Base capabilities key is malformed")
+        }
+        if key == target_key {
+            replaced = true
+            if replacement is .Some(value_raw) {
+                push_json_member(mut out, mut first, key, value_raw)
+            }
+        } else {
+            let value_raw = raw_cursor_text(member.value)?
+            push_json_member(mut out, mut first, key, value_raw)
+        }
+    }
+    if !replaced && replacement is .Some(value_raw) {
+        push_json_member(mut out, mut first, target_key, value_raw)
+    }
+    out.push_byte('}')
+    let result = out.into_str_lossy()
+    if result.len() > MAX_MESSAGE_BYTES {
+        fail TestError.Unexpected("Merged capabilities exceed 16 MiB")
+    }
+    result
+}
+
+priv fn apply_capability_patch(base: str, patch: CapabilityPatch) -> str from {} fails { TestError } {
+    match patch.kind {
+        .MergeRoot => merge_json_objects(base, patch.json, 0)?,
+        .MergeGroup(group) => {
+            let key = capability_group_key(group)
+            let wrapped = "{\"$key\":${patch.json}}"
+            merge_json_objects(base, wrapped, 0)?
+        },
+        .SetGroup(group) => {
+            let key = capability_group_key(group)
+            let .Ok(kind) = try std.json.Cursor.new(patch.json).kind() else {
+                fail TestError.Unexpected("Capability group value is malformed")
+            }
+            if kind is .Null {
+                set_root_member(base, key, .None)?
+            } else {
+                set_root_member(base, key, .Some(patch.json.clone()))?
+            }
+        },
+        .RemoveGroup(group) => set_root_member(base, capability_group_key(group), .None)?,
+    }
+}
+
+priv fn resolve_test_capabilities(options: TestOptions) -> str from {} fails { TestError } {
+    if options.capabilities_json is .Some(raw) {
+        if options.capability_patches.is_empty() { return raw.clone() }
+        validate_root_object(raw, false)?
+        let current = raw.clone()
+        for patch in options.capability_patches {
+            current = apply_capability_patch(current, patch)?
+        }
+        return current
+    }
+    let current = profile_capabilities(options.profile, options.encoding, options.prefer_markdown)
+    for patch in options.capability_patches {
+        current = apply_capability_patch(current, patch)?
+    }
+    current
+}
+
+// --- Maintainable typed profile fixtures matching real LSP 3.17/3.18 shapes ---
+
+@derive(Copy, std.Json)
+priv struct DynamicFlag {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct OptionalRegistration {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct TestRangeFormatting {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "rangesSupport") ranges_support: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct RefreshFlag {
+    @std.Json(rename: "refreshSupport") refresh_support: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct LinkSupportCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "linkSupport") link_support: bool = true
+}
+
+@derive(std.Json)
+priv struct ValueSetU64 {
+    @std.Json(rename: "valueSet") value_set: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct ValueSetStr {
+    @std.Json(rename: "valueSet") value_set: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ResolveSupportCaps {
+    properties: Vec<str>
+}
+
+@derive(std.Json)
+priv struct GeneralProfileCaps {
+    @std.Json(rename: "positionEncodings") position_encodings: Vec<str>
+}
+
+@derive(Copy, std.Json)
+priv struct ShowDocumentCaps {
+    support: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct MessageActionItemCaps {
+    @std.Json(rename: "additionalPropertiesSupport") additional_properties_support: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct ShowMessageCaps {
+    @std.Json(rename: "messageActionItem") message_action_item: MessageActionItemCaps = MessageActionItemCaps {}
+}
+
+@derive(Copy, std.Json)
+priv struct WindowProfileCaps {
+    @std.Json(rename: "workDoneProgress") work_done_progress: bool = true
+    @std.Json(rename: "showMessage") show_message: ShowMessageCaps = ShowMessageCaps {}
+    @std.Json(rename: "showDocument") show_document: ShowDocumentCaps = ShowDocumentCaps {}
+}
+
+@derive(std.Json)
+priv struct WorkspaceEditCaps {
+    @std.Json(rename: "documentChanges") document_changes: bool = true
+    @std.Json(rename: "resourceOperations") resource_operations: Vec<str> = ["create", "rename", "delete"]
+}
+
+@derive(Copy, std.Json)
+priv struct FileOperationsCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "willCreate") will_create: bool = true
+    @std.Json(rename: "didCreate") did_create: bool = true
+    @std.Json(rename: "willRename") will_rename: bool = true
+    @std.Json(rename: "didRename") did_rename: bool = true
+    @std.Json(rename: "willDelete") will_delete: bool = true
+    @std.Json(rename: "didDelete") did_delete: bool = true
+}
+
+@derive(std.Json)
+priv struct WorkspaceSymbolCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "symbolKind") symbol_kind: ValueSetU64
+    @std.Json(rename: "tagSupport") tag_support: ValueSetU64
+    @std.Json(rename: "resolveSupport") resolve_support: ResolveSupportCaps
+}
+
+@derive(std.Json)
+priv struct WorkspaceProfileCaps {
+    @std.Json(rename: "textDocumentContent") text_document_content: OptionalRegistration = OptionalRegistration {}
+    @std.Json(rename: "foldingRange", omit_empty: true) folding_range: Option<RefreshFlag> = .None
+    @std.Json(rename: "applyEdit", omit_empty: true) apply_edit: Option<bool> = .None
+    @std.Json(rename: "workspaceEdit") workspace_edit: WorkspaceEditCaps = WorkspaceEditCaps {}
+    @std.Json(rename: "didChangeConfiguration", omit_empty: true) did_change_configuration: Option<DynamicFlag> = .None
+    @std.Json(rename: "didChangeWatchedFiles", omit_empty: true) did_change_watched_files: Option<DynamicFlag> = .None
+    symbol: WorkspaceSymbolCaps
+    @std.Json(rename: "executeCommand", omit_empty: true) execute_command: Option<DynamicFlag> = .None
+    @std.Json(rename: "workspaceFolders") workspace_folders: bool = true
+    @std.Json(omit_empty: true) configuration: Option<bool> = .None
+    @std.Json(rename: "semanticTokens", omit_empty: true) semantic_tokens: Option<RefreshFlag> = .None
+    @std.Json(rename: "codeLens", omit_empty: true) code_lens: Option<RefreshFlag> = .None
+    @std.Json(rename: "fileOperations") file_operations: FileOperationsCaps
+    @std.Json(rename: "inlineValue", omit_empty: true) inline_value: Option<RefreshFlag> = .None
+    @std.Json(rename: "inlayHint", omit_empty: true) inlay_hint: Option<RefreshFlag> = .None
+    @std.Json(omit_empty: true) diagnostics: Option<RefreshFlag> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct SyncCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "willSave") will_save: bool = true
+    @std.Json(rename: "willSaveWaitUntil") will_save_wait_until: bool = true
+    @std.Json(rename: "didSave") did_save: bool = true
+}
+
+@derive(std.Json)
+priv struct CodeActionLiteralCaps {
+    @std.Json(rename: "codeActionKind") code_action_kind: ValueSetStr
+}
+
+@derive(std.Json)
+priv struct CodeActionCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "codeActionLiteralSupport") literal_support: CodeActionLiteralCaps
+    @std.Json(rename: "isPreferredSupport") is_preferred_support: bool = true
+    @std.Json(rename: "disabledSupport") disabled_support: bool = true
+    @std.Json(rename: "dataSupport") data_support: bool = true
+    @std.Json(rename: "resolveSupport") resolve_support: ResolveSupportCaps
+}
+
+@derive(Copy, std.Json)
+priv struct RenameCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "prepareSupport") prepare_support: bool = true
+}
+
+@derive(std.Json)
+priv struct HoverCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "contentFormat") content_format: Vec<str>
+}
+
+@derive(std.Json)
+priv struct DocumentSymbolCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "hierarchicalDocumentSymbolSupport") hierarchical: bool = true
+    @std.Json(rename: "symbolKind") symbol_kind: ValueSetU64
+}
+
+@derive(std.Json)
+priv struct CompletionItemCaps {
+    @std.Json(rename: "snippetSupport") snippet_support: bool = true
+    @std.Json(rename: "insertReplaceSupport") insert_replace_support: bool = true
+    @std.Json(rename: "labelDetailsSupport") label_details_support: bool = true
+    @std.Json(rename: "commitCharactersSupport") commit_characters_support: bool = true
+    @std.Json(rename: "preselectSupport") preselect_support: bool = true
+    @std.Json(rename: "deprecatedSupport") deprecated_support: bool = true
+    @std.Json(rename: "tagSupport") tag_support: ValueSetU64
+    @std.Json(rename: "documentationFormat") documentation_format: Vec<str>
+    @std.Json(rename: "resolveSupport") resolve_support: ResolveSupportCaps
+}
+
+@derive(std.Json)
+priv struct CompletionCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "completionItem") completion_item: CompletionItemCaps
+    @std.Json(rename: "completionItemKind") completion_item_kind: ValueSetU64
+}
+
+@derive(Copy, std.Json)
+priv struct ParameterInfoCaps {
+    @std.Json(rename: "labelOffsetSupport") label_offset_support: bool = true
+}
+
+@derive(std.Json)
+priv struct SignatureInfoCaps {
+    @std.Json(rename: "documentationFormat") documentation_format: Vec<str>
+    @std.Json(rename: "parameterInformation") parameter_information: ParameterInfoCaps = ParameterInfoCaps {}
+    @std.Json(rename: "activeParameterSupport") active_parameter_support: bool = true
+    @std.Json(rename: "noActiveParameterSupport") no_active_parameter_support: bool = true
+}
+
+@derive(std.Json)
+priv struct SignatureHelpCaps {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+    @std.Json(rename: "contextSupport") context_support: bool = true
+    @std.Json(rename: "signatureInformation") signature_information: SignatureInfoCaps
+}
+
+@derive(Copy, std.Json)
+priv struct DocumentLinkCaps {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+    @std.Json(rename: "tooltipSupport") tooltip_support: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct FoldingRangeExtraCaps {
+    @std.Json(rename: "collapsedText") collapsed_text: bool = true
+}
+
+@derive(std.Json)
+priv struct FoldingRangeCaps {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+    @std.Json(rename: "lineFoldingOnly") line_folding_only: bool = false
+    @std.Json(rename: "foldingRangeKind") folding_range_kind: ValueSetStr
+    @std.Json(rename: "foldingRange") folding_range: FoldingRangeExtraCaps = FoldingRangeExtraCaps {}
+}
+
+@derive(Copy, std.Json)
+priv struct SemanticRequestsCaps {
+    full: SemanticTokensFull = SemanticTokensFull { delta: true }
+    range: bool = true
+}
+
+@derive(std.Json)
+priv struct SemanticTokensCaps {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+    requests: SemanticRequestsCaps = SemanticRequestsCaps {}
+    @std.Json(rename: "tokenTypes") token_types: Vec<str>
+    @std.Json(rename: "tokenModifiers") token_modifiers: Vec<str>
+    formats: Vec<str> = ["relative"]
+    @std.Json(rename: "overlappingTokenSupport") overlapping_token_support: bool = true
+    @std.Json(rename: "multilineTokenSupport") multiline_token_support: bool = true
+    @std.Json(rename: "serverCancelSupport") server_cancel_support: bool = true
+    @std.Json(rename: "augmentsSyntaxTokens") augments_syntax_tokens: bool = true
+}
+
+@derive(std.Json)
+priv struct InlayHintCaps {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+    @std.Json(rename: "resolveSupport") resolve_support: ResolveSupportCaps
+}
+
+@derive(std.Json)
+priv struct PublishDiagnosticsCaps {
+    @std.Json(rename: "versionSupport") version_support: bool = true
+    @std.Json(rename: "relatedInformation") related_information: bool = true
+    @std.Json(rename: "dataSupport") data_support: bool = true
+    @std.Json(rename: "codeDescriptionSupport") code_description_support: bool = true
+    @std.Json(rename: "tagSupport") tag_support: ValueSetU64
+}
+
+@derive(std.Json)
+priv struct PullDiagnosticsCaps {
+    @std.Json(rename: "dynamicRegistration", omit_empty: true) dynamic_registration: Option<bool> = .None
+    @std.Json(rename: "relatedDocumentSupport") related_document_support: bool = true
+    @std.Json(rename: "relatedInformation") related_information: bool = true
+    @std.Json(rename: "dataSupport") data_support: bool = true
+    @std.Json(rename: "codeDescriptionSupport") code_description_support: bool = true
+    @std.Json(rename: "tagSupport") tag_support: ValueSetU64
+}
+
+@derive(std.Json)
+priv struct TextDocumentProfileCaps {
+    synchronization: SyncCaps
+    @std.Json(rename: "codeAction") code_action: CodeActionCaps
+    rename: RenameCaps
+    hover: HoverCaps
+    @std.Json(rename: "documentSymbol") document_symbol: DocumentSymbolCaps
+    completion: CompletionCaps
+    @std.Json(rename: "signatureHelp", omit_empty: true) signature_help: Option<SignatureHelpCaps> = .None
+    @std.Json(omit_empty: true) declaration: Option<LinkSupportCaps> = .None
+    @std.Json(omit_empty: true) definition: Option<LinkSupportCaps> = .None
+    @std.Json(rename: "typeDefinition", omit_empty: true) type_definition: Option<LinkSupportCaps> = .None
+    @std.Json(omit_empty: true) implementation: Option<LinkSupportCaps> = .None
+    @std.Json(omit_empty: true) references: Option<DynamicFlag> = .None
+    @std.Json(rename: "documentHighlight", omit_empty: true) document_highlight: Option<DynamicFlag> = .None
+    @std.Json(rename: "codeLens", omit_empty: true) code_lens: Option<DynamicFlag> = .None
+    @std.Json(rename: "documentLink", omit_empty: true) document_link: Option<DocumentLinkCaps> = .None
+    @std.Json(rename: "colorProvider", omit_empty: true) color_provider: Option<DynamicFlag> = .None
+    @std.Json(omit_empty: true) formatting: Option<DynamicFlag> = .None
+    @std.Json(rename: "rangeFormatting") range_formatting: TestRangeFormatting = TestRangeFormatting {}
+    @std.Json(rename: "inlineCompletion", omit_empty: true) inline_completion: Option<DynamicFlag> = .None
+    @std.Json(rename: "onTypeFormatting", omit_empty: true) on_type_formatting: Option<DynamicFlag> = .None
+    @std.Json(rename: "foldingRange", omit_empty: true) folding_range: Option<FoldingRangeCaps> = .None
+    @std.Json(rename: "selectionRange", omit_empty: true) selection_range: Option<DynamicFlag> = .None
+    @std.Json(rename: "linkedEditingRange", omit_empty: true) linked_editing_range: Option<DynamicFlag> = .None
+    @std.Json(rename: "callHierarchy", omit_empty: true) call_hierarchy: Option<DynamicFlag> = .None
+    @std.Json(rename: "typeHierarchy", omit_empty: true) type_hierarchy: Option<DynamicFlag> = .None
+    @std.Json(omit_empty: true) moniker: Option<DynamicFlag> = .None
+    @std.Json(rename: "semanticTokens", omit_empty: true) semantic_tokens: Option<SemanticTokensCaps> = .None
+    @std.Json(rename: "inlineValue", omit_empty: true) inline_value: Option<DynamicFlag> = .None
+    @std.Json(rename: "inlayHint", omit_empty: true) inlay_hint: Option<InlayHintCaps> = .None
+    @std.Json(rename: "publishDiagnostics") publish_diagnostics: PublishDiagnosticsCaps
+    diagnostic: PullDiagnosticsCaps
+}
+
+@derive(Copy, std.Json)
+priv struct NotebookProfileCaps {
+    synchronization: DynamicFlag = DynamicFlag {}
+}
+
+@derive(std.Json)
+priv struct MinimalTextDocumentCaps {
+    hover: HoverCaps
+}
+
+@derive(std.Json)
+priv struct MinimalProfileCaps {
+    @std.Json(omit_empty: true) general: Option<GeneralProfileCaps> = .None
+    @std.Json(rename: "textDocument", omit_empty: true) text_document: Option<MinimalTextDocumentCaps> = .None
+}
+
+@derive(std.Json)
+priv struct ProfileClientCaps {
+    general: GeneralProfileCaps
+    @std.Json(omit_empty: true) window: Option<WindowProfileCaps> = .None
+    workspace: WorkspaceProfileCaps
+    @std.Json(rename: "textDocument") text_document: TextDocumentProfileCaps
+    @std.Json(rename: "notebookDocument", omit_empty: true) notebook_document: Option<NotebookProfileCaps> = .None
+}
+
+priv fn markup_formats(markdown: bool) -> Vec<str> {
+    if markdown { ["markdown", "plaintext"] } else { ["plaintext", "markdown"] }
+}
+
+priv fn range_u64(first: u64, last: u64) -> Vec<u64> {
+    let values: Vec<u64> = []
+    for n in first..=last { values.push(n) }
+    values
+}
+
+priv fn standard_semantic_token_types() -> Vec<str> {
+    [
+        "namespace", "type", "class", "enum", "interface", "struct",
+        "typeParameter", "parameter", "variable", "property", "enumMember",
+        "event", "function", "method", "macro", "keyword", "modifier",
+        "comment", "string", "number", "regexp", "operator", "decorator"
+    ]
+}
+
+priv fn standard_semantic_token_modifiers() -> Vec<str> {
+    [
+        "declaration", "definition", "readonly", "static", "deprecated",
+        "abstract", "async", "modification", "documentation", "defaultLibrary"
+    ]
+}
+
+priv fn minimal_profile_capabilities(encoding: Encoding, markdown: bool) -> str {
+    let caps = MinimalProfileCaps {}
+    if !(encoding is .Utf16) {
+        caps.general = .Some(GeneralProfileCaps { position_encodings: [encoding.name()] })
+    }
+    if markdown {
+        caps.text_document = .Some(MinimalTextDocumentCaps {
+            hover: HoverCaps { content_format: markup_formats(true) }
+        })
+    }
+    std.json.encode(caps)
+}
+
+priv fn profile_capabilities(profile: TestProfile, encoding: Encoding, markdown: bool) -> str {
+    if profile is .Minimal { return minimal_profile_capabilities(encoding, markdown) }
+    let modern = profile is .Modern
+    let dyn: Option<bool> = if modern { .Some(true) } else { .None }
+    let formats = markup_formats(markdown)
+    let workspace = WorkspaceProfileCaps {
+        symbol: WorkspaceSymbolCaps {
+            dynamic_registration: dyn
+            symbol_kind: ValueSetU64 { value_set: range_u64(1, 26) }
+            tag_support: ValueSetU64 { value_set: [1] }
+            resolve_support: ResolveSupportCaps { properties: ["location.range"] }
+        }
+        file_operations: FileOperationsCaps { dynamic_registration: dyn }
+    }
+    let text_document = TextDocumentProfileCaps {
+        synchronization: SyncCaps { dynamic_registration: dyn }
+        code_action: CodeActionCaps {
+            dynamic_registration: dyn
+            literal_support: CodeActionLiteralCaps {
+                code_action_kind: ValueSetStr { value_set: ["", "quickfix", "refactor", "source"] }
+            }
+            resolve_support: ResolveSupportCaps { properties: ["edit"] }
+        }
+        rename: RenameCaps { dynamic_registration: dyn }
+        hover: HoverCaps { dynamic_registration: dyn, content_format: formats.clone() }
+        document_symbol: DocumentSymbolCaps {
+            dynamic_registration: dyn
+            symbol_kind: ValueSetU64 { value_set: range_u64(1, 26) }
+        }
+        completion: CompletionCaps {
+            dynamic_registration: dyn
+            completion_item: CompletionItemCaps {
+                tag_support: ValueSetU64 { value_set: [1] }
+                documentation_format: formats.clone()
+                resolve_support: ResolveSupportCaps {
+                    properties: ["detail", "documentation", "additionalTextEdits", "command"]
+                }
+            }
+            completion_item_kind: ValueSetU64 { value_set: range_u64(1, 25) }
+        }
+        publish_diagnostics: PublishDiagnosticsCaps {
+            tag_support: ValueSetU64 { value_set: [1, 2] }
+        }
+        diagnostic: PullDiagnosticsCaps {
+            dynamic_registration: dyn
+            tag_support: ValueSetU64 { value_set: [1, 2] }
+        }
+    }
+    let caps = ProfileClientCaps {
+        general: GeneralProfileCaps { position_encodings: [encoding.name()] }
+        workspace
+        text_document
+    }
+    if modern {
+        caps.window = .Some(WindowProfileCaps {})
+        caps.workspace.apply_edit = .Some(true)
+        caps.workspace.configuration = .Some(true)
+        caps.workspace.did_change_configuration = .Some(DynamicFlag {})
+        caps.workspace.did_change_watched_files = .Some(DynamicFlag {})
+        caps.workspace.execute_command = .Some(DynamicFlag {})
+        caps.workspace.semantic_tokens = .Some(RefreshFlag {})
+        caps.workspace.code_lens = .Some(RefreshFlag {})
+        caps.workspace.inline_value = .Some(RefreshFlag {})
+        caps.workspace.inlay_hint = .Some(RefreshFlag {})
+        caps.workspace.diagnostics = .Some(RefreshFlag {})
+        caps.text_document.signature_help = .Some(SignatureHelpCaps {
+            signature_information: SignatureInfoCaps { documentation_format: formats }
+        })
+        caps.text_document.declaration = .Some(LinkSupportCaps { dynamic_registration: .Some(true) })
+        caps.text_document.definition = .Some(LinkSupportCaps { dynamic_registration: .Some(true) })
+        caps.text_document.type_definition = .Some(LinkSupportCaps { dynamic_registration: .Some(true) })
+        caps.text_document.implementation = .Some(LinkSupportCaps { dynamic_registration: .Some(true) })
+        caps.text_document.references = .Some(DynamicFlag {})
+        caps.text_document.document_highlight = .Some(DynamicFlag {})
+        caps.text_document.code_lens = .Some(DynamicFlag {})
+        caps.text_document.document_link = .Some(DocumentLinkCaps {})
+        caps.text_document.color_provider = .Some(DynamicFlag {})
+        caps.text_document.formatting = .Some(DynamicFlag {})
+        caps.workspace.text_document_content.dynamic_registration = .Some(true)
+        caps.workspace.folding_range = .Some(RefreshFlag {})
+        caps.text_document.range_formatting.dynamic_registration = .Some(true)
+        caps.text_document.inline_completion = .Some(DynamicFlag {})
+        caps.text_document.on_type_formatting = .Some(DynamicFlag {})
+        caps.text_document.folding_range = .Some(FoldingRangeCaps {
+            folding_range_kind: ValueSetStr { value_set: ["comment", "imports", "region"] }
+        })
+        caps.text_document.selection_range = .Some(DynamicFlag {})
+        caps.text_document.linked_editing_range = .Some(DynamicFlag {})
+        caps.text_document.call_hierarchy = .Some(DynamicFlag {})
+        caps.text_document.type_hierarchy = .Some(DynamicFlag {})
+        caps.text_document.moniker = .Some(DynamicFlag {})
+        caps.text_document.semantic_tokens = .Some(SemanticTokensCaps {
+            token_types: standard_semantic_token_types()
+            token_modifiers: standard_semantic_token_modifiers()
+        })
+        caps.text_document.inline_value = .Some(DynamicFlag {})
+        caps.text_document.inlay_hint = .Some(InlayHintCaps {
+            resolve_support: ResolveSupportCaps {
+                properties: ["textEdits", "tooltip", "label.tooltip", "label.location", "label.command"]
+            }
+        })
+        caps.notebook_document = .Some(NotebookProfileCaps {})
+    }
+    std.json.encode(caps)
+}
