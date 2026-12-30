@@ -91,6 +91,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | [Edit notebooks](testing-notebooks.md) | `change_notebook`, `set_notebook_metadata`, `splice_notebook`, `change_notebook_cell`, `replace_notebook_cell` |
 | [Drive requests that wait for the editor](roundtrips.md) | `start_execute_command`, `start_request`, `has_response`, `take_response`, `cancel_request`, `waiting_requests` |
 | [Respond as the editor](client.md) | `respond`, `respond_null`, `respond_error`, `respond_error_with_data`, `timeout` |
+| [Let time pass or post an event](background-work.md#test-it-without-waiting) | `advance`, `post` |
 | [Report activity](work-done.md) | `send_progress` |
 | [Read a list sent in parts](partial-results.md) | `partial_results` |
 | [Use custom methods](custom.md) | `request`, `notify` |

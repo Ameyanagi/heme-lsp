@@ -121,6 +121,20 @@ blood test --frozen
 blood test --frozen --engine vm
 blood build --release --frozen catalog.main -o catalog-lsp
 
+# A host that lends its execution to a thread of its own.
+background="$(dirname "$readme")/docs/background-work.md"
+mkdir "$work/typos"
+sed 's/catalog/typos/g' package.blood > "$work/typos/package.blood"
+cd "$work/typos"
+extract_example "$background" 1 main.blood
+extract_example "$background" 2 main_tests.blood
+blood pkg lock
+blood pkg fetch --frozen
+blood lint --frozen
+blood test --frozen
+blood test --frozen --engine vm
+blood build --release --frozen typos.main -o typos-lsp
+
 # The socket transports are a third dependency. Build the entry point from the
 # guide and connect to it like an editor, over sockets and over pipes.
 cd "$work/sockets"

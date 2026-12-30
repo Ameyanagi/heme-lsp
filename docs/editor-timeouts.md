@@ -24,7 +24,7 @@ priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace,
 
 The limit is in milliseconds and belongs to one request. It works with every method that returns a request ID. `set_timeout` returns false if the ID is not pending. Zero counts as one millisecond. Calling it again replaces the limit and restarts the time.
 
-Limits only expire on a clock under the concurrent runner, `heme_concurrent.serve_stdio`, or your own host built on `Execution.run`. `Server.serve_stdio`, `Server.handle` and `TestClient` have no clock; they accept a limit without starting a timer. In synchronous unit tests, call `editor.timeout(id)` on `TestClient` to expire a limited request deterministically.
+Limits only expire on a clock under the concurrent runner, `heme_concurrent.serve_stdio`, or your own host built on `Execution.run`. `Server.serve_stdio` and `Server.handle` have no clock; they accept a limit without starting a timer. `TestClient` has a clock that only a test moves. Let limits expire in order with `editor.advance(ms)`, or expire one request with `editor.timeout(id)`.
 
 ## What happens
 
@@ -55,6 +55,7 @@ editor.respond(id, [Format { width: 100 }])?
 assert editor.messages().is_empty()
 ```
 
+- `editor.advance(ms)` lets time pass and expires every limit that comes due, in the order of time and together with any [alarms](background-work.md). Use it to check that nothing happens too early.
 - `editor.timeout(id)` only expires a pending request that already has a limit from `Client.set_timeout`. It fails with `TestError.Unexpected` if `id` is unknown, already answered/timed out/cancelled, has no timeout limit, or the server has exited.
 - Messages emitted during the timeout (`$/cancelRequest` once initialized, followed by any logs, diagnostics or follow-up requests from `Handlers.response`) are collected in `editor.messages()` and `editor.diagnostics(...)` just like any other `TestClient` action.
 - `TestClient` completes both `initialize` and `initialized` at construction, so a limited request sent during `initialize` is still pending afterwards and emits `$/cancelRequest` when timed out. See [client_replies_tests.blood](../heme/testing/client_replies_tests.blood) for coverage of misuse, late answers, cancellation, progress tokens and early phases.

@@ -9,6 +9,8 @@ Use `heme_concurrent.serve_transport` when the host supplies a connected byte st
 | Register parallel reads and serve | `serve_parallel` | `serve_transport_parallel` |
 | [Share a provider index](indexed-reads.md) | `serve_snapshot` | `serve_transport_snapshot` |
 
+To [post events from your own threads](background-work.md#serve-with-your-own-execution), create the execution yourself and use `serve_execution`, `serve_execution_registered` or `serve_execution_snapshot` with a `Transport`.
+
 The standard I/O entry points supply `Transport.Stdio()`. Each pair accepts the same arguments and returns the same exit code or error. A host supplying its own transport provides `std.tasks.Tasks` and `heme_concurrent.Transport`. Each connection needs its own server.
 
 ## Connect an in-process editor

@@ -239,6 +239,8 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Run hovers, completions, outlines and navigation on workers | `Server.checked_with_reads`, `serve_registered` | [Parallel reads](docs/parallel.md) |
 | Use a shared analysis index on workers | `Server.checked_with_snapshot`, `serve_snapshot` | [Indexed reads](docs/indexed-reads.md) |
 | Limit the wait for a specific reply | `client.set_timeout`, `reply.timed_out` | [Editor timeouts](docs/editor-timeouts.md) |
+| Check after a pause in typing | `client.set_alarm`, `alarm` | [Background work](docs/background-work.md) |
+| Tell an idle server about news from another thread | `execution.post`, `host_event`, `serve_execution` | [Background work](docs/background-work.md#serve-with-your-own-execution) |
 | Advertise progress per provider | `work_done_progress` | [Work-done progress](docs/work-done.md) |
 | Check options at startup or clean up at shutdown | `initialize`, `shutdown` | [Lifecycle](docs/lifecycle.md) |
 | Add your own methods | `custom` | [Custom methods](docs/custom.md) |

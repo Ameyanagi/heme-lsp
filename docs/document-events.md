@@ -34,7 +34,8 @@ priv fn analyze_latest(mut notes: Notes, ctx: heme.Context, mut client: heme.Cli
 ```
 
 During a text open or change, `ctx.has_pending_change()` checks the next
-message in the concurrent execution queue. It returns true for a newer
+message in the concurrent execution queue. It does the same during an
+[alarm or a host event](background-work.md). It returns true for a newer
 `didChange` on this URI with a nonempty, well-shaped edit list. A request
 or any other intervening message stops the check. A cancelled request
 already removed from the queue no longer stands in the way.
@@ -44,6 +45,9 @@ not apply the ranges or predict future arrivals. An invalid range may
 still invalidate the document. A timeout can run before the next message.
 The synchronous server, `TestClient`, notebook changes and request handlers
 always return false. Poll once before an expensive scan.
+
+This hint skips a scan only if the next edit has already arrived. To wait
+until someone stops typing, set an alarm in `analyze`.
 
 **Keep incremental state current on every edit.** Heme still runs each
 callback in order. The next `ctx.previous` refers to the last applied
