@@ -63,7 +63,7 @@ Register `workspace_symbols` to receive `Workspace` and `WorkspaceSymbolParams`.
 - Use `WorkspaceSymbol.at(name, kind, move doc.location(range))` for a known location. Set `container` and `tags` as needed. Heme adapts symbol kinds and the `.Deprecated` tag to the client's workspace symbol capabilities.
 - Use `WorkspaceSymbol.deferred(name, kind, uri)` and `symbol.set_data(key)` to postpone computing the range. Register `resolve_workspace_symbol` with a `Workspace` and `WorkspaceSymbol` argument. Read the key with `symbol.data<Key>()`, recheck it against your index and return `Answer<Range>`. Heme fills in the range and preserves the other fields. An empty answer becomes `RequestFailed` because a [resolve response](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_symbolResolve) requires a symbol.
 - Heme advertises `workspaceSymbolProvider.resolveProvider` only when both callbacks exist and `workspace.symbol.resolveSupport.properties` includes `location.range`. For other clients it resolves deferred entries during search and omits private data. A missing range without a resolver is a provider error.
-- Optional progress tokens use `ProjectToken.Integer` or `ProjectToken.Text`. These handlers return one complete result.
+- Optional progress tokens use `ProgressToken.Integer` or `ProgressToken.String`. These handlers return one complete result.
 
 ## Receive workspace events
 
@@ -99,7 +99,7 @@ Before callbacks return `Answer<WorkspaceEdit>`. Build edits using `doc.edit`, `
 
 Register both `commands` and `execute_command`. Heme advertises the deduplicated list of valid identifiers under [`executeCommandProvider.commands`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_executeCommand). It rejects unlisted names before calling the provider. It never invokes a shell or an operating-system command.
 
-The provider receives `mut S`, `Workspace`, `ExecuteCommandParams` and `mut Client`. Inspect `params.command`, check `params.argument_count()` and decode individual arguments with `params.argument<T>(index)`. An absent index returns `.None`. A mismatched value fails decoding. Use `argument<Option<T>>` for an argument that may explicitly be null. Validate all arguments before changing state. Return `.Value(ProjectValue.new(result))`, `.Empty` or `.Error { code: INVALID_PARAMS, message: "..." }` as appropriate.
+The provider receives `mut S`, `Workspace`, `ExecuteCommandParams` and `mut Client`. Inspect `params.command`, check `params.argument_count()` and decode individual arguments with `params.argument<T>(index)`. An absent index returns `.None`. A mismatched value fails decoding. Use `argument<Option<T>>` for an argument that may explicitly be null. Validate all arguments before changing state. Return `.Value(JsonValue.new(result))`, `.Empty` or `.Error { code: INVALID_PARAMS, message: "..." }` as appropriate.
 
 ## Test the integration
 
