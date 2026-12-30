@@ -109,6 +109,7 @@ Heme rejects the whole list with `-32603` if an item is invalid. The result does
 - `text_edit` and `replace_range` must be on the cursor's line, contain the cursor and use exact positions.
 - `replace_range` needs a `text_edit` with the same start, and must contain its range.
 - `additional_edits` must not overlap or share a start with each other or with the larger of the two ranges.
+- An item that sets `defers` must also have data. [`resolve_with`](resolution.md#defer-completion-properties) sets both.
 - `command.command` must not be blank. Heme does not restrict the identifier further, and `title` can be empty.
 
 ## Compute properties later

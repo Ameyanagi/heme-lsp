@@ -1,0 +1,205 @@
+namespace heme
+
+// How a provider states its promise, and how a resolver ends the whole list.
+// Each case runs in editors that resolve nothing, some or all of the item.
+priv struct Promised {
+    items: Vec<CompletionItem>
+    // The answer for one label. Every other item is finished normally.
+    failing: str = ""
+    code: i32 = 0
+    data: Option<JsonValue> = .None
+    asked: Vec<str> = []
+}
+
+priv const PROMISE_EDITORS: [str; 4] = [
+    "[]", r#"["detail","documentation"]"#, r#"["additionalTextEdits"]"#
+    r#"["detail","documentation","additionalTextEdits","command"]"#
+]
+
+priv fn promise_list(mut s: Promised, _ctx: Context, _at: Position, _why: CompletionTrigger, mut _client: Client)
+    -> Answer<CompletionList> {
+    .Value(CompletionList { items: s.items.clone() })
+}
+
+priv fn promise_finish(mut s: Promised, _ctx: Context, item: CompletionItem, mut _client: Client)
+    -> Answer<CompletionResolution> {
+    s.asked.push(item.label.clone())
+    if item.label == s.failing { return .Error { code: s.code, message: "Index changed", data: s.data.clone() } }
+    let want = item.defers
+    .Value(CompletionResolution {
+        detail: if want.detail { .Some("late") } else { .None }
+        documentation: if want.documentation { .Some("late") } else { .None }
+        additional_edits: if want.additional_edits { [replacement(0, 0, "import ${item.label}\n")] } else { [] }
+        command: if want.command { .Some(Command { title: "", command: "late" }) } else { .None }
+    })
+}
+
+priv fn promise_server(properties: str, move items: Vec<CompletionItem>, resolver: bool = true)
+    -> Server<Promised> fails { ProtocolError } {
+    let s = Server.new(move Promised { items }, move Handlers<Promised> {
+        completion: .Some(promise_list), resolve_completion: if resolver { .Some(promise_finish) } else { .None }
+    })
+    let caps = r#"{"textDocument":{"completion":{"completionItem":{"resolveSupport":{"properties":NAMES}}}}}"#
+    let _ = s.handle(INIT.replace("{}", caps.replace("NAMES", properties)))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", LAZY_TEXT))?
+    s
+}
+
+priv fn promise_offer(mut s: Server<Promised>) -> Vec<CompletionItem> fails { ProtocolError, std.json.Bad } {
+    let reply = s.handle(ITEMS)?
+    assert reply.len() == 1
+    std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionList>()?.items
+}
+
+test "resolve_with that names no property offers a complete item in every editor" {
+    let first = CompletionItem { label: "a" }
+    first.resolve_with("key", .{})
+    // The last call counts, so nothing of an earlier one remains.
+    let second = CompletionItem { label: "b" }
+    second.set_data("old")
+    second.resolve_with("old", ALL_FIELDS)
+    second.resolve_with("key", .{})
+    assert second.data_json.is_empty() && second.defers == DeferredCompletion {}
+    for properties in PROMISE_EDITORS {
+        for resolver in [true, false] {
+            let s = promise_server(properties, [first.clone(), second.clone()], resolver)?
+            for item in promise_offer(mut s)? { assert item.data_json.is_empty() && held_bits(item) == 0 }
+            assert s.service.asked.is_empty()
+        }
+    }
+}
+
+test "set_data after resolve_with withdraws the promises in every editor" {
+    let item = CompletionItem { label: "a" }
+    item.resolve_with("first", ALL_FIELDS)
+    item.set_data("second")
+    assert item.defers == DeferredCompletion {} && item.data<str>()? == .Some("second")
+    for properties in PROMISE_EDITORS {
+        let s = promise_server(properties, [item.clone()])?
+        let offered = promise_offer(mut s)?[0].clone()
+        assert s.service.asked.is_empty() && held_bits(offered) == 0
+        let lazy = properties.contains("detail")
+        assert offered.data_json.is_empty() == !lazy
+        if !lazy { continue }
+        let reply = s.handle(resolve_call("completionItem", std.json.encode(offered)))?
+        assert held_bits(std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionItem>()?) == 3
+    }
+    // The other order makes the promises again.
+    item.resolve_with("third", IMPORT_ONLY)
+    for properties in ["[]", r#"["detail","documentation"]"#] {
+        let s = promise_server(properties, [item.clone()])?
+        assert held_bits(promise_offer(mut s)?[0]) == 4 && s.service.asked == ["a"]
+    }
+}
+
+test "promises without data are the same error in every editor" {
+    for bits in 1..16u64 {
+        for properties in PROMISE_EDITORS {
+            for resolver in [true, false] {
+                // A finished item before it shows that no resolver runs first.
+                let bare = CompletionItem { label: "bare", defers: expected_fields(bits) }
+                let s = promise_server(properties, [later_item("a", ALL_FIELDS), move bare], resolver)?
+                if !resolver { let _ = s.service.items.remove(0)? }
+                let reply = s.handle(ITEMS)?
+                assert reply.len() == 1 && error_code(reply)? == -32603 && s.service.asked.is_empty()
+                assert error_message(reply)?.contains("resolve_with")
+            }
+        }
+    }
+    // A value does not hide the mistake.
+    let full = CompletionItem { label: "full", defers: IMPORT_ONLY, additional_edits: [replacement(0, 0, "x\n")] }
+    let s = promise_server("[]", [move full])?
+    assert error_code(s.handle(ITEMS)?)? == -32603
+}
+
+test "fields set directly next to data work like resolve_with" {
+    let direct = CompletionItem { label: "a", data_json: "\"a\"", defers: ALL_FIELDS }
+    // A resolver that needs no key still says so with a null.
+    let none: Option<str> = .None
+    let keyless = CompletionItem { label: "b" }
+    keyless.resolve_with(none, ALL_FIELDS)
+    for properties in PROMISE_EDITORS {
+        let s = promise_server(properties, [direct.clone(), keyless.clone()])?
+        for item in promise_offer(mut s)? {
+            if item.data_json.is_empty() { assert held_bits(item) == 15; continue }
+            let reply = s.handle(resolve_call("completionItem", std.json.encode(item)))?
+            assert held_bits(std.json.Cursor.new(reply[0]).field("result")?.decode<CompletionItem>()?) == 15
+        }
+    }
+}
+
+test "a stale or cancelled resolver ends the list at once with its own error" {
+    for code in [CONTENT_MODIFIED, REQUEST_CANCELLED, SERVER_CANCELLED] {
+        for properties in ["[]", r#"["detail","documentation"]"#] {
+            for (failing, calls) in [("a", 1u64), ("b", 2), ("c", 3)] {
+                let s = promise_server(properties, later_items(ALL_FIELDS))?
+                s.service.failing = failing.clone()
+                s.service.code = code
+                s.service.data = .Some(JsonValue.new(DiagnosticCancellation { retrigger_request: true }))
+                let reply = s.handle(ITEMS)?
+                // One reply means that there is no warning either.
+                assert reply.len() == 1 && s.service.asked.len() == calls
+                assert error_code(reply)? == code.to_i64() && error_message(reply)? == "Index changed"
+                let data = std.json.Cursor.new(reply[0]).field("error")?.field("data")?
+                assert data.field("retriggerRequest")?.as_bool()?
+                // The next request is complete again.
+                s.service.failing = ""
+                let late: u64 = if properties == "[]" { 15 } else { 12 }
+                assert promise_offer(mut s)?.all(|item| { held_bits(item) == late })
+            }
+        }
+        // An editor that asks later gets the same error for that item only.
+        let s = promise_server(PROMISE_EDITORS[3], later_items(ALL_FIELDS))?
+        s.service.failing = "a"
+        s.service.code = code
+        let offered = promise_offer(mut s)?
+        assert s.service.asked.is_empty()
+        let reply = s.handle(resolve_call("completionItem", std.json.encode(offered[0])))?
+        assert reply.len() == 1 && error_code(reply)? == code.to_i64()
+    }
+}
+
+test "any other resolver error leaves its item as offered and finishes the rest" {
+    for code in [REQUEST_FAILED, INVALID_PARAMS, -32603, -32000, 0] {
+        let s = promise_server("[]", later_items(ALL_FIELDS))?
+        s.service.failing = "b"
+        s.service.code = code
+        let reply = s.handle(ITEMS)?
+        assert reply.len() == 2 && s.service.asked == ["a", "b", "c"]
+        assert reply[0].to_str()?.contains("Could not finish 1 completion item. Index changed")
+        let items = std.json.Cursor.new(reply[1]).field("result")?.decode<CompletionList>()?.items
+        assert held_bits(items[0]) == 15 && held_bits(items[1]) == 0 && held_bits(items[2]) == 15
+    }
+}
+
+// An earlier failure must not add a warning to the error reply.
+priv fn mixed_finish(mut s: Promised, ctx: Context, item: CompletionItem, mut client: Client) -> Answer<CompletionResolution> {
+    if item.label != "a" { return promise_finish(mut s, ctx, item, mut client) }
+    s.asked.push("a")
+    .Error { code: REQUEST_FAILED, message: "Not ready" }
+}
+
+test "a stale answer after an ordinary failure sends no warning" {
+    let s = promise_server("[]", later_items(ALL_FIELDS))?
+    s.handlers.resolve_completion = .Some(mixed_finish)
+    s.service.failing = "b"
+    s.service.code = CONTENT_MODIFIED
+    let reply = s.handle(ITEMS)?
+    assert reply.len() == 1 && error_code(reply)? == -32801 && s.service.asked == ["a", "b"]
+}
+
+// The editor's own cancellation decides the reply, whatever the resolver says.
+priv fn cancelled_finish(mut s: Promised, ctx: Context, item: CompletionItem, mut _client: Client) -> Answer<CompletionResolution> {
+    s.asked.push(item.label.clone())
+    stop_now(ctx)
+    .Error { code: CONTENT_MODIFIED, message: "Index changed" }
+}
+
+@tag("native")
+test "a cancelled request stays cancelled if the resolver reports a stale index" {
+    let s = promise_server("[]", later_items(ALL_FIELDS))?
+    s.handlers.resolve_completion = .Some(cancelled_finish)
+    let reply = s.handle_cancellable(ITEMS, Cancellation.new())?
+    assert reply.len() == 1 && error_code(reply)? == -32800 && s.service.asked == ["a"]
+}

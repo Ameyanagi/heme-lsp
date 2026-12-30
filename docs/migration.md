@@ -115,6 +115,11 @@ If your completion resolver only adds detail or documentation, keep
 Also declare `command: true` if the resolver supplies a command. Returning
 an undeclared edit or command on resolve can now produce `-32603`.
 
+Each call replaces the one before it. `set_data` withdraws the promises of
+an earlier `resolve_with`, and `resolve_with(key, .{})` offers a complete
+item without data. If you set `item.defers` directly, call `resolve_with`
+instead. Promises without data now reject the list in every editor.
+
 Use `item.defers` inside the resolver to see which properties Heme needs
 on this call. An editor can require the command in the original list and
 ask for the import later. See [migrating from set_data](resolution.md#migrate-from-set_data)

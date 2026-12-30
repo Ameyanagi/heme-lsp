@@ -35,6 +35,9 @@ Set `completion: .Some(complete)` and `resolve_completion: .Some(finish)` in `Ha
 | --- | --- | --- |
 | `item.resolve_with(data, .{ ... })` | The named `detail`, `documentation`, `additional_edits` and `command` | Heme calls the resolver [while it answers the list](#editors-that-cannot-resolve-a-property) |
 | `item.set_data(data)` | `detail` and `documentation` | The item stays as offered. The resolver is not called for the list |
+| `item.resolve_with(data, .{})` | Nothing | The item is complete in every editor. It keeps no data and the resolver is never called |
+
+The last call decides. `set_data` after `resolve_with` withdraws the earlier promises. To compute the promises, pass them as one value, for example `.{ additional_edits: needs_import }`. Do not set `item.defers` yourself in a provider. Promises without data reject the list with `-32603` in every editor, and the message names `resolve_with`. If the resolver needs no key, pass any value, such as the label.
 
 `documentation` also covers `markdown`. In the resolver, `item.defers` holds the properties that this call can deliver, so check it before expensive work. Heme ignores the other promised properties and any text that was not promised.
 
@@ -50,6 +53,9 @@ Earlier versions let `set_data` defer every property.
 
 - If the resolver returns only `detail`, `documentation` or `markdown`, change nothing. If that text must also appear in an editor without lazy text, use `resolve_with`.
 - If it returns additional edits or a command, replace `item.set_data(data)` with `item.resolve_with(data, .{ additional_edits: true, command: true })` and name the text it returns too.
+- If you set `item.defers` directly, call `resolve_with` instead. Reading `item.defers` in the resolver does not change.
+- If you called `resolve_with(data, .{})` to defer text, use `set_data(data)`. An empty promise now defers nothing.
+- If you call `set_data` after `resolve_with` to change only the data, call `resolve_with` again with the same properties.
 - Remove `ctx.can_defer` checks that only chose between a deferred and an immediate value. They still work.
 
 ## Defer an action's edit or command
@@ -118,7 +124,8 @@ An editor that does not declare `resolveSupport` can resolve only `detail` and `
 - A promise without a registered `resolve_completion` also rejects the list, unless the item already has the value.
 - It checks for a cancellation before each item and then stops without a warning.
 - If the resolver returns `.Empty`, the item stays as offered.
-- If it returns an error, an invalid edit or command, or one that was not promised, that item stays as offered and the others are still sent. Heme logs one warning for the list with the count and the first reason.
+- If it returns `CONTENT_MODIFIED`, `REQUEST_CANCELLED` or `SERVER_CANCELLED`, Heme stops at once and answers the list request with that error, its message and its data. It logs no warning. If the editor has cancelled the request, the reply is always `-32800`.
+- If it returns any other error, an invalid edit or command, or one that was not promised, that item stays as offered and the others are still sent. Heme logs one warning for the list with the count and the first reason.
 
 This costs one resolver call for each such item, and again each time the editor asks for the list. For a long list or a slow resolver, defer only what the item needs, and set cheap values directly.
 
