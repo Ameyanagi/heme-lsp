@@ -1,0 +1,342 @@
+namespace heme
+
+priv const WATCHED_FILES_METHOD: str = "workspace/didChangeWatchedFiles"
+
+/// Negotiated editor support for dynamic workspace/didChangeWatchedFiles
+/// registrations. relative_pattern is true only when the editor advertises
+/// both dynamicRegistration and relativePatternSupport.
+@derive(Copy, Eq, Show)
+pub struct WatchedFilesSupport {
+    pub dynamic_registration: bool = false
+    pub relative_pattern: bool = false
+}
+
+pub fn Client.watched_files_support(client: Client) -> WatchedFilesSupport {
+    let dynamic_registration = client.supports_registration(WATCHED_FILES_METHOD)
+    WatchedFilesSupport {
+        dynamic_registration
+        relative_pattern: dynamic_registration && client.support.watched_files_relative_pattern
+    }
+}
+
+/// Bitmask of file system events for a FileSystemWatcher (LSP WatchKind:
+/// Create = 1, Change = 2, Delete = 4). At least one flag must be set.
+@derive(Copy, Eq, Show)
+pub struct WatchKind {
+    pub create: bool = false
+    pub change: bool = false
+    pub delete: bool = false
+}
+
+pub fn WatchKind.create() -> WatchKind { WatchKind { create: true } }
+pub fn WatchKind.change() -> WatchKind { WatchKind { change: true } }
+pub fn WatchKind.delete() -> WatchKind { WatchKind { delete: true } }
+pub fn WatchKind.all() -> WatchKind { WatchKind { create: true, change: true, delete: true } }
+
+/// Decode an LSP WatchKind bitmask (1..=7). Zero and unknown bits return None.
+pub fn WatchKind.from_bits(bits: u32) -> Option<WatchKind> {
+    if bits == 0 || bits > 7 { return .None }
+    .Some(WatchKind {
+        create: (bits & 1) != 0
+        change: (bits & 2) != 0
+        delete: (bits & 4) != 0
+    })
+}
+
+pub fn WatchKind.bits(kind: WatchKind) -> u32 {
+    let value: u32 = 0
+    if kind.create { value |= 1 }
+    if kind.change { value |= 2 }
+    if kind.delete { value |= 4 }
+    value
+}
+
+pub fn WatchKind.is_empty(kind: WatchKind) -> bool {
+    !kind.create && !kind.change && !kind.delete
+}
+
+pub fn WatchKind.union(a: WatchKind, b: WatchKind) -> WatchKind {
+    WatchKind {
+        create: a.create || b.create
+        change: a.change || b.change
+        delete: a.delete || b.delete
+    }
+}
+
+impl std.Json for WatchKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.bits(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> WatchKind fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> WatchKind fails { std.json.Bad } {
+        let start = at
+        let bits: u32 = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(kind) = WatchKind.from_bits(bits) else {
+            fail std.json.Bad { at: start, field: .None, expected: "WatchKind", found: .Number }
+        }
+        kind
+    }
+
+    fn absent() -> WatchKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "WatchKind", found: .Missing }
+    }
+}
+
+/// The base of a RelativePattern: either an absolute base URI or a WorkspaceFolder.
+pub enum RelativePatternBase {
+    Uri { uri: str }
+    Folder { folder: WorkspaceFolder }
+}
+
+impl Eq for RelativePatternBase {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Uri(x), .Uri(y)) => x == y,
+            (.Folder(x), .Folder(y)) => x.uri == y.uri && x.name == y.name,
+            _ => false,
+        }
+    }
+}
+
+impl Show for RelativePatternBase {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Uri(uri) => s.push("Uri($uri)"),
+            .Folder(folder) => s.push("Folder(${folder.name}:${folder.uri})"),
+        }
+    }
+}
+
+impl std.Json for RelativePatternBase {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Uri(uri) => std.Json.to_json(uri, mut out, mut at),
+            .Folder(folder) => std.Json.to_json(folder, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> RelativePatternBase fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> RelativePatternBase fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            let uri: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Uri(move uri)
+        }
+        let folder: WorkspaceFolder = std.Json.from_json_at(bytes, mut at, depth)?
+        .Folder(move folder)
+    }
+
+    fn absent() -> RelativePatternBase fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "RelativePatternBase", found: .Missing }
+    }
+}
+
+/// A glob pattern matched relatively to a workspace folder or base URI.
+@derive(Eq, Show, std.Json)
+pub struct RelativePattern {
+    @std.Json(rename: "baseUri") pub base_uri: RelativePatternBase
+    pub pattern: str
+}
+
+pub fn RelativePattern.from_uri(base_uri: str, pattern: str) -> RelativePattern {
+    RelativePattern { base_uri: .Uri(base_uri.clone()), pattern: pattern.clone() }
+}
+
+pub fn RelativePattern.from_folder(folder: WorkspaceFolder, pattern: str) -> RelativePattern {
+    RelativePattern { base_uri: .Folder(folder.clone()), pattern: pattern.clone() }
+}
+
+/// A glob pattern: either a plain pattern string or a base-anchored RelativePattern.
+@derive(Eq, Show)
+pub enum GlobPattern {
+    Pattern { pattern: str }
+    Relative { relative: RelativePattern }
+}
+
+pub fn GlobPattern.pattern(pattern: str) -> GlobPattern { .Pattern(pattern.clone()) }
+
+pub fn GlobPattern.relative_uri(base_uri: str, pattern: str) -> GlobPattern {
+    .Relative(RelativePattern.from_uri(base_uri, pattern))
+}
+
+pub fn GlobPattern.relative_folder(folder: WorkspaceFolder, pattern: str) -> GlobPattern {
+    .Relative(RelativePattern.from_folder(folder, pattern))
+}
+
+pub fn GlobPattern.is_relative(glob: GlobPattern) -> bool { glob is .Relative(_) }
+
+impl std.Json for GlobPattern {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Pattern(pattern) => std.Json.to_json(pattern, mut out, mut at),
+            .Relative(relative) => std.Json.to_json(relative, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> GlobPattern fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> GlobPattern fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            let pattern: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Pattern(move pattern)
+        }
+        let relative: RelativePattern = std.Json.from_json_at(bytes, mut at, depth)?
+        .Relative(move relative)
+    }
+
+    fn absent() -> GlobPattern fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "GlobPattern", found: .Missing }
+    }
+}
+
+/// One file system watcher in a workspace/didChangeWatchedFiles registration.
+/// Leaving kind as None omits it on the wire so the editor defaults to Create | Change | Delete (7).
+@derive(Eq, Show)
+pub struct FileSystemWatcher {
+    pub glob_pattern: GlobPattern
+    pub kind: Option<WatchKind> = .None
+}
+
+@derive(std.Json)
+priv struct WireFileSystemWatcher {
+    @std.Json(rename: "globPattern") glob_pattern: GlobPattern
+    @std.Json(omit_empty: true) kind: Option<WatchKind> = .None
+}
+
+impl std.Json for FileSystemWatcher {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(WireFileSystemWatcher { glob_pattern: x.glob_pattern.clone(), kind: x.kind }, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FileSystemWatcher fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FileSystemWatcher fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let wire: WireFileSystemWatcher = std.Json.from_json_at(bytes, mut at, depth)?
+        if wire.kind.is_none() && unique_member(std.json.Cursor.new(bytes[start..at]), "kind")?.is_some() {
+            fail std.json.Bad { at: start, field: .Some("kind"), expected: "WatchKind", found: .Null }
+        }
+        FileSystemWatcher { glob_pattern: move wire.glob_pattern, kind: wire.kind }
+    }
+
+    fn absent() -> FileSystemWatcher fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "FileSystemWatcher", found: .Missing }
+    }
+}
+
+pub fn FileSystemWatcher.glob(pattern: str) -> FileSystemWatcher {
+    FileSystemWatcher { glob_pattern: GlobPattern.pattern(pattern) }
+}
+
+pub fn FileSystemWatcher.relative_uri(base_uri: str, pattern: str) -> FileSystemWatcher {
+    FileSystemWatcher { glob_pattern: GlobPattern.relative_uri(base_uri, pattern) }
+}
+
+pub fn FileSystemWatcher.relative_folder(folder: WorkspaceFolder, pattern: str) -> FileSystemWatcher {
+    FileSystemWatcher { glob_pattern: GlobPattern.relative_folder(folder, pattern) }
+}
+
+pub fn FileSystemWatcher.with_kind(move watcher: FileSystemWatcher, kind: WatchKind) -> FileSystemWatcher {
+    watcher.kind = .Some(kind)
+    watcher
+}
+
+/// Registration options for workspace/didChangeWatchedFiles.
+@derive(Eq, Show, std.Json)
+pub struct DidChangeWatchedFilesRegistrationOptions {
+    pub watchers: Vec<FileSystemWatcher>
+}
+
+/// Build a typed workspace/didChangeWatchedFiles registration for batching
+/// with Client.register_capability. Save reg.unregistration() to remove it.
+pub fn Registration.watched_files(id: str, move watchers: Vec<FileSystemWatcher>) -> Registration {
+    let reg = Registration.new(id, WATCHED_FILES_METHOD)
+    reg.set_options(DidChangeWatchedFilesRegistrationOptions { watchers })
+    reg
+}
+
+/// Build a matching workspace/didChangeWatchedFiles unregistration for
+/// batching with Client.unregister_capability.
+pub fn Unregistration.watched_files(id: str) -> Unregistration {
+    Unregistration { id: id.clone(), method: WATCHED_FILES_METHOD }
+}
+
+priv fn has_json_member(raw: str, name: str) -> bool {
+    let cursor = std.json.Cursor.new(raw)
+    if !((cursor.kind() ?? std.json.Kind.Null) is .Object) { return false }
+    while (cursor.next_field() ?? .None) is .Some(member) {
+        if member.key_eq(name) { return true }
+    }
+    false
+}
+
+priv fn validate_watcher(watcher: FileSystemWatcher) fails { ClientError } {
+    match watcher.glob_pattern {
+        .Pattern(pattern) => {
+            if !action_label(pattern) { fail .InvalidParams }
+        },
+        .Relative(relative) => {
+            match relative.base_uri {
+                .Uri(uri) => if !project_uri(uri) { fail .InvalidParams },
+                .Folder(folder) => if !project_uri(folder.uri) { fail .InvalidParams },
+            }
+            if !action_label(relative.pattern) { fail .InvalidParams }
+        },
+    }
+    if watcher.kind is .Some(kind) && kind.is_empty() { fail .InvalidParams }
+}
+
+priv fn validate_watched_files_list(client: Client, watchers: Vec<FileSystemWatcher>) fails { ClientError } {
+    if watchers.is_empty() { fail .InvalidParams }
+    let needs_relative = false
+    for watcher in watchers {
+        validate_watcher(watcher)?
+        if watcher.glob_pattern.is_relative() { needs_relative = true }
+    }
+    if needs_relative {
+        require_client_support(client, client.watched_files_support().relative_pattern)?
+    }
+}
+
+priv fn validate_watched_files_options(client: Client, id: str, raw: str) fails { ClientError } {
+    if !action_label(id) { fail .InvalidParams }
+    let .Ok(options) = try std.json.Cursor.new(raw).decode<DidChangeWatchedFilesRegistrationOptions>() else {
+        fail .InvalidParams
+    }
+    validate_watched_files_list(client, options.watchers)?
+}
+
+/// Dynamically register file system watchers for workspace/didChangeWatchedFiles.
+/// Requires workspace.didChangeWatchedFiles.dynamicRegistration, and additionally
+/// workspace.didChangeWatchedFiles.relativePatternSupport if any watcher uses a RelativePattern.
+/// Registration does not install a server handler or start an OS watcher; handle
+/// incoming notifications through Handlers.project.did_change_watched_files.
+pub fn Client.register_watched_files(mut client: Client, id: str, move watchers: Vec<FileSystemWatcher>)
+    -> i64 fails { ClientError } {
+    require_client_support(client, client.supports_registration(WATCHED_FILES_METHOD))?
+    if !action_label(id) { fail .InvalidParams }
+    validate_watched_files_list(client, watchers)?
+    let reg = Registration.watched_files(id, move watchers)
+    client.send_request("client/registerCapability", RegistrationParams { registrations: [move reg] })?
+}
+
+/// Dynamically unregister a previous workspace/didChangeWatchedFiles registration.
+/// Requires workspace.didChangeWatchedFiles.dynamicRegistration.
+pub fn Client.unregister_watched_files(mut client: Client, id: str) -> i64 fails { ClientError } {
+    require_client_support(client, client.supports_registration(WATCHED_FILES_METHOD))?
+    if !action_label(id) { fail .InvalidParams }
+    let unreg = Unregistration.watched_files(id)
+    client.send_request("client/unregisterCapability", UnregistrationParams { unregistrations: [move unreg] })?
+}

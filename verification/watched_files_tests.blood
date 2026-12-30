@@ -1,0 +1,309 @@
+namespace conformance
+
+// Cross-product of dynamicRegistration and relativePatternSupport states
+// against every watched-files registration/unregistration path on the real
+// wire, plus WatchKind bitmasks and refusal reset.
+@derive(Copy, Eq, Show)
+priv enum WatchFlag { Absent, No, Yes, WrongType, Repeated }
+
+priv const WATCH_FLAGS: [WatchFlag; 5] = [.Absent, .No, .Yes, .WrongType, .Repeated]
+
+priv fn watch_flag_entry(name: str, flag: WatchFlag) -> str {
+    match flag {
+        .Absent => "",
+        .No => "\"$name\":false",
+        .Yes => "\"$name\":true",
+        .WrongType => "\"$name\":\"true\"",
+        .Repeated => "\"$name\":true,\"$name\":true",
+    }
+}
+
+priv fn watch_caps_json(dyn_flag: WatchFlag, rel_flag: WatchFlag, misplaced: bool, dup_container: bool) -> str {
+    let entries: Vec<str> = []
+    let d = watch_flag_entry("dynamicRegistration", dyn_flag)
+    if !d.is_empty() { entries.push(move d) }
+    let r = watch_flag_entry("relativePatternSupport", rel_flag)
+    if !r.is_empty() { entries.push(move r) }
+    let body = "{"
+    for i in 0..entries.len() {
+        if i > 0 { body.push(",") }
+        body.push(entries[i])
+    }
+    body.push("}")
+    let workspace = "\"didChangeWatchedFiles\":$body"
+    if dup_container { workspace.push(",\"didChangeWatched\\u0046iles\":$body") }
+    if misplaced {
+        workspace.push(",\"relativePatternSupport\":true,\"fileOperations\":{\"relativePatternSupport\":true}")
+    }
+    let text = if misplaced { r#","textDocument":{"filters":{"relativePatternSupport":true}}"# } else { "" }
+    "{\"workspace\":{$workspace}$text}"
+}
+
+@derive(Copy)
+priv struct WatchModelState {
+    support: heme.WatchedFilesSupport = heme.WatchedFilesSupport {}
+    glob_ok: bool = false
+    rel_uri_ok: bool = false
+    rel_folder_ok: bool = false
+    batch_glob_ok: bool = false
+    batch_rel_ok: bool = false
+    raw_ok: bool = false
+    unreg_ok: bool = false
+    bad_rejected: bool = false
+    expected_ids: i64 = 0
+}
+
+priv fn watch_err_tag(result: Result<i64, heme.ClientError>) -> str {
+    match result {
+        .Ok(id) => "ok:$id",
+        .Err(.Unsupported) => "unsupported",
+        .Err(.InvalidParams) => "invalid",
+        .Err(.NotReady) => "not_ready",
+        .Err(other) => "err:$other",
+    }
+}
+
+priv fn watch_probe_custom(mut state: WatchModelState, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    state.support = client.watched_files_support()
+    let folder = heme.WorkspaceFolder { uri: "file:///root", name: "root" }
+    let out: Vec<str> = []
+
+    // Invalid inputs must fail without consuming an ID once dynamicRegistration is enabled.
+    let bad_empty = try client.register_watched_files("bad-empty", move [])
+    let bad_kind = try client.register_watched_files("bad-kind", move [
+        heme.FileSystemWatcher.glob("*.blood").with_kind(heme.WatchKind {})
+    ])
+    let bad_uri = try client.register_watched_files("bad-uri", move [
+        heme.FileSystemWatcher.relative_uri("not a uri", "*.blood")
+    ])
+    let bad_id = try client.unregister_watched_files("  ")
+    out.push("bad_empty:${watch_err_tag(bad_empty)}")
+    out.push("bad_kind:${watch_err_tag(bad_kind)}")
+    out.push("bad_uri:${watch_err_tag(bad_uri)}")
+    out.push("bad_id:${watch_err_tag(bad_id)}")
+    state.bad_rejected = bad_empty.is_err() && bad_kind.is_err() && bad_uri.is_err() && bad_id.is_err()
+
+    let r_glob = try client.register_watched_files("w-glob", move [heme.FileSystemWatcher.glob("**/*.blood")])
+    state.glob_ok = r_glob.is_ok()
+    out.push("glob:${watch_err_tag(r_glob)}")
+
+    let r_uri = try client.register_watched_files("w-uri", move [
+        heme.FileSystemWatcher.relative_uri("file:///root", "**/*.blood").with_kind(heme.WatchKind.create())
+    ])
+    state.rel_uri_ok = r_uri.is_ok()
+    out.push("rel_uri:${watch_err_tag(r_uri)}")
+
+    let r_folder = try client.register_watched_files("w-folder", move [
+        heme.FileSystemWatcher.relative_folder(folder, "**/*.toml").with_kind(heme.WatchKind.change().union(heme.WatchKind.delete()))
+    ])
+    state.rel_folder_ok = r_folder.is_ok()
+    out.push("rel_folder:${watch_err_tag(r_folder)}")
+
+    let r_batch_glob = try client.register_capability(move [
+        heme.Registration.watched_files("w-bglob", move [heme.FileSystemWatcher.glob("*.lock").with_kind(heme.WatchKind.all())])
+    ])
+    state.batch_glob_ok = r_batch_glob.is_ok()
+    out.push("batch_glob:${watch_err_tag(r_batch_glob)}")
+
+    let r_batch_rel = try client.register_capability(move [
+        heme.Registration.watched_files("w-brel", move [heme.FileSystemWatcher.relative_uri("file:///root", "*.lock")])
+    ])
+    state.batch_rel_ok = r_batch_rel.is_ok()
+    out.push("batch_rel:${watch_err_tag(r_batch_rel)}")
+
+    let raw = heme.Registration.new("w-raw", "workspace/didChangeWatchedFiles")
+    raw.set_options(S2cProbe { n: 5 })
+    let r_raw = try client.register_capability(move [move raw])
+    state.raw_ok = r_raw.is_ok()
+    out.push("raw:${watch_err_tag(r_raw)}")
+
+    let r_unreg = try client.unregister_watched_files("w-glob")
+    state.unreg_ok = r_unreg.is_ok()
+    out.push("unreg:${watch_err_tag(r_unreg)}")
+
+    state.expected_ids = client.pending_count().to_i64()
+    heme.CustomReply.value(out)
+}
+
+priv fn watch_model_server() -> heme.Server<WatchModelState> fails { heme.CustomRouteError } {
+    let handlers = heme.Handlers<WatchModelState> {}
+    handlers.custom_request("watch/probe", watch_probe_custom)?
+    heme.Server.new(move WatchModelState {}, move handlers)
+}
+
+@tag("model")
+test "watched files capability matrix governs every registration and unregistration wire path" {
+    let reach = verify.ReachTracker.new()
+    for goal in [
+        "glob allowed with dynamicRegistration",
+        "glob denied without dynamicRegistration",
+        "glob denied on damaged dynamicRegistration",
+        "glob denied on duplicate container",
+        "relative allowed with both flags",
+        "relative denied without relativePatternSupport",
+        "relative denied on misplaced relativePatternSupport",
+        "relative denied on damaged relativePatternSupport",
+        "relative denied when dynamicRegistration absent or false",
+        "raw custom registration allowed with dynamicRegistration",
+        "raw custom registration denied without dynamicRegistration",
+        "unregistration allowed without relativePatternSupport",
+        "unregistration denied without dynamicRegistration",
+        "invalid params rejected without consuming an id",
+        "exact wire register and unregisterations spelling verified",
+    ] {
+        reach.expect(.Reachable, goal)
+    }
+    reach.expect(.Always, "no id consumed by rejected sends")
+    reach.expect(.Always, "capability flag matches wire admission")
+
+    // Test full 5x5 matrix (25 cells) across clean, misplaced, and duplicate-container variants.
+    for dyn_flag in WATCH_FLAGS {
+        for rel_flag in WATCH_FLAGS {
+            for mode in 0u64..3u64 {
+                let misplaced = mode == 1
+                let dup_container = mode == 2
+                let caps = watch_caps_json(dyn_flag, rel_flag, misplaced, dup_container)
+                let server = watch_model_server()?
+                let _ = server.handle(s2c_init_payload(caps))?
+                let _ = server.handle(s2c_initialized_payload())?
+                let frames = server.handle(s2c_custom_req(10, "watch/probe"))?
+
+                let expect_dyn = (dyn_flag is .Yes) && !dup_container
+                let expect_rel = expect_dyn && (rel_flag is .Yes)
+                let expected_requests: u64 = if expect_rel { 7 } else if expect_dyn { 4 } else { 0 }
+                assert frames.len() == expected_requests + 1
+                assert server.pending_client_requests() == expected_requests
+
+                let reply = s2c_expect_response(frames[expected_requests], 10)?
+                let tags = std.json.decode<Vec<str>>(reply.encode())?
+                let bad_expected = if expect_dyn { "invalid" } else { "unsupported" }
+                assert tags[0] == "bad_empty:$bad_expected"
+                assert tags[1] == "bad_kind:$bad_expected"
+                assert tags[2] == "bad_uri:$bad_expected"
+                assert tags[3] == "bad_id:$bad_expected"
+                if expect_dyn { reach.reachable("invalid params rejected without consuming an id") }
+
+                let next_id: i64 = 1
+                if expect_dyn {
+                    assert tags[4] == "glob:ok:$next_id"
+                    next_id += 1
+                    reach.reachable("glob allowed with dynamicRegistration")
+                } else {
+                    assert tags[4] == "glob:unsupported"
+                    if dup_container { reach.reachable("glob denied on duplicate container") }
+                    else if dyn_flag is .WrongType | .Repeated { reach.reachable("glob denied on damaged dynamicRegistration") }
+                    else { reach.reachable("glob denied without dynamicRegistration") }
+                }
+
+                if expect_rel {
+                    assert tags[5] == "rel_uri:ok:$next_id"
+                    next_id += 1
+                    assert tags[6] == "rel_folder:ok:$next_id"
+                    next_id += 1
+                    reach.reachable("relative allowed with both flags")
+                } else {
+                    assert tags[5] == "rel_uri:unsupported"
+                    assert tags[6] == "rel_folder:unsupported"
+                    if !expect_dyn && (rel_flag is .Yes) {
+                        reach.reachable("relative denied when dynamicRegistration absent or false")
+                    } else if expect_dyn {
+                        if misplaced && (rel_flag is .Absent | .No) {
+                            reach.reachable("relative denied on misplaced relativePatternSupport")
+                        } else if rel_flag is .WrongType | .Repeated {
+                            reach.reachable("relative denied on damaged relativePatternSupport")
+                        } else {
+                            reach.reachable("relative denied without relativePatternSupport")
+                        }
+                    }
+                }
+
+                if expect_dyn {
+                    assert tags[7] == "batch_glob:ok:$next_id"
+                    next_id += 1
+                } else {
+                    assert tags[7] == "batch_glob:unsupported"
+                }
+
+                if expect_rel {
+                    assert tags[8] == "batch_rel:ok:$next_id"
+                    next_id += 1
+                } else {
+                    assert tags[8] == "batch_rel:unsupported"
+                }
+
+                if expect_dyn {
+                    assert tags[9] == "raw:ok:$next_id"
+                    next_id += 1
+                    assert tags[10] == "unreg:ok:$next_id"
+                    next_id += 1
+                    reach.reachable("raw custom registration allowed with dynamicRegistration")
+                    if !expect_rel { reach.reachable("unregistration allowed without relativePatternSupport") }
+                } else {
+                    assert tags[9] == "raw:unsupported"
+                    assert tags[10] == "unreg:unsupported"
+                    reach.reachable("raw custom registration denied without dynamicRegistration")
+                    reach.reachable("unregistration denied without dynamicRegistration")
+                }
+
+                let _ = reach.always("no id consumed by rejected sends", next_id - 1 == expected_requests.to_i64())
+                let _ = reach.always("capability flag matches wire admission",
+                    (frames.len() - 1 == 7) == expect_rel &&
+                    (frames.len() - 1 >= 4) == expect_dyn)
+
+                // Verify exact wire shapes on every emitted frame.
+                for i in 0..expected_requests {
+                    let is_unreg = i + 1 == expected_requests
+                    let method = if is_unreg { "client/unregisterCapability" } else { "client/registerCapability" }
+                    let params = s2c_expect_request(frames[i], (i + 1).to_i64(), method, true)?
+                    if is_unreg {
+                        assert !s2c_has(params, "unregistrations")
+                        assert s2c_str(params, "unregisterations.0.id") == .Some("w-glob")
+                        assert s2c_str(params, "unregisterations.0.method") == .Some("workspace/didChangeWatchedFiles")
+                        reach.reachable("exact wire register and unregisterations spelling verified")
+                    } else {
+                        assert s2c_str(params, "registrations.0.method") == .Some("workspace/didChangeWatchedFiles")
+                    }
+                }
+            }
+        }
+    }
+
+    assert reach.sites_len() == 17
+    reach.assert_all()
+}
+
+@tag("model")
+test "WatchKind bitmasks and omitted kind encode cleanly across every valid combination" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Reachable, "omitted kind")
+    for bits in 1u32..=7u32 { reach.expect(.Reachable, "kind $bits") }
+
+    let handlers = heme.Handlers<WatchModelState> {}
+    handlers.custom_request("watch/kinds", { mut _s, _w, _p, mut client =>
+        let watchers: Vec<heme.FileSystemWatcher> = [heme.FileSystemWatcher.glob("default/*.blood")]
+        for bits in 1u32..=7u32 {
+            if heme.WatchKind.from_bits(bits) is .Some(kind) {
+                watchers.push(heme.FileSystemWatcher.glob("k$bits/*.blood").with_kind(kind))
+            }
+        }
+        let id = client.register_watched_files("all-kinds", move watchers) ?? 0
+        heme.CustomReply.value(id)
+    })?
+    let server = heme.Server.new(move WatchModelState {}, move handlers)
+    let _ = server.handle(s2c_init_payload(watch_caps_json(.Yes, .Yes, false, false)))?
+    let _ = server.handle(s2c_initialized_payload())?
+    let frames = server.handle(s2c_custom_req(20, "watch/kinds"))?
+    assert frames.len() == 2
+    let params = s2c_expect_request(frames[0], 1, "client/registerCapability", true)?
+    let watchers = s2c_at(params, "registrations.0.registerOptions.watchers").get()?
+    assert watchers.len() == 8
+    assert !s2c_has(params, "registrations.0.registerOptions.watchers.0.kind")
+    reach.reachable("omitted kind")
+    for bits in 1u32..=7u32 {
+        assert s2c_i64(params, "registrations.0.registerOptions.watchers.$bits.kind") == .Some(bits.to_i64())
+        reach.reachable("kind $bits")
+    }
+    assert reach.sites_len() == 8
+    reach.assert_all()
+}

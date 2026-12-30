@@ -1,0 +1,482 @@
+namespace heme
+
+priv const WATCHED_FULL_CAPS: str = r#"{
+    "workspace":{
+        "configuration":true,
+        "didChangeConfiguration":{"dynamicRegistration":true},
+        "didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true}
+    }
+}"#
+
+priv const WATCHED_GLOB_ONLY_CAPS: str = r#"{
+    "workspace":{
+        "didChangeConfiguration":{"dynamicRegistration":true},
+        "didChangeWatchedFiles":{"dynamicRegistration":true}
+    }
+}"#
+
+priv struct WatchedRawJson {
+    raw: str
+}
+
+impl std.Json for WatchedRawJson {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, x.raw)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> WatchedRawJson fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> WatchedRawJson fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let .Ok(raw) = try std.text.from_utf8_slice(bytes[start..at]) else {
+            fail std.json.Bad { at: start, field: .None, expected: "UTF-8", found: .Str }
+        }
+        WatchedRawJson { raw }
+    }
+
+    fn absent() -> WatchedRawJson fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "WatchedRawJson", found: .Missing }
+    }
+}
+
+test "WatchKind bitmasks round-trip all 7 valid combinations and reject 0 or out-of-range values" {
+    assert WatchKind.create() == WatchKind { create: true } && WatchKind.create().bits() == 1
+    assert WatchKind.change() == WatchKind { change: true } && WatchKind.change().bits() == 2
+    assert WatchKind.delete() == WatchKind { delete: true } && WatchKind.delete().bits() == 4
+    assert WatchKind.all() == WatchKind { create: true, change: true, delete: true } && WatchKind.all().bits() == 7
+    assert WatchKind.create().union(WatchKind.delete()) == WatchKind { create: true, delete: true }
+    assert (WatchKind {}).is_empty() && (WatchKind {}).bits() == 0
+    assert WatchKind.from_bits(0).is_none() && WatchKind.from_bits(8).is_none() && WatchKind.from_bits(255).is_none()
+    for bits in 1u32..=7u32 {
+        let kind = WatchKind.from_bits(bits).get()?
+        assert !kind.is_empty() && kind.bits() == bits
+        assert std.json.encode(kind) == "$bits"
+        assert std.json.Cursor.new("$bits").decode<WatchKind>()? == kind
+    }
+    for invalid in ["0", "8", "-1", "1.5", r#""1""#, "true", "null", "[]", "{}"] {
+        assert (try std.json.Cursor.new(invalid).decode<WatchKind>()).is_err()
+    }
+}
+
+test "FileSystemWatcher, GlobPattern and RelativePattern match LSP 3.18 wire format" {
+    let plain = FileSystemWatcher.glob("**/*.blood")
+    assert !plain.glob_pattern.is_relative() && plain.kind.is_none()
+    let plain_json = std.json.encode(plain)
+    assert plain_json == r#"{"globPattern":"**/*.blood"}"#
+    assert std.json.Cursor.new(plain_json).decode<FileSystemWatcher>()? == plain
+
+    let by_uri = FileSystemWatcher.relative_uri("file:///workspace", "**/*.{ts,js}")
+        .with_kind(WatchKind.create().union(WatchKind.change()))
+    assert by_uri.glob_pattern.is_relative() && by_uri.kind == .Some(WatchKind { create: true, change: true })
+    let uri_json = std.json.encode(by_uri)
+    let uri_cursor = std.json.Cursor.new(uri_json)
+    assert uri_cursor.field("globPattern")?.field("baseUri")?.as_str()? == "file:///workspace"
+    assert uri_cursor.field("globPattern")?.field("pattern")?.as_str()? == "**/*.{ts,js}"
+    assert uri_cursor.field("kind")?.as_u64()? == 3
+    assert uri_cursor.decode<FileSystemWatcher>()? == by_uri
+
+    let folder = WorkspaceFolder { uri: "file:///work/%E6%9C%AC", name: "本" }
+    let by_folder = FileSystemWatcher.relative_folder(folder, "src/**/*.blood").with_kind(WatchKind.delete())
+    let folder_json = std.json.encode(by_folder)
+    let folder_cursor = std.json.Cursor.new(folder_json)
+    let base = folder_cursor.field("globPattern")?.field("baseUri")?
+    assert base.field("uri")?.as_str()? == "file:///work/%E6%9C%AC"
+    assert base.field("name")?.as_str()? == "本"
+    assert folder_cursor.field("globPattern")?.field("pattern")?.as_str()? == "src/**/*.blood"
+    assert folder_cursor.field("kind")?.as_u64()? == 4
+    assert folder_cursor.decode<FileSystemWatcher>()? == by_folder
+
+    let opts = DidChangeWatchedFilesRegistrationOptions { watchers: [move plain, move by_uri, move by_folder] }
+    let decoded = std.json.Cursor.new(std.json.encode(opts)).decode<DidChangeWatchedFilesRegistrationOptions>()?
+    assert decoded == opts
+
+    for invalid in [
+        "{}",
+        r#"{"globPattern":42}"#,
+        r#"{"globPattern":null}"#,
+        r#"{"globPattern":{"pattern":"*.rs"}}"#,
+        r#"{"globPattern":{"baseUri":123,"pattern":"*.rs"}}"#,
+        r#"{"globPattern":{"baseUri":{"uri":"file:///a"},"pattern":"*.rs"}}"#,
+        r#"{"globPattern":"*.rs","kind":null}"#,
+        r#"{"globPattern":"*.rs","kind":0}"#,
+        r#"{"globPattern":"*.rs","kind":8}"#,
+        r#"{"globPattern":"*.rs","globPattern":"*.ts"}"#,
+        r#"{"globPattern":"*.rs","kind":1,"kind":2}"#,
+    ] {
+        assert (try std.json.Cursor.new(invalid).decode<FileSystemWatcher>()).is_err()
+    }
+}
+
+test "watched files capabilities require exact flags, ignore misplaced ones and reject duplicates" {
+    let full = editor_server(WATCHED_FULL_CAPS)?
+    assert full.client.watched_files_support() == WatchedFilesSupport { dynamic_registration: true, relative_pattern: true }
+    assert full.client.support().watched_files_relative_pattern
+
+    let glob_only = editor_server(WATCHED_GLOB_ONLY_CAPS)?
+    assert glob_only.client.watched_files_support() == WatchedFilesSupport { dynamic_registration: true, relative_pattern: false }
+    assert !glob_only.client.support().watched_files_relative_pattern
+
+    // relativePatternSupport without dynamicRegistration cannot authorize either flag.
+    for no_dyn in [
+        "{}",
+        r#"{"workspace":{"didChangeWatchedFiles":{}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":null}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":true}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":false,"relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":"true","relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"dynamicRegistration":true,"relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"dynamic\u0052egistration":false,"relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true},"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true},"didChangeWatched\u0046iles":{"dynamicRegistration":false}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true}},"workspace":{}}"#,
+    ] {
+        let s = editor_server(no_dyn)?
+        assert s.client.watched_files_support() == WatchedFilesSupport {}
+        assert !s.client.supports_registration("workspace/didChangeWatchedFiles")
+        assert !s.client.support().watched_files_relative_pattern
+    }
+
+    // Malformed, duplicate or misplaced relativePatternSupport leaves dynamicRegistration intact.
+    for no_rel in [
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":false}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":null}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":1}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":"true"}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true,"relativePatternSupport":true}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true,"relativePatternSupport":true,"relativePattern\u0053upport":false}}}"#,
+        r#"{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true},"relativePatternSupport":true,"fileOperations":{"relativePatternSupport":true}},"textDocument":{"filters":{"relativePatternSupport":true}}}"#,
+    ] {
+        let s = editor_server(no_rel)?
+        assert s.client.watched_files_support() == WatchedFilesSupport { dynamic_registration: true, relative_pattern: false }
+        assert !s.client.support().watched_files_relative_pattern
+    }
+
+    // Damaged didChangeWatchedFiles never disables sibling workspace features.
+    let sibling = editor_server(r#"{"workspace":{"configuration":true,"didChangeWatchedFiles":true,"didChangeConfiguration":{"dynamicRegistration":true}}}"#)?
+    assert sibling.client.support().configuration
+    assert sibling.client.supports_registration("workspace/didChangeConfiguration")
+    assert sibling.client.watched_files_support() == WatchedFilesSupport {}
+}
+
+test "client register_watched_files and unregister_watched_files emit exact LSP wire frames" {
+    let s = editor_server(WATCHED_FULL_CAPS)?
+    let folder = WorkspaceFolder { uri: "file:///workspace", name: "app" }
+    let watchers: Vec<FileSystemWatcher> = [
+        FileSystemWatcher.glob("**/*.blood"),
+        FileSystemWatcher.relative_uri("file:///workspace/sub", "*.toml").with_kind(WatchKind.change()),
+        FileSystemWatcher.relative_folder(folder, "**/*.lock").with_kind(WatchKind.create().union(WatchKind.delete())),
+    ]
+    assert s.client.register_watched_files("watch-main", move watchers)? == 1
+    assert s.client.unregister_watched_files("watch-main")? == 2
+    assert s.pending_client_requests() == 2
+
+    let out = drain_client(mut s.client)?
+    assert out.len() == 2
+
+    let reg_call = std.json.Cursor.new(out[0])
+    assert reg_call.field("jsonrpc")?.as_str()? == "2.0"
+    assert reg_call.field("id")?.as_i64()? == 1
+    assert reg_call.field("method")?.as_str()? == "client/registerCapability"
+    let reg_params = reg_call.field("params")?
+    let reg_entry = reg_params.field("registrations")?.index(0)?
+    assert reg_entry.field("id")?.as_str()? == "watch-main"
+    assert reg_entry.field("method")?.as_str()? == "workspace/didChangeWatchedFiles"
+    let wire_watchers = reg_entry.field("registerOptions")?.field("watchers")?
+    assert wire_watchers.index(0)?.field("globPattern")?.as_str()? == "**/*.blood"
+    assert wire_watchers.index(0)?.get_field("kind")?.is_none()
+    assert wire_watchers.index(1)?.field("globPattern")?.field("baseUri")?.as_str()? == "file:///workspace/sub"
+    assert wire_watchers.index(1)?.field("globPattern")?.field("pattern")?.as_str()? == "*.toml"
+    assert wire_watchers.index(1)?.field("kind")?.as_u64()? == 2
+    assert wire_watchers.index(2)?.field("globPattern")?.field("baseUri")?.field("uri")?.as_str()? == "file:///workspace"
+    assert wire_watchers.index(2)?.field("globPattern")?.field("baseUri")?.field("name")?.as_str()? == "app"
+    assert wire_watchers.index(2)?.field("globPattern")?.field("pattern")?.as_str()? == "**/*.lock"
+    assert wire_watchers.index(2)?.field("kind")?.as_u64()? == 5
+    // Typed round-trip through RegistrationParams.
+    let decoded_reg = reg_params.decode<RegistrationParams>()?
+    assert decoded_reg.registrations.len() == 1
+    let decoded_opts = decoded_reg.registrations[0].options<DidChangeWatchedFilesRegistrationOptions>()?.get()?
+    assert decoded_opts.watchers.len() == 3
+
+    let unreg_call = std.json.Cursor.new(out[1])
+    assert unreg_call.field("jsonrpc")?.as_str()? == "2.0"
+    assert unreg_call.field("id")?.as_i64()? == 2
+    assert unreg_call.field("method")?.as_str()? == "client/unregisterCapability"
+    let unreg_params = unreg_call.field("params")?
+    assert unreg_params.get_field("unregistrations")?.is_none()
+    let unreg_entry = unreg_params.field("unregisterations")?.index(0)?
+    assert unreg_entry.field("id")?.as_str()? == "watch-main"
+    assert unreg_entry.field("method")?.as_str()? == "workspace/didChangeWatchedFiles"
+    let decoded_unreg = unreg_params.decode<UnregistrationParams>()?
+    assert decoded_unreg.unregistrations == [Unregistration.watched_files("watch-main")]
+
+    assert s.handle(client_result(1, "null"))?.is_empty()
+    assert s.handle(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32803,"message":"Cannot unwatch"}}"#)?.is_empty()
+    assert s.service.replies.len() == 2
+    assert s.service.replies[0].method == "client/registerCapability" && s.service.replies[0].is_null()
+    assert s.service.replies[1].method == "client/unregisterCapability"
+    assert s.service.replies[1].error is .Some(err) && err.code == -32803
+    assert s.pending_client_requests() == 0
+}
+
+test "watched files capability checks, validation and atomicity never consume ids on failure" {
+    // 1. Without dynamicRegistration, all watched-files registration/unregistration calls fail Unsupported.
+    let bare = editor_server("{}")?
+    assert (try bare.client.register_watched_files("w", move [FileSystemWatcher.glob("**/*.blood")])) is .Err(.Unsupported)
+    assert (try bare.client.unregister_watched_files("w")) is .Err(.Unsupported)
+    assert (try bare.client.register_capability(move [Registration.watched_files("w", move [FileSystemWatcher.glob("*.rs")])])) is .Err(.Unsupported)
+    assert bare.pending_client_requests() == 0 && bare.client.messages.is_empty()
+
+    // 2. With dynamicRegistration only, glob works and unregister works, but relative patterns fail Unsupported.
+    let glob_only = editor_server(WATCHED_GLOB_ONLY_CAPS)?
+    let folder = WorkspaceFolder { uri: "file:///root", name: "root" }
+    assert (try glob_only.client.register_watched_files("rel-uri", move [
+        FileSystemWatcher.relative_uri("file:///root", "**/*.blood")
+    ])) is .Err(.Unsupported)
+    assert (try glob_only.client.register_watched_files("rel-folder", move [
+        FileSystemWatcher.relative_folder(folder, "**/*.blood")
+    ])) is .Err(.Unsupported)
+    // Mixed list with one glob and one relative watcher must fail atomically.
+    assert (try glob_only.client.register_watched_files("mixed", move [
+        FileSystemWatcher.glob("**/*.blood"),
+        FileSystemWatcher.relative_uri("file:///root", "*.toml"),
+    ])) is .Err(.Unsupported)
+    // Batch register_capability with another valid registration + relative watched-files fails atomically.
+    assert (try glob_only.client.register_capability(move [
+        Registration.new("cfg", "workspace/didChangeConfiguration"),
+        Registration.watched_files("rel-batch", move [FileSystemWatcher.relative_uri("file:///root", "*.toml")]),
+    ])) is .Err(.Unsupported)
+    // Manual Registration.new + set_options(DidChangeWatchedFilesRegistrationOptions) also enforces relativePatternSupport.
+    let manual_rel = Registration.new("manual-rel", "workspace/didChangeWatchedFiles")
+    manual_rel.set_options(DidChangeWatchedFilesRegistrationOptions {
+        watchers: [FileSystemWatcher.relative_uri("file:///root", "*.toml")]
+    })
+    assert (try glob_only.client.register_capability(move [move manual_rel])) is .Err(.Unsupported)
+    // No ID consumed so far: first successful call gets ID 1!
+    assert glob_only.pending_client_requests() == 0 && glob_only.client.messages.is_empty()
+    assert glob_only.client.register_watched_files("glob-ok", move [FileSystemWatcher.glob("**/*.blood")])? == 1
+    assert glob_only.client.unregister_watched_files("glob-ok")? == 2
+
+    // 3. Full support: invalid IDs, empty watchers, bad globs, bad base URIs, empty WatchKind fail InvalidParams.
+    let full = editor_server(WATCHED_FULL_CAPS)?
+    for bad_id in ["", "   ", "watch\n1", "watch\t1", "watch\0"] {
+        assert (try full.client.register_watched_files(bad_id, move [FileSystemWatcher.glob("**/*.blood")])) is .Err(.InvalidParams)
+        assert (try full.client.unregister_watched_files(bad_id)) is .Err(.InvalidParams)
+        assert (try full.client.register_capability(move [Registration.watched_files(bad_id, move [FileSystemWatcher.glob("*.rs")])])) is .Err(.InvalidParams)
+    }
+    assert (try full.client.register_watched_files("empty", move [])) is .Err(.InvalidParams)
+    assert (try full.client.register_capability(move [Registration.watched_files("empty", move [])])) is .Err(.InvalidParams)
+    for bad_glob in ["", "   ", "**/*.rs\n", "a\tb", "a\0b"] {
+        assert (try full.client.register_watched_files("g", move [FileSystemWatcher.glob(bad_glob)])) is .Err(.InvalidParams)
+        assert (try full.client.register_watched_files("r", move [FileSystemWatcher.relative_uri("file:///root", bad_glob)])) is .Err(.InvalidParams)
+        assert (try full.client.register_watched_files("f", move [FileSystemWatcher.relative_folder(folder, bad_glob)])) is .Err(.InvalidParams)
+    }
+    for bad_uri in ["", "relative/path", "/abs/path", "1bad:root", "file:///with space", "file:///a\nb"] {
+        assert (try full.client.register_watched_files("u", move [FileSystemWatcher.relative_uri(bad_uri, "*.rs")])) is .Err(.InvalidParams)
+        let bad_folder = WorkspaceFolder { uri: bad_uri.clone(), name: "bad" }
+        assert (try full.client.register_watched_files("f", move [FileSystemWatcher.relative_folder(bad_folder, "*.rs")])) is .Err(.InvalidParams)
+    }
+    assert (try full.client.register_watched_files("k0", move [FileSystemWatcher.glob("*.rs").with_kind(WatchKind {})])) is .Err(.InvalidParams)
+    assert (try full.client.register_capability(move [
+        Registration.watched_files("k0", move [FileSystemWatcher.glob("*.rs").with_kind(WatchKind {})])
+    ])) is .Err(.InvalidParams)
+    // Structural validation catches invalid watchers even when paired with a relative watcher on a glob-only client.
+    assert (try glob_only.client.register_watched_files("bad-mix", move [
+        FileSystemWatcher.relative_uri("file:///root", "*.rs"),
+        FileSystemWatcher.glob("*.rs").with_kind(WatchKind {}),
+    ])) is .Err(.InvalidParams)
+
+    // Raw malformed watchers JSON (including escaped key and null kind) is rejected on workspace/didChangeWatchedFiles.
+    for raw_bad in [
+        r#"{"watchers":[]}"#,
+        r#"{"watch\u0065rs":[]}"#,
+        r#"{"watchers":null}"#,
+        r#"{"watchers":"bad"}"#,
+        r#"{"watchers":[{"globPattern":"*.rs","kind":null}]}"#,
+        r#"{"watchers":[{"globPattern":"*.rs","kind":0}]}"#,
+        r#"{"watchers":[{"globPattern":"*.rs","kind":8}]}"#,
+        r#"{"watchers":[{"globPattern":"*.rs"}],"watchers":[]}"#,
+    ] {
+        let reg = Registration.new("raw-bad", "workspace/didChangeWatchedFiles")
+        reg.set_options(WatchedRawJson { raw: raw_bad.clone() })
+        assert (try full.client.register_capability(move [move reg])) is .Err(.InvalidParams)
+    }
+
+    assert full.pending_client_requests() == 0 && full.client.messages.is_empty()
+    assert full.client.register_watched_files("first-valid", move [FileSystemWatcher.glob("*.blood")])? == 1
+}
+
+test "typed watched files registration batches cleanly and keeps custom raw uses working" {
+    let s = editor_server(WATCHED_FULL_CAPS)?
+    let typed = Registration.watched_files("watch-typed", move [
+        FileSystemWatcher.glob("**/*.blood"),
+        FileSystemWatcher.relative_uri("file:///root", "package.blood").with_kind(WatchKind.change()),
+    ])
+    let undo_typed = typed.unregistration()
+    assert undo_typed == Unregistration.watched_files("watch-typed")
+
+    let custom_opts = Registration.new("watch-custom", "workspace/didChangeWatchedFiles")
+    custom_opts.set_options(ClientProbe { n: 99 })
+    let custom_empty = Registration.new("watch-empty", "workspace/didChangeWatchedFiles")
+    let cfg = Registration.new("cfg-1", "workspace/didChangeConfiguration")
+
+    assert s.client.register_capability(move [move typed, move custom_opts, move custom_empty, move cfg])? == 1
+    assert s.client.unregister_capability(move [move undo_typed, Unregistration.watched_files("watch-custom")])? == 2
+
+    let out = drain_client(mut s.client)?
+    assert out.len() == 2
+    let regs = std.json.Cursor.new(out[0]).field("params")?.decode<RegistrationParams>()?.registrations
+    assert regs.len() == 4
+    assert regs[0].options<DidChangeWatchedFilesRegistrationOptions>()?.get()?.watchers.len() == 2
+    assert regs[1].options<ClientProbe>()?.get()?.n == 99
+    assert regs[2].options<ClientProbe>()?.is_none()
+    assert regs[3].method == "workspace/didChangeConfiguration"
+
+    let unregs = std.json.Cursor.new(out[1]).field("params")?.decode<UnregistrationParams>()?.unregistrations
+    assert unregs == [Unregistration.watched_files("watch-typed"), Unregistration.watched_files("watch-custom")]
+}
+
+@derive(Copy)
+priv struct InitWatchProbe {
+    support_in_init: WatchedFilesSupport = WatchedFilesSupport {}
+    reg_in_init: Option<ClientError> = .None
+    unreg_in_init: Option<ClientError> = .None
+    refuse_first: bool = true
+    attempts: u64 = 0
+}
+
+priv fn init_watch_hook(mut s: InitWatchProbe, _w: Workspace, mut _reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    s.attempts += 1
+    s.support_in_init = client.watched_files_support()
+    if (try client.register_watched_files("early", move [FileSystemWatcher.glob("*.blood")])) is .Err(err) {
+        s.reg_in_init = .Some(err)
+    }
+    if (try client.unregister_watched_files("early")) is .Err(err) {
+        s.unreg_in_init = .Some(err)
+    }
+    if s.refuse_first && s.attempts == 1 {
+        return .Err(InitializeError { message: "Refused" })
+    }
+    .Ok(())
+}
+
+test "watched files registration respects lifecycle phases and resets on refused initialize" {
+    let s = Server.new(move InitWatchProbe {}, initialize: .Some(init_watch_hook))
+    // Before initialize (Closed).
+    assert (try s.client.register_watched_files("pre", move [FileSystemWatcher.glob("*.blood")])) is .Err(.NotReady)
+    assert (try s.client.unregister_watched_files("pre")) is .Err(.NotReady)
+
+    // First initialize has full capabilities, sees them in hook, refuses registration during Initializing, then fails.
+    let _ = s.handle(INIT.replace("{}", WATCHED_FULL_CAPS))?
+    assert s.service.support_in_init == WatchedFilesSupport { dynamic_registration: true, relative_pattern: true }
+    assert s.service.reg_in_init == .Some(.NotReady)
+    assert s.service.unreg_in_init == .Some(.NotReady)
+    // Abandoned initialize resets both watched-files flags completely.
+    assert s.client.watched_files_support() == WatchedFilesSupport {}
+    assert !s.client.support().watched_files_relative_pattern
+
+    // Second initialize has no capabilities and must not inherit relativePatternSupport from the refused attempt.
+    let _ = s.handle(INIT)?
+    assert s.service.support_in_init == WatchedFilesSupport {}
+    let _ = s.handle(READY)?
+    assert (try s.client.register_watched_files("post", move [FileSystemWatcher.glob("*.blood")])) is .Err(.Unsupported)
+
+    // After shutdown, registration and unregistration fail with NotReady.
+    let live = editor_server(WATCHED_FULL_CAPS)?
+    let _ = live.handle(STOP)?
+    assert (try live.client.register_watched_files("after-stop", move [FileSystemWatcher.glob("*.blood")])) is .Err(.NotReady)
+    assert (try live.client.unregister_watched_files("after-stop")) is .Err(.NotReady)
+}
+
+@derive(Copy, std.Json)
+priv struct WatchedCapsPatch {
+    @std.Json(rename: "dynamicRegistration") dynamic_registration: bool = true
+    @std.Json(rename: "relativePatternSupport") relative_pattern_support: bool = true
+}
+
+@derive(Copy, std.Json)
+priv struct WorkspaceWatchedPatch {
+    @std.Json(rename: "didChangeWatchedFiles") did_change_watched_files: WatchedCapsPatch = WatchedCapsPatch {}
+}
+
+priv struct WatchedService {
+    reg_id: Option<i64> = .None
+    unreg_id: Option<i64> = .None
+    registered: bool = false
+    events: Vec<str> = []
+}
+
+priv fn watched_on_ready(mut s: WatchedService, workspace: Workspace, mut client: Client) {
+    let support = client.watched_files_support()
+    if !support.dynamic_registration { return }
+    let watchers: Vec<FileSystemWatcher> = []
+    if support.relative_pattern && workspace.settings.workspace_folders() is .Some(folders) && !folders.is_empty() {
+        watchers.push(FileSystemWatcher.relative_folder(folders[0], "**/*.blood").with_kind(WatchKind.all()))
+    } else {
+        watchers.push(FileSystemWatcher.glob("**/*.blood"))
+    }
+    if (try client.register_watched_files("watch-blood", move watchers)) is .Ok(id) {
+        s.reg_id = .Some(id)
+    }
+}
+
+priv fn watched_on_reply(mut s: WatchedService, _w: Workspace, reply: ClientResponse, mut _client: Client) {
+    if s.reg_id == .Some(reply.id) && reply.is_null() { s.registered = true }
+    if s.unreg_id == .Some(reply.id) && reply.is_null() { s.registered = false }
+}
+
+priv fn watched_on_files(mut s: WatchedService, _w: Workspace, params: DidChangeWatchedFilesParams, mut client: Client) {
+    for change in params.changes {
+        s.events.push("${change.kind}:${change.uri}")
+    }
+    if s.registered && s.unreg_id.is_none() {
+        if (try client.unregister_watched_files("watch-blood")) is .Ok(id) {
+            s.unreg_id = .Some(id)
+        }
+    }
+}
+
+test "typed TestClient drives watched files registration, events and unregistration end-to-end" {
+    let handlers = Handlers<WatchedService> {
+        initialized: .Some(watched_on_ready)
+        response: .Some(watched_on_reply)
+        project: ProjectHandlers { did_change_watched_files: .Some(watched_on_files) }
+    }
+    let opts = TestOptions {
+        profile: .Modern
+        folders: .Some([WorkspaceFolder { uri: "file:///repo", name: "repo" }])
+    }
+    opts.patch_capability_group(.Workspace, WorkspaceWatchedPatch {})?
+    let editor = TestClient.with_options(Server.new(move WatchedService {}, move handlers), move opts)?
+
+    assert editor.messages().len() == 1
+    assert editor.messages()[0].method == "client/registerCapability"
+    let reg_id = editor.messages()[0].id.get()?
+    let reg_params = editor.messages()[0].params<RegistrationParams>()?
+    assert reg_params.registrations.len() == 1 && reg_params.registrations[0].id == "watch-blood"
+    let watch_opts = reg_params.registrations[0].options<DidChangeWatchedFilesRegistrationOptions>()?.get()?
+    assert watch_opts.watchers == [
+        FileSystemWatcher.relative_folder(WorkspaceFolder { uri: "file:///repo", name: "repo" }, "**/*.blood")
+            .with_kind(WatchKind.all())
+    ]
+
+    editor.respond_null(reg_id)?
+    assert editor.state().registered
+
+    editor.did_change_watched_files(DidChangeWatchedFilesParams {
+        changes: [FileEvent { uri: "file:///repo/main.blood", kind: .Changed }]
+    })?
+    assert editor.state().events == ["FileChangeType.Changed:file:///repo/main.blood"]
+    assert editor.messages().len() == 1 && editor.messages()[0].method == "client/unregisterCapability"
+    let unreg_id = editor.messages()[0].id.get()?
+    let unreg_params = editor.messages()[0].params<UnregistrationParams>()?
+    assert unreg_params.unregistrations == [Unregistration.watched_files("watch-blood")]
+
+    editor.respond_null(unreg_id)?
+    assert !editor.state().registered
+    editor.shutdown()?
+}

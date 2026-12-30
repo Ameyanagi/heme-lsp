@@ -75,6 +75,7 @@ priv fn hover(mut _state: Notes, ctx: heme.Context, at: heme.Position, mut clien
 | `apply_edit(workspace, move edit)` | `workspace.applyEdit` and `workspace.workspaceEdit.documentChanges` | `edit_result()?` has `applied`, optional `failure_reason` and optional `failed_change` |
 | `show_message_request(level, message, move actions)` | Basic prompts are always available | `selected_action()?` returns the selected `MessageActionItem` or `.None` for dismissal |
 | `show_document(params)` | `window.showDocument.support` | `document_shown()?` returns a boolean |
+| [`register_watched_files(id, move watchers)` and `unregister_watched_files(id)`](watched-files.md) | `watched_files_support()` | `is_null()` |
 | `register_capability(move registrations)` and `unregister_capability(move unregistrations)` | `supports_registration(method)` for each item | `is_null()` |
 | `create_work_done_progress(token)` | `window.workDoneProgress` | `is_null()` and `progress_token` |
 | `code_lens_refresh()`, `semantic_tokens_refresh()`, `inline_value_refresh()`, `inlay_hint_refresh()`, `workspace_diagnostic_refresh()` | `refreshSupport` under `workspace.codeLens`, `semanticTokens`, `inlineValue`, `inlayHint` or `diagnostics` respectively | `is_null()` |
