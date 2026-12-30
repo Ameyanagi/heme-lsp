@@ -61,6 +61,8 @@ The connection keeps the editor's initialization metadata, including its preferr
 
 ## Document contract
 
+For `didOpen`, one forward pass reads the parameters and records the offsets of the encoded text. The session records the editor's claim on the path before checking language and notebook ownership. It decodes the text only when accepting a snapshot. A malformed open gets a separate pass to recover its target, so an unreadable buffer still blocks edits to the file on disk. The [opening model](../verification/open_fields_tests.blood) checks this rule in all 24 field orders.
+
 When `Handlers.language_ids` is nonempty, only a matching `didOpen` creates a snapshot or a recovery watermark. Excluded documents cannot trigger analysis, become edit targets or produce a diagnostic clear on close. The editor supplies the language ID for both saved and unsaved text. It should send a close followed by a new open on a mode change.
 
 A snapshot retains URI, language ID, version, encoding and exact text including line endings. Byte offsets are internal. The supported editor units are UTF-8 bytes, UTF-16 code units and UTF-32 scalar values. Treat CRLF as one line break and accept lone CR and LF. Preserve a final empty line. Check scalar boundaries and clamp overlong columns at the end of a line. A gap inside CRLF maps to the preceding line end.

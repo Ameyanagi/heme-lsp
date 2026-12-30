@@ -1,0 +1,147 @@
+namespace conformance
+
+// A text document and the editor's claim to its path have different
+// lifetimes. Even an unusable open can forbid an edit to a file on disk.
+@derive(Copy, Eq, std.Hash)
+priv enum Claim { Free, Held, Unknown }
+
+@derive(Copy, Eq, std.Hash)
+priv enum OpenText { Absent, Exact, Repaired, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct OpenView { claim: Claim = .Free, text: OpenText = .Absent }
+
+@derive(Copy, Eq, Show)
+priv enum Opening {
+    Order(u64), Escaped, Extended, DamagedText, Filtered, WrongText, MissingVersion,
+    RepeatedVersion, RepeatedUri, RepeatedTarget, ExtraNotebook, Close
+}
+
+@derive(Copy)
+priv struct OpenModel {}
+
+impl verify.Named<Opening> for OpenModel {
+    fn action_name(_m: Self, action: Opening) -> str { "$action" }
+}
+
+impl verify.Model<OpenView, Opening> for OpenModel {
+    fn init(_m: Self, mut out: Vec<OpenView>) { out.push(OpenView {}) }
+    fn actions(_m: Self, _s: OpenView, mut out: Vec<Opening>) {
+        for i in 0..24 { out.push(.Order(i)) }
+        for action in [Opening.Escaped, .Extended, .DamagedText, .Filtered, .WrongText, .MissingVersion,
+            .RepeatedVersion, .RepeatedUri, .RepeatedTarget, .ExtraNotebook, .Close] {
+            out.push(action)
+        }
+    }
+
+    fn step(_m: Self, state: OpenView, action: Opening) -> Option<OpenView> {
+        let claim: Claim = if state.claim is .Unknown || action is .RepeatedUri | .RepeatedTarget | .ExtraNotebook {
+            .Unknown
+        } else if action is .Close { .Free } else { .Held }
+        let text = if action is .Close { OpenText.Absent }
+            else if !(state.text is .Absent) { state.text }
+            else if action is .Order(_) | .Escaped | .Extended | .ExtraNotebook { OpenText.Exact }
+            else if action is .DamagedText { OpenText.Repaired }
+            else { OpenText.Absent }
+        .Some(OpenView { claim, text })
+    }
+}
+
+priv const OPEN_PATH: str = "file:///sample.txt"
+priv const OPEN_BODY: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{ITEM}}}"#
+
+// Enumerate each of the 4! orders once. The last field is forced.
+priv fn open_item(order: u64) -> str {
+    let fields: Vec<str> = [
+        r#""uri":"file:///sample.txt""#, r#""version":4"#, r#""languageId":"x""#, r#""text":"水🔬""#
+    ]
+    let result = ""
+    let number = order
+    while !fields.is_empty() {
+        let i = number % fields.len()
+        number /= fields.len()
+        if !result.is_empty() { result.push(",") }
+        result.push(fields.remove(i) ?? "")
+    }
+    result
+}
+
+priv fn open_message(action: Opening) -> str {
+    if action is .Close { return input(.Close).replace("untitled:x", OPEN_PATH) }
+    if action is .Order(i) { return OPEN_BODY.replace("ITEM", open_item(i)) }
+    let ordinary = OPEN_BODY.replace("ITEM", open_item(0))
+    match action {
+        .Escaped => ordinary.replace("textDocument\"", "\\u0074extDocument\"").replace("uri", "\\u0075ri")
+            .replace("水🔬", "\\u6c34\\ud83d\\udd2c"),
+        .Extended => ordinary.replace(r#""params":{"#, r#""params":{"extra":{"textDocument":[],"n":null},"#)
+            .replace(r#""version":4"#, r#""extra":[1,{"text":3}],"version":4"#),
+        .DamagedText => ordinary.replace("水🔬", "\\ud800"),
+        .Filtered => ordinary.replace(r#""x""#, r#""other""#),
+        .WrongText => ordinary.replace(r#""水🔬""#, "false"),
+        .MissingVersion => ordinary.replace(r#""version":4,"#, ""),
+        .RepeatedVersion => ordinary.replace(r#""version":4"#, r#""version":4,"ver\u0073ion":5"#),
+        .RepeatedUri => ordinary.replace(r#""uri":"#, r#""uri":"file:///sample.txt","uri":"#),
+        .RepeatedTarget => ordinary.replace(r#""textDocument":{"#, r#""textDocument":{},"textDocument":{"#),
+        .ExtraNotebook => ordinary.replace(r#""textDocument":{"#, r#""notebookDocument":{"uri":"untitled:book"},"textDocument":{"#),
+        .Order(_) | .Close => ordinary,
+    }
+}
+
+priv struct OpeningSession {
+    start: heme.Server<Empty>
+    server: heme.Server<Empty>
+    accept_duplicate: bool = false
+}
+
+impl verify.Sut<OpenView, Opening> for OpeningSession {
+    fn reset(mut s: Self) { s.server = s.start.clone() }
+
+    fn apply(mut s: Self, action: Opening) fails { verify.Refused } {
+        let step = if s.accept_duplicate && action is .RepeatedVersion { Opening.Order(0) } else { action }
+        let .Ok(replies) = try s.server.handle(open_message(step)) else { fail verify.Refused {} }
+        if !replies.is_empty() { fail verify.Refused {} }
+    }
+
+    fn observe(s: Self) -> OpenView {
+        let ws = s.server.workspace()
+        let files = ws.closed_files()
+        let blocked = hidden_open_in(files, OPEN_PATH)
+        let claim = if !blocked { Claim.Free }
+            else if hidden_open_in(files, "file:///other.txt") { Claim.Unknown } else { Claim.Held }
+        let .Some(doc) = ws.documents.get(OPEN_PATH) else { return OpenView { claim } }
+        let text = if doc.language_id() != "x" || doc.version() != 4 { OpenText.Unexpected }
+            else if doc.text() == "水🔬" { OpenText.Exact }
+            else if doc.text() == "�" { OpenText.Repaired } else { OpenText.Unexpected }
+        OpenView { claim, text }
+    }
+}
+
+priv fn open_fields_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { heme.ProtocolError } {
+    let orders = Set.new<str>()
+    for i in 0..24 { assert orders.insert(open_item(i)) }
+    let server = heme.Server.new(move Empty {}, language_ids: ["x"])
+    let _ = server.handle(payload(.Initialize))?
+    let _ = server.handle(payload(.Initialized))?
+    let sut = OpeningSession { start: server.clone(), server: move server }
+    let spec = verify.spec<OpenModel, OpenView, Opening>(OpenModel {})
+    let graph = spec.explore(.{ name: "open fields", deadlock: true })
+    assert graph.is_exhausted() && graph.states_len() == 7 && graph.generated_edges() == 245
+    let result = heme_verify.replay_graph("open fields", spec, graph, mut sut, [
+        ("every field order opens", { s, a, t => s.claim is .Free && a is .Order(_) && t.text is .Exact }),
+        ("filtered file is held", { s, a, t => s.claim is .Free && a is .Filtered && t.claim is .Held }),
+        ("closing an ignored file frees it", { s, a, t => s.claim is .Held && s.text is .Absent && a is .Close && t.claim is .Free }),
+        ("repeated URI blocks closed edits", { s, a, t => s.claim is .Free && a is .RepeatedUri && t.claim is .Unknown }),
+        ("malformed open keeps an existing snapshot", { s, a, t => s.text is .Exact && a is .WrongText && t == s }),
+        ("repair after a held open", { s, a, t => s.claim is .Held && s.text is .Absent && a is .DamagedText && t.text is .Repaired }),
+    ])
+    sut.accept_duplicate = true
+    let fault = spec.try_conform(graph, mut sut, .{ name: "accepting a repeated version" })
+    assert fault is .Violated { witness: .Edge { steps, .. }, .. } && steps == [Opening.RepeatedVersion]
+    verify.breaks("accepting a repeated version", fault, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    result
+}
+
+@tag("model")
+test "opening text in every field order preserves snapshots and held paths" {
+    let _ = open_fields_coverage()?
+}
