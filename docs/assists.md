@@ -12,6 +12,12 @@ Set `assists` on [`heme.Handlers<S>`](../heme/features/handlers.blood) to a [`he
 | [`document_colors`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_documentColor) | `Context` | `Vec<ColorInformation>` |
 | [`color_presentations`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_colorPresentation) | `Context, Range, Color` | `Vec<ColorPresentation>` |
 
+## Show a count without a button
+
+Return `heme.CodeLens.label(range, "3 references")` from `code_lenses` for a single-line range. The resulting lens includes a title and an empty command ID. [VS Code renders the title as text](https://github.com/microsoft/vscode/blob/main/src/vs/editor/contrib/codelens/browser/codelensWidget.ts#L90-L97). Other editors decide how to display it. A resolver can return `heme.Command { title: "3 references", command: "" }` for the same effect.
+
+Leaving the whole `command` field absent requests lazy resolution. A blank title or a command ID consisting only of spaces is invalid.
+
 ## Resolve a lens on demand
 
 This example puts a lens on the first line. The editor returns the lens when it needs the command. The resolver checks the current document before sending a URI and range to a command implemented by an editor extension.
@@ -113,4 +119,4 @@ The [typed test client](../heme/features/assist_client.blood) uses the handler n
 
 - `.Empty` returns null for links, lenses and signatures, the original item for a resolver, and `[]` for either color method. Zero signatures also produce null.
 - Heme rejects unavailable methods with `-32601` before inspecting parameters. An invalid request to a registered handler gets `-32602`. A lost snapshot gets `-32801`.
-- Provider ranges must be exact, even when an editor supplies an overlong column that Heme clamps on input. A lens must fit on one line, as the specification recommends. For a multi-line declaration use the range of its name. A lens also needs a title and a command identifier. The specification has no form for a lens that only shows text, so an editor can try to run an empty identifier. Use a command that reveals the counted items, or an [inlay hint](semantic.md). Invalid provider output gets `-32603`. Return `.Error { code, message }` for application failures.
+- Provider ranges must be exact, even when an editor supplies an overlong column that Heme clamps on input. A lens must fit on one line, as the specification recommends. For a multi-line declaration use the range of its name. A resolved lens needs a title. Use a command that reveals the counted items if the editor does not support informational labels. Invalid provider output gets `-32603`. Return `.Error { code, message }` for application failures.
