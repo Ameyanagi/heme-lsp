@@ -553,8 +553,14 @@ priv struct StreamWorkspaceParams {
 @derive(std.Json)
 priv struct StreamDocParams {
     @std.Json(rename: "textDocument") doc: TargetDocument
-    @std.Json(rename: "previousResultId") previous_result_id: str
+    @std.Json(rename: "previousResultId", omit_empty: true) previous_result_id: Option<str> = .None
     @std.Json(rename: "partialResultToken") partial_token: str
+}
+
+@derive(std.Json)
+priv struct StreamDocIntParams {
+    @std.Json(rename: "textDocument") doc: TargetDocument
+    @std.Json(rename: "partialResultToken") partial_token: i64
 }
 
 @derive(std.Json)
@@ -563,26 +569,9 @@ priv struct WorkspaceProgressBatch {
     value: TestPullWorkspace
 }
 
-@derive(std.Json)
-priv struct DocProgressHead {
-    token: str
-    value: TestPullReport
-}
-
-@derive(std.Json)
-priv struct DocProgressRelatedValue {
-    @std.Json(rename: "relatedDocuments") related: Map<str, TestPullReport>
-}
-
-@derive(std.Json)
-priv struct DocProgressRelated {
-    token: str
-    value: DocProgressRelatedValue
-}
-
 test "partial pull progress works with typed TestClient.request and TestClient.messages" {
     let handlers = pull_test_handlers()
-    handlers.pull.partial_batch_size = 2
+    handlers.pull.partial_batch_size = 1
     let c = TestClient.new(Server.new(move PullTestService {}, move handlers))?
     c.open("file:///a", "test", "alpha")?
     c.open("file:///peer", "test", "beta")?
@@ -591,30 +580,53 @@ test "partial pull progress works with typed TestClient.request and TestClient.m
     let min_tok: i64 = -2147483648
     let done = c.request("workspace/diagnostic", StreamWorkspaceParams { partial_token: min_tok })?
     assert done.decode<TestPullWorkspace>()?.items.is_empty()
-    assert c.messages().len() == 2
+    assert c.messages().len() == 4
     let batch0 = c.messages()[0].params<WorkspaceProgressBatch>()?
     let batch1 = c.messages()[1].params<WorkspaceProgressBatch>()?
+    let batch2 = c.messages()[2].params<WorkspaceProgressBatch>()?
+    let batch3 = c.messages()[3].params<WorkspaceProgressBatch>()?
     assert c.messages()[0].method == "$/progress" && batch0.token == -2147483648i32
-    assert batch0.value.items.len() == 2 && batch1.value.items.len() == 2
-    assert batch0.value.items[0].uri == "file:///a" && batch0.value.items[1].uri == "file:///peer"
-    assert batch1.value.items[0].uri == "file:///generated" && batch1.value.items[1].uri == "file:///anonymous"
+    assert batch0.value.items.len() == 1 && batch1.value.items.len() == 1
+    assert batch2.value.items.len() == 1 && batch3.value.items.len() == 1
+    assert batch0.value.items[0].uri == "file:///a" && batch1.value.items[0].uri == "file:///peer"
+    assert batch2.value.items[0].uri == "file:///generated" && batch3.value.items[0].uri == "file:///anonymous"
 
     // Out-of-range integer partialResultToken is rejected with INVALID_PARAMS.
     assert (try c.request("workspace/diagnostic", StreamWorkspaceParams { partial_token: 2147483648i64 }))
         is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
-
-    // String partialResultToken streams primary document report then related document batches.
-    let doc_done = c.request("textDocument/diagnostic", StreamDocParams {
+    assert (try c.request("textDocument/diagnostic", StreamDocIntParams {
         doc: TargetDocument { uri: "file:///a" }
-        previous_result_id: "v1"
+        partial_token: 2147483648i64
+    })) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+
+    // Even with partial_batch_size == 1 and multiple related documents, textDocument/diagnostic
+    // returns one complete non-null DocumentDiagnosticReport without $/progress notifications.
+    let doc_full = c.request("textDocument/diagnostic", StreamDocParams {
+        doc: TargetDocument { uri: "file:///a" }
+        partial_token: "doc-full"
+    })?.decode<TestPullDocument>()?
+    assert c.messages().is_empty()
+    let primary_full = decode_pull_report(move doc_full.report)?
+    assert primary_full.is_full() && primary_full.result_id().get()? == "v1"
+    assert primary_full.items().get()?[0].message == "alpha"
+    assert doc_full.related.len() == 2
+    let peer_full = decode_pull_report(move doc_full.related.remove("file:///peer").get()?)?
+    assert peer_full.is_full() && peer_full.result_id().get()? == "peer:v1"
+    assert peer_full.items().get()?[0].message == "beta"
+    let ext_full = decode_pull_report(move doc_full.related.remove("untitled:β\"\\🔬").get()?)?
+    assert ext_full.is_unchanged() && ext_full.result_id().get()? == "ext"
+
+    // Subsequent unchanged pull with previousResultId and partialResultToken also returns a
+    // single complete non-null report preserving both resultId and relatedDocuments.
+    let doc_same = c.request("textDocument/diagnostic", StreamDocParams {
+        doc: TargetDocument { uri: "file:///a" }
+        previous_result_id: .Some("v1")
         partial_token: "doc-stream"
-    })?
-    assert doc_done.decode<Option<TestPullDocument>>()?.is_none()
-    assert c.messages().len() == 2
-    let head = c.messages()[0].params<DocProgressHead>()?
-    assert head.token == "doc-stream" && head.value.kind == "unchanged"
-    let tail = c.messages()[1].params<DocProgressRelated>()?
-    assert tail.token == "doc-stream" && tail.value.related.len() == 2
+    })?.decode<TestPullDocument>()?
+    assert c.messages().is_empty()
+    let primary_same = decode_pull_report(move doc_same.report)?
+    assert primary_same.is_unchanged() && primary_same.result_id().get()? == "v1"
+    assert doc_same.related.len() == 2
     c.shutdown()?
 }
 

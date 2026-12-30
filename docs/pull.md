@@ -103,20 +103,27 @@ empty full report for each workspace URI whose old findings should clear.
 
 ## Partial results
 
-A positive `partial_batch_size` enables [partial results](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.17/types/partialResults.md)
-when the client sends a partial result token. The default is zero. Heme
-batches workspace entries in provider order. For a document with supported
-related entries it sends the primary report first and then groups of peers.
-Each progress notification echoes the original string or integer token.
-For `workspace/diagnostic`, every chunk is emitted via `$/progress` and the
-final response carries the request ID and an empty non-null `{"items":[]}`
-report. For `textDocument/diagnostic` with related batches, the primary report
-and related batches are emitted via `$/progress` and the final response carries
-the request ID and `null`. Repeated workspace URIs are accepted only in a
-stream, with the last entry taking precedence.
+A positive `partial_batch_size` enables [partial results](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/types/partialResults.md)
+for `workspace/diagnostic` when the client sends a partial result token. The
+default is zero. Heme batches workspace entries in provider order, echoes the
+original string or integer token on each `$/progress` notification, and sends
+an empty non-null `{"items":[]}` report as the final response. Repeated
+workspace URIs are accepted only in a stream, with the last entry taking
+precedence.
+
+Heme does not automatically stream `textDocument/diagnostic` via `$/progress`,
+even when `partial_batch_size` is positive and the client supplies a
+`partialResultToken` (the token is still validated and exposed in
+`params.request.partial_result_token`). Both LSP 3.17 and 3.18 define
+`DocumentDiagnosticReport` as non-nullable with no empty no-op value (`null`
+violates the response type, `{"kind":"full","items":[]}` clears primary
+diagnostics and cached result IDs in clients such as `vscode-languageclient`,
+and `unchanged` requires a prior result ID), while `partialResultToken` is
+optional for servers. Document pulls therefore return one complete non-null
+`DocumentDiagnosticReport`, including any supported `relatedDocuments`.
 
 Providers return their entire typed result before Heme validates and queues
-the batches. The synchronous session flushes them in order. The optional
+workspace batches. The synchronous session flushes them in order. The optional
 work-done token is available in `params.request.work_done_token`. The
 batching option sends no work-done notifications.
 
