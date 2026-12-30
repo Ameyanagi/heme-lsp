@@ -57,7 +57,7 @@ any edit to the editor. For one file, keep using `workspace.closed_document`.
 | Error | Reason |
 | --- | --- |
 | `DocumentOpen` | The file is open, or Heme cannot rule it out |
-| `InvalidUri` | Not a `file:` URI of a file, or it has a query, a fragment, a dot segment or a damaged escape |
+| `InvalidUri` | The URI must be an absolute `file:` path with a filename. Roots, bare UNC shares, folders, queries, fragments, dot segments and damaged escapes are rejected |
 | `InvalidText` | The text starts with a byte order mark. Editors hide it, which would shift the first line |
 | `TooLarge` | The text exceeds the message limit |
 
@@ -103,6 +103,12 @@ It refuses edits with file operations or a required confirmation. Supply one rea
 
 - **The editor does not check the contents.** If the file changes on disk after you read it, the edit lands in the wrong place. LSP has no precondition for a closed file.
 - **An editor can hold a buffer it never reported**, for instance for a language your client extension does not select. A null version applies to that buffer, including its unsaved text. Edit only files whose language the extension synchronizes.
-- Links, short file names and different Unicode normalization can give a file a second name. Heme does not detect these.
+- An open path containing `..` can reach a different directory through a
+  symbolic link. Heme checks the lexical path and also blocks files on
+  that host whose path ends with the segments after the last `..`. This
+  can refuse more than one file. A final `..` blocks the entire host until
+  that buffer is closed. Closed targets themselves cannot contain `..`.
+- Links, short file names and different Unicode normalization can give a
+  file a second name. Heme cannot discover these without filesystem access.
 - On a case-sensitive disk, `Notes` and `notes` are separate files. Heme still refuses to edit one while the other is open, and to edit both at once.
 - The editor may leave edited files open and unsaved. Its `failureHandling` strategy decides what happens if one of several files fails.

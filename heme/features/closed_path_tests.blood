@@ -1,0 +1,330 @@
+namespace heme
+
+test "dot-segment aliases in open buffers block closed edits conservatively" {
+    // '.' and percent-encoded '%2e' resolve lexically without blocking unrelated siblings.
+    for open in ["file:///dir/./a.txt", "file:///dir/%2e/a.txt", "file:///dir/%2E/a.txt", "file://%6cocalhost/dir/./a.txt"] {
+        let s = resource_ready(CLOSED_CAPS)?
+        let _ = s.handle(OPEN.replace("file:///a", open))?
+        assert closed_error(s.workspace(), "file:///dir/a.txt") == .Some(.DocumentOpen)
+        assert closed_error(s.workspace(), "file:///DIR/A.TXT") == .Some(.DocumentOpen)
+        assert closed_error(s.workspace(), "file:///other/a.txt").is_none()
+        assert closed_error(s.workspace(), "file:///dir/other.txt").is_none()
+        let _ = s.handle(CLOSE.replace("file:///a", open))?
+        assert closed_error(s.workspace(), "file:///dir/a.txt").is_none()
+    }
+
+    // '..' and percent-encoded '..' block both lexical and same-host symlink-tail targets,
+    // while leaving unrelated filenames and other hosts editable.
+    for open in [
+        "file:///dir/sub/../b.txt", "file:///dir/sub/%2e%2e/b.txt", "file:///dir/sub/.%2E/b.txt",
+        "file:///dir/sub/%2e./b.txt", "file:///dir/sub%5c%2e%2e%5cb.txt",
+        "vscode-notebook-cell:/dir/sub/../b.txt#W0"
+    ] {
+        let s = resource_ready(CLOSED_CAPS)?
+        let _ = s.handle(OPEN.replace("file:///a", open))?
+        assert closed_error(s.workspace(), "file:///dir/b.txt") == .Some(.DocumentOpen)
+        assert closed_error(s.workspace(), "file:///real/b.txt") == .Some(.DocumentOpen)
+        assert closed_error(s.workspace(), "file:///dir/other.txt").is_none()
+        assert closed_error(s.workspace(), "file:///dir/xb.txt").is_none()
+        assert closed_error(s.workspace(), "file://remote/share/b.txt").is_none()
+        let _ = s.handle(CLOSE.replace("file:///a", open))?
+        assert closed_error(s.workspace(), "file:///dir/b.txt").is_none()
+    }
+
+    // Windows drive and UNC '..' aliases stay scoped to their host.
+    let s = resource_ready(CLOSED_CAPS)?
+    let _ = s.handle(OPEN.replace("file:///a", "file:///c:/dir/sub/../b.txt"))?
+    assert closed_error(s.workspace(), "file:///c:/dir/b.txt") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///C%3A/dir/b.txt") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///c:/dir/other.txt").is_none()
+    let _ = s.handle(CLOSE.replace("file:///a", "file:///c:/dir/sub/../b.txt"))?
+
+    let _ = s.handle(OPEN.replace("file:///a", "file:///c:/../b.txt"))?
+    assert closed_error(s.workspace(), "file:///c:/b.txt") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///b.txt") == .Some(.DocumentOpen)
+    let _ = s.handle(CLOSE.replace("file:///a", "file:///c:/../b.txt"))?
+
+    let _ = s.handle(OPEN.replace("file:///a", "file://my%2dhost/share/sub/%2e%2e/b.txt"))?
+    assert closed_error(s.workspace(), "file://my-host/share/b.txt") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file://my-host/other/b.txt") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file://other-host/share/b.txt").is_none()
+    assert closed_error(s.workspace(), "file:///b.txt").is_none()
+    let _ = s.handle(CLOSE.replace("file:///a", "file://my%2dhost/share/sub/%2e%2e/b.txt"))?
+
+    // A trailing '..' has no filename tail to narrow matches, so it blocks local closed files until closed.
+    let _ = s.handle(OPEN.replace("file:///a", "file:///dir/sub/.."))?
+    assert closed_error(s.workspace(), "file:///any/file.txt") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file://remote/share/file.txt").is_none()
+    let _ = s.handle(CLOSE.replace("file:///a", "file:///dir/sub/.."))?
+    assert closed_error(s.workspace(), "file:///any/file.txt").is_none()
+
+    // Leading '..' in a filename is not a dot segment.
+    let _ = s.handle(OPEN.replace("file:///a", "file:///dir/..b"))?
+    assert closed_error(s.workspace(), "file:///dir/..b") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///other/..b").is_none()
+}
+
+test "percent-encoded authorities are decoded before case and localhost matching" {
+    let cases: Vec<(str, Vec<str>, Vec<str>)> = [
+        ("file://%6cocalhost/a.txt", ["file:///a.txt", "file://localhost/a.txt", "file://LOCAL%48OST/A.TXT"], ["file:///b.txt", "file://host/share/a.txt"]),
+        ("file:///a.txt", ["file://%6cocalhost/a.txt", "file://%4c%4f%43%41%4c%48%4f%53%54/a.txt"], ["file:///b.txt"]),
+        ("file://my%2dhost/share/b.txt", ["file://my-host/share/b.txt", "file://MY%2DHOST/SHARE/B.TXT"], ["file:///share/b.txt", "file://other-host/share/b.txt"]),
+        ("file://my-host/share/b.txt", ["file://my%2dhost/share/b.txt", "file://MY%2dHOST/share/b.txt"], ["file://my-host/share/c.txt"])
+    ]
+    for (open, blocked, allowed) in cases {
+        let s = resource_ready(CLOSED_CAPS)?
+        let _ = s.handle(OPEN.replace("file:///a", open))?
+        for uri in blocked { assert closed_error(s.workspace(), uri) == .Some(.DocumentOpen) }
+        for uri in allowed { assert closed_error(s.workspace(), uri).is_none() }
+        let _ = s.handle(CLOSE.replace("file:///a", open))?
+        for uri in blocked { assert closed_error(s.workspace(), uri).is_none() }
+    }
+
+    // Duplicate closed targets via percent-encoded authority are also refused.
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    let local = also_closed(w, WorkspaceEdit.new(), "file:///b")?
+    assert prepare_error(w, also_closed(w, local, "file://%6cocalhost/b")?) == .Some(.DuplicateDocument)
+    let unc = also_closed(w, WorkspaceEdit.new(), "file://my-host/share/b")?
+    assert prepare_error(w, also_closed(w, unc, "file://MY%2DHOST/share/b")?) == .Some(.DuplicateDocument)
+}
+
+test "closed documents reject invalid decoded paths and authorities" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    for bad in [
+        // Relative file URIs
+        "file:", "file://", "file:b", "file:a/b", "file:%2fb", "file:./b",
+        // Filesystem roots (raw and decoded)
+        "file:/", "file:///", "file:////", "file:///%2f", "file:///%5c", "file:///\\",
+        "file://localhost/", "file://%6cocalhost/%2f",
+        // Windows drive roots (raw and decoded)
+        "file:///c:", "file:///C:", "file:///c%3a", "file:///c%3A", "file:/c:",
+        "file://localhost/c:", "file://%6cocalhost/c%3A/",
+        "file:///c:%2f", "file:///c%3A%2F", "file:///c:%5c", "file:///c:\\",
+        // Folder trailing separators and raw backslashes
+        "file:///dir/", "file:///dir%2f", "file:///dir%2F", "file:///dir%5c", "file:///dir%5C",
+        "file:///dir\\", "file:///dir\\a.txt", "file:///c:\\dir\\a.txt",
+        // UNC host without share/file
+        "file://host", "file://host/", "file://host/%2f", "file://host/%5c",
+        "file://host/share", "file://host/share/", "file://host/share%2f", "file://host/share%5c",
+        "file://my%2dhost/share",
+        // Invalid authorities
+        "file://host%2fshare/a", "file://host%5cshare/a", "file://host\\share/a",
+        "file://c:/a", "file://c%3a/a", "file://host:80/a", "file://localhost:80/a",
+        "file://user@host/share/a", "file://user%40host/share/a", "file://host%20name/share/a",
+        "file://./share/a", "file://../share/a", "file://%2e/share/a", "file://%2e%2e/share/a",
+        "file://%3f/c:/a", "file://%23/a", "file://[::1]/share/a",
+        "file://host%00/share/a", "file://host%252f/share/a",
+        // Malformed escapes, non-UTF-8, C0/C1 controls, dot segments
+        "file:///b%", "file:///b%2", "file:///b%zz", "file:///b%ff", "file:///b%c0%af",
+        "file://host%zz/share/a", "file://host%ff/share/a",
+        "file:///b%00", "file:///b%1f", "file:///b%7f", "file:///b%c2%85",
+        "file:///x/./b", "file:///x/%2e/b", "file:///x/../b", "file:///x/%2e%2e/b",
+        "file:///x/.%2E/b", "file:///x/b/.", "file:///x/b/.."
+    ] {
+        assert closed_error(w, bad) == .Some(.InvalidUri)
+    }
+
+    // Root-equivalent decoded paths never produce an empty file_key that covers unrelated files.
+    assert file_key("file:///%2f").is_none()
+    assert file_key("file:///").is_none()
+    assert file_key("file://host/%2f").is_none()
+    assert !key_covers("file:///%2f", "/unrelated/file")
+}
+
+test "case-only willRenameFiles refuses percent-encoded and authority aliases of targets" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let cased = r#"{"files":[{"oldUri":"file:///src/old","newUri":"file:///src/Old"}]}"#
+    let encoded_target = r#"{"files":[{"oldUri":"file:///src/old","newUri":"file:///src/%4fld"}]}"#
+    let win_cased = r#"{"files":[{"oldUri":"file:///c:/src/old","newUri":"file:///c:/src/Old"}]}"#
+    let unc_cased = r#"{"files":[{"oldUri":"file://my-host/share/old","newUri":"file://my-host/share/Old"}]}"#
+    let dot_target = r#"{"files":[{"oldUri":"file:///src/old","newUri":"file:///lib/sub/../new"}]}"#
+
+    for (params, uri, refused) in [
+        // Source remains editable (exact and same-case aliases)
+        (cased.clone(), "file:///src/old", false),
+        (cased.clone(), "file:///src/%6fld", false),
+        (cased.clone(), "file://localhost/src/old", false),
+        (cased.clone(), "file:///src/old/child.txt", false),
+        // Target and its aliases are refused
+        (cased.clone(), "file:///src/Old", true),
+        (cased.clone(), "file:///src/%4fld", true),
+        (cased.clone(), "file:///src/%4Fld", true),
+        (cased.clone(), "file:///src/O%6cd", true),
+        (cased.clone(), "file://localhost/src/Old", true),
+        (cased.clone(), "file://%6cocalhost/src/%4fld", true),
+        (cased.clone(), "FILE:///src//Old", true),
+        (cased.clone(), "file:/src/Old", true),
+        (cased.clone(), "file:///src/Old/child.txt", true),
+        (cased.clone(), "file:///src/%4fld/child.txt", true),
+        // Ambiguous case neither matching source nor target exact spelling is refused conservatively
+        (cased.clone(), "file:///src/OLD", true),
+        // Percent-encoded newUri in the request itself
+        (encoded_target.clone(), "file:///src/old", false),
+        (encoded_target.clone(), "file:///src/Old", true),
+        (encoded_target.clone(), "file:///src/%4fld", true),
+        // Windows drive letter case folds for source while target alias is refused
+        (win_cased.clone(), "file:///C%3A/src/old", false),
+        (win_cased.clone(), "file:///C%3A/src/%4fld", true),
+        // UNC host case and percent-encoding fold for source while target alias is refused
+        (unc_cased.clone(), "file://MY%2DHOST/share/old", false),
+        (unc_cased.clone(), "file://MY%2DHOST/share/%4fld", true),
+        // Dot-segment in pending newUri still blocks resolved target
+        (dot_target.clone(), "file:///lib/new", true),
+        (dot_target.clone(), "file:///lib/other", false)
+    ] {
+        s.service.edit = also_closed(s.workspace(), WorkspaceEdit.new(), uri)?
+        let reply = s.handle(project_test_request("workspace/willRenameFiles", params))?
+        if refused { assert project_test_error(reply)? == -32603 }
+        else { assert project_test_result(reply)?.decode<PreparedEdit>()?.external.len() == 1 }
+    }
+}
+
+test "neighboring file resource conflict checks refuse alias and hierarchy holes" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    let base = also_closed(w, WorkspaceEdit.new(), "file:///d/b")?
+
+    // True case-only renames of the edited file or its ancestor folder stay permitted.
+    for (old_uri, new_uri) in [("file:///d/b", "file:///d/B"), ("file:///d", "file:///D")] {
+        let ok = base.clone()
+        ok.rename_file(old_uri, new_uri)
+        assert prepare_error(w, ok).is_none()
+    }
+
+    // Alias self-renames, reverse-case overwrites, and folder/file swaps are refused.
+    for (old_uri, new_uri) in [
+        ("file:///d/B", "file:///d/b"),
+        ("file:///d/B", "file:///d/%62"),
+        ("file:///d/b", "file:///d/%62"),
+        ("file:///d/b", "file://%6cocalhost/d/b"),
+        ("file:///D", "file:///d/b"),
+        ("file:///d", "file:///d/B"),
+        ("file:///d/b", "file:///D"),
+        ("file:///z", "file:///d/b/child")
+    ] {
+        let bad = base.clone()
+        bad.rename_file(old_uri, new_uri)
+        assert prepare_error(w, bad) == .Some(.TargetExists)
+    }
+
+    // Creating a child inside an edited closed file fails unless the file was deleted first.
+    let nested = base.clone()
+    nested.create_file("file:///d/b/child")
+    assert prepare_error(w, nested) == .Some(.TargetExists)
+    let replaced = base.clone()
+    replaced.delete_file("file:///d/b")
+    replaced.create_file("file:///d/b/child")
+    assert prepare_error(w, replaced).is_none()
+
+    // Editing a closed file after a resource operation on its child is a late text edit.
+    let prior = WorkspaceEdit.new()
+    prior.create_file("file:///d/b/child")
+    assert prepare_error(w, also_closed(w, prior, "file:///d/b")?) == .Some(.LateTextEdit)
+
+    // Percent-encoded UNC authority conflict checks catch replacement and late edits.
+    let unc = also_closed(w, WorkspaceEdit.new(), "file://my-host/share/b")?
+    let unc_create = unc.clone()
+    unc_create.create_file("file://MY%2DHOST/share/b")
+    assert prepare_error(w, unc_create) == .Some(.TargetExists)
+    let unc_prior = WorkspaceEdit.new()
+    unc_prior.delete_file("file://MY%2DHOST/share")
+    assert prepare_error(w, also_closed(w, unc_prior, "file://my-host/share/b")?) == .Some(.LateTextEdit)
+}
+
+test "realistic POSIX, Windows drive, UNC and Unicode closed paths work end to end" {
+    let c = TestClient.new(echo_server())?
+    let uris = [
+        // Canonical POSIX
+        "file:///home/user/project/src/main.blood",
+        "file:///tmp/a%20b/100%25.txt",
+        "file:///var/data/.hidden",
+        "file:///var/data/..leading",
+        // Windows drive
+        "file:///c:/Users/dev/project/lib.rs",
+        "file:///C%3A/Work/Notes/file.md",
+        "file:///D:/src/a%20b.txt",
+        // Windows UNC and WSL UNC
+        "file://fileserver/team/docs/spec.md",
+        "file://192.168.1.10/share/src/app.py",
+        "file://wsl$/Ubuntu/home/dev/app.blood",
+        "file://wsl.localhost/Ubuntu-22.04/home/dev/app.blood",
+        // Unicode (literal and percent-encoded)
+        "file:///home/ユーザー/文書/日本語.txt",
+        "file:///home/%E3%83%A6%E3%83%BC%E3%82%B6%E3%83%BC/%E8%8C%B6.md",
+        "file:///c:/プロジェクト/caf%C3%A9.txt",
+        "file://server/共有/設計書.md"
+    ]
+    for uri in uris {
+        let closed = c.workspace().closed_document(uri, "abc")?
+        let edit = WorkspaceEdit.new()
+        edit.add_closed(closed, move [replacement(0, 1, "Z")])
+        let prepared = c.workspace().prepare_edit(move edit)?
+        assert prepared.external.len() == 1 && prepared.external[0].uri == uri
+        let written = c.apply_external(move prepared, [closed])?
+        assert written.lookup(uri) == .Some("Zbc")
+    }
+    c.shutdown()?
+}
+
+@tag("model")
+test "closed path alias and validation matrix satisfies equivalence invariants" {
+    let _ = closed_path_matrix()?
+}
+
+pub fn closed_path_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { ProtocolError } {
+    let reach = heme_verify.Matrix.new()
+    for name in ["posix", "windows drive", "unc", "unicode", "encoded authority", "dot alias", "parent alias", "invalid rejected"] {
+        reach.expect(.Reachable, name)
+    }
+    reach.expect(.Always, "closed_key agrees with file_key")
+    reach.expect(.Always, "open alias blocks closed target")
+    reach.expect(.Always, "open alias preserves sibling")
+
+    let groups: Vec<(str, str, str, Vec<str>)> = [
+        ("posix", "file:///work/src/a.txt", "file:///work/src/other.txt", [
+            "file:///work/src/a.txt", "file://%6cocalhost/work/src/a.txt",
+            "file:///work/src/./a.txt", "file:///work/src/sub/%2e%2e/a.txt"
+        ]),
+        ("windows drive", "file:///c:/Work/a.txt", "file:///c:/Work/other.txt", [
+            "file:///C%3A/work/a.txt", "file://localhost/c:/Work/./a.txt",
+            "file:///c:/Work/sub/../a.txt"
+        ]),
+        ("unc", "file://my-host/share/a.txt", "file://my-host/share/other.txt", [
+            "file://my%2dhost/share/a.txt", "file://MY%2DHOST/SHARE/%2e/a.txt",
+            "file://my-host/share/sub/../a.txt"
+        ]),
+        ("unicode", "file:///dir/茶.txt", "file:///dir/水.txt", [
+            "file:///dir/%E8%8C%B6.txt", "file://%6cocalhost/dir/./%e8%8c%b6.txt",
+            "file:///dir/sub/../%E8%8C%B6.txt"
+        ])
+    ]
+    for (label, canonical, sibling, aliases) in groups {
+        reach.reachable(label)
+        let ck = closed_key(canonical)
+        let _ = reach.always("closed_key agrees with file_key", ck.is_some() && ck == file_key(canonical))
+        for open_alias in aliases {
+            let s = resource_ready(CLOSED_CAPS)?
+            let _ = s.handle(OPEN.replace("file:///a", open_alias))?
+            if open_alias.contains("%6cocalhost") || open_alias.contains("%2d") || open_alias.contains("%2D") {
+                reach.reachable("encoded authority")
+            }
+            if open_alias.contains("/./") || open_alias.contains("/%2e/") { reach.reachable("dot alias") }
+            if open_alias.contains("..") || open_alias.contains("%2e%2e") { reach.reachable("parent alias") }
+            let blocked = closed_error(s.workspace(), canonical) == .Some(.DocumentOpen)
+            let free = closed_error(s.workspace(), sibling).is_none()
+            let _ = reach.always("open alias blocks closed target", blocked)
+            let _ = reach.always("open alias preserves sibling", free)
+            reach.case_checked()
+        }
+    }
+    let s = resource_ready(CLOSED_CAPS)?
+    for invalid in ["file:b", "file:///%2f", "file:///c:%2f", "file://host/share", "file:///dir%5c", "file://c:/a", "file:///b%zz"] {
+        assert closed_error(s.workspace(), invalid) == .Some(.InvalidUri)
+        reach.reachable("invalid rejected")
+        reach.case_checked()
+    }
+    reach.finish("Closed path alias and validation invariants", 20)
+}

@@ -70,11 +70,40 @@ pub fn WorkspaceEdit.add_closed_annotated(mut edit: WorkspaceEdit, closed: Close
     edit.steps.push(.Closed { source: closed.clone(), edits, note: .Some(annotation.clone()) })
 }
 
-// A key that is equal for the common spellings of one file: letter case,
-// percent encoding, a localhost authority, backslashes and repeated slashes.
-// It can also match two distinct files on a case-sensitive disk. That only
-// refuses an edit, while a missed match could damage unsaved text.
-priv fn file_key(uri: str) -> Option<str> {
+priv fn is_drive_segment(part: str) -> bool {
+    part.len() == 2 && std.text.is_ascii_alpha(part.byte(0)) && part.byte(1) == ':'
+}
+
+// Percent-decode the authority before case folding and localhost checks.
+// In strict mode (closed files), reject malformed escapes, dot hosts,
+// controls, whitespace, and path/URI delimiters such as '/', '\\', ':', '@'.
+priv fn normalize_host(raw: str, strict: bool) -> Option<str> {
+    if raw.is_empty() { return .Some("") }
+    let decoded = if raw.contains("%") {
+        if strict { percent_text(raw)? } else { percent_text(raw) ?? raw.clone() }
+    } else { raw.clone() }
+    if strict {
+        if decoded == "." || decoded == ".." { return .None }
+        for c in decoded.chars() {
+            if c <= 32 || (c >= 127 && c <= 159) || std.text.is_whitespace(c) ||
+                c == '/' || c == '\\' || c == ':' || c == '@' || c == '?' || c == '#' ||
+                c == '[' || c == ']' || c == '%' {
+                return .None
+            }
+        }
+    }
+    let host = std.text.lower(decoded)
+    if host == "localhost" { host = "" }
+    .Some(move host)
+}
+
+// For an open URI such as a/link/../file, resolving the parent on
+// disk may give a different directory from lexical normalization.
+// Track the remaining path on that host as a conservative second match.
+priv struct OpenSuffix { host: str, path: str }
+priv struct FileIdentity { key: Option<str>, suffix: Option<OpenSuffix> }
+
+priv fn file_identity(uri: str, lower_path: bool) -> Option<FileIdentity> {
     let .Ok(colon) = try uri.find(":") else { return .None }
     let scheme = std.text.lower(uri[..colon])
     // An open cell names its notebook file under a scheme of the editor.
@@ -85,22 +114,58 @@ priv fn file_key(uri: str) -> Option<str> {
         start += 2
         let from = start
         while start < uri.len() && uri.byte(start) != '/' && uri.byte(start) != '?' && uri.byte(start) != '#' { start += 1 }
-        host = std.text.lower(uri[from..start])
-        if host == "localhost" { host = "" }
+        host = normalize_host(uri[from..start], false)?
     }
     let end = start
     while end < uri.len() && uri.byte(end) != '?' && uri.byte(end) != '#' { end += 1 }
     // A malformed escape cannot name a valid closed file. Compare it as is.
-    let path = percent_text(uri[start..end]) ?? uri[start..end].clone()
+    let path = if uri[start..end].contains("%") {
+        percent_text(uri[start..end]) ?? uri[start..end].clone()
+    } else { uri[start..end].clone() }
+    let folded = if lower_path { std.text.lower(path.replace("\\", "/")) } else { path.replace("\\", "/") }
+    let parts: Vec<str> = []
+    let parent: Option<u64> = .None
+    for part in folded.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            // Clamp at root, Windows drive root, and UNC share root.
+            let floor: u64 = if !host.is_empty() || (!parts.is_empty() && is_drive_segment(parts[0])) { 1 } else { 0 }
+            if parts.len() > floor { parts.truncate(parts.len() - 1) }
+            parent = .Some(parts.len())
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let suffix: Option<OpenSuffix> = .None
+    if parent is .Some(from) {
+        let tail = std.text.Builder.new()
+        for i in from..parts.len() {
+            tail.push_str("/")
+            tail.push_str(parts[i])
+        }
+        suffix = .Some(OpenSuffix { host: host.clone(), path: tail.to_str() })
+    }
+    if parts.is_empty() { return .Some(FileIdentity { key: .None, suffix }) }
+    if !lower_path && host.is_empty() && is_drive_segment(parts[0]) { parts[0] = std.text.lower(parts[0]) }
     let key = std.text.Builder.new()
     key.push_str(host)
-    for part in std.text.lower(path.replace("\\", "/")).split("/") {
-        if part.is_empty() { continue }
+    for part in parts {
         key.push_str("/")
         key.push_str(part)
     }
-    .Some(key.to_str())
+    .Some(FileIdentity { key: .Some(key.to_str()), suffix })
 }
+
+// A key that is equal for the common spellings of one file: letter case,
+// percent encoding, a localhost authority, backslashes, dot segments and
+// repeated slashes. It can also match two distinct files on a case-sensitive
+// disk. That only refuses an edit, while a missed match could damage unsaved
+// text.
+priv fn file_key(uri: str) -> Option<str> { file_identity(uri, true)?.key }
+
+// Normalized spelling that preserves path segment letter case while folding
+// scheme, host, localhost, drive letter, percent encoding, slashes and dots.
+priv fn exact_file_key(uri: str) -> Option<str> { file_identity(uri, false)?.key }
 
 priv fn percent_text(raw: str) -> Option<str> {
     let .Ok(bytes) = try std.enc.percent_decode_bytes(raw) else { return .None }
@@ -108,17 +173,46 @@ priv fn percent_text(raw: str) -> Option<str> {
     .Some(move text)
 }
 
-// Only a file has its contents on disk. Refuse folders, queries, fragments
-// and any path whose decoded form contains a dot segment or a control code.
+// Only a file has its contents on disk. Refuse folders, roots, drive roots,
+// bare UNC hosts/shares, relative file URIs, invalid authorities, queries,
+// fragments, raw backslashes, malformed escapes, dot segments and controls.
 priv fn closed_key(uri: str) -> Option<str> {
-    if !resource_uri(uri) || uri.contains("?") || uri.contains("#") || uri.ends_with("/") { return .None }
+    if !project_uri(uri) || uri.contains("?") || uri.contains("#") || uri.contains("\\") { return .None }
     let .Ok(colon) = try uri.find(":") else { return .None }
     if std.text.lower(uri[..colon]) != "file" { return .None }
-    let path = percent_text(uri)?
-    for c in path.chars() { if c < 32 || c == 127 { return .None } }
-    let key = file_key(uri)?
-    for part in key.split("/") { if part == "." || part == ".." { return .None } }
-    .Some(move key)
+    let start = colon + 1
+    let host = ""
+    if uri[start..].starts_with("//") {
+        start += 2
+        let from = start
+        while start < uri.len() && uri.byte(start) != '/' { start += 1 }
+        host = normalize_host(uri[from..start], true)?
+    }
+    let raw_path = uri[start..]
+    if !raw_path.starts_with("/") { return .None }
+    let path = if raw_path.contains("%") { percent_text(raw_path)? } else { raw_path.clone() }
+    if path.ends_with("/") || path.ends_with("\\") { return .None }
+    for c in path.chars() { if c < 32 || (c >= 127 && c <= 159) { return .None } }
+    let folded = std.text.lower(if path.contains("\\") { path.replace("\\", "/") } else { path })
+    let named: u64 = 0
+    let first = ""
+    let key = std.text.Builder.new()
+    key.push_str(host)
+    for part in folded.split("/") {
+        if part.is_empty() { continue }
+        if part == "." || part == ".." { return .None }
+        if named == 0 { first = part.clone() }
+        named += 1
+        key.push_str("/")
+        key.push_str(part)
+    }
+    if named == 0 { return .None }
+    if !host.is_empty() {
+        if named < 2 { return .None }
+    } else if named == 1 && first.len() == 2 && first.byte(1) == ':' {
+        return .None
+    }
+    .Some(key.to_str())
 }
 
 /// A snapshot of the open paths known to the editor. Build this once
@@ -128,6 +222,7 @@ pub struct ClosedFiles {
     // A server with one active file needs only a single comparison.
     priv first: Option<str> = .None
     priv buffered: Set<str> = Set.new<str>()
+    priv suffixes: Vec<OpenSuffix> = []
     priv unknown: bool
     priv encoding: Encoding
     priv seen: u64
@@ -144,7 +239,9 @@ pub fn Workspace.closed_files(workspace: Workspace) -> ClosedFiles from {} {
         docs.notebooks.open.keys_view(), docs.notebooks.lost.keys_view(), docs.notebooks.owners.keys_view()]
     for uris in groups {
         for uri in uris {
-            let .Some(key) = file_key(uri) else { continue }
+            let .Some(id) = file_identity(uri, true) else { continue }
+            if move id.suffix is .Some(suffix) { files.suffixes.push(move suffix) }
+            let .Some(key) = move id.key else { continue }
             if files.first is .Some(first) {
                 if first != key { let _ = files.buffered.insert(move key) }
             } else { files.first = .Some(move key) }
@@ -154,7 +251,13 @@ pub fn Workspace.closed_files(workspace: Workspace) -> ClosedFiles from {} {
 }
 
 priv fn maybe_open(files: ClosedFiles, key: str) -> bool {
-    files.unknown || (files.first is .Some(one) && one == key) || files.buffered.contains(key)
+    if files.unknown || (files.first is .Some(one) && one == key) || files.buffered.contains(key) { return true }
+    if files.suffixes.is_empty() { return false }
+    let .Ok(slash) = try key.find("/") else { return false }
+    for tail in files.suffixes {
+        if key[..slash] == tail.host && key[slash..].ends_with(tail.path) { return true }
+    }
+    false
 }
 
 // The groups collected so far for one closed file.
@@ -228,14 +331,38 @@ priv fn finish_closed(move plan: ClosedPlan) -> Vec<ExternalTextEdit> from {} fa
 
 priv fn operation_touches(operation: ResourceOperation, key: str) -> bool {
     match operation {
-        .Create { uri, .. } | .Delete { uri, .. } => key_covers(uri, key),
-        .Rename { old_uri, new_uri, .. } => key_covers(old_uri, key) || key_covers(new_uri, key),
+        .Create { uri, .. } | .Delete { uri, .. } => key_overlaps(uri, key),
+        .Rename { old_uri, new_uri, .. } => key_overlaps(old_uri, key) || key_overlaps(new_uri, key),
     }
 }
 
 priv fn key_covers(parent: str, key: str) -> bool {
     let .Some(folder) = file_key(parent) else { return false }
     resource_covers(folder, key)
+}
+
+priv fn key_overlaps(other: str, key: str) -> bool {
+    let .Some(target) = file_key(other) else { return false }
+    resource_covers(target, key) || resource_covers(key, target)
+}
+
+priv fn exact_key_covers(parent: str, exact: str) -> bool {
+    let .Some(folder) = exact_file_key(parent) else { return false }
+    resource_covers(folder, exact)
+}
+
+// True only when renaming old -> new_uri changes letter case on target_uri
+// itself (or an ancestor folder of target_uri), not when replacing it with a
+// different path or an alias of the same exact path.
+priv fn is_case_rename_of(old: str, new_uri: str, target_uri: str) -> bool {
+    let .Some(old_key) = file_key(old) else { return false }
+    let .Some(new_key) = file_key(new_uri) else { return false }
+    if old_key != new_key { return false }
+    let .Some(old_exact) = exact_file_key(old) else { return false }
+    let .Some(new_exact) = exact_file_key(new_uri) else { return false }
+    if old_exact == new_exact { return false }
+    let .Some(target_exact) = exact_file_key(target_uri) else { return false }
+    resource_covers(old_exact, target_exact) && !resource_covers(new_exact, target_exact)
 }
 
 // An editor keeps a buffer for a closed file it just edited. As with an open
@@ -261,9 +388,9 @@ priv fn check_closed_targets(plan: ClosedPlan, files: ResourcePlan, operation: R
     }
     if !filled && (policy is .Ignore || resource_state(files, resource_key(uri)) is .Some(.Absent)) { return }
     for target in plan.targets {
-        if !key_covers(uri, target.key) { continue }
+        if !key_overlaps(uri, target.key) { continue }
         // A change of letter case moves the edited file itself.
-        if source is .Some(old) && key_covers(old, target.key) { continue }
+        if source is .Some(old) && is_case_rename_of(old, uri, target.source.document.uri) { continue }
         fail EditError.TargetExists
     }
 }
@@ -273,10 +400,11 @@ priv fn check_closed_targets(plan: ClosedPlan, files: ResourcePlan, operation: R
 priv fn closed_at_pending(prepared: PreparedEdit, pending: PendingFiles) -> bool {
     for item in prepared.external {
         let .Some(key) = file_key(item.uri) else { return true }
+        let .Some(exact) = exact_file_key(item.uri) else { return true }
         let source = false
-        for uri in pending.sources { if key_covers(uri, key) { source = true } }
+        for uri in pending.sources { if exact_key_covers(uri, exact) { source = true } }
         for uri in pending.targets {
-            if resource_covers(resource_key(uri), item.uri) || (!source && key_covers(uri, key)) { return true }
+            if exact_key_covers(uri, exact) || (!source && key_covers(uri, key)) { return true }
         }
     }
     false
