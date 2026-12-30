@@ -395,18 +395,81 @@ test "every race between a reply and its limit agrees with the model" {
     verify.breaks("no arrival times", mutant.verdict, .{}).assert_caught()
 }
 
-@tag("model")
-test "a limited request settles without any promise from the editor" {
+priv struct WaitRace { target: Settled, prefix: Vec<RaceEvent>, cycle: Vec<RaceEvent> }
+
+// Keep the graph check portable. The native check below also takes each
+// finite prefix and two laps of the cycle through the real queue.
+priv fn deadline_proof(mut waits: Vec<WaitRace>) -> LivenessCoverage needs { std.test.Asserts } {
     let spec = verify.spec<RaceModel, RaceState, RaceEvent>(RaceModel {})
     let space = spec.explore(.{ name: "reply limits" })
+    assert space.is_exhausted() && space.states_len() == 608 && space.generated_edges() == 1792
     let clock = verify.Fairness<Mover>.Weak { law: .Clock }
     let service = verify.Fairness<Mover>.Weak { law: .Service }
     let limited: Vec<verify.Property<Settled>> = [.EventuallyAlways { pred: .Limited }]
     let prompt: Vec<verify.Property<Settled>> = [.EventuallyAlways { pred: .Prompt }]
     // Repeated input is allowed, so this also excludes starvation.
-    spec.try_liveness_of(space, limited, [clock, service], .{ name: "limited" }).assert_proved()
-    spec.try_liveness_of(space, limited, [clock], .{ name: "no service" }).assert_violated()
-    spec.try_liveness_of(space, limited, [service], .{ name: "no clock" }).assert_violated()
+    let proof = spec.try_liveness_of(space, limited, [clock, service], .{ name: "limited" })
+    let report = liveness_graph("Editor reply deadlines", "The limited call eventually stays retired", move [
+        "The clock advances while a tick remains enabled",
+        "The service runs while dispatch remains enabled"
+    ], proof)
+    assert report.states == space.states_len() && report.transitions == space.generated_edges()
     // The default still waits as long as the user does.
-    spec.try_liveness_of(space, prompt, [clock, service], .{ name: "prompt" }).assert_violated()
+    let variants: Vec<(str, Settled, Vec<verify.Fairness<Mover>>)> = [
+        ("No service", Settled.Limited, [clock]),
+        ("No clock", Settled.Limited, [service]),
+        ("No deadline on a prompt", Settled.Prompt, [clock, service]),
+    ]
+    for (name, target, fair) in variants {
+        let property = if target is .Limited { limited } else { prompt }
+        let broken = spec.try_liveness_of(space, property, fair, .{ name: name.clone() })
+        let .Violated { id, witness: verify.Witness.Lasso { stem, cycle, .. }, .. } = broken else {
+            std.test.fail_msg("Missing counterexample for $name")
+            continue
+        }
+        assert id.kind is .Liveness && !cycle.is_empty()
+        report.record(name, move ["$a" for a in stem], move ["$a" for a in cycle])
+        waits.push(WaitRace { target, prefix: stem.clone(), cycle: cycle.clone() })
+    }
+    assert report.counterexamples.len() == 3
+    report
+}
+
+@tag("model")
+test "a limited request settles without any promise from the editor" {
+    let waits: Vec<WaitRace> = []
+    let _ = deadline_proof(mut waits)
+}
+
+priv fn replay_race(mut host: RaceHost, steps: Vec<RaceEvent>)
+    needs { std.test.Asserts } fails { verify.Refused } {
+    for event in steps {
+        let before = host.observe()
+        host.apply(event)?
+        assert verify.Model.step(RaceModel {}, before, event) == .Some(host.observe())
+    }
+}
+
+pub fn reply_limit_liveness() -> LivenessCoverage needs { std.test.Asserts } fails { verify.Refused } {
+    let waits: Vec<WaitRace> = []
+    let report = deadline_proof(mut waits)
+    let x = Execution.new(ExecutionLimits { messages: 2 })
+    defer Execution.close(move x)
+    let host = RaceHost { x, server: asker_server() }
+    for witness in waits {
+        host.reset()
+        replay_race(mut host, witness.prefix)?
+        let stuck = host.observe()
+        assert if witness.target is .Limited { stuck.limited is .Waiting } else { stuck.prompt is .Waiting }
+        for _ in 0..2 {
+            replay_race(mut host, witness.cycle)?
+            assert host.observe() == stuck
+        }
+    }
+    report
+}
+
+@tag("native", "model")
+test "the real queue repeats every wait predicted by the deadline proof" {
+    let _ = reply_limit_liveness()?
 }

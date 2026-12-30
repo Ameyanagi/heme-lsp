@@ -18,12 +18,17 @@ verify_vm() {
 }
 
 report_models() {
-    local log table report matrix_table matrices
+    local log table report liveness matrix_table matrices
     if ! log=$(blood test --frozen --tag coverage --show-output --no-color 2>&1); then
         printf '%s\n' "$log" >&2
         return 1
     fi
-    sed -e '/^HEME_COVERAGE=/d' -e '/^HEME_MATRIX=/d' -e 's/^HEME_MATRIX_ROW=//' <<<"$log"
+    sed -e '/^HEME_COVERAGE=/d' -e '/^HEME_MATRIX=/d' -e 's/^HEME_MATRIX_ROW=//' -e 's/^HEME_LIVE_ROW=//' <<<"$log"
+    liveness=$(sed -n 's/^HEME_LIVE_ROW=//p' <<<"$log")
+    if [[ $liveness != *'| Liveness |'* ]]; then
+        echo 'Missing Blood liveness report' >&2
+        return 1
+    fi
     report=$(sed -n 's/^HEME_COVERAGE=//p' <<<"$log")
     table=$(sed -n '/^| /p' <<<"$log")
     if [[ $table != *'| **Total** |'* || $report != '{'*'}' || $report == *$'\n'* ]]; then
@@ -45,6 +50,11 @@ report_models() {
             echo
             printf '%s\n\n' "$table"
             echo 'Blood replayed the reachable transitions against Heme. Goals are required behaviors in these finite graphs. Depth is the longest shortest path from an initial state. Download the model-coverage artifact for the named goals and hit counts.'
+            echo
+            echo '## Liveness'
+            echo
+            printf '%s\n\n' "$liveness"
+            echo 'For each guarantee, model-coverage.json records the assumptions and the event sequences that can repeat indefinitely under weaker conditions.'
             echo
             echo '## Editor capability checks'
             echo
