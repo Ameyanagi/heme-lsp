@@ -402,7 +402,19 @@ CI divides the catalog among six workers. After building `heme-checks`, use `./h
 
 ## CI and releases
 
-Run `scripts/verify.sh` for the core correctness checks. To repeat a single CI group, append `native`, `vm`, `models`, `concurrency` or `protocol`. The protocol group builds the executables used by the mutation and latency checks. Native includes optimized tests, VM includes fuzzing, and concurrency covers 2,048 generated schedules plus ThreadSanitizer.
+Run `scripts/verify.sh` for the core correctness checks. To repeat a single CI job, pass its suite name as the argument.
+
+| Suite | Checks |
+| --- | --- |
+| `dev` | Type checking, lint and native tests |
+| `release` | Optimized tests and 256 seeds per property |
+| `vm-tests` | Every portable test on the Blood VM |
+| `vm-fuzz` | 256 fuzz candidates per property on the VM |
+| `models` | Bounded models and coverage reports |
+| `concurrency` | 2,048 generated schedules per interleaving test and ThreadSanitizer |
+| `protocol` | Native peer, stdio, cancellation and installed consumer tests |
+
+For a combined run, `scripts/verify.sh native` runs both `dev` and `release`. Use `scripts/verify.sh vm` to run both VM jobs. CI gives each job a separate timeout so a long fuzz run leaves the full test budget available to the other jobs.
 
 Packaging waits for every group, all mutation workers, memory checks and both editor tests.
 
@@ -417,7 +429,7 @@ scripts/test-editors.sh
 scripts/package.sh
 ```
 
-Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. The memory job runs AddressSanitizer on tests and the native stdio executable, then exercises guard pages on the in-process tests.
+Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. Run `scripts/test-memory.sh asan` for AddressSanitizer on the tests and native stdio programs. Run `scripts/test-memory.sh underflow` for guard pages on the in-process tests. Omitting the argument runs both checks.
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
 

@@ -4,16 +4,22 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export BLOOD_NO_VERDICT_CACHE=1
 
-verify_native() {
+verify_dev() {
     blood check --frozen
     blood lint --frozen
-    blood test --frozen --slowest 10
+    blood test --frozen --engine native --slowest 10
+}
+
+verify_release() {
     blood test --frozen --release --slowest 10
     blood test --frozen --release --seeds 256 --tag property --slowest 10
 }
 
-verify_vm() {
+verify_vm_tests() {
     blood test --frozen --engine vm --skip-tag native --slowest 10
+}
+
+verify_vm_fuzz() {
     blood test --frozen --engine vm --tag property --fuzz 256 --slowest 10
 }
 
@@ -106,30 +112,38 @@ verify_protocol() {
     scripts/test-consumer.sh
 }
 
-if (( $# > 1 )) || [[ ! ${1-all} =~ ^(all|native|vm|models|concurrency|protocol|mutations)$ ]]; then
-    echo "Usage: $0 [all|native|vm|models|concurrency|protocol|mutations]" >&2
+groups='all|native|dev|release|vm|vm-tests|vm-fuzz|models|concurrency|protocol|mutations'
+suite=${1-all}
+if (( $# > 1 )) || [[ ! $suite =~ ^($groups)$ ]]; then
+    echo "Usage: $0 [$groups]" >&2
     exit 2
 fi
 
-if [[ ${1-all} == all || ${1-all} == models ]]; then
+if [[ $suite == all || $suite == models ]]; then
     mkdir -p dist
     rm -f dist/model-coverage.json dist/capability-coverage.json dist/protocol-coverage.json
-elif [[ $1 == mutations ]]; then
+elif [[ $suite == mutations ]]; then
     mkdir -p dist
     rm -f dist/mutation-coverage.json
 fi
 scripts/fetch.sh
-case "${1-all}" in
+case "$suite" in
     all)
         # The complete native suite already includes each model test.
-        verify_native
-        verify_vm
+        verify_dev
+        verify_release
+        verify_vm_tests
+        verify_vm_fuzz
         verify_concurrency
         verify_protocol
         report_models
         ;;
-    native) verify_native ;;
-    vm) verify_vm ;;
+    native) verify_dev; verify_release ;;
+    dev) verify_dev ;;
+    release) verify_release ;;
+    vm) verify_vm_tests; verify_vm_fuzz ;;
+    vm-tests) verify_vm_tests ;;
+    vm-fuzz) verify_vm_fuzz ;;
     models)
         blood test --frozen --tag model --slowest 10
         report_models

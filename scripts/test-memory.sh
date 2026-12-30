@@ -2,11 +2,24 @@
 # Run the sanitizer on both in-process tests and the stdio program.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+suite=${1-all}
+if (( $# > 1 )) || [[ ! $suite =~ ^(all|asan|underflow)$ ]]; then
+    echo "Usage: $0 [all|asan|underflow]" >&2
+    exit 2
+fi
+export BLOOD_NO_VERDICT_CACHE=1
+if [[ $suite != underflow ]]; then
+    blood test --frozen --asan
+fi
+if [[ $suite != asan ]]; then
+    blood test --frozen --guard=underflow
+fi
+if [[ $suite == underflow ]]; then
+    exit 0
+fi
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-export BLOOD_NO_VERDICT_CACHE=1
-blood test --frozen --asan
-blood test --frozen --guard=underflow
 blood build --frozen --asan example.main -o "$work/notes-lsp"
 blood build --frozen --asan cancellation_fixture.main -o "$work/cancellation"
 blood build --frozen --asan cancellation_fixture.mirror.main -o "$work/mirror"
