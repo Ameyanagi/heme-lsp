@@ -335,6 +335,8 @@ Two native tests limit allocations for an early edit and a planned batch in docu
 
 The [dispatch benchmarks](../verification/dispatch_performance_tests.blood) measure a complete `didOpen` and `didClose` pair through `Server.handle`. They cover short text, a 1 MiB line, and 16,384 lines with Unicode and escaped line endings. A separate allocation check sends a 1 MiB open, full replacement and hover with an extension field. It allows the JSON-RPC envelope, the decoded document where needed and a small margin. An extra full copy of any parameter object exceeds that budget.
 
+`bench_dispatch_change_` adds a `didChange` between a small open and the close. It includes a ranged edit, a 16 KiB replacement and two 1 MiB replacements. All three input messages are built before timing. A [differential test](../heme/session/large_change_tests.blood) pads an unknown field across the 8 KiB decoding threshold and checks the same text, versions, invalidations, callbacks and outgoing messages on both paths. A separate heap check covers an accepted update followed by a stale one.
+
 The [semantic token benchmarks](../heme/features/semantic_performance_tests.blood) separate range conversion, validation, filtering, delta replay and reply encoding. The `full_request` cases exercise an initialized server, including the provider's copy of its results. The `send_partial` case sends 10,000 tokens in 20 batches. Check allocated bytes alongside the elapsed times. The [reference tests](../heme/features/semantic_tokens_tests.blood) compare absolute positions and relative data across all three encodings, including overlapping tokens and CRLF boundaries.
 
 The [list benchmarks](../heme/features/partial_items_performance_tests.blood) send 10,000 references as one reply, in batches and as [pages of a running search](partial-results.md). Each case includes the provider's copy of the list. A native test limits the bytes allocated for the parts to little more than their size on the wire. A portable budget keeps the check that an ordinary reply makes free of allocations and independent of the length of its list.
@@ -348,7 +350,7 @@ The [transport latency test](../runner/net/performance_tests.blood) times a 1 Mi
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
-blood bench --frozen --json -k bench_dispatch_open --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_dispatch_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_completion_ --samples 7 --warmup-ms 50 --min-ms 50
