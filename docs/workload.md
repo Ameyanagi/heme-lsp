@@ -72,6 +72,31 @@ objcopy -O binary --only-section=.text ./python-with-names names.code
 cmp python.code names.code
 ```
 
+## Try a profile-guided Python build
+
+Keep the normal release build as the baseline. To see how much compiler decisions affect a provider, train a second build on a separate input.
+
+```sh
+scripts/bench-workload.sh --save-binaries ../plain ../heme-python-lsp > plain.json
+scripts/bench-workload.sh --profile-guided --save-binaries ../trained ../heme-python-lsp > trained.json
+```
+
+The optional flag needs Blood's profile runtime and a compatible LLVM profiler. The script uses `llvm-profdata-21` by default. Set `LLVM_PROFDATA` to the matching executable on your system. It stops on a failed training run or build.
+
+1. Blood builds the pinned Python server with `--pgo=generate`.
+2. The peer exercises a 128-function module and checks every response. These timings are discarded.
+3. The script merges the counters and rebuilds with `--pgo=use`. Only the Python server uses that profile. The measured modules still contain 64 and 1,024 functions.
+4. The result records `"python_training_functions":128`. Ordinary runs omit this field. With `--save-binaries`, the trained directory also contains `python.profdata`.
+
+For repeated measurements, use the same peer and cancellation fixture. The last flag labels an already trained executable. It does not train the server.
+
+```sh
+../trained/checks workload ../plain/python ../plain/cancel > plain-repeat.json
+../trained/checks workload ../trained/python ../plain/cancel --profile-guided > trained-repeat.json
+```
+
+Alternate the order of these two commands. Compare each operation and input size separately. This training input exercises the same kinds of edits as the timed ones. For a production service, collect a profile with the mix of documents and operations its users actually send.
+
 ## Threaded cancellation
 
 Heme Python uses synchronous stdio. The two `threaded-` rows exercise the
