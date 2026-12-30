@@ -8,7 +8,7 @@ test "a bounded summary preserves routing but cannot be dispatched as the origin
     for i in 0..raw.len() { summarize(mut summary, raw[i..i + 1]) }
     assert summary.bytes.len() < 512
     let params = std.json.Cursor.new(summary.bytes).field("params")?
-    assert !params.field("contentChanges")?.index(0)?.field("text")?.as_bool()?
+    assert !params.get_field("contentChanges")?.is_some()
     let s = open_index()?
     let _ = s.handle(OPEN.replace("file:///a", "untitled:peer"))?
     let replies = skipped_message(mut s, summary)?
@@ -55,11 +55,55 @@ test "a skipped request preserves the id and never invokes the provider" {
     assert std.json.Cursor.new(reply[0]).field("id")?.as_u64()? == 3
     assert s.documents().get("file:///a").get()?.text() == "hello"
     let bad = EnvelopeSummary {}
-    summarize(mut bad, " ".repeat(SUMMARY_LIMIT + 1))
+    summarize(mut bad, "1".repeat(SUMMARY_LIMIT + 1))
     assert bad.lost && bad.bytes.is_empty()
     let failure = skipped_message(mut s, bad)?
     assert s.documents().needs_refresh("file:///a")
     assert error_code(failure)? == -32700
+}
+
+test "dense oversized payloads retain routing even if identity follows an array or object" {
+    let s = open_index()?
+    let _ = s.handle(OPEN.replace("file:///a", "untitled:peer"))?
+    let changes = r#"{"text":"abc},\"method\":\"exit\"","data":["]",{}]},"#.repeat(1800)
+    let items = "["
+    items.push(changes)
+    items.push(r#"{"text":"x"}]"#)
+    let extra = ""
+    for i in 0..2000 {
+        extra.push("\"metadata$i\":")
+        extra.push(r#"{"values": [1,2,3],"x":"{,}"},"#)
+    }
+    let body = r#"{"params" : { EXTRA "contentChanges":ITEMS, "text\u0044ocument" : {"ignored": {}, "uri":"file:///a", "version":2,"rest":[1,2]} }, "method" : "textDocument/didChange", "jsonrpc":"2.0"}"#
+        .replace("EXTRA", extra).replace("ITEMS", items)
+    let fragment = EnvelopeSummary {}
+    let at: u64 = 0
+    while at < body.len() {
+        let stop = std.num.min(body.len(), at + 127)
+        summarize(mut fragment, body[at..stop])
+        at = stop
+    }
+    assert !fragment.lost && fragment.bytes.len() < 256
+    let messages = skipped_message(mut s, fragment)?
+    assert messages.len() == 2 && s.documents().needs_refresh("file:///a")
+    assert s.documents().version("file:///a") == .Some(2)
+    for reply in messages { assert std.json.Cursor.new(reply).get_field("id")?.is_none() }
+    assert s.documents().get("untitled:peer").get()?.text() == "hello"
+    for raw in [
+        body.replace("file:///a", "untitled:outside"),
+        body.replace("textDocument/didChange", "workspace/didChangeConfiguration"),
+        r#"{"result":ITEMS,"id":43,"jsonrpc":"2.0"}"#.replace("ITEMS", items)
+    ] {
+        let summary = EnvelopeSummary {}
+        summarize(mut summary, raw)
+        assert !summary.lost && skipped_message(mut s, summary)?.is_empty()
+        assert s.documents().get("untitled:peer").get()?.text() == "hello"
+    }
+    let request = EnvelopeSummary {}
+    summarize(mut request, r#"{"params":ITEMS,"jsonrpc":"2.0","method":"workspace/symbol","id":"after"}"#.replace("ITEMS", items))
+    let replies = skipped_message(mut s, request)?
+    assert replies.len() == 1 && error_code(replies)? == INVALID_PARAMS.to_i64()
+    assert std.json.Cursor.new(replies[0]).field("id")?.as_str()? == "after"
 }
 
 test "a stream with no credible end remains a fatal frame error" {

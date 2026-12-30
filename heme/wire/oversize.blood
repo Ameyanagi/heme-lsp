@@ -16,11 +16,36 @@ priv struct EnvelopeSummary {
     escaped: bool = false
     omitted: bool = false
     lost: bool = false
+    depth: u64 = 0
+    arrays: u64 = 0
+    discard: u64 = 0
 }
 
-// Replacing a long string with a non-string means that a long key, URI,
-// method or request ID cannot be mistaken for another string. Retain escaped
-// quote state between reads, including a backslash at the end of a chunk.
+// Only routing fields are useful. Compare the unquoted key without
+// allocating, including for escaped keys such as "text\u0044ocument".
+priv fn routing_key(summary: EnvelopeSummary) -> bool {
+    let bytes: [u8] = summary.bytes
+    if summary.omitted || summary.start + 2 > bytes.len() || bytes[bytes.len() - 1] != '"' { return false }
+    let key = bytes[summary.start + 1..bytes.len() - 1]
+    match summary.depth {
+        1 => std.json.key_eq(key, "jsonrpc") || std.json.key_eq(key, "id") ||
+            std.json.key_eq(key, "method") || std.json.key_eq(key, "params") ||
+            std.json.key_eq(key, "result") || std.json.key_eq(key, "error"),
+        2 => std.json.key_eq(key, "textDocument"),
+        3 => std.json.key_eq(key, "uri") || std.json.key_eq(key, "version") || std.json.key_eq(key, "languageId"),
+        _ => false,
+    }
+}
+
+priv fn summary_last(bytes: [u8]) -> u8 {
+    if bytes.is_empty() { return 0 }
+    bytes[bytes.len() - 1]
+}
+
+// This is a projection, not a second parser. The JSON-RPC decoder still
+// classifies the result, which must only be used for rejection. Preserve
+// duplicate routing keys, short scalar values and envelope field order.
+// Elide arrays and unrelated fields without buffering their contents.
 priv fn summarize(mut summary: EnvelopeSummary, chunk: [u8]) {
     if summary.lost { return }
     for b in chunk {
@@ -29,31 +54,66 @@ priv fn summarize(mut summary: EnvelopeSummary, chunk: [u8]) {
             summary.bytes.clear()
             return
         }
-        if !summary.quoted {
-            if b == '"' {
-                summary.quoted = true
-                summary.start = summary.bytes.len()
-                summary.omitted = false
+        if summary.quoted {
+            if !summary.omitted {
+                if summary.bytes.len() - summary.start > SUMMARY_STRING {
+                    // A long id or URI must never alias a shorter string.
+                    summary.bytes.truncate(summary.start)
+                    summary.bytes.push_str("false")
+                    summary.omitted = true
+                } else {
+                    summary.bytes.push_byte(b)
+                }
             }
-            summary.bytes.push_byte(b)
+            if summary.escaped { summary.escaped = false }
+            else if b == '\\' { summary.escaped = true }
+            else if b == '"' { summary.quoted = false }
             continue
         }
-        if !summary.omitted {
-            if summary.bytes.len() - summary.start > SUMMARY_STRING {
-                summary.bytes.truncate(summary.start)
-                summary.bytes.push_str("false")
-                summary.omitted = true
-            } else {
+        if b == '"' {
+            summary.quoted = true
+            summary.omitted = summary.discard != 0 || summary.arrays != 0
+            if !summary.omitted {
+                summary.start = summary.bytes.len()
                 summary.bytes.push_byte(b)
             }
+            continue
         }
-        if summary.escaped {
-            summary.escaped = false
-        } else if b == '\\' {
-            summary.escaped = true
-        } else if b == '"' {
-            summary.quoted = false
+        if summary.arrays != 0 {
+            if b == '[' { summary.arrays += 1 }
+            if b == ']' {
+                summary.arrays -= 1
+                if summary.arrays == 0 && summary.discard == 0 { summary.bytes.push_byte(b) }
+            }
+            continue
         }
+        if b == '[' { summary.arrays = 1 }
+        if summary.discard != 0 {
+            if summary.depth == summary.discard && (b == ',' || b == '}') {
+                summary.discard = 0
+                if b == ',' { continue }
+                // A discarded final member leaves the previous separator.
+                if summary_last(summary.bytes) == ',' { summary.bytes.truncate(summary.bytes.len() - 1) }
+            } else {
+                if b == '{' { summary.depth += 1 }
+                if b == '}' { summary.depth -= 1 }
+                continue
+            }
+        }
+        if b == ' ' || b == '\r' || b == '\n' || b == '\t' {
+            // Keep a separator between adjacent numbers on malformed input.
+            let last = summary_last(summary.bytes)
+            if last >= '0' && last <= '9' { summary.bytes.push_byte(' ') }
+            continue
+        }
+        if b == ':' && summary.depth != 0 && !routing_key(summary) {
+            summary.discard = summary.depth
+            summary.bytes.truncate(std.num.min(summary.start, summary.bytes.len()))
+            continue
+        }
+        if b == '{' { summary.depth += 1 }
+        if b == '}' && summary.depth != 0 { summary.depth -= 1 }
+        summary.bytes.push_byte(b)
     }
 }
 
@@ -97,8 +157,7 @@ priv fn skipped_message<S: std.Storable>(mut server: Server<S>, summary: Envelop
         // recognizable notification keeps its no-response contract.
         if (classify_unicode_error(summary.bytes) ?? .None) is .Some(input) {
             if input is .Notification(change) {
-                if change { invalidate_rejected(mut server, summary.bytes, mut client) }
-                else { close_rejected(mut server, summary.bytes, mut client) }
+                rejected_notification(mut server, summary.bytes, change, mut client)
             } else if input is .Request(id) {
                 if valid_id(id) { reject(id, INVALID_PARAMS, SIZE_WARNING, mut reply) }
                 else { reject(.Null, jsonrpc.ERR_INVALID_REQUEST, SIZE_WARNING, mut reply) }
