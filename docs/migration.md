@@ -1,6 +1,14 @@
 # Migrate a prototype server
 
-These notes are for applications written against [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb17d6ca482dddbe6fd755289e4db646bbf4c0e1) or a nearby revision. Update the dependency, run `blood check --all-errors` and work through the table. Then run your tests.
+These notes are for applications written against [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb17d6ca482dddbe6fd755289e4db646bbf4c0e1) or a nearby revision. After changing Heme’s `rev` in `package.blood`, refresh the lock file before fetching. Fetching with the old lock can report that the commit pin exceeds the package edge.
+
+```sh
+blood pkg lock
+blood pkg fetch --frozen
+blood check --all-errors
+```
+
+Review the lock file diff and work through the table. Run `blood test` once the server builds.
 
 | Prototype | Now |
 | --- | --- |
@@ -9,12 +17,12 @@ These notes are for applications written against [`cb17d6c`](https://github.com/
 | `definition` returns `Answer<Vec<Location>>` | Return `Answer<GotoResult>` and wrap the list in `.Locations` |
 | `references` takes a `Position` and a `bool` | Take one `heme.ReferenceParams` with `position` and `include_declaration` |
 | `client.references(uri, point, true)` in a test | `client.references(uri, position: point, include_declaration: true)` |
-| `client.definition(uri, point)` in a test yields a list | It yields a `GotoResult`. Match `.Location`, `.Locations` or `.Links` |
-| `Diagnostic { code: .Some("E01"), ... }` | Use `.Some(.Text("E01"))` for a string or `.Some(.Integer(7))` for a number. `ReportedDiagnostic` uses the same type. |
+| `client.definition(uri, point)` in a test yields a list | Use `client.definition(uri, point)?.get()?.locations()` for a list of jump targets |
+| `Diagnostic { code: .Some("E01"), ... }` | Use `.Some(.Text("E01"))` for a string or `.Some(.Integer(7))` for a number. Use `d.has_code("E01")` or `d.has_numeric_code(7)` on a diagnostic or a `ReportedDiagnostic`. |
 | A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` before computing edits. Editors that accept action literals can now receive commands even without versioned edits. |
 | A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
 
-`analyze`, `initialized` and `removed` already took a client and keep their signatures.
+`analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.26 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.
 
 ## Update the providers
 
@@ -64,17 +72,20 @@ test "navigation works after the migration" {
     let uri = "untitled:sample"
     let point = heme.Position { line: 0, character: 0 }
     client.open(uri, "example", "Hello")?
-    assert client.definition(uri, point)?.get()? is .Locations(targets) && targets.len() == 1
+    let targets = client.definition(uri, point)?.get()?.locations()
+    assert targets.len() == 1 && targets[0].uri == uri
     assert client.references(uri, position: point, include_declaration: true)?.get()?.len() == 1
     client.shutdown()?
 }
 ```
 
+The `.get()?` above requires an answer. Test `.is_none()` if no definition is expected. `.locations()` consumes the result and returns each link’s selection range. To check the original shape, match `.Location`, `.Locations` or `.Links`. To use a binding across several assertions, write `let .Locations(targets) = client.definition(uri, point)?.get()? else { assert false; return }`. A binding made in an `assert` lasts only for that expression.
+
 ## Optional changes
 
 - `heme.Server.new(move state, hover: .Some(hover))` is a shorter way to write the constructor. Passing a `Handlers` value still works.
 - [`Server.checked`](registration.md) reports incomplete registrations that `Server.new` turns off.
-- `Server.serve_stdio` behaves as before. The separate `heme_concurrent` package adds [live progress and cancellation](../README.md#report-progress-and-stop-early).
+- `Server.serve_stdio` behaves as before. The separate `heme_concurrent` package adds [live progress and cancellation](../README.md#report-progress-and-stop-early) and [optional parallel reads](parallel.md).
 - Tests keep working with the default editor. Select a [test profile](test-profiles.md) to try a smaller or larger set of capabilities.
 
 ## Older revisions

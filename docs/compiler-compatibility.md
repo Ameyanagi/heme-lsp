@@ -4,13 +4,13 @@ Known Blood 0.0.26 limitations that affect code using Heme.
 
 ## `UseUninit` after a closure in a branch
 
-Blood can refuse a valid handler with this error:
+A valid handler can trigger the following error.
 
 ```text
 [lower] unsupported ownership: BIR ownership rule UseUninit: reading from an uninitialized or already-moved slot
 ```
 
-It happens when a handler declares a local inside an `if`, `match` or loop, captures it in a closure there, and reads `ctx` or `ctx.document` after that block. The error points at the later read, not at the closure.
+It happens when a handler declares a local inside an `if`, `match` or loop, captures it in a closure there, and reads `ctx` or `ctx.document` after that block. Blood highlights the later read.
 
 **Declare the captured local before the block.**
 
@@ -58,7 +58,7 @@ pub fn analyze(ctx: Context, known: bool) -> u64 {
 
 ### Why Heme keeps the function values
 
-- Direct calls fix the handler, but the VM test engine then refuses handlers that call `is_cancelled` or `flush`: `host effects require native execution`.
+- Direct calls fix the handler, but the VM test engine then refuses handlers that call `is_cancelled` or `flush` with `host effects require native execution`.
 - A `Vec`, `Box` or enum around the function values does not help.
 - `Shared` cannot lend them to a callback, because function values are not `Portable`.
 
