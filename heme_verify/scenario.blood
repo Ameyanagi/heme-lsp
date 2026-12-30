@@ -1,0 +1,139 @@
+namespace heme_verify
+
+// Expected transitions stay separate from the implementation callbacks.
+// Each action is the index of one table row.
+priv struct Step { label: str, source: str, target: str }
+priv struct Table { start: str, rows: Vec<Step> = [] }
+
+impl verify.Named<u64> for Table {
+    fn action_name(table: Self, index: u64) -> str { table.rows[index].label.clone() }
+}
+
+impl verify.Model<str, u64> for Table {
+    fn init(table: Self, mut out: Vec<str>) { out.push(table.start.clone()) }
+    fn actions(table: Self, state: str, mut out: Vec<u64>) {
+        for i in 0..table.rows.len() {
+            if table.rows[i].source == state { out.push(i) }
+        }
+    }
+    fn step(table: Self, state: str, i: u64) -> Option<str> {
+        if i >= table.rows.len() || table.rows[i].source != state { return .None }
+        .Some(table.rows[i].target.clone())
+    }
+}
+
+/// One path chosen by Blood. Run it once on a fresh client before
+/// reading the final state. The client should contain all state under test.
+pub struct Trace<C> {
+    priv actions: Vec<fn(mut C) -> bool> = []
+    priv started: bool = false
+    priv done: bool = false
+}
+
+/// Returns false when an action refuses or the path was already run.
+/// Ignoring a false result still fails the enclosing scenario.
+pub fn Trace.run<C>(mut trace: Trace<C>, mut client: C) -> bool {
+    if trace.started { trace.done = false; return false }
+    trace.started = true
+    for i in 0..trace.actions.len() {
+        let run = trace.actions[i]
+        if !run(mut client) { return false }
+    }
+    trace.done = true
+    true
+}
+
+priv struct Driver<C> {
+    // The callback accepts concrete clients with closures, which cannot
+    // satisfy std.Storable. Retain action indices here. Each observation
+    // reconstructs the client from the start and runs this exact prefix.
+    path: Vec<u64> = []
+    read: fn(mut Trace<C>) -> str
+    operations: Vec<fn(mut C) -> bool> = []
+    labels: Vec<str> = []
+    reach: verify.ReachTracker
+}
+
+impl<C> verify.Sut<str, u64> for Driver<C> {
+    fn reset(mut d: Self) { d.path.clear() }
+    fn apply(mut d: Self, i: u64) fails { verify.Refused } {
+        d.path.push(i)
+        d.reach.reachable(d.labels[i])
+    }
+    fn observe(d: Self) -> str {
+        let trace: Trace<C> = Trace {}
+        for row in d.path { trace.actions.push(d.operations[row]) }
+        let read = d.read
+        let value = read(mut trace).clone()
+        if trace.done { value } else { "" }
+    }
+}
+
+/// A finite table of named actions and expected states. Use with a
+/// fresh, deterministic test client for every observation.
+pub struct Scenario<C> {
+    priv table: Table
+    priv driver: Driver<C>
+}
+
+/// Give the initial observation and a function that creates a client,
+/// runs the supplied trace, and reads the resulting state.
+pub fn Scenario.new<C>(start: str, read: fn(mut Trace<C>) -> str)
+    -> Scenario<C> {
+    Scenario { table: Table { start: start.clone() }, driver: Driver {
+        read, reach: verify.ReachTracker.new()
+    } }
+}
+
+/// Add one expected transition. The callback must return true after
+/// successfully performing the action. State names cannot be blank.
+/// Each label is a separate coverage goal and must be unique.
+pub fn Scenario.step<C>(mut plan: Scenario<C>, source: str, label: str, target: str,
+    run: fn(mut C) -> bool) needs { std.test.Asserts } {
+    assert !source.trim_view().is_empty() && !target.trim_view().is_empty()
+    assert !label.trim_view().is_empty() && !plan.driver.labels.contains(label)
+    plan.table.rows.push(Step { label: label.clone(), source: source.clone(), target: target.clone() })
+    plan.driver.operations.push(run)
+    plan.driver.labels.push(label.clone())
+    plan.driver.reach.expect(.Reachable, label)
+}
+
+priv fn counterexample(table: Table, steps: Vec<u64>) -> str {
+    let path: Vec<str> = []
+    let expected = table.start.clone()
+    for i in steps {
+        path.push(table.rows[i].label.clone())
+        expected = table.rows[i].target.clone()
+    }
+    let actions = if path.is_empty() { "at startup" } else { "after ${std.text.join(path, " -> ")}" }
+    "Expected ${std.json.encode(expected)} $actions"
+}
+
+/// Explore the complete table and check each reachable transition on the
+/// real client. Empty scenarios, unreachable declarations, refused operations
+/// and differences in observed state fail the test. A goal's hit count
+/// includes visits on paths to other rows. Only declared rows are checked.
+/// Keep distinct histories in separate states if they affect later actions.
+pub fn Scenario.check<C>(move plan: Scenario<C>, name: str)
+    -> ReplayCoverage from {} needs { std.test.Asserts } {
+    assert !plan.table.start.trim_view().is_empty()
+    assert !name.trim_view().is_empty() && !plan.table.rows.is_empty()
+    let spec = verify.spec<Table, str, u64>(move plan.table)
+    let graph = spec.explore(.{ name: name.clone() })
+    assert graph.is_exhausted()
+    let driver = move plan.driver
+    let proof = spec.try_conform(graph, mut driver, .{ name: name.clone() })
+    if proof is .Violated { witness: verify.Witness.Edge { steps, .. }, .. } {
+        let where = counterexample(spec.model, steps)
+        std.test.fail_msg("$name failed. $where. Run the trace exactly once and check that every action succeeds.")
+    }
+    proof.assert_proved()
+    let .Proved { stats: .Graph { states, edges, depth, folded, .. } } = proof else {
+        std.test.fail_msg("Expected a complete scenario proof for $name")
+        return ReplayCoverage { states: 0, edges: 0, depth: 0, goals: [] }
+    }
+    assert folded == 0 && states == graph.states_len() && edges == graph.generated_edges()
+    let goals = reported_goals(driver.reach, driver.labels)
+    assert edges == goals.len()
+    ReplayCoverage { states, edges, depth, goals }
+}

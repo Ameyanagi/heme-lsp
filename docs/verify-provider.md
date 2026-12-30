@@ -34,7 +34,7 @@ test "the hover agrees in all three position encodings" {
         let at = editor.open_at(uri, "greeting", "水🔬|")?
         let answer = editor.hover(uri, at)?.get()?
         if at.character == 7 { matrix.reachable("UTF-8 cursor at byte seven") }
-        assert matrix.always("same hover", answer.contents.value == "This line contains 2 Unicode scalars.")
+        assert matrix.always("same hover", answer.contents.value == "The Unicode scalar count is 2.")
         editor.shutdown()?
         matrix.case_checked()
     }
@@ -54,9 +54,61 @@ Read `report.cases` or each goal's `name`, `kind` and `hits`. Use
 `std.json.encode(report)` to keep those measurements as JSON. These are
 counts for this specific set of inputs.
 
+## Check edits over time
+
+Save this second test as `scenario_tests.blood`. Each row says which
+state to start from, the action name, the state you expect next and how
+to perform that action. Here the state is exactly what the user sees on
+hover. A missing hover means the document is closed in this example.
+
+```blood
+namespace greeting
+
+priv fn visible(mut steps: heme_verify.Trace<heme.TestClient<Greeting>>) -> str {
+    let server = heme.Server.new(move Greeting {}, hover: .Some(hover))
+    let .Ok(c) = try heme.TestClient.new(move server) else { return "" }
+    if !steps.run(mut c) { return "" }
+    let .Ok(answer) = try c.hover("untitled:test", heme.Position { line: 0, character: 0 }) else { return "" }
+    let .Some(hovered) = answer else { return "closed" }
+    hovered.contents.value.clone()
+}
+
+test "hover reflects each declared edit" {
+    let one = "The Unicode scalar count is 1."
+    let two = "The Unicode scalar count is 2."
+    let plan = heme_verify.Scenario.new("closed", visible)
+    plan.step("closed", "open", one, { mut c => (try c.open("untitled:test", "greeting", "🔬")).is_ok() })
+    plan.step(one, "add a symbol", two, { mut c => (try c.replace("untitled:test", "水🔬")).is_ok() })
+    plan.step(two, "undo", one, { mut c => (try c.replace("untitled:test", "🔬")).is_ok() })
+    plan.step(two, "close", "closed", { mut c => (try c.close("untitled:test")).is_ok() })
+    let report = plan.check("Hover")
+    assert report.states == 3 && report.edges == 4
+}
+```
+
+Run `blood test --frozen -k 'hover reflects'`. Blood explores the table
+and checks its three states and four transitions. To see a counterexample,
+change the text in the undo action from `🔬` to `水🔬` and run the test
+again. The failure should identify `open -> add a symbol -> undo` and the
+expected hover. Restore the original text to make the test pass.
+
+- `visible` creates a fresh client for each probe. It must run the supplied
+  trace once. A skipped trace, a second run, a false result from any action,
+  or a blank observation fails the check.
+- Use a unique label for each row. Blood reports how often it used that
+  label, including the actions needed to reach each starting state.
+  An unreachable row fails the test. Terminal states are allowed.
+- The checker needs deterministic behavior. It tests only the actions you
+  declare, using a shortest path to each state. Two histories with the
+  same hover can have different versions or pending requests. Include that
+  information in the state if later actions depend on it, or use a
+  [refinement model](verification.md#when-two-lines-look-the-same-to-the-model) to check hidden state.
+  The table is best for small workflows.
+
 ## Use Blood's model interface
 
-When you need a state machine, add `blood pkg add verify --test` to use
+For larger state spaces or custom transition rules, run
+`blood pkg add verify --test` to use
 the [Blood model API](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md)
 directly. Use [`heme_verify.replay_graph`](../heme_verify/replay.blood)
 to require an exhausted graph, a successful implementation replay, and a

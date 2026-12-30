@@ -76,7 +76,7 @@ The [progress matrix](../verification/work_done_tests.blood) requires all 30 eli
 
 ## Testing a language service
 
-To run a coverage matrix in a separate repository, [add `heme_verify` as a test dependency](verify-provider.md).
+To check a capability matrix or replay a table of expected transitions in a separate repository, [add `heme_verify` as a test dependency](verify-provider.md).
 
 Use `heme.TestClient` in sibling tests when the behavior is visible to an editor. The [README example](../README.md#test-the-handler-without-launching-an-editor) runs in a clean package with no direct dependency on the JSON-RPC package. Both the consumer and the example run on the native and VM engines in `scripts/test-consumer.sh`.
 

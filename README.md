@@ -30,7 +30,7 @@ priv struct Greeting {}
 priv fn hover(mut _state: Greeting, ctx: heme.Context, at: heme.Position, mut _client: heme.Client)
     -> heme.Answer<heme.Hover> {
     let .Some(line) = ctx.document.line(at.line) else { return .Empty }
-    .Value(heme.Hover { text: "This line contains ${line.char_count()} Unicode scalars." })
+    .Value(heme.Hover { text: "The Unicode scalar count is ${line.char_count()}." })
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
@@ -64,7 +64,7 @@ test "hover counts Unicode scalars after a change" {
     assert word.start == at
     client.change(uri, move [heme.TextEdit { range: word, new_text: "" }])?
     let result = client.hover(uri, at)?.get()?
-    assert result.contents.value == "This line contains 2 Unicode scalars."
+    assert result.contents.value == "The Unicode scalar count is 2."
     client.shutdown()?
 }
 ```
@@ -73,7 +73,7 @@ The test editor removes `|` before opening the document. It converts the caret a
 
 Use `client.change` for sequential ranged edits. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
 
-To check the same behavior across several editor configurations, add the optional [verification package](docs/verify-provider.md) to your tests. It reports how many inputs met each requirement.
+To check the same behavior across several editor configurations, add the optional [verification package](docs/verify-provider.md) to your tests. It counts the inputs that met each requirement. You can also [describe an editing workflow as a table](docs/verify-provider.md#check-edits-over-time) and have Blood replay each reachable transition against your server.
 
 ## Try the included VS Code example
 

@@ -130,8 +130,9 @@ for dep in heme_verify verify; do
   fi
 done
 extract_example "$(dirname "$readme")/docs/verify-provider.md" 1 coverage_tests.blood
-blood test --frozen -k 'the hover agrees'
-blood test --frozen --engine vm -k 'the hover agrees'
+extract_example "$(dirname "$readme")/docs/verify-provider.md" 2 scenario_tests.blood
+blood test --frozen -k 'the hover agrees' -k 'hover reflects'
+blood test --frozen --engine vm -k 'the hover agrees' -k 'hover reflects'
 
 # Both sides of the updated navigation API in the migration guide must work
 # outside the workspace, including with the published archive.
