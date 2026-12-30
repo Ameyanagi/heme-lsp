@@ -33,13 +33,13 @@ priv fn inspect(doc: heme.Document, previous: Option<str>) -> heme.DiagnosticRep
     .Full { items, result_id: .Some(id) }
 }
 
-priv fn document(mut _s: Checks, ctx: heme.Context, params: heme.DocumentDiagnosticParams)
+priv fn document(mut _s: Checks, ctx: heme.Context, params: heme.DocumentDiagnosticParams, mut _client: heme.Client)
     -> heme.Answer<heme.DocumentDiagnosticReport> {
     let report = inspect(ctx.document, params.previous_result_id)
     .Value(heme.DocumentDiagnosticReport { report })
 }
 
-priv fn workspace(mut _s: Checks, ws: heme.Workspace, params: heme.WorkspaceDiagnosticParams)
+priv fn workspace(mut _s: Checks, ws: heme.Workspace, params: heme.WorkspaceDiagnosticParams, mut _client: heme.Client)
     -> heme.Answer<heme.WorkspaceDiagnosticReport> {
     let answer = heme.WorkspaceDiagnosticReport {}
     for uri in ws.documents.uris() {

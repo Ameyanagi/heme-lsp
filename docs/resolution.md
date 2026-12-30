@@ -10,7 +10,8 @@ Attach typed data to the item and register a resolver next to the completion pro
 @derive(std.Json)
 priv struct SymbolRef { id: u64 }
 
-priv fn complete(mut _state: Index, ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger)
+priv fn complete(mut _state: Index, ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger,
+    mut _client: heme.Client)
     -> heme.Answer<heme.CompletionList> {
     let item = heme.CompletionItem { label: "Map", kind: .Class }
     if ctx.can_defer(.Documentation) {
@@ -21,7 +22,8 @@ priv fn complete(mut _state: Index, ctx: heme.Context, _at: heme.Position, _why:
     .Value(heme.CompletionList { items: [move item] })
 }
 
-priv fn describe(mut _state: Index, _ctx: heme.Context, item: heme.CompletionItem)
+priv fn describe(mut _state: Index, _ctx: heme.Context, item: heme.CompletionItem,
+    mut _client: heme.Client)
     -> heme.Answer<heme.CompletionResolution> {
     let .Ok(.Some(symbol)) = try item.data<SymbolRef>() else { return .Empty }
     .Value(heme.CompletionResolution { documentation: .Some("Symbol ${symbol.id}") })
@@ -34,7 +36,7 @@ Additional edits change other parts of the same document, for example to add an 
 
 ## Defer an action's edit
 
-Return `heme.CodeAction.deferred("Organize imports", data)`, or `deferred_for(kind, title, data)` for another kind. Register `resolve_code_action`. It receives a `heme.DeferredAction` with the title, kind and `data<T>()`, and returns `heme.Answer<heme.WorkspaceEdit>`. Heme validates that edit against the current versions exactly as it does for an [immediate action](actions.md#build-and-verify-edits).
+Return `heme.CodeAction.deferred("Organize imports", data)`, or `deferred_for(kind, title, data)` for another kind. Register `resolve_code_action`. It receives a `heme.DeferredAction` with the title, kind and `data<T>()`, then a `mut heme.Client`, and returns `heme.Answer<heme.WorkspaceEdit>`. Heme validates that edit against the current versions exactly as it does for an [immediate action](actions.md#build-and-verify-edits).
 
 No capability check is necessary. When the editor cannot resolve edits, Heme calls the resolver while answering the original request and sends a complete action. It skips actions excluded by the requested kinds. `.Empty` then removes the choice. In a later resolution request `.Empty` returns `-32803`, because an editor treats an action without an edit as a success.
 

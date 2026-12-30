@@ -1,8 +1,8 @@
 # Document links, code lenses, signatures and colors
 
-Set `assists` on [`heme.Handlers<S>`](../heme/features/handlers.blood) to a [`heme.AssistHandlers<S>`](../heme/features/assist.blood) record. Each callback takes `mut S` first and returns `heme.Answer<T>`. Register only the features your service implements.
+Set `assists` on [`heme.Handlers<S>`](../heme/features/handlers.blood) to a [`heme.AssistHandlers<S>`](../heme/features/assist.blood) record. Each callback takes `mut S` first and `mut Client` last, and returns `heme.Answer<T>`. Register only the features your service implements.
 
-| Handler | Remaining arguments | Value of `T` |
+| Handler | Arguments between them | Value of `T` |
 | --- | --- | --- |
 | [`document_links`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_documentLink) | `Context` | `Vec<DocumentLink>` |
 | [`resolve_document_link`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#documentLink_resolve) | `Workspace, DocumentLink` | `str` containing the target URI |
@@ -25,7 +25,8 @@ priv struct Lookup {}
 @derive(std.Json)
 priv struct LensKey { uri: str, version: i32 }
 
-priv fn lenses(mut _state: Lookup, ctx: heme.Context) -> heme.Answer<Vec<heme.CodeLens>> {
+priv fn lenses(mut _state: Lookup, ctx: heme.Context, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.CodeLens>> {
     let doc = ctx.document
     let .Some(first) = doc.line(0) else { return .Empty }
     if first.is_empty() { return .Value([]) }
@@ -35,7 +36,7 @@ priv fn lenses(mut _state: Lookup, ctx: heme.Context) -> heme.Answer<Vec<heme.Co
     .Value([move lens])
 }
 
-priv fn lookup(mut _state: Lookup, workspace: heme.Workspace, lens: heme.CodeLens)
+priv fn lookup(mut _state: Lookup, workspace: heme.Workspace, lens: heme.CodeLens, mut _client: heme.Client)
     -> heme.Answer<heme.Command> {
     let .Some(key) = lens.data<LensKey>() ?? .None else {
         return .Error { code: heme.INVALID_PARAMS, message: "Missing lookup key" }
@@ -86,7 +87,7 @@ Use `ctx.line_prefix(at)` for the call site. Its position uses the document's ne
 
 ```blood
 priv fn signature(mut _state: Lookup, _ctx: heme.Context, _at: heme.Position,
-    _context: heme.SignatureHelpContext) -> heme.Answer<heme.SignatureHelp> {
+    _context: heme.SignatureHelpContext, mut _client: heme.Client) -> heme.Answer<heme.SignatureHelp> {
     let label = "fn(🔬, 水)"
     let .Some(water) = heme.ParameterInformation.from_bytes(label, 9, 12) else { return .Empty }
     let item = heme.SignatureInformation {

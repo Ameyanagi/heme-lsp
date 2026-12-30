@@ -27,7 +27,8 @@ namespace greeting
 @derive(Copy)
 priv struct Greeting {}
 
-priv fn hover(mut _state: Greeting, ctx: heme.Context, at: heme.Position) -> heme.Answer<heme.Hover> {
+priv fn hover(mut _state: Greeting, ctx: heme.Context, at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
     let .Some(line) = ctx.document.line(at.line) else { return .Empty }
     .Value(heme.Hover { text: "This line contains ${line.char_count()} Unicode scalars." })
 }
@@ -86,6 +87,8 @@ Hover over `TODO` on the second line. Run **Quick Fix** (`Ctrl+.` on Linux) and 
 
 Register named functions on [`Handlers<S>`](heme/features/handlers.blood). Each connection owns a service value of type `S`. Use owned data in that value and borrow the current document or any other open document during a callback.
 
+Every handler except `initialize` takes a [`mut client: heme.Client`](docs/client.md) last. Use it to log, report progress or send the editor a request from any provider. Messages leave in order before the response.
+
 | Handler | What your service receives or returns |
 | --- | --- |
 | `initialized` | A workspace with client capabilities, initialization options and folders, plus a client for messages |
@@ -114,6 +117,7 @@ The return type `Answer<T>` separates a value, an empty result and an applicatio
 - Set `Handlers.server_info` to a `ServerInfo` with a name and optional version. Read `ctx.workspace.settings.client_info` and `locale` for editor metadata.
 - Add `RelatedInformation` to a [diagnostic](heme/features/diagnostics.blood) to link to another location. Heme only sends tags, related locations and documentation links the client supports. Call `client.diagnostic_support()` before constructing costly related locations. `diagnostic.set_data(value)` attaches typed data for supporting editors. For application-managed files outside the open overlay, use `client.publish_unversioned(uri, move diagnostics)`.
 - Use `server.handle(body)?` to test unframed requests in memory. Send its outputs in order and observe `server.exit_code()`. An embedding application can name `heme.ProtocolError` directly.
+- When upgrading an earlier revision, add a final `mut _client: heme.Client` parameter to each request provider and resolver, including grouped ones and inline closures.
 - For the former two-constructor API, switch to `Server.new(move state, move handlers)`. Register `removed` for both `.Closed` and `.Invalidated`. Severity is now `.Error`, `.Warning`, `.Information` or `.Hint`.
 
 ## Cancel long requests

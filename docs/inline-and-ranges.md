@@ -1,6 +1,6 @@
 # Inline completion and multi-range formatting
 
-Two LSP 3.18 requests have their own fields on `heme.Handlers<S>`. Each callback gets your state, a `heme.Context` and one value holding all the request's inputs.
+Two LSP 3.18 requests have their own fields on `heme.Handlers<S>`. Each callback gets your state, a `heme.Context`, one value holding all the request's inputs and a final `mut heme.Client`.
 
 | Handler and test client method | Input | Value inside `heme.Answer` |
 | --- | --- | --- |
@@ -14,7 +14,7 @@ namespace sample
 
 priv struct State {}
 
-priv fn suggest(mut _state: State, ctx: heme.Context, input: heme.InlineCompletionParams)
+priv fn suggest(mut _state: State, ctx: heme.Context, input: heme.InlineCompletionParams, mut _client: heme.Client)
     -> heme.Answer<heme.InlineCompletionList> {
     let prefix = ctx.line_prefix(input.position) ?? ""
     if !prefix.ends_with("hel") { return .Empty }
@@ -30,14 +30,14 @@ priv fn trim(ctx: heme.Context, span: heme.Range, mut edits: Vec<heme.TextEdit>)
     edits.push(heme.TextEdit { range: span, new_text })
 }
 
-priv fn format_one(mut _state: State, ctx: heme.Context, span: heme.Range, _options: heme.FormattingOptions)
-    -> heme.Answer<Vec<heme.TextEdit>> {
+priv fn format_one(mut _state: State, ctx: heme.Context, span: heme.Range, _options: heme.FormattingOptions,
+    mut _client: heme.Client) -> heme.Answer<Vec<heme.TextEdit>> {
     let edits: Vec<heme.TextEdit> = []
     trim(ctx, span, mut edits)
     .Value(move edits)
 }
 
-priv fn format_many(mut _state: State, ctx: heme.Context, input: heme.RangesFormattingParams)
+priv fn format_many(mut _state: State, ctx: heme.Context, input: heme.RangesFormattingParams, mut _client: heme.Client)
     -> heme.Answer<Vec<heme.TextEdit>> {
     let edits: Vec<heme.TextEdit> = []
     for span in input.ranges {

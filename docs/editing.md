@@ -1,7 +1,7 @@
 # Rename and formatting
 
 Register these callbacks on `heme.Handlers<S>`. The framework passes your
-state and a `heme.Context` first. All positions use the open document's
+state and a `heme.Context` first, and a `mut heme.Client` last. All positions use the open document's
 negotiated encoding. Return `.Empty` for a successful null response or
 `.Error { code: heme.REQUEST_FAILED, message: "Name already in use" }` to explain a refusal.
 

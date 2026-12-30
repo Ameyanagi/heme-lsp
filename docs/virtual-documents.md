@@ -6,7 +6,7 @@ No callback grants filesystem, network or external server access. Virtual docume
 
 ## Serve virtual documents
 
-Declare the URI schemes your server handles and supply a typed provider inline with `Server.new(move State {}, project: .{ ... })`.
+Declare the URI schemes your server handles and supply a typed provider inline. Its `run` function receives `mut S`, `Workspace`, `TextDocumentContentParams` and `mut Client`. Register it with `Server.new(move State {}, project: .{ ... })`.
 
 ```blood
 namespace virtual_demo
@@ -15,8 +15,8 @@ priv struct Store {
     revision: u64 = 1
 }
 
-priv fn read_virtual(mut store: Store, _workspace: heme.Workspace, params: heme.TextDocumentContentParams)
-    -> heme.Answer<heme.TextDocumentContentResult> {
+priv fn read_virtual(mut store: Store, _workspace: heme.Workspace, params: heme.TextDocumentContentParams,
+    mut _client: heme.Client) -> heme.Answer<heme.TextDocumentContentResult> {
     if params.uri == "virtual:missing" { return .Empty }
     .Value(heme.TextDocumentContentResult { text: "generated revision ${store.revision}\n" })
 }

@@ -4,7 +4,7 @@ Run the [Notes example](../README.md#try-the-included-vs-code-example) and put t
 
 ## Implement a handler
 
-The [complete Notes service](../example/main.blood) registers `code_actions: .Some(quick_fixes)` on `heme.Handlers<Notes>`. The function receives service state, a `heme.Context`, a selection and a `heme.CodeActionContext`. A caret has an empty selection. Return `heme.Answer<Vec<heme.CodeAction>>`.
+The [complete Notes service](../example/main.blood) registers `code_actions: .Some(quick_fixes)` on `heme.Handlers<Notes>`. The function receives service state, a `heme.Context`, a selection, a `heme.CodeActionContext` and a `mut heme.Client`. A caret has an empty selection. Return `heme.Answer<Vec<heme.CodeAction>>`.
 
 1. Check `request.allows("quickfix")` before computing expensive choices. A request for `quickfix` includes `quickfix.spelling`. A request for `quick` does not.
 2. Locate the problem in `ctx.document`. Match the selection to the actual token. Recheck all assumptions even when a diagnostic includes data returned from your own server.

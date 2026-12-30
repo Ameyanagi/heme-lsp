@@ -3,7 +3,7 @@
 A `WorkspaceEdit` can mix text edits with file operations. The editor applies the steps in the order you add them. Heme checks the proposal and encodes it. It never reads, writes, moves or deletes a file.
 
 ```blood
-priv fn rename(mut _service: Notes, ctx: heme.Context, _at: heme.Position, name: str)
+priv fn rename(mut _service: Notes, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
     -> heme.Answer<heme.WorkspaceEdit> {
     let .Some(title) = ctx.document.range(0, 5) else { return .Empty }
     let edit = heme.WorkspaceEdit.new()

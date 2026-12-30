@@ -20,7 +20,8 @@ priv fn configure(mut service: Service, workspace: heme.Workspace, mut _client: 
     service.newline = settings is .Some(p) && p.newline
 }
 
-priv fn before_save(mut service: Service, ctx: heme.Context, reason: heme.TextDocumentSaveReason)
+priv fn before_save(mut service: Service, ctx: heme.Context, reason: heme.TextDocumentSaveReason,
+    mut _client: heme.Client)
     -> heme.Answer<Vec<heme.TextEdit>> {
     let doc = ctx.document
     if !service.newline || !(reason is .Manual) || doc.text().ends_with("\n") { return .Empty }
@@ -51,17 +52,17 @@ Heme negotiates the three [save methods](https://microsoft.github.io/language-se
 | Handler | Callback input after service state | Result or effect |
 | --- | --- | --- |
 | `will_save` | `Context`, `TextDocumentSaveReason`, `mut Client` | Observe a pending save |
-| `will_save_wait_until` | `Context`, `TextDocumentSaveReason` | `Answer<Vec<TextEdit>>` with simultaneous edits in the negotiated encoding |
+| `will_save_wait_until` | `Context`, `TextDocumentSaveReason`, `mut Client` | `Answer<Vec<TextEdit>>` with simultaneous edits in the negotiated encoding |
 | `did_save` | `Context`, `Option<str>`, `mut Client` | Observe a completed save. Set `save_include_text: true` to request a copy of the saved text |
 
 The reasons are `.Manual`, `.AfterDelay` and `.FocusOut`. Save notifications require a readable open document. Its URI must match the one used to open it, and can contain spaces or lack a scheme. Heme checks the syntax of every other URI. The text in `did_save` is `.None` if the editor omits it or sends null. A wait request returns null for a missing document and `ContentModified` (`-32801`) for an invalidated one. Heme checks edit boundaries, size and overlap. Save events never replace the open text, advance its version or repair a lost change. Even when the editor includes different text in [`didSave`](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_didSave), only a synchronized document change can update the snapshot.
 
 ## Search and resolve workspace symbols
 
-Register `workspace_symbols` to receive `Workspace` and `WorkspaceSymbolParams`. Return `Answer<Vec<WorkspaceSymbol>>`. The query can be empty. `params.matches(name)` implements an ordered subsequence match with simple Unicode case folding. The handler decides which index or open documents to search.
+Register `workspace_symbols` to receive `Workspace`, `WorkspaceSymbolParams` and `mut Client`. Return `Answer<Vec<WorkspaceSymbol>>`. The query can be empty. `params.matches(name)` implements an ordered subsequence match with simple Unicode case folding. The handler decides which index or open documents to search.
 
 - Use `WorkspaceSymbol.at(name, kind, move doc.location(range))` for a known location. Set `container` and `tags` as needed. Heme adapts symbol kinds and the `.Deprecated` tag to the client's workspace symbol capabilities.
-- Use `WorkspaceSymbol.deferred(name, kind, uri)` and `symbol.set_data(key)` to postpone computing the range. Register `resolve_workspace_symbol` with a `Workspace` and `WorkspaceSymbol` argument. Read the key with `symbol.data<Key>()`, recheck it against your index and return `Answer<Range>`. Heme fills in the range and preserves the other fields. An empty answer keeps a range the editor already sent. Without one it becomes `RequestFailed` because a [resolve response](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_symbolResolve) requires a symbol.
+- Use `WorkspaceSymbol.deferred(name, kind, uri)` and `symbol.set_data(key)` to postpone computing the range. Register `resolve_workspace_symbol` with `Workspace`, `WorkspaceSymbol` and `mut Client` arguments. Read the key with `symbol.data<Key>()`, recheck it against your index and return `Answer<Range>`. Heme fills in the range and preserves the other fields. An empty answer keeps a range the editor already sent. Without one it becomes `RequestFailed` because a [resolve response](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_symbolResolve) requires a symbol.
 - Heme advertises `workspaceSymbolProvider.resolveProvider` only when both callbacks exist and `workspace.symbol.resolveSupport.properties` includes `location.range`. For other clients it resolves deferred entries during search and omits private data. A missing range without a resolver is a provider error.
 - Optional progress tokens use `ProgressToken.Integer` or `ProgressToken.String`. These handlers return one complete result.
 
@@ -91,7 +92,7 @@ Each [file operation](https://microsoft.github.io/language-server-protocol/speci
 
 Use `FileOperationFilter.files("**/*.txt")` for files under the `file` scheme. Construct `FileOperationFilter` directly for a different scheme, a folder pattern or an optional `ignore_case` setting. Heme advertises valid filters under the matching `workspace.fileOperations` field only when the editor supports that operation. The editor performs glob matching. Treat every received URI as untrusted input.
 
-Before callbacks return `Answer<WorkspaceEdit>`. Build edits using `doc.edit`, `doc.edits` or `WorkspaceEdit.add`. After callbacks receive a final `mut Client`. No callback implicitly reads, writes, creates, renames or deletes a file.
+Before callbacks return `Answer<WorkspaceEdit>`. Build edits using `doc.edit`, `doc.edits` or `WorkspaceEdit.add`. Both kinds receive a final `mut Client`. No callback implicitly reads, writes, creates, renames or deletes a file.
 
 The before callbacks require `workspace.workspaceEdit.documentChanges`. Heme checks each open snapshot and any [resource operations](resource-edits.md) in order. A callback cannot interfere with a pending file operation. An edit for a changed, closed or reopened snapshot fails with `-32801`. Unsupported file operations fail with `-32803`. Invalid provider edits fail with `-32603`. Return `.Empty` when no edit is needed.
 

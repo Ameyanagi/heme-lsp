@@ -1,6 +1,6 @@
 # Asking the editor for information
 
-Use the `mut client: heme.Client` argument of an initialized, analysis, removal or response handler. A request returns its numeric ID as soon as it is queued. Store the ID and any application context in your service, then return from the handler. Heme flushes the messages in order. The editor can send changes, requests and other replies before it answers.
+Every handler except `initialize` ends with a `mut client: heme.Client` argument. Request providers such as `hover` and grouped providers such as `assists.document_links` use the same client as notification and response handlers. Name it `_client` when a handler has nothing to send. A request returns its numeric ID as soon as it is queued. Store the ID and any application context in your service, then return from the handler. Heme flushes the messages in order, before the response when the handler answers a request. The editor can send changes, requests and other replies before it answers.
 
 ## Load a setting
 
@@ -49,6 +49,19 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 
 A response carries the original `method`, the exact `id` and either a result or `error`. A remote or local protocol error has a signed `code`, a `message` and optional `error.data<T>()`. The callback sees the **current** workspace. Recheck the relevant snapshot before acting on a late answer. Heme releases the pending slot before invoking the callback, so it can send a follow-up request.
 
+## Send a message from a provider
+
+A provider queues its messages and then returns its answer. It cannot wait for the editor's reply, which arrives later in `Handlers.response`. See the [downstream test](../tests/consumer/client_tests.blood) for common, grouped and inline providers.
+
+```blood
+priv fn hover(mut _state: Notes, ctx: heme.Context, at: heme.Position, mut client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    let .Some(line) = ctx.document.line(at.line) else { return .Empty }
+    client.log_message(.Info, "Hover on line ${at.line}")
+    .Value(heme.Hover { text: "${line.char_count()} scalars" })
+}
+```
+
 ## Choose a method
 
 `client.support()` returns the negotiated [ClientFeatures](../heme/session/client_support.blood). The named helpers also check support when called. Missing, malformed and ambiguous flags grant no support. Each request returns `i64 fails { heme.ClientError }`.
@@ -95,7 +108,7 @@ The [trace setting](https://github.com/microsoft/language-server-protocol/blob/g
 
 An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. Unknown or repeated cancellations are silent.
 
-For a client-provided `workDoneToken`, a request handler with access to `Client` can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response. Long synchronous callbacks delay all output until they return.
+For a client-provided `workDoneToken`, any request handler can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response. Long synchronous callbacks delay all output until they return.
 
 ## Partial results and incoming progress
 
