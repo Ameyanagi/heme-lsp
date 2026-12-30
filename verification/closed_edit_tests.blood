@@ -1,0 +1,346 @@
+namespace conformance
+
+// The editor side of an edit that reaches a closed file. The model knows
+// neither versions nor Heme's revision. It records who holds a buffer, whether
+// the rename was applied and what happened since the last proposal.
+@derive(Copy, Eq, std.Hash)
+priv enum FileBuffer {
+    Closed
+    // Opened under the URI the server uses.
+    Exact
+    // Opened under another spelling of that URI.
+    Alias
+    // Opened in a language the server filters out, so it never sees the text.
+    Hidden
+    Unexpected
+}
+
+@derive(Copy, Eq, std.Hash)
+priv enum FileOffer {
+    None
+    // The declared contents and the open document are both unchanged.
+    Fresh
+    // The contents have to be declared again. The open document is unchanged.
+    Retired
+    // The open document moved on, so nothing can revive the edit.
+    Superseded
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct FileState {
+    buffer: FileBuffer = .Closed
+    renamed: bool = false
+    offer: FileOffer = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum FileStep {
+    OpenExact, OpenAlias, OpenHidden, Close, WriteTitle, WriteOther
+    // Ask the server for a new edit, or to send its previous one again.
+    Propose, Resend
+    // Apply the edit with contents read now, with those read at the proposal,
+    // or with every kind of missing and unsuitable contents.
+    Accept, AcceptOld, AcceptWrong
+}
+
+@derive(Copy)
+priv struct FileModel {}
+
+impl verify.Named<FileStep> for FileModel {
+    fn action_name(_m: Self, op: FileStep) -> str { "$op" }
+}
+
+impl verify.Model<FileState, FileStep> for FileModel {
+    fn init(_m: Self, mut out: Vec<FileState>) { out.push(FileState {}) }
+
+    fn actions(_m: Self, s: FileState, mut out: Vec<FileStep>) {
+        if s.buffer is .Closed { for op in [FileStep.OpenExact, FileStep.OpenAlias, FileStep.OpenHidden] { out.push(op) } }
+        else { out.push(.Close) }
+        for op in [FileStep.WriteTitle, FileStep.WriteOther, FileStep.Propose] { out.push(op) }
+        if s.offer is .None { return }
+        for op in [FileStep.Resend, FileStep.Accept, FileStep.AcceptOld, FileStep.AcceptWrong] { out.push(op) }
+    }
+
+    fn step(_m: Self, s: FileState, op: FileStep) -> Option<FileState> {
+        let next = s
+        let applied = false
+        match op {
+            .OpenExact => { next.buffer = .Exact },
+            .OpenAlias => { next.buffer = .Alias },
+            .OpenHidden => { next.buffer = .Hidden },
+            .Close => { next.buffer = .Closed },
+            .WriteTitle => { if !(s.offer is .None) { next.offer = .Superseded } },
+            .WriteOther | .Resend | .AcceptWrong => (),
+            .Propose => { if s.buffer is .Closed { next.offer = .Fresh } },
+            .Accept => { applied = s.buffer is .Closed && !(s.offer is .Superseded) },
+            .AcceptOld => { applied = s.offer is .Fresh },
+        }
+        let opened = op is .OpenExact || op is .OpenAlias || op is .OpenHidden
+        if s.offer is .Fresh && (opened || op is .WriteOther) { next.offer = .Retired }
+        if applied {
+            next.renamed = true
+            next.offer = .Superseded
+        }
+        .Some(next)
+    }
+}
+
+priv const FILE_TITLE: str = "file:///work/title"
+priv const FILE_INDEX: str = "file:///work/index"
+priv const FILE_ALIAS: str = "file://localhost/Work/%69ndex"
+priv const FILE_OTHER: str = "file:///work/other"
+priv const FILE_UNRELATED: str = "file:///work/index2"
+priv const FILE_UNSAVED: str = "unsaved 🍵"
+
+// The index mentions the current title behind a scalar whose width differs in
+// every encoding. A real server reads this text from its own workspace.
+priv fn index_text(title: str) -> str { "🔬 $title\n" }
+
+priv struct FileService { sent: Option<heme.WorkspaceEdit> = .None }
+
+priv fn rename_closed(mut service: FileService, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
+    -> heme.Answer<heme.WorkspaceEdit> {
+    // A server that keeps an edit between requests must be refused by Heme.
+    if name == "again" {
+        let .Some(kept) = service.sent else { return .Empty }
+        return .Value(kept.clone())
+    }
+    let title = ctx.document.text()
+    let closed = ctx.workspace.closed_document(FILE_INDEX, index_text(title)) catch {
+        heme.EditError.DocumentOpen => return .Error { code: heme.REQUEST_FAILED, message: "Close the index first" },
+        error => return .Error { code: heme.REQUEST_FAILED, message: "Cannot edit the index ($error)" },
+    }
+    let .Some(own) = ctx.document.range(0, title.len()) else { return .Empty }
+    let .Some(mention) = closed.document().range(5, 5 + title.len()) else { return .Empty }
+    let edit = ctx.document.edit(own, name.clone())
+    edit.add_closed(closed, move [heme.TextEdit { range: mention, new_text: name.clone() }])
+    service.sent = .Some(edit.clone())
+    .Value(edit)
+}
+
+// Mistakes of an editor or its client extension that the replay must notice.
+@derive(Copy, Eq)
+priv enum FileFault {
+    None
+    // Never report the buffer of a filtered language.
+    UnreportedBuffer
+    // Declare the current contents again in place of the retired ones.
+    RefreshedContents
+    // Apply PreparedEdit.changes without looking at external.
+    IgnoredExternal
+}
+
+priv struct FileSession {
+    initial: heme.TestClient<FileService>
+    client: heme.TestClient<FileService>
+    // The closed file as the editor would find it on disk.
+    disk: str
+    edit: Option<heme.PreparedEdit> = .None
+    contents: Option<heme.ClosedDocument> = .None
+    buffer: str = ""
+    fault: FileFault = .None
+}
+
+priv fn file_session(fault: FileFault) -> FileSession fails { heme.TestError } {
+    let handlers = heme.Handlers<FileService> { language_ids: ["test"], rename: .Some(rename_closed) }
+    let initial = heme.TestClient.new(heme.Server.new(move FileService {}, move handlers))?
+    initial.open(FILE_TITLE, "test", "draft")?
+    initial.open(FILE_OTHER, "test", "other")?
+    FileSession { client: initial.clone(), initial, disk: index_text("draft"), fault }
+}
+
+priv fn title_text(s: FileSession) -> str from {} {
+    if s.client.workspace().documents.get(FILE_TITLE) is .Some(doc) { "${doc.text()}" } else { "" }
+}
+
+priv fn title_version(s: FileSession) -> Option<i32> { s.client.workspace().documents.version(FILE_TITLE) }
+
+// Whether a refused edit left the open document and the closed file alone.
+priv fn refused(mut s: FileSession, edit: heme.PreparedEdit, files: Vec<heme.ClosedDocument>) -> bool {
+    let before = title_version(s)
+    (try s.client.apply_external(move edit.clone(), files)).is_err() && title_version(s) == before
+}
+
+priv fn accept_edit(mut s: FileSession, edit: heme.PreparedEdit, files: Vec<heme.ClosedDocument>) {
+    let before = title_version(s)
+    match try s.client.apply_external(move edit.clone(), files) {
+        .Ok(written) => { if written.lookup(FILE_INDEX) is .Some(text) { s.disk = text } },
+        .Err(_) => { if title_version(s) != before { s.disk = "partly applied" } },
+    }
+}
+
+priv fn refuses_wrong_contents(mut s: FileSession, edit: heme.PreparedEdit) -> bool {
+    let before = title_version(s)
+    if (try s.client.apply(move edit.clone())).is_ok() || title_version(s) != before { return false }
+    if !refused(mut s, edit, []) { return false }
+    let w = s.client.workspace()
+    let right = try w.closed_document(FILE_INDEX, s.disk.clone())
+    let alias = try w.closed_document(FILE_ALIAS, s.disk.clone())
+    let short = try w.closed_document(FILE_INDEX, "🔬")
+    if right is .Ok(good) && alias is .Ok(other) && short is .Ok(cut) {
+        let unsuitable: Vec<Vec<heme.ClosedDocument>> = [[other.clone()], [cut.clone()], [good.clone(), good.clone()]]
+        for files in unsuitable {
+            if !refused(mut s, edit, files) { return false }
+        }
+        return true
+    }
+    right is .Err(.DocumentOpen) && alias is .Err(.DocumentOpen) && short is .Err(.DocumentOpen)
+}
+
+priv fn open_buffer(mut s: FileSession, uri: str, language: str) fails { heme.TestError } {
+    if s.fault is .UnreportedBuffer && language != "test" { return }
+    s.client.open(uri, language, FILE_UNSAVED)?
+    s.buffer = uri.clone()
+}
+
+// False if Heme answered an input in the wrong way.
+priv fn exercise_file(mut s: FileSession, op: FileStep) -> bool fails { heme.TestError } {
+    let start = heme.Position { line: 0, character: 0 }
+    match op {
+        .OpenExact => open_buffer(mut s, FILE_INDEX, "test")?,
+        .OpenAlias => open_buffer(mut s, FILE_ALIAS, "test")?,
+        .OpenHidden => open_buffer(mut s, FILE_INDEX, "filtered")?,
+        .Close => {
+            s.client.close(s.buffer)?
+            s.buffer = ""
+        },
+        .WriteTitle => {
+            let text = title_text(s)
+            s.client.replace(FILE_TITLE, text)?
+        },
+        .WriteOther => s.client.replace(FILE_OTHER, "other")?,
+        .Propose => {
+            let read = try s.client.workspace().closed_document(FILE_INDEX, s.disk.clone())
+            let reply = try s.client.rename(FILE_TITLE, start, "final 🍵")
+            if s.buffer != "" {
+                return read is .Err(.DocumentOpen) &&
+                    reply is .Err(.Rejected { code, message, .. }) && code == heme.REQUEST_FAILED && message == "Close the index first"
+            }
+            let .Ok(contents) = move read else { return false }
+            let .Ok(answer) = move reply else { return false }
+            let .Some(edit) = move answer else { return false }
+            if edit.is_text_only() || edit.changes.len() != 1 || edit.external.len() != 1 ||
+                edit.external[0].uri != FILE_INDEX || edit.external[0].after_changes != 1 { return false }
+            s.contents = .Some(move contents)
+            s.edit = .Some(move edit)
+        },
+        .Resend => {
+            let fresh = file_offer(s) is .Fresh
+            let reply = try s.client.rename(FILE_TITLE, start, "again")
+            if fresh { return reply is .Ok(.Some(edit)) && edit.external.len() == 1 }
+            return reply is .Err(.Rejected { code, .. }) && code == heme.CONTENT_MODIFIED
+        },
+        .Accept | .AcceptOld | .AcceptWrong => {
+            let .Some(edit) = s.edit.clone() else { return false }
+            if op is .AcceptWrong { return refuses_wrong_contents(mut s, edit) }
+            if s.fault is .IgnoredExternal {
+                edit.external.clear()
+                let _ = try s.client.apply(move edit)
+                return true
+            }
+            let files: Vec<heme.ClosedDocument> = []
+            if op is .Accept || s.fault is .RefreshedContents {
+                if (try s.client.workspace().closed_document(FILE_INDEX, s.disk.clone())) is .Ok(now) { files.push(now) }
+            } else if s.contents is .Some(old) { files.push(old.clone()) }
+            accept_edit(mut s, edit, files)
+        },
+    }
+    true
+}
+
+// Ask Heme itself whether the edit the server kept is still usable.
+priv fn file_offer(s: FileSession) -> FileOffer {
+    let .Some(edit) = s.edit else { return .None }
+    let .Some(kept) = s.client.state().sent else { return .None }
+    if (try s.client.workspace().prepare_edit(move kept.clone())).is_ok() { return .Fresh }
+    if title_version(s) == .Some(edit.changes[0].document.version) { .Retired } else { .Superseded }
+}
+
+priv fn file_buffer(s: FileSession) -> FileBuffer {
+    let w = s.client.workspace()
+    // One open buffer must not rule out every other closed file.
+    if (try w.closed_document(FILE_UNRELATED, "")).is_err() { return .Unexpected }
+    let exact = try w.closed_document(FILE_INDEX, s.disk.clone())
+    let alias = try w.closed_document(FILE_ALIAS, s.disk.clone())
+    let seen = w.documents.get(FILE_INDEX)
+    let spelled = w.documents.get(FILE_ALIAS)
+    if exact.is_ok() && alias.is_ok() {
+        return if seen.is_none() && spelled.is_none() { .Closed } else { .Unexpected }
+    }
+    if !(exact is .Err(.DocumentOpen) && alias is .Err(.DocumentOpen)) { return .Unexpected }
+    // No accepted edit may touch the unsaved text.
+    if seen is .Some(doc) { return if doc.text() == FILE_UNSAVED && spelled.is_none() { .Exact } else { .Unexpected } }
+    if spelled is .Some(doc) { return if doc.text() == FILE_UNSAVED { .Alias } else { .Unexpected } }
+    .Hidden
+}
+
+impl verify.Sut<FileState, FileStep> for FileSession {
+    fn reset(mut s: Self) {
+        s.client = s.initial.clone()
+        s.disk = index_text("draft")
+        s.edit = .None
+        s.contents = .None
+        s.buffer = ""
+    }
+
+    fn apply(mut s: Self, op: FileStep) fails { verify.Refused } {
+        if !(exercise_file(mut s, op) ?? false) { fail verify.Refused {} }
+    }
+
+    fn observe(s: Self) -> FileState {
+        let docs = s.client.workspace().documents
+        let title = title_text(s)
+        let other = docs.get(FILE_OTHER) is .Some(doc) && doc.text() == "other"
+        // Both halves of the rename are applied, or neither.
+        if !other || s.disk != index_text(title) || (title != "draft" && title != "final 🍵") {
+            return FileState { buffer: .Unexpected }
+        }
+        FileState { buffer: file_buffer(s), renamed: title != "draft", offer: file_offer(s) }
+    }
+}
+
+priv fn closed_edit_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } fails { heme.TestError } {
+    let spec = verify.spec<FileModel, FileState, FileStep>(FileModel {})
+    let space = spec.explore(.{ name: "closed files", deadlock: true })
+    assert space.is_exhausted()
+    let s = file_session(.None)?
+    heme_verify.replay_graph("closed files", spec, space, mut s, [
+        ("rename an open document and a closed file", { s, e, t => s.offer is .Fresh && e is .AcceptOld && !s.renamed && t.renamed }),
+        ("apply after declaring the contents again", { s, e, t => s.offer is .Retired && e is .Accept && !s.renamed && t.renamed }),
+        ("refuse retired contents", { s, e, t => s.offer is .Retired && e is .AcceptOld && s.buffer is .Closed && t == s }),
+        ("refuse missing or unsuitable contents", { s, e, t => s.offer is .Fresh && e is .AcceptWrong && t == s }),
+        ("protect unsaved text under the same URI", { s, e, t => s.offer is .Retired && e is .Accept && s.buffer is .Exact && t == s }),
+        ("protect unsaved text under another spelling", { s, e, t => s.offer is .Retired && e is .Accept && s.buffer is .Alias && t == s }),
+        ("protect unsaved text in a filtered language", { s, e, t => s.offer is .Retired && e is .Accept && s.buffer is .Hidden && t == s }),
+        ("refuse to propose for an open file", { s, e, t => !(s.buffer is .Closed) && e is .Propose && t == s }),
+        ("propose again after the file closes", { s, e, t => s.offer is .Retired && s.buffer is .Closed && e is .Propose && t.offer is .Fresh }),
+        ("closing does not revive a sent edit", { s, e, t => s.offer is .Retired && e is .Close && t.offer is .Retired }),
+        ("resend while nothing changed", { s, e, t => s.offer is .Fresh && e is .Resend && t == s }),
+        ("refuse to resend a retired edit", { s, e, t => s.offer is .Retired && s.buffer is .Closed && e is .Resend && t == s }),
+        ("an unrelated change retires the contents only", { s, e, t => s.offer is .Fresh && e is .WriteOther && t.offer is .Retired }),
+        ("a changed title refuses both files", { s, e, t => s.offer is .Superseded && !s.renamed && e is .Accept && s.buffer is .Closed && t == s }),
+    ])
+}
+
+@tag("model")
+test "an edit of a closed file never reaches an open buffer or half applies" {
+    let result = closed_edit_coverage()?
+    assert result.states == 22 && result.edges == 174 && result.goals.len() == 14
+}
+
+@tag("model")
+test "closed file faults produce exact shortest counterexamples" {
+    let spec = verify.spec<FileModel, FileState, FileStep>(FileModel {})
+    let space = spec.explore(.{ name: "closed file faults", deadlock: true })
+    let faults: Vec<(FileFault, str, Vec<FileStep>)> = [
+        (FileFault.UnreportedBuffer, "unreported buffer", [FileStep.OpenHidden]),
+        (.RefreshedContents, "refreshed contents", [.Propose, .WriteOther, .AcceptOld]),
+        (.IgnoredExternal, "ignored external edit", [.Propose, .Accept])
+    ]
+    for (fault, name, path) in faults {
+        let mutant = file_session(fault)?
+        let proof = spec.try_conform(space, mut mutant, .{ name: name.clone() })
+        assert proof is .Violated { witness: .Edge { steps: found, .. }, .. } && found == path
+        verify.breaks(name, proof, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    }
+}
