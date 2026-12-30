@@ -1,0 +1,154 @@
+namespace heme
+
+/// Properties this client can obtain lazily. Eagerly supply any other
+/// properties during textDocument/inlayHint.
+@derive(Copy, Eq, Show)
+pub struct InlayHintResolveSupport {
+    pub tooltip: bool = false
+    pub text_edits: bool = false
+    pub label_tooltip: bool = false
+    pub label_location: bool = false
+    pub label_command: bool = false
+}
+
+pub fn InlayHintResolveSupport.any(s: InlayHintResolveSupport) -> bool {
+    s.tooltip || s.text_edits || s.label_tooltip || s.label_location || s.label_command
+}
+
+priv fn semantic_resolve_support(settings: Settings) -> InlayHintResolveSupport fails { std.json.Bad } {
+    let options = semantic_editor(settings, "inlayHint")?
+    let properties = required_member(required_member(options, "resolveSupport")?, "properties")?
+    let support = InlayHintResolveSupport {}
+    while properties.next_elem()? is .Some(item) {
+        match item.as_str()? {
+            "tooltip" => { support.tooltip = true },
+            "textEdits" => { support.text_edits = true },
+            "label.tooltip" => { support.label_tooltip = true },
+            "label.location" => { support.label_location = true },
+            "label.command" => { support.label_command = true },
+            _ => (),
+        }
+    }
+    support
+}
+
+pub fn Settings.inlay_hint_resolve_support(settings: Settings) -> InlayHintResolveSupport {
+    semantic_resolve_support(settings) ?? InlayHintResolveSupport {}
+}
+
+priv fn semantic_tooltip(tooltip: Option<InlayHintTooltip>) -> bool {
+    if tooltip is .Some(.Markup(content)) { return content.kind == "plaintext" || content.kind == "markdown" }
+    true
+}
+
+// A standalone resolve request has no textDocument field. Validate the
+// order and numeric bounds even when the owner has no known snapshot.
+priv fn semantic_hint_edits(doc: Option<view Document>, edits: Vec<TextEdit>) -> bool {
+    if edits.is_empty() { return true }
+    if doc is .Some(snapshot) {
+        let copy = edits.clone()
+        return (try process_edits(snapshot, mut copy, false)).is_ok()
+    }
+    let spans = Vec.with_capacity<Range>(edits.len())
+    for edit in edits { spans.push(edit.range) }
+    spans.sort_by(|a: Range, b: Range| -> std.Ordering {
+        if a.start.line == b.start.line { a.start.character.cmp(b.start.character) }
+        else { a.start.line.cmp(b.start.line) }
+    })
+    let last = Position { line: 0, character: 0 }
+    for span in spans {
+        if !span.valid() || !last.at_or_before(span.start) { return false }
+        last = span.end
+    }
+    true
+}
+
+priv fn semantic_hint_coordinates(doc: Option<view Document>, hint: InlayHint) -> bool {
+    if !hint.position.valid() { return false }
+    if doc is .Some(snapshot) {
+        let .Some(point) = resolve_point(snapshot, hint.position) else { return false }
+        if point.position != hint.position { return false }
+    }
+    if hint.text_edits is .Some(edits) { return semantic_hint_edits(doc, edits) }
+    true
+}
+
+/// After looking up the source document using typed hint data, validate
+/// its exact position and any simultaneous edits against that snapshot.
+pub fn InlayHint.fits(hint: InlayHint, doc: Document) -> bool {
+    semantic_hint_coordinates(.Some(doc), hint)
+}
+
+priv fn semantic_valid_hint(workspace: Workspace, doc: Option<view Document>, hint: InlayHint) -> bool {
+    if !semantic_hint_coordinates(doc, hint) || !semantic_tooltip(hint.tooltip) { return false }
+    match hint.label {
+        .Text(value) => !value.is_empty(),
+        .Parts(parts) => {
+            if parts.is_empty() { return false }
+            for part in parts {
+                if part.value.is_empty() || !semantic_tooltip(part.tooltip) { return false }
+                if part.location is .Some(location) {
+                    if location.uri.is_empty() || !location.range.valid() { return false }
+                    if workspace.documents.get(location.uri) is .Some(target) &&
+                        !semantic_exact_range(target, location.range) { return false }
+                }
+                if part.command is .Some(command) && command.command.is_empty() { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn semantic_encode_hints(id: jsonrpc.Id, ctx: Context, selection: Range, answer: Answer<Vec<InlayHint>>,
+    mut out: std.bytes.Bytes) {
+    if answer is .Value(hints) {
+        for hint in hints {
+            if !selection.touches(hint.position) || !semantic_valid_hint(ctx.workspace, .Some(ctx.document), hint) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid inlay hint", mut out)
+                return
+            }
+        }
+    }
+    encode_answer(id, answer, mut out)
+}
+
+// A resolver may only add missing properties the client can consume.
+// Preserve label parts, padding, opaque data and all eager fields.
+priv fn semantic_added<T: std.Json>(allowed: bool, before: Option<T>, after: Option<T>) -> bool {
+    if before.is_none() { return allowed || after.is_none() }
+    after.is_some() && std.json.encode(before) == std.json.encode(after)
+}
+
+priv fn semantic_enriched(support: InlayHintResolveSupport, before: InlayHint, after: InlayHint) -> bool {
+    if before.position != after.position || before.kind != after.kind || before.padding_left != after.padding_left ||
+        before.padding_right != after.padding_right || before.data != after.data ||
+        !semantic_added(support.tooltip, before.tooltip, after.tooltip) ||
+        !semantic_added(support.text_edits, before.text_edits, after.text_edits) { return false }
+    if before.label is .Text(text) { return after.label is .Text(other) && text == other }
+    let .Parts(a) = before.label else { return false }
+    let .Parts(b) = after.label else { return false }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].value != b[i].value ||
+            !semantic_added(support.label_tooltip, a[i].tooltip, b[i].tooltip) ||
+            !semantic_added(support.label_location, a[i].location, b[i].location) ||
+            !semantic_added(support.label_command, a[i].command, b[i].command) { return false }
+    }
+    true
+}
+
+priv fn semantic_resolved(id: jsonrpc.Id, workspace: Workspace, original: InlayHint, answer: Answer<InlayHint>,
+    mut out: std.bytes.Bytes) {
+    match answer {
+        .Value(hint) => {
+            let support = workspace.settings.inlay_hint_resolve_support()
+            if !semantic_enriched(support, original, hint) || !semantic_valid_hint(workspace, .None, hint) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid resolved inlay hint", mut out)
+            } else { jsonrpc.encode_result_into(id, hint, mut out) }
+        },
+        // The resolve result is mandatory. A provider with nothing to add
+        // can return Empty to keep the original hint unchanged.
+        .Empty => jsonrpc.encode_result_into(id, original, mut out),
+        .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
+    }
+}

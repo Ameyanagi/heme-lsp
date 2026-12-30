@@ -1,0 +1,208 @@
+namespace heme
+
+test "semantic handler dependencies and client request forms gate dispatch independently" {
+    let methods = semantic_methods()
+    for requests in [
+        r#"{"full":true}"#, r#"{"full":{},"range":false}"#, r#"{"full":{"delta":false}}"#,
+        r#"{"range":true}"#, r#"{"full":false,"range":{}}"#
+    ] {
+        let server = semantic_test_server()
+        let caps = SEMANTIC_CAPS.replace(r#"{"full":{"delta":true},"range":{}}"#, requests)
+        let hello = server.handle(INIT.replace("{}", caps))?
+        let options = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.field("semanticTokensProvider")?
+        let full = !requests.contains(r#""range":true"#) && !requests.contains(r#""range":{}"#)
+        if full {
+            assert !options.field("full")?.field("delta")?.as_bool()?
+            assert options.get_field("range")?.is_none()
+        } else {
+            assert options.get_field("full")?.is_none()
+            assert options.field("range")?.as_bool()?
+        }
+        let _ = server.handle(READY)?
+        semantic_wire_error(mut server, methods[1], "{}", -32601)?
+        semantic_wire_error(mut server, methods[0], "{}", if full { -32602 } else { -32601 })?
+        semantic_wire_error(mut server, methods[2], "{}", if full { -32601 } else { -32602 })?
+    }
+    let only_children = SemanticHandlers<SemanticExample> {
+        legend: semantic_test_legend()
+        semantic_tokens_full_delta: .Some(semantic_test_delta)
+        inlay_hint_resolve: .Some(semantic_test_resolve)
+    }
+    let handlers = Handlers<SemanticExample> { semantic: only_children }
+    let server = Server.new(move SemanticExample {}, move handlers)
+    let hello = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    assert caps.get_field("semanticTokensProvider")?.is_none() && caps.get_field("inlayHintProvider")?.is_none()
+    let _ = server.handle(READY)?
+    semantic_wire_error(mut server, methods[1], "{}", -32601)?
+    semantic_wire_error(mut server, methods[5], "{}", -32601)?
+}
+
+test "semantic unsupported formats, malformed client offers and invalid legends disable only tokens" {
+    let methods = semantic_methods()
+    for caps in [
+        SEMANTIC_CAPS.replace("relative", "future"),
+        SEMANTIC_CAPS.replace("requests", "missing"),
+        SEMANTIC_CAPS.replace(r#""delta":true"#, r#""delta":true,"delt\u0061":true"#),
+        SEMANTIC_CAPS.replace("tokenTypes", "unrecognized"),
+        SEMANTIC_CAPS.replace(r#""readonly""#, "false"),
+        SEMANTIC_CAPS.replace(r#""formats":["relative"]"#, r#""formats":"relative""#)
+    ] {
+        let server = semantic_test_server()
+        let hello = server.handle(INIT.replace("{}", caps))?
+        let negotiated = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert negotiated.get_field("semanticTokensProvider")?.is_none()
+        assert negotiated.get_field("inlineValueProvider")?.is_some()
+        assert negotiated.get_field("inlayHintProvider")?.is_some()
+        let _ = server.handle(READY)?
+        for i in 0..3 { semantic_wire_error(mut server, methods[i], "{}", -32601)? }
+    }
+    let too_many: Vec<str> = []
+    for i in 0..32 { too_many.push("m$i") }
+    let legends = [
+        SemanticTokensLegend {},
+        SemanticTokensLegend { token_types: [" "] },
+        SemanticTokensLegend { token_types: ["x", "x"] },
+        SemanticTokensLegend { token_types: ["x"], token_modifiers: [""] },
+        SemanticTokensLegend { token_types: ["x"], token_modifiers: ["a", "a"] },
+        SemanticTokensLegend { token_types: ["x"], token_modifiers: too_many }
+    ]
+    for legend in move legends {
+        assert !legend.valid()
+        let group = semantic_test_handlers()
+        group.legend = move legend
+        let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+        let hello = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+        let negotiated = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert negotiated.get_field("semanticTokensProvider")?.is_none()
+        assert negotiated.get_field("inlineValueProvider")?.is_some()
+        let _ = server.handle(READY)?
+        for i in 0..3 { semantic_wire_error(mut server, methods[i], "{}", -32601)? }
+    }
+}
+
+test "semantic inlay capability distinguishes eagerly computed fields and supported resolve properties" {
+    let method = "inlayHint/resolve"
+    for offer in ["{}", r#"{"resolveSupport":{"properties":["unknown"]}}"#,
+        r#"{"resolveSupport":{"properties":["tooltip",7]}}"#] {
+        let caps = r#"{"textDocument":{"inlayHint":OFFER}}"#.replace("OFFER", offer)
+        let server = semantic_test_server()
+        let hello = server.handle(INIT.replace("{}", caps))?
+        let negotiated = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert negotiated.field("inlayHintProvider")?.get_field("resolveProvider")?.is_none()
+        assert negotiated.get_field("inlineValueProvider")?.is_none()
+        let _ = server.handle(READY)?
+        semantic_wire_error(mut server, method, SEMANTIC_HINT, -32601)?
+    }
+    let offer = r#"{"textDocument":{"inlayHint":{"resolveSupport":{"properties":["label.location"]}}}}"#
+    let client = TestClient.with_options(move semantic_test_server(), move TestOptions { capabilities_json: .Some(offer) })?
+    let support = client.workspace().settings.inlay_hint_resolve_support()
+    assert support == (InlayHintResolveSupport { label_location: true })
+    let uri = "untitled:hint"
+    client.open(uri, "test", "word")?
+    let range = Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 4 } }
+    let hints = client.inlay_hint(uri, range)?.get()?
+    let hint = client.inlay_hint_resolve(hints[1])?
+    assert hint.text_edits.is_none() && hint.tooltip.is_none()
+    let .Parts(parts) = hint.label else { assert false; return }
+    assert parts[1].location.is_some() && parts[1].command.is_none() && parts[1].tooltip.is_none()
+    client.shutdown()?
+}
+
+priv fn semantic_filter_delta(mut state: SemanticExample, _ctx: Context, _id: str) -> Answer<SemanticTokensUpdate> {
+    let .Some(previous) = state.cached.clone() else { return .Empty }
+    let delta = SemanticTokensDelta {
+        result_id: .Some("next")
+        edits: [SemanticTokensEdit { start: 8, delete_count: 1, data: [1] }]
+    }
+    .Value(.Delta { previous, delta })
+}
+
+test "semantic filtering rebases skipped tokens and edits on the exact client array" {
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full_delta = .Some(semantic_filter_delta)
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let caps = SEMANTIC_CAPS.replace(r#"["variable","type"]"#, r#"["variable"]"#)
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let full = semantic_wire_result(mut server, "textDocument/semanticTokens/full", SEMANTIC_DOC)?
+    assert std.json.Cursor.new(full).field("data")?.decode<Vec<u64>>()? == [0u64, 3, 1, 0, 0]
+    let method = "textDocument/semanticTokens/full/delta"
+    let reply = semantic_wire_result(mut server, method, semantic_wire_params(method))?
+    let delta = std.json.Cursor.new(reply)
+    assert delta.field("resultId")?.as_str()? == "next" && delta.get_field("previous")?.is_none()
+    let edit = delta.field("edits")?.index(0)?
+    assert edit.field("start")?.as_u64()? == 0 && edit.field("deleteCount")?.as_u64()? == 5
+    assert edit.get_field("data")?.is_none()
+    let partial = SEMANTIC_CAPS.replace(r#"["readonly","static"]"#, r#"["static"]"#)
+    let options = TestOptions { capabilities_json: .Some(partial) }
+    let client = TestClient.with_options(move semantic_test_server(), move options)?
+    client.open("a", "test", "🔬 水\r\nx")?
+    let tokens = client.semantic_tokens_full("a")?.get()?
+    assert tokens.data == [0u64, 0, 2, 1, 2, 0, 3, 1, 0, 0, 1, 0, 1, 1, 0]
+    client.shutdown()?
+}
+
+priv fn semantic_cancel_full(mut _s: SemanticExample, _ctx: Context) -> Answer<SemanticTokens> {
+    Answer.error_with_data(SERVER_CANCELLED, "Data is stale", 17u64)
+}
+
+priv fn semantic_cancel_delta(mut _s: SemanticExample, _ctx: Context, _id: str) -> Answer<SemanticTokensUpdate> {
+    Answer.error_with_data(SERVER_CANCELLED, "Data is stale", 18u64)
+}
+
+test "semantic client rendering hints and server cancellation use the negotiated capabilities" {
+    for enabled in [false, true] {
+        let group = semantic_test_handlers()
+        group.semantic_tokens_full = .Some(semantic_cancel_full)
+        group.semantic_tokens_full_delta = .Some(semantic_cancel_delta)
+        let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+        let options = if enabled {
+            SEMANTIC_CAPS.replace(r#""requests":"#, r#""multilineTokenSupport":true,"overlappingTokenSupport":true,
+                "augmentsSyntaxTokens":false,"serverCancelSupport":true,"requests":"#)
+        } else { SEMANTIC_CAPS.clone() }
+        let client = TestClient.with_options(move server, move TestOptions { capabilities_json: .Some(options) })?
+        let support = client.workspace().settings.semantic_tokens_support()
+        assert support.multiline == enabled && support.overlapping == enabled && support.server_cancel == enabled
+        if enabled { assert support.augments_syntax_tokens == .Some(false) }
+        else { assert support.augments_syntax_tokens.is_none() }
+        let uri = "file:///a"
+        client.open(uri, "test", "x")?
+        let expected = if enabled { SERVER_CANCELLED } else { REQUEST_FAILED }
+        let .Err(full) = try client.semantic_tokens_full(uri) else { assert false; return }
+        assert full is .Rejected { code, message, .. } && code == expected && message == "Data is stale"
+        assert full.data<u64>()? == .Some(17u64)
+        let previous = SemanticTokens { result_id: .Some("A"), data: [] }
+        let .Err(delta) = try client.semantic_tokens_full_delta(uri, previous) else { assert false; return }
+        assert delta is .Rejected { code, .. } && code == expected
+        assert delta.data<u64>()? == .Some(18u64)
+        client.shutdown()?
+    }
+}
+
+priv fn semantic_retry(mut state: SemanticExample, _ws: Workspace, mut reply: InitializeReply)
+    -> Result<(), InitializeError> {
+    state.calls += 1
+    if state.calls == 1 { return .Err(InitializeError { message: "Transient failure", retry: .Some(true) }) }
+    if state.calls == 2 { reply.set_experimental(Broken {}) }
+    .Ok(())
+}
+
+test "semantic negotiation commits only after the hook and initialization result both succeed" {
+    let server = Server.new(move SemanticExample {}, initialize: .Some(semantic_retry), semantic: semantic_test_handlers())
+    assert error_code(server.handle(INIT)?)? == -32803
+    assert error_code(server.handle(INIT)?)? == -32603
+    let hello = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let tokens = caps.field("semanticTokensProvider")?
+    assert tokens.field("full")?.field("delta")?.as_bool()? && tokens.field("range")?.as_bool()?
+    assert caps.get_field("inlineValueProvider")?.is_some()
+    assert caps.field("inlayHintProvider")?.field("resolveProvider")?.as_bool()?
+    assert server.handle(READY)?.is_empty()
+    assert server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?.is_empty()
+    for method in semantic_methods() {
+        let _ = semantic_wire_result(mut server, method, semantic_wire_params(method))?
+    }
+    assert server.service.calls == 9
+}

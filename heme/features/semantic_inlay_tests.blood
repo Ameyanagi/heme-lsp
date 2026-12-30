@@ -1,0 +1,131 @@
+namespace heme
+
+priv fn semantic_bad_hints(mut state: SemanticExample, ctx: Context, span: Range) -> Answer<Vec<InlayHint>> {
+    state.calls += 1
+    let split = Position { line: 0, character: 1 }
+    let inside = Range { start: split, end: span.end }
+    let hint = InlayHint { position: span.start, label: .Text("parameter") }
+    match state.calls {
+        1 => { hint.label = .Text("") },
+        2 => { hint.label = .Parts([]) },
+        3 => { hint.label = .Parts([InlayHintLabelPart { value: "" }]) },
+        4 => { hint.position = Position { line: 1, character: 0 } },
+        5 => { hint.tooltip = .Some(.Markup(Markup { kind: "html", value: "bad" })) },
+        6 => { hint.label = .Parts([InlayHintLabelPart { value: "x", location: .Some(ctx.document.location(inside)) }]) },
+        7 => { hint.text_edits = .Some([TextEdit { range: inside, new_text: "x" }]) },
+        8 => { hint.text_edits = .Some([TextEdit { range: span, new_text: "x" }, TextEdit { range: span, new_text: "y" }]) },
+        9 => {
+            let too_far = Range { start: span.start, end: Position { line: 0, character: 999 } }
+            hint.text_edits = .Some([TextEdit { range: too_far, new_text: "x" }])
+        },
+        10 => return .Error { code: REQUEST_FAILED, message: "Index is offline" },
+        11 => return .Empty,
+        _ => return .Value([]),
+    }
+    .Value([hint])
+}
+
+priv fn semantic_bad_inline(mut state: SemanticExample, _ctx: Context, span: Range, _stop: InlineValueContext)
+    -> Answer<Vec<InlineValue>> {
+    state.calls += 1
+    let invalid = Range { start: span.end, end: span.start }
+    .Value([InlineValue.Text { range: invalid, text: "bad" }])
+}
+
+test "semantic invalid hint fields and inline ranges fail atomically, preserving provider errors and nulls" {
+    let group = SemanticHandlers<SemanticExample> {
+        inlay_hint: .Some(semantic_bad_hints), inline_value: .Some(semantic_bad_inline)
+    }
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let _ = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let method = "textDocument/inlayHint"
+    let params = semantic_wire_params(method)
+    for _ in 0..9 { semantic_wire_error(mut server, method, params, -32603)? }
+    let response = server.handle(semantic_packet(method, params))?
+    let error = std.json.Cursor.new(response[0]).field("error")?
+    assert error.field("code")?.as_i64()? == -32803
+    assert error.field("message")?.as_str()? == "Index is offline"
+    assert semantic_wire_result(mut server, method, params)? == "null"
+    assert semantic_wire_result(mut server, method, params)? == "[]"
+    let inline = "textDocument/inlineValue"
+    semantic_wire_error(mut server, inline, semantic_wire_params(inline), -32603)?
+    semantic_wire_error(mut server, "inlayHint/resolve", SEMANTIC_HINT, -32601)?
+}
+
+priv fn semantic_bad_resolver(mut state: SemanticExample, _workspace: Workspace, original: InlayHint) -> Answer<InlayHint> {
+    state.calls += 1
+    let result = original.clone()
+    match state.calls {
+        1 => { result.position.character += 1 },
+        2 => { result.label = .Text("changed") },
+        3 => { result.set_data(2u64) },
+        4 => { result.padding_left = .Some(true) },
+        5 => { result.kind = .Some(.Parameter) },
+        6 => { result.text_edits = .Some([]) },
+        7 => { result.tooltip = .Some(.Markup(Markup { kind: "html", value: "x" })) },
+        8 => { result.tooltip = .Some(.Text("replaced")) },
+        9 => {
+            let part = InlayHintLabelPart { value: "x", tooltip: .Some(.Text("unsupported")) }
+            result.label = .Parts([part])
+        },
+        _ => { result.tooltip = .Some(.Text("computed")) },
+    }
+    .Value(move result)
+}
+
+test "semantic resolution adds only missing, negotiated properties and retains hint identity" {
+    let group = SemanticHandlers<SemanticExample> {
+        inlay_hint: .Some(semantic_test_hints), inlay_hint_resolve: .Some(semantic_bad_resolver)
+    }
+    let server = Server.new(move SemanticExample {}, move Handlers<SemanticExample> { semantic: group })
+    let offer = r#"{"textDocument":{"inlayHint":{"resolveSupport":{"properties":["tooltip"]}}}}"#
+    let _ = server.handle(INIT.replace("{}", offer))?
+    let _ = server.handle(READY)?
+    let method = "inlayHint/resolve"
+    for _ in 0..7 { semantic_wire_error(mut server, method, SEMANTIC_HINT, -32603)? }
+    let eager = SEMANTIC_HINT.replace(r#""label":"#, r#""tooltip":"given","label":"#)
+    semantic_wire_error(mut server, method, eager, -32603)?
+    let parts = SEMANTIC_HINT.replace(r#""arg:""#, r#"[{"value":"x"}]"#)
+    semantic_wire_error(mut server, method, parts, -32603)?
+    let result = semantic_wire_result(mut server, method, SEMANTIC_HINT)?
+    assert std.json.Cursor.new(result).field("tooltip")?.as_str()? == "computed"
+    assert std.json.Cursor.new(result).field("label")?.as_str()? == "arg:"
+}
+
+test "semantic typed inlay payload remains untrusted when a client resends it" {
+    let client = semantic_test_client(.Utf16)?
+    let range = Range {
+        start: Position { line: 0, character: 3 }
+        end: Position { line: 0, character: 4 }
+    }
+    let hints = client.inlay_hint("untitled:試", range)?.get()?
+    let invalid = hints[1].clone()
+    invalid.set_data("unrelated")
+    let malformed = try client.inlay_hint_resolve(invalid)
+    assert malformed is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+    let split = hints[1].clone()
+    split.position.character = 1
+    let bad_point = try client.inlay_hint_resolve(split)
+    assert bad_point is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+    let original = hints[1].clone()
+    client.close("untitled:試")?
+    let closed = try client.inlay_hint_resolve(original)
+    assert closed is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    client.open("untitled:試", "test", "🔬 水\r\nx")?
+    let reopened = try client.inlay_hint_resolve(original)
+    assert reopened is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    client.shutdown()?
+}
+
+test "semantic typed hint data distinguishes omitted payloads from explicit null" {
+    let hint = InlayHint { position: Position { line: 0, character: 0 }, label: .Text("x") }
+    assert hint.data<Option<str>>()?.is_none()
+    let none: Option<str> = .None
+    hint.set_data(none)
+    assert hint.data<Option<str>>()? is .Some(.None)
+    let decoded = std.json.decode<InlayHint>(std.json.encode(hint))?
+    assert decoded.data<Option<str>>()? is .Some(.None)
+    assert (try decoded.data<str>()).is_err()
+}

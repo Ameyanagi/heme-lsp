@@ -1,0 +1,89 @@
+namespace heme
+
+test "semantic progress batches preserve relative token integers and terminate with the original request ID" {
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full = .Some(semantic_fixed_tokens)
+    group.partial_batch_size = 1
+    let tokens = SemanticTokens { data: [0, 0, 2, 1, 3, 0, 3, 1, 0, 0, 1, 0, 1, 1, 1] }
+    let state = SemanticExample { cached: .Some(tokens.clone()) }
+    let server = Server.new(move state, move Handlers<SemanticExample> { semantic: group })
+    let _ = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let full = "textDocument/semanticTokens/full"
+    let request = semantic_packet(full, semantic_wire_params(full))
+    let output = server.handle(request)?
+    assert output.len() == 4
+    let assembled: Vec<u64> = []
+    for i in 0..3 {
+        let message = std.json.Cursor.new(output[i])
+        assert message.field("method")?.as_str()? == "$/progress" && message.get_field("id")?.is_none()
+        let params = message.field("params")?
+        assert params.field("token")?.as_str()? == "p"
+        let value = params.field("value")?
+        assert value.get_field("resultId")?.is_none()
+        let data = value.field("data")?.decode<Vec<u64>>()?
+        assert data.len() == 5
+        assembled.append_copy(data)
+    }
+    assert assembled == tokens.data
+    let done = std.json.Cursor.new(output[3])
+    assert done.field("id")?.as_str()? == "01/🔬"
+    done.field("result")?.as_null()?
+    // Without partialResultToken the answer is always complete.
+    let one = semantic_wire_result(mut server, full, SEMANTIC_DOC)?
+    assert std.json.Cursor.new(one).field("data")?.decode<Vec<u64>>()? == tokens.data
+    // Preserve result IDs instead of silently losing them in a partial.
+    tokens.result_id = .Some("keep")
+    server.service.cached = .Some(tokens.clone())
+    let complete = semantic_wire_result(mut server, full, semantic_wire_params(full))?
+    assert std.json.Cursor.new(complete).field("resultId")?.as_str()? == "keep"
+    // An invalid final token rejects the whole answer before any progress.
+    tokens.result_id = .None
+    tokens.data[14] = 4
+    server.service.cached = .Some(move tokens)
+    semantic_wire_error(mut server, full, semantic_wire_params(full), -32603)?
+    let range = "textDocument/semanticTokens/range"
+    let params = semantic_wire_params(range).replace(r#""range":"#, r#""partialResultToken":0,"range":"#)
+    let messages = server.handle(semantic_packet(range, params))?
+    assert messages.len() == 2
+    let progress = std.json.Cursor.new(messages[0]).field("params")?
+    assert progress.field("token")?.as_i64()? == 0
+    assert progress.field("value")?.field("data")?.decode<Vec<u64>>()? == [0u64, 3, 1, 1, 1]
+    std.json.Cursor.new(messages[1]).field("result")?.as_null()?
+}
+
+test "semantic progress preserves unaligned delta edits, negative tokens and rejection atomicity" {
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full_delta = .Some(semantic_given_delta)
+    group.partial_batch_size = 1
+    let base = SemanticTokens { result_id: .Some("答/1"), data: [0, 0, 2, 0, 0] }
+    let delta = SemanticTokensDelta { edits: [
+        SemanticTokensEdit { start: 3, delete_count: 1, data: [1] },
+        SemanticTokensEdit { start: 4, delete_count: 1, data: [3] }
+    ] }
+    let state = SemanticExample { cached: .Some(base), delta: .Some(delta.clone()) }
+    let server = Server.new(move state, move Handlers<SemanticExample> { semantic: group })
+    let _ = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let method = "textDocument/semanticTokens/full/delta"
+    let params = semantic_wire_params(method).replace(r#""previousResultId":"#, r#""partialResultToken":-5,"previousResultId":"#)
+    let output = server.handle(semantic_packet(method, params))?
+    assert output.len() == 3
+    for i in 0..2 {
+        let progress = std.json.Cursor.new(output[i]).field("params")?
+        assert progress.field("token")?.as_i64()? == -5
+        let value = progress.field("value")?
+        assert value.get_field("data")?.is_none() && value.get_field("resultId")?.is_none()
+        let edit = value.field("edits")?.index(0)?
+        assert edit.field("start")?.as_u64()? == delta.edits[i].start
+        assert edit.field("data")?.decode<Vec<u64>>()? == delta.edits[i].data
+    }
+    let done = std.json.Cursor.new(output[2])
+    assert done.field("id")?.as_str()? == "01/🔬"
+    done.field("result")?.as_null()?
+    delta.edits[1].data = [4]
+    server.service.delta = .Some(move delta)
+    semantic_wire_error(mut server, method, params, -32603)?
+}

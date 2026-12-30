@@ -1,0 +1,107 @@
+namespace heme
+
+priv fn semantic_given_delta(mut state: SemanticExample, _ctx: Context, _previous: str) -> Answer<SemanticTokensUpdate> {
+    state.calls += 1
+    let .Some(base) = state.cached else { return .Empty }
+    let .Some(delta) = state.delta else { return .Empty }
+    .Value(.Delta { previous: base.clone(), delta: delta.clone() })
+}
+
+test "semantic unsorted edits target one base and are validated against the new document" {
+    let group = semantic_test_handlers()
+    group.semantic_tokens_full_delta = .Some(semantic_given_delta)
+    let base = SemanticTokens { result_id: .Some("答/1"), data: [0, 0, 2, 0, 0] }
+    let state = SemanticExample { cached: .Some(base.clone()) }
+    let server = Server.new(move state, move Handlers<SemanticExample> { semantic: group })
+    let _ = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"🔬 水\r\nx"#))?
+    let method = "textDocument/semanticTokens/full/delta"
+    let params = semantic_wire_params(method)
+    assert semantic_wire_result(mut server, method, params)? == "null"
+    let valid = SemanticTokensDelta { result_id: .Some("答/2"), edits: [
+        SemanticTokensEdit { start: 5, delete_count: 0, data: [0, 3, 1, 0, 2] },
+        SemanticTokensEdit { start: 3, delete_count: 1, data: [1] }
+    ] }
+    assert valid.apply(base).get()?.data == [0u64, 0, 2, 1, 0, 0, 3, 1, 0, 2]
+    server.service.delta = .Some(move valid)
+    let result = semantic_wire_result(mut server, method, params)?
+    let reply = std.json.Cursor.new(result)
+    assert reply.field("resultId")?.as_str()? == "答/2"
+    assert reply.get_field("previous")?.is_none() && reply.get_field("data")?.is_none()
+    let edits = reply.field("edits")?
+    assert edits.index(0)?.field("start")?.as_u64()? == 5
+    assert edits.index(1)?.field("start")?.as_u64()? == 3
+    assert edits.index(1)?.field("data")?.decode<Vec<u64>>()? == [1u64]
+    semantic_wire_error(mut server, method, params.replace("答/1", "different"), -32603)?
+    let invalid: Vec<Vec<SemanticTokensEdit>> = [
+        [SemanticTokensEdit { start: std.u64.MAX, delete_count: 2 }],
+        [SemanticTokensEdit { start: 1, delete_count: std.u64.MAX }],
+        [SemanticTokensEdit { start: 6, delete_count: 0 }],
+        [SemanticTokensEdit { start: 2, delete_count: 5 }],
+        [SemanticTokensEdit { start: 0, delete_count: 1 }],
+        [SemanticTokensEdit { start: 4, delete_count: 1, data: [2147483648] }],
+        [SemanticTokensEdit { start: 1, delete_count: 1, data: [1] }],
+        [SemanticTokensEdit { start: 2, delete_count: 1, data: [1] }],
+        [SemanticTokensEdit { start: 3, delete_count: 1, data: [2] }],
+        [SemanticTokensEdit { start: 4, delete_count: 1, data: [4] }],
+        [SemanticTokensEdit { start: 2, delete_count: 1, data: [2] },
+            SemanticTokensEdit { start: 1, delete_count: 2, data: [0, 2] }]
+    ]
+    for changes in move invalid {
+        server.service.delta = .Some(SemanticTokensDelta { edits: changes })
+        semantic_wire_error(mut server, method, params, -32603)?
+    }
+    server.service.cached = .Some(SemanticTokens { data: base.data.clone() })
+    server.service.delta = .Some(SemanticTokensDelta { edits: [] })
+    semantic_wire_error(mut server, method, params, -32603)?
+}
+
+test "semantic equal-offset insert order and unaligned edits preserve every integer" {
+    let previous = SemanticTokens { data: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] }
+    let edits = SemanticTokensDelta { edits: [
+        SemanticTokensEdit { start: 8, delete_count: 1, data: [80] },
+        SemanticTokensEdit { start: 2, delete_count: 0, data: [20] },
+        SemanticTokensEdit { start: 2, delete_count: 0, data: [21, 22] },
+        SemanticTokensEdit { start: 2, delete_count: 4, data: [23] }
+    ] }
+    assert edits.apply(previous).get()?.data == [0u64, 1, 20, 21, 22, 23, 6, 7, 80, 9]
+    let malformed = SemanticTokens { data: [0, 1, 2] }
+    assert edits.apply(malformed).is_none()
+    let bad_integer = SemanticTokens { data: [0, 0, 2, 1, 2147483648] }
+    let unchanged = SemanticTokensDelta { edits: [] }
+    assert unchanged.apply(bad_integer).is_none()
+    assert previous.data == [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+}
+
+// Work on arbitrary integer arrays to exercise splices *inside* a token,
+// repeated prefixes and suffixes, insertions and removal of an entire set.
+@tag("property")
+test "semantic one-splice delta and independent replay reconstruct the target" (seed: u64, mut t: std.Tape) {
+    let old: Vec<u64> = []
+    for _ in 0..(5 * t.pick(12)) { old.push(t.pick(7)) }
+    let cut = t.pick(old.len() + 1)
+    let remove = t.pick(old.len() - cut + 1)
+    let next = old.slice(0, cut)
+    for _ in 0..(remove % 5 + 5 * t.pick(8)) { next.push(t.pick(7)) }
+    for i in (cut + remove)..old.len() { next.push(old[i]) }
+    let before = SemanticTokens { result_id: .Some("before"), data: old }
+    let after = SemanticTokens { result_id: .Some("after"), data: next }
+    let delta = before.delta_to(after)
+    let applied = delta.apply(before).get()?
+    assert applied.result_id == after.result_id && applied.data == after.data
+    if before.data == after.data {
+        assert delta.edits.is_empty()
+    } else {
+        assert delta.edits.len() == 1
+        let edit = delta.edits[0]
+        let replay = before.data.slice(0, edit.start)
+        replay.append_copy(edit.data)
+        for j in (edit.start + edit.delete_count)..before.data.len() { replay.push(before.data[j]) }
+        assert replay == after.data
+        if edit.delete_count > 0 && !edit.data.is_empty() {
+            assert before.data[edit.start] != edit.data[0]
+            assert before.data[edit.start + edit.delete_count - 1] != edit.data[edit.data.len() - 1]
+        }
+    }
+}
