@@ -1,0 +1,116 @@
+namespace heme
+
+// Check editor-visible boundaries independently through the public conversions.
+// In particular a position inside CRLF maps back to the preceding byte.
+priv fn round_trips(doc: Document, at: u64) -> bool {
+    let .Some(pos) = doc.position_at(at) else { return false }
+    doc.offset_at(pos) == .Some(at)
+}
+
+priv fn slow_byte_span(old: Document, new: Document) -> (u64, u64, u64) {
+    let limit = std.num.min(old.text.len(), new.text.len())
+    let first = 0u64
+    for n in 1..=limit {
+        if old.text.byte(n - 1) != new.text.byte(n - 1) { break }
+        if round_trips(old, n) && round_trips(new, n) { first = n }
+    }
+    let tail = 0u64
+    for n in 1..=(limit - first) {
+        let a = old.text.len() - n
+        let b = new.text.len() - n
+        if old.text.byte(a) != new.text.byte(b) { break }
+        if round_trips(old, a) && round_trips(new, b) { tail = n }
+    }
+    (first, old.text.len() - tail, new.text.len() - tail)
+}
+
+priv fn check_bytes(old: Document, new: Document) needs { std.test.Asserts } fails { std.NotFound } {
+    let change = new.byte_change_since(old)
+    if old.text == new.text { assert change.is_none(); return }
+    let diff = change.get()?
+    let (start, previous_end, end) = slow_byte_span(old, new)
+    assert diff.start == start && diff.previous_end() == previous_end && diff.end() == end
+    assert diff.removed == old.text[start..previous_end] && diff.inserted == new.text[start..end]
+    // A single edit of the old snapshot reconstructs the final one.
+    let span = old.range(diff.start, diff.previous_end()).get()?
+    assert old.replace(span, diff.inserted, 10).get()?.text() == new.text()
+}
+
+test "byte changes keep scalars and CRLF intact at both ends of a replacement" {
+    let pairs = [
+        ("", ""), ("", "a"), ("a", ""), ("abc", "abc"), ("aaa", "aaaa"),
+        ("a\r\nb", "a\rb"), ("a\r\nb", "a\nb"), ("\r\n", ""), ("\r", "\r\n"),
+        ("水😄a", "水🙂a"), ("xé!", "x©!"), ("é", "é"), ("a\u{0}b", "a😀b"),
+        ("same\r\n123\r\nsame", "same\n123\nsame"), ("🙂x\r\n", "😄xx\n"),
+    ]
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        for (before, after) in pairs {
+            let old = fixture(before.clone(), encoding)
+            let new = fixture(after.clone(), encoding)
+            check_bytes(old, new)?
+            check_bytes(new, old)?
+        }
+    }
+}
+
+@tag("property")
+test "one borrowed byte change recreates an arbitrary edited snapshot" (seed: u64, mut t: std.Tape) {
+    let pieces = ["A", "aa", "\r", "\n", "\r\n", "衛", "䚃", "😄", "😀", "é", "©", "\u{0}", "é"]
+    let parts: Vec<str> = []
+    for _ in 0..4 {
+        let piece = ""
+        for _ in 0..t.pick(18) { piece.push(pieces[t.pick(pieces.len())]) }
+        parts.push(move piece)
+    }
+    let enc = [Encoding.Utf8, .Utf16, .Utf32][t.pick(3)]
+    let old = fixture("${parts[0]}${parts[1]}${parts[3]}", enc)
+    let new = fixture("${parts[0]}${parts[2]}${parts[3]}", enc)
+    check_bytes(old, new)?
+}
+
+// The returned views must keep both sources borrowed. An owned substring
+// would allocate in this comparison even though the caller only reads it.
+@budget(max_steps: 20_000, max_heap_allocs: 0)
+priv fn borrowed_change(old: Document, new: Document) -> Option<ByteChange> from { old, new } {
+    new.byte_change_since(old)
+}
+
+test "byte changes borrow long insertions and deletions without heap allocations" {
+    let old = fixture("p${"a".repeat(8192)}\r\ntail", .Utf8)
+    let new = fixture("p${"b".repeat(4096)}\r\ntail", .Utf16)
+    let diff = borrowed_change(old, new).get()?
+    assert diff.start == 1 && diff.removed.len() == 8192 && diff.inserted.len() == 4096
+}
+
+test "an editor change gives the exact byte interval in the supplied snapshot" {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let old = fixture("a🧵c\r\nz", encoding)
+        let span = old.range(1, 5).get()?
+        let edit = ContentChange.Ranged { range: span, text: "🧵!", range_length: .Some(99) }
+        let exact = edit.byte_change(old).get()?
+        assert exact == ByteChange { start: 1, removed: "🧵", inserted: "🧵!" }
+        let next = old.replace(span, exact.inserted, 2).get()?
+        assert next.byte_change_since(old) == .Some(ByteChange { start: 5, removed: "", inserted: "!" })
+
+        let all = ContentChange.Full("x")
+        assert all.byte_change(old) == .Some(ByteChange { start: 0, removed: old.text(), inserted: "x" })
+        let end = Position { line: 2, character: 0 }
+        let rest = ContentChange.Ranged { range: .{ start: span.end, end }, text: "" }
+        assert rest.byte_change(old).get()?.removed == "c\r\nz"
+        let over = ContentChange.Ranged { range: .{ start: span.end, end: .{ line: 0, character: 999 } }, text: "" }
+        assert over.byte_change(old).get()?.removed == "c"
+        let unavailable = Position { line: 3, character: 0 }
+        for range in [
+            Range { start: span.end, end: span.start },
+            Range { start: span.start, end: unavailable },
+        ] {
+            let bad = ContentChange.Ranged { range, text: "x" }
+            assert bad.byte_change(old).is_none()
+        }
+        if !(encoding is .Utf32) {
+            let split = Position { line: 0, character: 2 }
+            let bad = ContentChange.Ranged { range: .{ start: split, end: split }, text: "x" }
+            assert bad.byte_change(old).is_none()
+        }
+    }
+}

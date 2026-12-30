@@ -1,0 +1,80 @@
+# Designing a Blood provider
+
+A useful default for Heme is a **functional core with a small mutable session**. Write the rule that computes an answer as a function over borrowed inputs. Give the connection its own state, and have callbacks read or update just the entries they need. Put editor messages in the callbacks that own those effects.
+
+For example, a hover provider can count Unicode scalars when a document opens. Most keystrokes replace a single range. Subtract the number of removed scalars and add the number inserted. For a full replacement or a batch, count the final text once.
+
+Save this as `counts_tests.blood` in the [greeting package](../README.md#build-your-first-server). Run `blood test --frozen -k 'the incremental count'`.
+
+```blood
+namespace greeting
+
+priv fn count_after(ctx: heme.Context, edits: [heme.ContentChange], cached: Option<u64>) -> u64 {
+    if cached is .Some(total) {
+        if edits.is_empty() { return total }
+        if edits.len() == 1 && edits[0] is .Ranged && ctx.previous is .Some(old) &&
+            edits[0].byte_change(old) is .Some(change) {
+            return total - change.removed.char_count() + change.inserted.char_count()
+        }
+    }
+    ctx.document.text().char_count()
+}
+
+priv struct ScalarIndex { counts: Map<str, u64> = Map.new<str, u64>() }
+
+priv fn open_text(mut index: ScalarIndex, ctx: heme.Context, mut _client: heme.Client) {
+    index.counts.insert_str_view(ctx.document.uri(), ctx.document.text().char_count())
+}
+
+priv fn count_text(mut index: ScalarIndex, ctx: heme.Context, event: heme.DocumentChange, mut _client: heme.Client) {
+    let uri: view str = ctx.document.uri()
+    let total = count_after(ctx, event.edits, index.counts.lookup(uri))
+    index.counts.insert_str_view(uri, total)
+}
+
+priv fn forget_text(mut index: ScalarIndex, _ws: heme.Workspace, uri: str,
+    _why: heme.Removal, mut _client: heme.Client) {
+    let _ = index.counts.remove(uri)
+}
+
+priv fn count_hover(mut index: ScalarIndex, ctx: heme.Context, _at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    let .Some(n) = index.counts.lookup(ctx.document.uri()) else { return .Empty }
+    .Value(heme.Hover { text: "$n scalars" })
+}
+
+priv fn count_editor() -> heme.TestClient<ScalarIndex> fails { heme.TestError } {
+    let server = heme.Server.new(move ScalarIndex {}, did_open: .Some(open_text), did_change: .Some(count_text),
+        removed: .Some(forget_text), hover: .Some(count_hover))
+    heme.TestClient.new(move server)?
+}
+
+test "the incremental count agrees with a clean open and forgets closed files" {
+    let live = count_editor()?
+    let uri = "untitled:count"
+    let start = heme.Position { line: 0, character: 0 }
+    live.open(uri, "text", "a🔬\r\nb")?
+    assert live.hover(uri, start)?.get()?.contents.value == "5 scalars"
+    let span = live.find(uri, "🔬")?
+    live.change(uri, move [heme.TextEdit { range: span, new_text: "水槽" }])?
+    live.check_rebuild(count_editor()?, uri, "a水槽\r\nb", |mut editor, path| {
+        editor.hover(path, start)?
+    })?
+    assert live.hover(uri, start)?.get()?.contents.value == "6 scalars"
+    live.change_content(uri, [])?
+    assert live.hover(uri, start)?.get()?.contents.value == "6 scalars"
+    live.change_content(uri, [heme.ContentChange.Full("first"), heme.ContentChange.Full("最後")])?
+    assert live.hover(uri, start)?.get()?.contents.value == "2 scalars"
+    live.close(uri)?
+    assert live.state().counts.is_empty()
+    live.shutdown()?
+}
+```
+
+## What the example relies on
+
+- The cache holds one count for each readable text document. `removed` discards the count on invalidation as well as close. A full replacement can restore the text after a lost edit. An empty version change leaves the text and the count intact.
+- `byte_change(old)` uses the supplied range and borrows the removed and inserted text. Only the first edit in a batch refers to `ctx.previous`. That is why the example counts the final text for a batch.
+- The edit removes an emoji that occupies two UTF-16 units and replaces it with two scalars. The test checks an independent expected answer as well as agreement with a fresh server. A shared bug can otherwise make both paths agree.
+
+If you have only two snapshots, `doc.byte_change_since(old)` gives one replacement covering all the differences. It can scan the entire file. [Measure both approaches](verification.md#benchmarks) when a fresh computation is cheap. See [document events](document-events.md) for exact sequences and [Blood verification](verify-provider.md#use-bloods-model-interface) for checking a policy over every transition in a finite model.

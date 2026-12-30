@@ -186,11 +186,11 @@ find a difference from Heme each time.
 
 ## When two lines look the same to the model
 
-The [edit refinement](../verification/refinement_tests.blood) describes two lines. Each can be empty or contain text. The four abstract states have eleven possible edits each. A shortest path to a non-empty line inserts `a`. A bug limited to the line break after an emoji could pass all 44 of those checks.
+The [edit refinement](../verification/refinement_tests.blood) describes two lines. Each can be empty or contain text. The four abstract states have thirteen possible edits each. A shortest path to a non-empty line inserts `a`. A bug limited to the line break after an emoji could pass all 52 of those checks.
 
-Blood's `verify.Snapshot` saves the actual document, including its line index. `try_refine` visits all combinations of two line contents (empty, `a`, `水` or `🔬`) and one line ending (LF, CR or CRLF). This gives 48 concrete states and 528 transitions per position encoding. The test compares exact text, line contents, byte offsets and positions to an independent table. It holds document version constant and exercises `Document.replace` directly. Version ordering and stale edits belong to the overlay and rename models.
+Blood's `verify.Snapshot` saves the actual document, including its line index. `try_refine` visits every combination of two line contents (empty, `a`, `水`, `🔬` or `🔭`) and one line ending (LF, CR or CRLF). This gives 75 concrete states and 975 transitions per position encoding. The test compares exact text, line contents, byte offsets and positions to an independent table. Every edit also checks the borrowed text and both endpoints from `Document.byte_change_since`. Version ordering and stale edits belong to the overlay and rename models.
 
-The negative control counts the emoji as one UTF-16 unit when replacing a line break. Conformance must miss this particular fault. Refinement must find exactly `Left(Scope)`, `Between(Lf)`. Run `blood test --frozen -k 'refinement finds'` to check the counterexample.
+The negative controls count an emoji as one UTF-16 unit or split the shared three-byte prefix of `🔬` and `🔭`. Checking one path per abstract state misses both faults. Refinement must find the exact witnesses `Left(Scope)`, `Between(Lf)` and `Left(Scope)`, `Left(Telescope)`. Run `blood test --frozen -k 'refinement finds'` to check the counterexamples.
 
 ## Queue ordering under cancellation
 
@@ -280,6 +280,8 @@ Both editors also accept an entry from the [completion fixture](../tests/complet
 The independent Blood peer sends seeded changes over actual pipes. It stores text as Unicode scalars, independently counts the width of each scalar, and compares marker spans and hover results after each batch. The external consumer fetches a separate Git package, builds a mirror service, then checks every resulting string byte for byte. The client never imports Heme's coordinate conversion. Replay a trace with `./heme-checks edits ./notes-lsp FIRST_SEED SEEDS STEPS`. The default run uses four seeds per encoding, 150 batches per seed, two URIs and one to five changes per batch.
 
 ## Benchmarks
+
+The `bench_snapshot_count_` cases measure the rule in the [incremental provider](provider-design.md) on a 1 MiB mixed-script document. Compare a fresh count, a comparison of both snapshots and the supplied editor range. Each sample starts with the snapshots already built. Timing excludes dispatch, editing and map updates. The [byte change tests](../heme/text/byte_change_tests.blood) separately enforce a zero-allocation budget for borrowing changed text.
 
 The [benchmark](../checks/benchmark.blood) times one pre-encoded request at a time through the complete response. It includes Notes analysis and pipe I/O and excludes JSON response validation and editor rendering. The peer checks the diagnostic version, count and exact marker range after each change. It drops ten warm-ups and reports p50, p95, p99 and maximum latency in nanoseconds as a JSON array. For a paired comparison, run the same client once per server executable with the same final batch size argument (default 1,000).
 

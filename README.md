@@ -77,7 +77,7 @@ The test editor removes `|` before opening the document. It converts the caret a
 
 Use `client.change` for sequential ranged edits or [`client.apply_edits`](docs/test-client.md#replace-two-occurrences-in-one-edit) for edits against one snapshot. Read `client.messages()` or `client.diagnostics(uri)` right after an operation. They hold only what **that operation** sent, so you can tell clearing the warnings from sending no update.
 
-If your provider caches analysis, [compare an edited file with a clean open](docs/verify-provider.md#compare-edits-with-a-clean-open). `client.check_rebuild` checks the document text and compares a typed query on both servers. It reports the first differing byte and shows both answers.
+If your provider caches analysis, [separate the update rule from session state](docs/provider-design.md) and [compare an edited file with a clean open](docs/verify-provider.md#compare-edits-with-a-clean-open). `client.check_rebuild` checks the document text and compares a typed query on both servers. It reports the first differing byte and shows both answers.
 
 To check the same behavior across several editor configurations, add the optional [verification package](docs/verify-provider.md) to your tests. It counts the inputs that met each requirement. You can also [describe an editing workflow as a table](docs/verify-provider.md#check-edits-over-time) and have Blood replay each reachable transition against your server.
 

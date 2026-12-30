@@ -20,6 +20,19 @@ invalidation and close. A stale version, duplicate open or rejected batch
 never calls `did_open` or `did_change`. [Notebook](notebooks.md) changes
 have their own hooks and share the `analyze` and `removed` callbacks.
 
+## Compare two snapshots
+
+Use `ctx.document.byte_change_since(old)` when the final text matters more than the intermediate steps. For a readable `old` snapshot it returns `None` only when the bytes are identical. Otherwise `ByteChange` describes one replacement, including the gaps between disjoint edits.
+
+| Snapshot | UTF-8 byte interval | Borrowed text |
+| --- | --- | --- |
+| `old` | `change.start..change.previous_end()` | `change.removed` |
+| `ctx.document` | `change.start..change.end()` | `change.inserted` |
+
+The comparison preserves the longest unchanged prefix and then the longest remaining suffix. Each boundary falls between Unicode scalars and outside a CRLF pair. For an editor range use `old.range(change.start, change.previous_end())`. The comparison allocates no heap storage and can read the entire document. Use `doc.changes_since(old)` for whole lines.
+
+For a single keystroke, `change.edits[0].byte_change(old)` can usually do less work. It uses the supplied range directly, as in the [incremental provider example](provider-design.md). It preserves the requested span even when the text is unchanged. If a change forms a CRLF across its boundary, the exact inserted byte span can end inside the new CRLF. Use the snapshot comparison when you need both ends to convert back to editor positions.
+
 ## Apply the right ranges
 
 `did_change` receives `(mut S, Context, DocumentChange, mut Client)`.

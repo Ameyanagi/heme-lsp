@@ -122,6 +122,7 @@ extract_example "$readme" 2 main_tests.blood
 guide="$(dirname "$readme")/docs/test-client.md"
 extract_example "$guide" 1 edit_tests.blood
 extract_example "$(dirname "$readme")/docs/dynamic-registration.md" 1 dynamic_tests.blood
+extract_example "$(dirname "$readme")/docs/provider-design.md" 1 counts_tests.blood
 blood check --frozen
 # Resolve the method table against the installed dependency as a reader would.
 mapfile -t methods < <(awk -F '|' '
