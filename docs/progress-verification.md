@@ -9,7 +9,7 @@ blood test --frozen --engine vm -k 'server initiated progress'
 
 ## What it covers
 
-One string token, `"7"`, can be created twice. The model has 33 reachable states and 389 directed transitions. A state holds the stage (new, idle, creating, ready or active), the number of creations and the last wire effect.
+One string token, `"7"`, can be created twice. The model has 34 reachable states and 400 directed transitions. A state holds the stage (new, idle, creating, ready or active), the number of creations and the last wire effect.
 
 The model offers twelve inputs across these groups.
 
@@ -20,7 +20,7 @@ The model offers twelve inputs across these groups.
 
 The first acceptance begins the stream inside the response handler. The second leaves it ready for a custom request. The rejection and cancellation handlers also try to use the token, and Heme must refuse.
 
-Each step checks the number and order of messages, the token type, request IDs and progress payloads. Each probe cancels work on a disposable server copy. The pending count and the presence of an end message distinguish a pending create, a ready token and an active stream. The next create must return a fresh ID after `initialized`. This checks token cleanup with two wire calls per observation.
+Each step checks the number and order of messages, the token type, request IDs and progress payloads. Cancelling a pending creation must call the cancellation hook and then finish that call once with a local error. Each probe cancels work on a disposable server copy. The pending count and the presence of an end message distinguish a pending create, a ready token and an active stream. The next create must return a fresh ID after `initialized`. This checks token cleanup with two wire calls per observation.
 
 ## Negative controls
 

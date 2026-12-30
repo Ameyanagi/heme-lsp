@@ -1,0 +1,331 @@
+namespace heme
+
+// A cancellation names only a token. These tests reuse one token and decide
+// from arrival order alone which stream each cancellation belongs to.
+// Every step of a callback at which another thread could act is explicit.
+@derive(Copy)
+priv struct ReusePlan {
+    cancel_early: bool, poll: bool, cancel_late: bool, recreate: bool, cancel_buffered: bool, flush: bool
+    cancel_flushed: bool, write: bool, cancel_written: bool, poll_again: bool
+    cancel_returned: bool, write_returned: bool, cancel_last: bool
+}
+
+priv const REUSE_CHOICES: u64 = 13
+
+priv fn chosen(bits: u64, n: u64) -> bool { (bits >> n) & 1 == 1 }
+
+priv fn reuse_plan(bits: u64) -> ReusePlan {
+    ReusePlan {
+        cancel_early: chosen(bits, 0), poll: chosen(bits, 1), cancel_late: chosen(bits, 2)
+        recreate: chosen(bits, 3), cancel_buffered: chosen(bits, 4), flush: chosen(bits, 5)
+        cancel_flushed: chosen(bits, 6), write: chosen(bits, 7), cancel_written: chosen(bits, 8)
+        poll_again: chosen(bits, 9), cancel_returned: chosen(bits, 10), write_returned: chosen(bits, 11)
+        cancel_last: chosen(bits, 12)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Finish { id: i64, code: i32 }
+
+priv struct Reuse {
+    plan: ReusePlan
+    polls: Vec<bool> = []
+    hooks: u64 = 0
+    finished: Vec<Finish> = []
+    begun: u64 = 0
+}
+
+priv fn reuse_token() -> ProgressToken { .String("7") }
+
+priv fn cancel_at(x: Execution, now: bool) { if now { let _ = accepted(x, CANCEL_STREAM) } }
+
+priv fn write_at(x: Execution, now: bool) { if now { let _ = sent(x) ?? [] } }
+
+priv fn reuse_stream(mut s: Reuse, w: Workspace, _params: CustomParams, mut client: Client) {
+    let .Some(host) = w.runtime else { return }
+    let .Some(x) = host.execution else { return }
+    let plan = s.plan
+    let token = reuse_token()
+    cancel_at(x, plan.cancel_early)
+    if plan.poll { s.polls.push(w.is_progress_cancelled(token)) }
+    cancel_at(x, plan.cancel_late)
+    let _ = try client.progress_end(token, .None)
+    if plan.recreate { let _ = try client.create_work_done_progress(token) }
+    cancel_at(x, plan.cancel_buffered)
+    if plan.flush { w.flush(mut client) }
+    cancel_at(x, plan.cancel_flushed)
+    write_at(x, plan.write)
+    cancel_at(x, plan.cancel_written)
+    if plan.poll_again { s.polls.push(w.is_progress_cancelled(token)) }
+}
+
+priv fn reuse_reply(mut s: Reuse, _w: Workspace, reply: ClientResponse, mut client: Client) {
+    s.finished.push(Finish { id: reply.id, code: if reply.error is .Some(error) { error.code } else { 0 } })
+    if reply.progress_token is .Some(token) && (try client.progress(token, "Index")).is_ok() { s.begun += 1 }
+}
+
+priv fn reuse_step(x: Execution, mut server: Server<Reuse>) -> bool fails { ProtocolError } {
+    let .Run(job) = next_job(x) else { return false }
+    perform_job(x, mut server, move job)?
+}
+
+// The first stream is active and visible.
+priv fn reuse_server() -> Server<Reuse> fails { ProtocolError, CustomRouteError } {
+    let handlers = Handlers<Reuse> {
+        initialized: .Some({ mut _s, _w, mut client => let _ = try client.create_work_done_progress(reuse_token()) })
+        response: .Some(reuse_reply)
+        work_done_progress_cancel: .Some({ mut s, _w, _token, mut _client => s.hooks += 1 })
+    }
+    handlers.custom_notification("test/reuse", reuse_stream)?
+    let server = Server.new(move Reuse { plan: reuse_plan(0) }, move handlers)
+    let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(client_result(1, "null"))?
+    server
+}
+
+// An independent account of the same history. Queued cancellations are old
+// until the writer has taken the second creation. Handing that creation over
+// discards the old ones.
+priv struct ReuseLedger {
+    old: u64 = 0
+    fresh: u64 = 0
+    handed: bool = false
+    visible: bool = false
+    promised: bool = false
+    polls: Vec<bool> = []
+}
+
+priv fn ledger_cancel(mut l: ReuseLedger, now: bool) {
+    if !now { return }
+    if l.visible { l.fresh += 1 } else if !l.handed { l.old += 1 }
+}
+
+priv fn ledger_hand(mut l: ReuseLedger, plan: ReusePlan) {
+    if plan.recreate { l.handed = true; l.old = 0 }
+}
+
+priv fn ledger_poll(mut l: ReuseLedger) {
+    let seen = l.old + l.fresh > 0
+    l.polls.push(seen)
+    if seen { l.promised = true }
+}
+
+priv fn reuse_ledger(plan: ReusePlan) -> ReuseLedger {
+    let l = ReuseLedger {}
+    ledger_cancel(mut l, plan.cancel_early)
+    if plan.poll { ledger_poll(mut l) }
+    ledger_cancel(mut l, plan.cancel_late)
+    ledger_cancel(mut l, plan.cancel_buffered)
+    if plan.flush { ledger_hand(mut l, plan) }
+    ledger_cancel(mut l, plan.cancel_flushed)
+    if plan.write && l.handed { l.visible = true }
+    ledger_cancel(mut l, plan.cancel_written)
+    if plan.poll_again { ledger_poll(mut l) }
+    ledger_hand(mut l, plan)
+    ledger_cancel(mut l, plan.cancel_returned)
+    if plan.write_returned && l.handed { l.visible = true }
+    ledger_cancel(mut l, plan.cancel_last)
+    l
+}
+
+priv const REUSE_JOB: str = r#"{"jsonrpc":"2.0","method":"test/reuse"}"#
+
+priv const REUSE_GOALS: [str; 6] = [
+    "a polled old cancellation spares the new stream", "an unwritten creation cannot be cancelled",
+    "a written creation can be cancelled", "a polled cancellation outlives its stream",
+    "an unpolled cancellation of a finished stream is silent", "a stale cancellation is no longer polled",
+]
+
+// Split in two so that the halves can run at the same time.
+priv fn check_reuse(recreate: bool) -> verify.ReachTracker needs { std.test.Asserts }
+    fails { ProtocolError, CustomRouteError } {
+    let base = reuse_server()?
+    let reach = verify.ReachTracker.new()
+    for bits in 0..(1u64 << REUSE_CHOICES) {
+        let plan = reuse_plan(bits)
+        if plan.recreate != recreate { continue }
+        let want = reuse_ledger(plan)
+        let server = base.clone()
+        server.service.plan = plan
+        let x = Execution.new(ExecutionLimits {})
+        defer Execution.close(move x)
+        assert accepted(x, REUSE_JOB) && reuse_step(x, mut server)?
+        cancel_at(x, plan.cancel_returned)
+        write_at(x, plan.write_returned)
+        cancel_at(x, plan.cancel_last)
+        while reuse_step(x, mut server)? { }
+        assert server.service.polls == want.polls
+        let cancelled = recreate && want.fresh > 0
+        let promised = !recreate && want.promised
+        assert server.service.hooks == (if cancelled || promised { 1u64 } else { 0u64 })
+        // The second call ends exactly once, with its answer or a local error.
+        assert server.client.is_pending(2) == (recreate && !cancelled)
+        assert accepted(x, client_result(2, "null")) && reuse_step(x, mut server)?
+        let finished: Vec<Finish> = [Finish { id: 1, code: 0 }]
+        if recreate { finished.push(Finish { id: 2, code: if cancelled { REQUEST_CANCELLED } else { 0 } }) }
+        assert server.service.finished == finished
+        assert server.service.begun == (if recreate && !cancelled { 2u64 } else { 1u64 })
+        assert x.load().queued == 0 && x.load().queued_bytes == 0
+
+        if recreate && !cancelled && want.promised { reach.reachable(REUSE_GOALS[0]) }
+        if recreate && !cancelled && plan.flush && plan.cancel_flushed { reach.reachable(REUSE_GOALS[1]) }
+        if cancelled { reach.reachable(REUSE_GOALS[2]) }
+        if promised { reach.reachable(REUSE_GOALS[3]) }
+        if !recreate && want.old > 0 && !want.promised { reach.reachable(REUSE_GOALS[4]) }
+        if recreate && plan.cancel_early && plan.poll_again && !want.polls[want.polls.len() - 1] {
+            reach.reachable(REUSE_GOALS[5])
+        }
+    }
+    reach
+}
+
+priv fn require_goals(reach: verify.ReachTracker, goals: [u64]) needs { std.test.Asserts } {
+    let labels: Vec<str> = [REUSE_GOALS[i].clone() for i in goals]
+    for goal in reported_goals(reach, labels) { assert goal.hits > 0 }
+}
+
+@tag("native")
+@timeout(ms: 60000)
+test "a reused token is cancelled only by a cancellation that could have seen its creation" {
+    require_goals(check_reuse(true)?, [0, 1, 2, 5])
+}
+
+@tag("native")
+@timeout(ms: 60000)
+test "a polled cancellation reaches the hook even if the callback ends its stream" {
+    require_goals(check_reuse(false)?, [3, 4])
+}
+
+// The creation shares its batch with progress that a request cancellation
+// removes, so its position changes before it is sent.
+@tag("native")
+test "a creation is still recognized after its request loses its own progress" {
+    let handlers = Handlers<Reuse> {
+        response: .Some(reuse_reply)
+        work_done_progress_cancel: .Some({ mut s, _w, _token, mut _client => s.hooks += 1 })
+    }
+    handlers.custom.request("test/run", { mut _s, _w, _params, mut client =>
+        if client.work_done_token() is .Some(own) { let _ = try client.progress(own, "Scanning") }
+        client.log_message(.Info, "independent")
+        let _ = try client.create_work_done_progress(.String("8"))
+        let _ = try client.create_work_done_progress(.String("9"))
+        CustomReply.null()
+    })?
+    let server = Server.new(move Reuse { plan: reuse_plan(0) }, move handlers)
+    let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+    let _ = server.handle(READY)?
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, RUN_WITH_PROGRESS)
+    let .Run(job) = next_job(x) else { assert false; return }
+    // Both arrive while the provider runs, before either creation is sent.
+    assert accepted(x, cancel_body("1")) && accepted(x, CANCEL_STREAM.replace("7", "9"))
+    assert perform_job(x, mut server, move job)?
+    assert sent(x)? == ["1 -32800", "window/logMessage", "window/workDoneProgress/create", "window/workDoneProgress/create"]
+    assert reuse_step(x, mut server)? && server.service.hooks == 0 && server.pending_client_requests() == 2
+    // The editor has seen it now.
+    assert accepted(x, CANCEL_STREAM.replace("7", "9")) && reuse_step(x, mut server)?
+    assert server.service.hooks == 1 && server.service.finished == [Finish { id: 2, code: REQUEST_CANCELLED }]
+    assert server.pending_client_requests() == 1
+}
+
+@tag("native")
+test "a creation waiting for output space is not cancelled by an earlier notification" {
+    let server = reuse_server()?
+    server.service.plan = reuse_plan(8)
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    assert accepted(x, REUSE_JOB) && reuse_step(x, mut server)?
+    // The creation sits in the output while the writer is busy elsewhere.
+    assert accepted(x, CANCEL_STREAM) && x.load().queued == 0
+    // The integer 7 is another token. It is queued and has no effect.
+    assert accepted(x, CANCEL_STREAM.replace("\"7\"", "7")) && x.load().queued == 1
+    assert reuse_step(x, mut server)? && server.service.hooks == 0 && server.client.is_pending(2)
+    // A timeout still ends the call.
+    assert server.client.set_timeout(2, 1)
+    start_limits(mut server.client, 0)
+    let .Run(job) = next_job(x, next_limit(server.client), 1000000) else { assert false; return }
+    assert perform_job(x, mut server, move job)?
+    assert server.service.finished == [Finish { id: 1, code: 0 }, Finish { id: 2, code: REQUEST_FAILED }]
+}
+
+priv const RACE_STREAMS: i64 = 40
+
+priv struct Racer { finished: Vec<i64> = [], cancelled: u64 = 0, hooks: u64 = 0 }
+
+priv fn race_reply(mut s: Racer, w: Workspace, reply: ClientResponse, mut client: Client) {
+    let .Some(token) = reply.progress_token else { return }
+    s.finished.push(reply.id)
+    if reply.error.is_some() { s.cancelled += 1 }
+    if reply.is_null() && (try client.progress(token, "Index")).is_ok() {
+        w.flush(mut client)
+        let _ = w.is_progress_cancelled(token)
+        let _ = try client.progress_end(token, .None)
+    }
+    if reply.id == RACE_STREAMS { client.log_message(.Info, "done") } else {
+        let _ = try client.create_work_done_progress(token)
+    }
+}
+
+@derive(Copy)
+priv enum RaceMessage { Create { id: i64 }, Begin, Finished, Other }
+
+priv fn race_message(raw: std.bytes.Bytes) -> RaceMessage fails { std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    match root.field("method")?.as_str()? {
+        "window/workDoneProgress/create" => .Create(root.field("id")?.as_i64()?),
+        "$$/progress" => {
+            let kind = root.field("params")?.field("value")?.field("kind")?.as_str()?
+            if kind == "begin" { .Begin } else { .Other }
+        },
+        "window/logMessage" => .Finished,
+        _ => .Other,
+    }
+}
+
+// Acknowledge every creation and cancel every stream as soon as it begins.
+// Many of those cancellations meet the next creation on the way.
+priv fn race_editor(x: Execution) -> bool {
+    while x.next_output() is .Some(batch) {
+        for raw in batch {
+            match race_message(raw) ?? RaceMessage.Other {
+                .Create(id) => { let _ = accepted(x, client_result(id, "null")) },
+                .Begin => { let _ = accepted(x, CANCEL_STREAM) },
+                .Finished => {
+                    x.end_input()
+                    return true
+                },
+                .Other => (),
+            }
+        }
+    }
+    false
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "every creation finishes once while cancellations race with reuse on real threads" {
+    provide { std.tasks.PoolTasks } {
+        let handlers = Handlers<Racer> {
+            initialized: .Some({ mut _s, _w, mut client => let _ = try client.create_work_done_progress(reuse_token()) })
+            response: .Some(race_reply)
+            work_done_progress_cancel: .Some({ mut s, _w, _token, mut _client => s.hooks += 1 })
+        }
+        let server = Server.new(move Racer {}, move handlers)
+        let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+        let _ = server.handle(READY)?
+        let x = Execution.new(ExecutionLimits { output_messages: 2 })
+        defer Execution.close(move x)
+        assert accepted(x, client_result(1, "null"))
+        let finished = scope {
+            let peer = fork { race_editor(x) }
+            let _ = x.run(mut server) ?? 9u8
+            peer.join_ok()
+        }
+        assert finished && server.service.finished.len() == RACE_STREAMS.to_u64()
+        for i in 0..server.service.finished.len() { assert server.service.finished[i] == (i + 1).to_i64() }
+        // A cancellation that ends a call always reaches the hook as well.
+        assert server.service.hooks >= server.service.cancelled
+    }
+}

@@ -126,14 +126,22 @@ The [trace setting](https://github.com/microsoft/language-server-protocol/blob/g
 Use `work_done_progress: [.References, .WorkspaceSymbols]` to tell editors which providers can report progress. Each entry requires a registered handler. [The provider list](work-done.md) explains how to check the advertised options with `TestClient.reports_work_done`.
 
 1. Choose a fresh `heme.ProgressToken.String("index-1")` or `.Integer(1)`. A string and a number are distinct tokens. Queue `client.create_work_done_progress(token)`.
-2. In `Handlers.response`, match the request ID and check `reply.is_null()`. Only this acknowledgement authorizes the token in `reply.progress_token`. Remote errors, malformed responses and oversized responses release the token.
+2. In `Handlers.response`, match the request ID and check `reply.is_null()`. Only this acknowledgement authorizes the token in `reply.progress_token`. Remote errors, malformed responses and oversized responses release the token. If the editor cancels the token before it replies, `Handlers.response` runs with error code `-32800` (`heme.REQUEST_CANCELLED`) right after the cancellation hook, and a late reply is ignored.
 3. Use `client.progress(token, "Indexing")` for a simple begin, or `client.progress_begin(token, heme.WorkDoneProgressBegin { title: "Indexing", percentage: .Some(0), cancellable: true })`.
 4. Send `client.progress_report(token, heme.WorkDoneProgressReport { percentage: .Some(50), message: .Some("Halfway") })` in a later callback. Percentages must stay within 0 through 100 and cannot decrease. Start with a percentage to enable percentage reports, and request a cancel button at begin to change its enablement later.
 5. Finish once with `client.progress_end(token, .Some("Done"))` or use `.None` for no final message.
 
 When you send `$/progress` through `client.send_notification`, work-done values follow the same begin, report and end rules. A retired or unknown token cannot start or resume work. Heme closes unfinished request progress when the provider returns. An active partial-result token still accepts the method's own payload, including a value that happens to have a `kind` field.
 
-An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. If a long callback is still running on the concurrent host, poll `workspace.is_progress_cancelled(token)` or `ctx.is_progress_cancelled(token)` between chunks and return early. The hook runs in arrival order once that callback returns. Pass the token you obtained from `create_work_done_progress`. For work tied to the editor's current request, use `is_cancelled()` instead. Unknown or repeated cancellations are silent.
+An editor may cancel a server-initiated operation even without a cancel button. Heme retires a known token, ends a started stream, and invokes `Handlers.work_done_progress_cancel(mut service, workspace, token, mut client)` if provided. Stop the corresponding application work there. If a long callback is still running on the concurrent host, poll `workspace.is_progress_cancelled(token)` or `ctx.is_progress_cancelled(token)` between chunks and return early. The hook runs in arrival order once that callback returns. After a poll returns true, it runs even if the callback ends the stream itself. Pass the token you obtained from `create_work_done_progress`. For work tied to the editor's current request, use `is_cancelled()` instead. Unknown or repeated cancellations are silent unless a poll reported them.
+
+Use a fresh token for each stream. If you reuse one, Heme drops every cancellation that arrived before the writer took the new creation, since the editor had not seen it yet. Three consequences remain.
+
+- A callback that polls true and then creates the same token again does not get the hook for the old stream. The hook receives only a token, so it could stop the new work by mistake.
+- Until that creation is flushed, `is_progress_cancelled(token)` can still report the old cancellation.
+- A cancellation that crosses the new creation on the wire cancels the new stream. The protocol gives Heme no way to tell them apart.
+
+The hook does not run after shutdown, exit or a disconnect.
 
 For a client-provided `workDoneToken`, any request provider can use `client.work_done_token()` and begin directly. The request itself grants permission. Heme expires the token and closes any unfinished stream immediately before the request's response.
 

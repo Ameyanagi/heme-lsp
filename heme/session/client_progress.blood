@@ -36,20 +36,26 @@ pub const MAX_CLIENT_PROGRESS: u64 = 64
 
 /// Wait for a successful null response before beginning a server-initiated
 /// stream. The callback also receives this token as reply.progress_token.
+/// Prefer a fresh token for each stream. A cancellation names only a token, so
+/// one that crosses a reused creation on the wire cancels the new stream.
 pub fn Client.create_work_done_progress(mut client: Client, token: ProgressToken) -> i64 fails { ClientError } {
     require_client_support(client, client.support.work_done_progress)?
     if token is .String(text) && text.len() > MAX_CLIENT_NAME_BYTES { fail .TooLarge }
     if client.work.contains(token) || request_scoped(client, token) { fail .InvalidProgress }
     if client.work.len() >= MAX_CLIENT_PROGRESS { fail .QueueFull }
     let params = WorkDoneParams { token: token.clone() }
+    let index = client.messages.len()
     let id = issue_client_request(mut client, "window/workDoneProgress/create", .Some(std.json.encode(params)),
         move .Some(token.clone()))?
     client.work.insert(token.clone(), .Creating(id))
+    client.created.push(CreatedToken { index, token: token.clone() })
     id
 }
 
 priv fn created_progress(mut client: Client, reply: ClientResponse) {
     let .Some(token) = reply.progress_token else { return }
+    // The cancellation hook may already have created another stream here.
+    if !(client.work.lookup(token) is .Some(.Creating(id)) && id == reply.id) { return }
     if reply.is_null() {
         client.work.insert(token.clone(), .Ready)
     } else {
@@ -169,16 +175,26 @@ priv fn cancelled_progress_token(note: jsonrpc.Notification) -> Option<ProgressT
 
 // The client may cancel even when there was no cancel button. Retire the
 // stream before the callback, including a create still awaiting its reply.
+// That call then finishes with a local error, so its owner is not left
+// waiting. The hook goes first. It receives only a token, which the response
+// handler may create again. The response is matched by ID, so it can follow.
+// A polled cancellation reaches the hook even if the callback that saw it has
+// already ended the stream.
 priv fn cancel_progress<S: std.Storable>(mut server: Server<S>, token: ProgressToken, mut client: Client,
-    runtime: Option<view CallbackRuntime>) {
-    let .Some(state) = client.work.remove(token) else { return }
-    match state {
-        .Creating(id) => { let _ = client.pending.remove(id) },
-        .Active { .. } => end_stream(mut client, token),
-        .Ready => (),
-    }
+    runtime: Option<view CallbackRuntime>, polled: bool = false) {
+    let state = client.work.remove(token)
+    if state.is_none() && !polled { return }
+    let unanswered: Option<(i64, ClientCall)> = .None
+    if state is .Some(.Creating(id)) && client.pending.remove(id) is .Some(call) { unanswered = .Some((id, move call)) }
+    if state is .Some(.Active { .. }) { end_stream(mut client, token) }
     if server.handlers.work_done_progress_cancel is .Some(callback) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
         callback(mut server.service, workspace, token, mut client)
+    }
+    if move unanswered is .Some((id, call)) {
+        let error = ClientResponseError {
+            code: REQUEST_CANCELLED, message: "Editor cancelled this progress before replying", data: .None
+        }
+        deliver_response(mut server, id, move call, move .Some(move error), "", mut client, runtime, false)
     }
 }

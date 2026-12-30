@@ -126,11 +126,12 @@ test "client progress rejects unacknowledged, failed, cancelled and malformed cr
     let _ = other.handle(READY)?
     assert other.handle(cancel_work("7"))?.is_empty()
     assert other.service.cancelled == [ProgressToken.Integer(7)] && other.pending_client_requests() == 1
+    assert other.service.failed == [1i64] && other.service.completed.is_empty()
     assert other.client.cancel_request(2)?
     let sent = drain_client(mut other.client)?
     assert sent.len() == 1 && std.json.Cursor.new(sent[0]).field("method")?.as_str()? == "$$/cancelRequest"
     for id in [1i64, 2i64] { assert other.handle(client_result(id, "null"))?.is_empty() }
-    assert other.service.started == 0 && other.client.work.is_empty()
+    assert other.service.started == 0 && other.client.work.is_empty() && other.service.failed == [1i64]
     let unsupported = editor_server("{}")?
     assert (try unsupported.client.create_work_done_progress(.Integer(0))) is .Err(.Unsupported)
     assert unsupported.client.work.is_empty() && unsupported.pending_client_requests() == 0
@@ -209,4 +210,34 @@ test "client progress cancellation needs no button and ignores an unsolicited ed
     assert s.handle(cancel_work("-2147483648"))?.len() == 1 && s.client.work.is_empty()
     assert s.handle(cancel_work("-2147483648"))?.is_empty()
     assert s.handle(cancel_work(r#""unknown""#))?.is_empty()
+}
+
+test "a cancelled creation finishes its call once and its hook may reuse the token" {
+    let handlers = Handlers<ProgressLog> {
+        initialized: .Some({ mut _log, _w, mut client =>
+            let id = client.create_work_done_progress(.String("7")) ?? 0
+            let _ = client.set_timeout(id, 5)
+        })
+        work_done_progress_cancel: .Some({ mut log, _w, token, mut client =>
+            log.cancelled.push(token.clone())
+            // The first call is already closed, and its token is free.
+            if client.pending_count() == 0 { let _ = try client.create_work_done_progress(token) }
+        })
+        response: .Some({ mut log, _w, reply, mut client =>
+            if reply.error is .Some(error) && error.code == REQUEST_CANCELLED && !reply.timed_out() {
+                log.failed.push(reply.id)
+            } else { begin_stream(mut log, _w, reply, mut client) }
+        })
+    }
+    let s = Server.new(move ProgressLog {}, move handlers)
+    let _ = s.handle(INIT.replace("{}", CLIENT_CAPS))?
+    let _ = s.handle(READY)?
+    let out = s.handle(cancel_work(r#""7""#))?
+    assert out.len() == 1 && std.json.Cursor.new(out[0]).field("id")?.as_i64()? == 2
+    assert s.service.failed == [1i64] && s.service.cancelled.len() == 1
+    assert s.client.is_pending(2) && s.pending_client_requests() == 1
+    // Neither the local failure nor a late reply for ID 1 touches the new stream.
+    assert s.handle(client_result(1, "null"))?.is_empty() && s.service.started == 0
+    assert s.handle(client_result(2, "null"))?.len() == 1 && s.service.started == 1
+    assert s.service.failed == [1i64]
 }

@@ -33,6 +33,8 @@ Limits only expire on a clock under the concurrent runner, `heme_concurrent.serv
 3. Otherwise Heme retires the request ID, along with the token of a `create_work_done_progress` request. It sends `$/cancelRequest` if the editor has confirmed initialization. Then it calls `Handlers.response` once.
 4. A reply that arrives later is ignored.
 
+If the editor cancels the progress token of a `create_work_done_progress` request before replying, the request ends at once and its limit no longer applies. `Handlers.response` runs with code `-32800` and `timed_out()` is false.
+
 The timed out reply has `reply.timed_out()` set and an error with code `-32803`. Check `timed_out()` and not the code, because an editor can send the same code itself.
 
 After `shutdown`, `exit` or a disconnect, pending requests are discarded without a callback, whether or not they have a limit.

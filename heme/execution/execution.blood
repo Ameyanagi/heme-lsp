@@ -24,7 +24,8 @@ pub struct ExecutionLoad {
 }
 
 // The arrival time orders input against the time limits on editor requests.
-priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0 }
+// A callback that saw a progress cancellation has set polled.
+priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0, polled: bool = false }
 
 // Everything the threads share. A request is outstanding while it is queued,
 // named by running or held by reads. Under the lock it leaves that state
@@ -40,6 +41,8 @@ priv linear struct Traffic {
     // A read waiting for space may own running during an unrelated timeout.
     cancellable: bool = false
     live_work: Option<ProgressToken> = .None
+    // Tokens of creations in output, which the editor cannot have seen yet.
+    unseen: Vec<ProgressToken> = []
     output: Vec<std.bytes.Bytes> = []
     output_bytes: u64 = 0
     writing: u64 = 0
@@ -227,6 +230,7 @@ priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Opt
 
 priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
     if t.ended || t.closed || incoming.work is .Nothing { return .None }
+    if cancels_unseen(t, incoming.work) { return .None }
     if incoming.work is .Cancel(target) {
         if !is_outstanding(t, target) { return .None }
         if output_full(t) { return .Some(move incoming) }
@@ -322,6 +326,7 @@ pub fn Execution.abort(execution: Execution) {
         t.closed = true
         t.running = .None
         t.live_work = .None
+        t.unseen.clear()
         t.queue.clear()
         t.shutdowns = 0
         t.bytes = 0
@@ -392,10 +397,14 @@ priv fn send_output(execution: Execution, move bytes: std.bytes.Bytes, role: Out
             if t.closed { return (Option<std.bytes.Bytes>.None, false) }
             // Retest after any wait for output space. A cancellation may
             // have taken the reply while the provider was between batches.
-            if t.cancellable && !(role is .Independent) && t.running.is_none() { return (Option<std.bytes.Bytes>.None, true) }
+            // A creation is an editor request, so it outlives the callback.
+            if !(role is .Create(_)) && t.cancellable && !(role is .Independent) && t.running.is_none() {
+                return (Option<std.bytes.Bytes>.None, true)
+            }
             if output_full(t) { return (move item, true) }
             if role is .Begin(token) { t.live_work = .Some(token.to_owned()) }
             if role is .End { t.live_work = .None }
+            if role is .Create(token) { queue_creation(mut t, token) }
             if move item is .Some(value) { queue_output(mut t, move value) }
             (Option<std.bytes.Bytes>.None, true)
         } }
@@ -459,8 +468,8 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
         } }
         if due is .Some(id) {
             let replies = perform(mut server, move Work.Overdue(id), execution.current, .Some(execution))?
-            for reply in move replies.messages { if !send_output(execution, move reply) { return .Done } }
-            return .Ran
+            replies.created = std.mem.take(mut server.client.created)
+            return if send_replies(execution, move replies) { .Ran } else { .Done }
         }
     }
     let waiting = std.mem.replace(mut held, move Option<Job>.None)
@@ -483,14 +492,28 @@ priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mu
 
 priv fn perform_job<S: std.Storable>(execution: Execution, mut server: Server<S>, move job: Job) -> bool
     fails { ProtocolError } {
-    let Job { work, id, .. } = move job
+    let Job { work, id, polled, .. } = move job
     let shutdown = starts_shutdown(work)
-    let replies = perform(mut server, move work, execution.current, .Some(execution))?
+    let replies = perform(mut server, move work, execution.current, .Some(execution), polled)?
+    replies.created = std.mem.take(mut server.client.created)
     let refused = !(server.phase is .Shutdown)
     if !execution.complete(id.is_some(), shutdown, refused, std.perf.now_ns()) && id.is_some() {
         cancel_batch(mut replies)
     }
-    for reply in move replies.messages { if !send_output(execution, move reply) { return false } }
+    send_replies(execution, move replies)
+}
+
+// Timer callbacks can create progress streams too, including while the read
+// pool is full. The writer needs the same ownership information in both paths.
+priv fn send_replies(execution: Execution, move replies: ReplyBatch) -> bool {
+    let index: u64 = 0
+    let create: u64 = 0
+    for reply in move replies.messages {
+        let role = create_role(replies.created, create, index)
+        if role is .Create(_) { create += 1 }
+        if !send_output(execution, move reply, role) { return false }
+        index += 1
+    }
     true
 }
 
@@ -503,6 +526,7 @@ pub fn Execution.next_output(execution: Execution) -> Option<Vec<std.bytes.Bytes
             t.writing = t.output.len()
             t.writing_bytes = t.output_bytes
             t.output_bytes = 0
+            t.unseen.clear()
             (std.mem.take(mut t.output), t.closed)
         } }
         wake(execution.input_room)

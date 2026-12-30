@@ -116,7 +116,7 @@ The model covers the effects of these seven editor operations on two named targe
 
 ## Server-initiated progress
 
-The [work-done progress model](progress-verification.md) covers 33 states and 389 transitions, including cancellation, token reuse and replies to an earlier creation. The verification checks the exact counterexamples for two deliberately faulty adapters. Progress delivered during a running callback is covered separately by native execution tests.
+The [work-done progress model](progress-verification.md) covers 34 states and 400 transitions, including cancellation, token reuse and replies to an earlier creation. The verification checks the exact counterexamples for two deliberately faulty adapters. Progress delivered during a running callback is covered separately by native execution tests. The [token reuse tests](../heme/execution/progress_reuse_tests.blood) replay all 8,192 combinations of polling, flushing, writing, recreating a stream and cancelling it at each of seven points.
 
 ## Cancellation and execution
 

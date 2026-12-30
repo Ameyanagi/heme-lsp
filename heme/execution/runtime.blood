@@ -33,10 +33,16 @@ pub fn Context.flush(ctx: Context, mut client: Client) { ctx.workspace.flush(mut
 // The writer must be able to end an already visible stream before a
 // cancellation response. Other progress disappears with the request.
 @derive(Copy)
-priv enum OutputRole { Independent, Scoped, Begin { token: view ProgressToken }, End }
+priv enum OutputRole {
+    Independent, Scoped, Begin { token: view ProgressToken }, End
+    Create { token: view ProgressToken }
+}
 
-priv fn output_role(client: Client, index: u64, scoped: bool) -> OutputRole from { client } {
-    if !scoped { return .Independent }
+priv fn create_role(created: Vec<CreatedToken>, next: u64, index: u64) -> OutputRole from { created } {
+    if next < created.len() && created[next].index == index { .Create(created[next].token) } else { .Independent }
+}
+
+priv fn scoped_role(client: Client, index: u64) -> OutputRole from { client } {
     if client.request_begin == .Some(index) && client.request_token is .Some(token) { return .Begin(token) }
     if client.request_end == .Some(index) { return .End }
     .Scoped
@@ -52,12 +58,17 @@ priv fn send_pending(output: Execution, mut client: Client) {
     let messages = std.mem.take(mut client.messages)
     let index: u64 = 0
     let next: u64 = 0
+    let create: u64 = 0
     for message in move messages {
         let scoped = next < client.request_progress.len() && client.request_progress[next] == index
-        if !send_output(output, move message, output_role(client, index, scoped)) { break }
+        let role = if scoped { scoped_role(client, index) } else { create_role(client.created, create, index) }
+        let creates = role is .Create(_)
+        if !send_output(output, move message, role) { break }
         if scoped { next += 1 }
+        if creates { create += 1 }
         index += 1
     }
+    client.created.clear()
     reset_batch(mut client)
 }
 
@@ -71,19 +82,46 @@ priv fn end_live_work(mut traffic: Traffic) {
     }
 }
 
+// A cancellation names a token and not a stream, so arrival order has to tell
+// two streams with one token apart. The editor learns of a creation when the
+// writer takes it. Every cancellation admitted before that belongs to an older
+// stream. Drop those already queued as the creation joins the output, and let
+// admit drop later ones until next_output runs. All of this happens under
+// one lock, so no clock is compared and there are no ties.
+priv fn queue_creation(mut t: Traffic, token: ProgressToken) {
+    for i in 0..t.queue.len() {
+        let stale = t.queue[i].work is .CancelProgress(pending) && pending == token
+        if stale { t.queue[i].work = .Nothing }
+    }
+    if !t.unseen.contains(token) { t.unseen.push(token.clone()) }
+}
+
+priv fn cancels_unseen(t: Traffic, work: Work) -> bool {
+    work is .CancelProgress(token) && t.unseen.contains(token)
+}
+
 // Only the service thread removes queued notifications. It cannot take
 // this one until the callback returns, so no second token registry is needed.
+// Seeing it is a promise that the hook will run, so remember that.
 priv fn progress_cancel_pending(x: Execution, token: ProgressToken) -> bool {
     x.traffic.with { mut t => {
-        for job in t.queue {
-            if job.work is .CancelProgress(pending) && pending == token { return true }
+        for i in 0..t.queue.len() {
+            let job = t.queue[i]
+            if job.work is .CancelProgress(pending) && pending == token {
+                t.queue[i].polled = true
+                return true
+            }
         }
         false
     } }
 }
 
 /// Poll for an editor cancellation of a server-created progress token.
-/// The cancellation hook and progress cleanup run in order after this callback.
+/// Once this returns true, Handlers.work_done_progress_cancel runs for the
+/// token after this callback, even if the callback ends the stream itself.
+/// The exceptions are a connection that closes first and a callback that
+/// creates the same token again. The old cancellation is then dropped when
+/// the new creation is sent, because the hook could not tell the streams apart.
 /// For the current editor request, use is_cancelled() instead.
 pub fn Workspace.is_progress_cancelled(workspace: Workspace, token: ProgressToken) -> bool {
     if workspace.runtime is .Some(host) && host.execution is .Some(x) {
