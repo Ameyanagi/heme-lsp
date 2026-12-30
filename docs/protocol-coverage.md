@@ -12,6 +12,27 @@ blood test --frozen -k 'report each LSP method' --show-output 2>&1 |
 
 The report is one line of JSON after the prefix `HEME_PROTOCOL_COVERAGE `. The test prints it only if every check passed.
 
+## Compare the report with LSP 3.18
+
+Run these commands from the Heme workspace.
+
+```sh
+scripts/verify.sh models
+scripts/check-protocol.sh
+```
+
+The second command uses Microsoft's [3.18.0 meta model](https://github.com/microsoft/language-server-protocol/blob/f0e04f524315ea1e9d431437c6a566abdc1b59cb/_specifications/lsp/3.18/metaModel/metaModel.json).
+It verifies the downloaded file's SHA-256 digest and runs the Blood checker.
+To use the same snapshot offline, pass its path as the only argument to
+`scripts/check-protocol.sh`. Only this comparison needs the upstream file.
+CI runs it before publishing the reports.
+
+The comparison expands `both` into two directions and matches method,
+direction and message kind for each observation. A count alone could miss
+a duplicated method that replaced a missing method. When updating the
+protocol version, review changes to the model, the method inventories
+and the wire tests together before updating the pinned URL and digest.
+
 ## What counts
 
 The report repeats the conversations of the wire tests and builds each row from the bytes of a finished exchange.
@@ -57,4 +78,4 @@ Add it to its inventory and exercise it in the matching wire test. For an incomi
 - `capability` is inventory metadata. The wire tests check advertisement and negotiation separately.
 - Outgoing rows prove emission. The [request tests](../verification/server_to_client_requests_tests.blood) check the editor's replies.
 - The test calls `Server.handle` directly, and `Execution` for `$/cancelRequest`. The [native peer](../checks/protocol.blood) covers stdio.
-- The inventories are written by hand. Nothing here compares them with the published LSP model.
+- The comparison checks method identity, direction and message kind. It does not compare parameter and result schemas or capability paths.
