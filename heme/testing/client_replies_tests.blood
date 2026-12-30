@@ -1,0 +1,397 @@
+namespace heme
+
+@derive(Eq, Show)
+priv struct TimeoutEvent {
+    id: i64
+    method: str
+    code: i32
+    message: str
+    timed_out: bool
+    retired: bool
+}
+
+priv struct TimeoutFixture {
+    limited_id: Option<i64> = .None
+    unlimited_id: Option<i64> = .None
+    retry_id: Option<i64> = .None
+    events: Vec<TimeoutEvent> = []
+    progress_cancelled: Vec<ProgressToken> = []
+    early_not_ready: bool = false
+    retry_on_timeout: bool = false
+    recreate_progress: bool = false
+    publish_uri: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct CustomPing { label: str }
+
+priv fn record_timeout_event(mut s: TimeoutFixture, _w: Workspace, reply: ClientResponse, mut client: Client) {
+    let (code, message): (i32, str) = if reply.error is .Some(err) {
+        (err.code, err.message.clone())
+    } else {
+        (0, "")
+    }
+    let free = if reply.progress_token is .Some(token) { !client.work.contains(token) } else { true }
+    s.events.push(TimeoutEvent {
+        id: reply.id
+        method: reply.method.clone()
+        code
+        message
+        timed_out: reply.timed_out()
+        retired: free && !client.is_pending(reply.id)
+    })
+    if reply.timed_out() {
+        client.log_message(.Warning, "timed out ${reply.method}")
+        if s.publish_uri is .Some(uri) {
+            let item = Diagnostic {
+                range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 1 } }
+                message: "fallback"
+            }
+            client.publish_unversioned(uri, move [move item])
+        }
+        if s.retry_on_timeout {
+            s.retry_on_timeout = false
+            if (try client.send_request("custom/retry", CustomPing { label: "retry" })) is .Ok(id) {
+                let _ = client.set_timeout(id, 2500)
+                s.retry_id = .Some(id)
+            }
+        }
+        if s.recreate_progress && reply.progress_token is .Some(token) {
+            s.recreate_progress = false
+            if (try client.create_work_done_progress(token)) is .Ok(id) {
+                let _ = client.set_timeout(id, 500)
+                s.retry_id = .Some(id)
+            }
+        }
+    } else {
+        client.log_message(.Info, "answered ${reply.method}")
+    }
+}
+
+priv fn ask_two_requests(mut s: TimeoutFixture, _w: Workspace, mut client: Client) {
+    if (try client.send_request("custom/limited", CustomPing { label: "a" })) is .Ok(id) {
+        let _ = client.set_timeout(id, 5000)
+        s.limited_id = .Some(id)
+    }
+    if (try client.send_request("custom/unlimited", CustomPing { label: "b" })) is .Ok(id) {
+        s.unlimited_id = .Some(id)
+    }
+}
+
+priv fn timeout_fixture_server(move fixture: TimeoutFixture = TimeoutFixture {},
+    with_response: bool = true) -> Server<TimeoutFixture> {
+    let handlers = Handlers<TimeoutFixture> { initialized: .Some(ask_two_requests) }
+    if with_response { handlers.response = .Some(record_timeout_event) }
+    Server.new(move fixture, move handlers)
+}
+
+test "test client timeout expires a limited request, emits cancellation and response messages, and ignores late replies" {
+    let fixture = TimeoutFixture { publish_uri: .Some("untitled:fallback") }
+    let c = TestClient.new(timeout_fixture_server(move fixture))?
+    let limited = c.state().limited_id.get()?
+    let unlimited = c.state().unlimited_id.get()?
+    assert c.pending_client_requests() == 2
+
+    c.timeout(limited)?
+    assert c.pending_client_requests() == 1
+    assert c.state().events == [TimeoutEvent {
+        id: limited
+        method: "custom/limited"
+        code: REQUEST_FAILED
+        message: "Editor did not reply in time"
+        timed_out: true
+        retired: true
+    }]
+    assert c.messages().len() == 3
+    assert c.messages()[0].method == "$/cancelRequest" && c.messages()[0].id.is_none()
+    assert c.messages()[0].params<CancelClientRequest>()?.id == limited
+    let log = c.messages()[1].params<WindowMessage>()?
+    assert log.level == .Warning && log.message == "timed out custom/limited"
+    let published = c.diagnostics("untitled:fallback").get()?
+    assert published.diagnostics.len() == 1 && published.diagnostics[0].message == "fallback"
+
+    // Late answers after a timeout are ignored without invoking Handlers.response again.
+    c.respond(limited, CustomPing { label: "late" })?
+    assert c.messages().is_empty() && c.state().events.len() == 1
+    c.respond_null(limited)?
+    assert c.messages().is_empty() && c.state().events.len() == 1
+    c.respond_error(limited, -42, "late error")?
+    assert c.messages().is_empty() && c.state().events.len() == 1
+
+    // The unrelated unlimited request remained pending and still receives a normal reply.
+    c.respond_null(unlimited)?
+    assert c.pending_client_requests() == 0
+    assert c.state().events.len() == 2 && !c.state().events[1].timed_out && c.state().events[1].id == unlimited
+    c.shutdown()?
+}
+
+test "test client timeout works when no response handler is registered" {
+    let c = TestClient.new(timeout_fixture_server(move TimeoutFixture {}, false))?
+    let limited = c.state().limited_id.get()?
+    c.timeout(limited)?
+    assert c.pending_client_requests() == 1
+    assert c.messages().len() == 1
+    assert c.messages()[0].method == "$/cancelRequest"
+    assert c.messages()[0].params<CancelClientRequest>()?.id == limited
+    c.respond_null(limited)?
+    assert c.messages().is_empty()
+    c.shutdown()?
+}
+
+test "test client timeout rejects unknown, unlimited, finished, shutdown and exited requests cleanly" {
+    let c = TestClient.new(timeout_fixture_server())?
+    let limited = c.state().limited_id.get()?
+    let unlimited = c.state().unlimited_id.get()?
+    assert c.messages().len() == 2
+
+    // Unknown IDs fail and clear stale messages without touching pending calls.
+    for unknown in [0i64, -1i64, limited + 99] {
+        let err = try c.timeout(unknown)
+        assert err == .Err(.Unexpected("Client request is not pending"))
+        assert c.messages().is_empty()
+    }
+    assert c.pending_client_requests() == 2 && c.state().events.is_empty()
+
+    // An unlimited pending request cannot be timed out and stays pending.
+    assert (try c.timeout(unlimited)) == .Err(.Unexpected("Client request has no timeout"))
+    assert c.messages().is_empty() && c.pending_client_requests() == 2 && c.state().events.is_empty()
+
+    // A remote -32803 error settles the call without setting timed_out(); timing it out afterwards fails.
+    c.respond_error(limited, REQUEST_FAILED, "Editor did not reply in time")?
+    assert c.state().events.len() == 1 && !c.state().events[0].timed_out && c.state().events[0].code == REQUEST_FAILED
+    assert (try c.timeout(limited)) == .Err(.Unexpected("Client request is not pending"))
+    assert c.messages().is_empty() && c.state().events.len() == 1
+
+    // Answering the unlimited request finishes it; timeout still fails as not pending.
+    c.respond_null(unlimited)?
+    assert (try c.timeout(unlimited)) == .Err(.Unexpected("Client request is not pending"))
+    c.shutdown()?
+
+    // After exit, timeout reports that the server has already exited.
+    assert (try c.timeout(limited)) == .Err(.Unexpected("The server has already exited"))
+    assert c.messages().is_empty()
+
+    // Double timeout fails cleanly without re-running the callback.
+    let second = TestClient.new(timeout_fixture_server())?
+    let id = second.state().limited_id.get()?
+    second.timeout(id)?
+    assert second.state().events.len() == 1
+    assert (try second.timeout(id)) == .Err(.Unexpected("Client request is not pending"))
+    assert second.messages().is_empty() && second.state().events.len() == 1
+
+    // Shutdown (before exit) discards pending limits without a callback.
+    let stopping = TestClient.new(timeout_fixture_server())?
+    let dropped = stopping.state().limited_id.get()?
+    let _ = stopping.request("shutdown", EmptyParams {})?
+    assert stopping.pending_client_requests() == 0 && stopping.state().events.is_empty()
+    assert (try stopping.timeout(dropped)) == .Err(.Unexpected("Client request is not pending"))
+    assert stopping.messages().is_empty()
+    second.shutdown()?
+}
+
+priv fn custom_request_with_limit(mut s: TimeoutFixture, _w: Workspace, _params: CustomParams, mut client: Client) {
+    if (try client.send_request("custom/zero", CustomPing { label: "zero" })) is .Ok(zero) {
+        let _ = client.set_timeout(zero, 0)
+        s.limited_id = .Some(zero)
+    }
+    if (try client.send_request("custom/huge", CustomPing { label: "huge" })) is .Ok(huge) {
+        // Huge limit expires immediately with no wall-clock wait.
+        let _ = client.set_timeout(huge, std.u64.MAX)
+        s.unlimited_id = .Some(huge)
+    }
+}
+
+priv fn custom_query_with_replaced_limit(mut s: TimeoutFixture, _w: Workspace, _params: CustomParams, mut client: Client)
+    -> CustomReply {
+    if (try client.send_request("custom/replaced", CustomPing { label: "replaced" })) is .Ok(id) {
+        let _ = client.set_timeout(id, 10)
+        // Replacing a limit keeps the request limited.
+        let _ = client.set_timeout(id, 3600000)
+        s.limited_id = .Some(id)
+    }
+    CustomReply.value(CustomPing { label: "queued" })
+}
+
+test "test client timeout supports custom callbacks, zero/replaced/huge limits, follow-up retries and no wall-clock" {
+    let handlers = Handlers<TimeoutFixture> { response: .Some(record_timeout_event) }
+    handlers.custom_notification("custom/trigger", custom_request_with_limit)?
+    handlers.custom_request("custom/query", custom_query_with_replaced_limit)?
+    let fixture = TimeoutFixture { retry_on_timeout: true }
+    let server = Server.new(move fixture, move handlers)
+    let c = TestClient.new(move server)?
+    c.notify("custom/trigger", EmptyParams {})?
+    let zero = c.state().limited_id.get()?
+    let huge = c.state().unlimited_id.get()?
+    assert c.messages().len() == 2
+    assert c.messages()[0].id == .Some(zero) && c.messages()[1].id == .Some(huge)
+    // No wall-clock deadline is ever started in synchronous TestClient.
+    assert next_limit(c.server.client).is_none()
+
+    // Expire the huge-limit request first (out of order and with no wall-clock wait).
+    c.timeout(huge)?
+    let retry = c.state().retry_id.get()?
+    assert c.messages().len() == 3
+    assert c.messages()[0].method == "$/cancelRequest" && c.messages()[0].params<CancelClientRequest>()?.id == huge
+    assert c.messages()[1].method == "window/logMessage"
+    assert c.messages()[2].method == "custom/retry" && c.messages()[2].id == .Some(retry)
+    assert c.state().events.len() == 1 && c.state().events[0].id == huge && c.state().events[0].timed_out
+
+    // A zero-millisecond limit expires deterministically too.
+    c.timeout(zero)?
+    assert c.state().events.len() == 2 && c.state().events[1].id == zero && c.state().events[1].timed_out
+
+    // The retry issued inside the timeout callback can itself time out deterministically.
+    c.timeout(retry)?
+    assert c.state().events.len() == 3 && c.state().events[2].id == retry && c.state().events[2].timed_out
+
+    // A custom request handler that sets and replaces a long limit can also time out immediately.
+    let reply = c.request("custom/query", EmptyParams {})?.decode<CustomPing>()?
+    assert reply.label == "queued"
+    let replaced = c.state().limited_id.get()?
+    assert c.messages().len() == 1 && c.messages()[0].method == "custom/replaced" && c.messages()[0].id == .Some(replaced)
+    assert next_limit(c.server.client).is_none()
+    c.timeout(replaced)?
+    assert c.state().events.len() == 4 && c.state().events[3].id == replaced && c.state().events[3].timed_out
+    assert c.pending_client_requests() == 0
+    c.shutdown()?
+}
+
+priv fn cancel_pending_in_handler(mut s: TimeoutFixture, _w: Workspace, _params: CustomParams, mut client: Client) {
+    if s.limited_id is .Some(id) {
+        let _ = try client.cancel_request(id)
+    }
+}
+
+priv fn start_limited_progress(mut s: TimeoutFixture, _w: Workspace, mut client: Client) {
+    if (try client.create_work_done_progress(.String("scan"))) is .Ok(id) {
+        let _ = client.set_timeout(id, 500)
+        s.limited_id = .Some(id)
+    }
+}
+
+priv fn note_progress_cancel(mut s: TimeoutFixture, _w: Workspace, token: ProgressToken, mut _client: Client) {
+    s.progress_cancelled.push(token.clone())
+}
+
+test "test client timeout interacts safely with server cancellation and work-done progress tokens" {
+    // 1. Server cancels its own limited request: timeout afterwards fails and never runs response.
+    let handlers = Handlers<TimeoutFixture> {
+        initialized: .Some(ask_two_requests)
+        response: .Some(record_timeout_event)
+    }
+    handlers.custom_notification("custom/cancel", cancel_pending_in_handler)?
+    let server = Server.new(move TimeoutFixture {}, move handlers)
+    let c = TestClient.new(move server)?
+    let limited = c.state().limited_id.get()?
+    c.notify("custom/cancel", EmptyParams {})?
+    assert c.messages().len() == 1 && c.messages()[0].method == "$/cancelRequest"
+    assert (try c.timeout(limited)) == .Err(.Unexpected("Client request is not pending"))
+    assert c.state().events.is_empty()
+    c.shutdown()?
+
+    // 2. Timed-out workDoneProgress/create releases its token before Handlers.response runs.
+    let progress_server = Server.new(move TimeoutFixture { recreate_progress: true }, move Handlers<TimeoutFixture> {
+        initialized: .Some(start_limited_progress)
+        response: .Some(record_timeout_event)
+    })
+    let p = TestClient.with_options(move progress_server, TestOptions { profile: .Modern })?
+    let first = p.state().limited_id.get()?
+    p.timeout(first)?
+    let again = p.state().retry_id.get()?
+    assert p.state().events.len() == 1 && p.state().events[0].timed_out && p.state().events[0].retired
+    assert p.messages().len() == 3
+    assert p.messages()[0].method == "$/cancelRequest" && p.messages()[0].params<CancelClientRequest>()?.id == first
+    assert p.messages()[2].method == "window/workDoneProgress/create" && p.messages()[2].id == .Some(again)
+    // A late null reply to the timed-out creation cannot authorize the reused token.
+    p.respond_null(first)?
+    assert p.messages().is_empty() && p.state().events.len() == 1
+    assert p.server.client.work.lookup(.String("scan")) is .Some(.Creating(owner)) && owner == again
+    p.shutdown()?
+
+    // 3. Editor cancelling a pending workDoneProgress/create retires the request before timeout.
+    let cancel_server = Server.new(move TimeoutFixture {}, move Handlers<TimeoutFixture> {
+        initialized: .Some(start_limited_progress)
+        response: .Some(record_timeout_event)
+        work_done_progress_cancel: .Some(note_progress_cancel)
+    })
+    let q = TestClient.with_options(move cancel_server, TestOptions { profile: .Modern })?
+    let pending = q.state().limited_id.get()?
+    q.notify("window/workDoneProgress/cancel", WorkDoneParams { token: .String("scan") })?
+    assert q.state().progress_cancelled == [ProgressToken.String("scan")]
+    assert (try q.timeout(pending)) == .Err(.Unexpected("Client request is not pending"))
+    assert q.state().events.is_empty()
+    q.shutdown()?
+}
+
+priv fn ask_during_initialize(mut s: TimeoutFixture, _w: Workspace, mut _reply: InitializeReply, mut client: Client)
+    -> Result<(), InitializeError> {
+    if (try client.show_message_request(.Info, "Continue?", [])) is .Ok(id) {
+        let _ = client.set_timeout(id, 3000)
+        s.limited_id = .Some(id)
+    }
+    .Ok(())
+}
+
+priv fn handle_early_response(mut s: TimeoutFixture, w: Workspace, reply: ClientResponse, mut client: Client) {
+    if (try client.send_request_no_params("custom/too_early")) is .Err(.NotReady) {
+        s.early_not_ready = true
+    }
+    record_timeout_event(mut s, w, reply, mut client)
+}
+
+test "test client timeout handles requests from initialize both after and before initialized" {
+    // Public TestClient completes initialize + initialized: request from initialize stays pending and emits cancel.
+    let after_init = Server.new(move TimeoutFixture {}, move Handlers<TimeoutFixture> {
+        initialize: .Some(ask_during_initialize)
+        response: .Some(record_timeout_event)
+    })
+    let c = TestClient.new(move after_init)?
+    let prompt = c.state().limited_id.get()?
+    assert c.messages().len() == 1 && c.messages()[0].method == "window/showMessageRequest"
+    assert c.messages()[0].id == .Some(prompt)
+    c.timeout(prompt)?
+    assert c.messages().len() == 2
+    assert c.messages()[0].method == "$/cancelRequest" && c.messages()[0].params<CancelClientRequest>()?.id == prompt
+    assert c.messages()[1].method == "window/logMessage"
+    assert c.state().events.len() == 1 && c.state().events[0].timed_out && c.state().events[0].id == prompt
+    c.respond_null(prompt)?
+    assert c.messages().is_empty() && c.state().events.len() == 1
+    c.shutdown()?
+
+    // Before initialized (.Initializing phase): production time_out_call sends no $/cancelRequest,
+    // keeps initialization send restrictions active, and ignores late replies.
+    let before_init = Server.new(move TimeoutFixture { publish_uri: .Some("untitled:dropped") }, move Handlers<TimeoutFixture> {
+        initialize: .Some(ask_during_initialize)
+        response: .Some(handle_early_response)
+    })
+    let options = TestOptions {}
+    let capabilities = resolve_test_capabilities(options)?
+    let params = TestInitialize {
+        trace: options.trace
+        capabilities
+        root_uri: move options.root_uri, locale: move options.locale, folders: move options.folders
+        options: move options.initialization_options_json
+        client_info: move options.client_info
+    }
+    let init_messages: Vec<TestMessage> = []
+    let response = test_call(mut before_init, mut init_messages, 0, "initialize", params)?
+    let initial = response.decode<InitializeResult>()?
+    let early = TestClient { server: before_init, initial }
+    let early_id = early.state().limited_id.get()?
+    assert early.server.client.phase is .Initializing
+
+    early.timeout(early_id)?
+    assert early.state().early_not_ready
+    assert early.state().events.len() == 1 && early.state().events[0].timed_out && early.state().events[0].retired
+    // No $/cancelRequest before initialized, and publish_unversioned is dropped during Initializing.
+    assert early.messages().len() == 1 && early.messages()[0].method == "window/logMessage"
+    assert early.diagnostics("untitled:dropped").is_none()
+
+    // Late replies before and after initialized are ignored.
+    early.respond_null(early_id)?
+    assert early.messages().is_empty() && early.state().events.len() == 1
+    early.notify("initialized", EmptyParams {})?
+    early.respond_null(early_id)?
+    assert early.messages().is_empty() && early.state().events.len() == 1
+    early.shutdown()?
+}

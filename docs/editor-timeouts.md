@@ -24,7 +24,7 @@ priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace,
 
 The limit is in milliseconds and belongs to one request. It works with every method that returns a request ID. `set_timeout` returns false if the ID is not pending. Zero counts as one millisecond. Calling it again replaces the limit and restarts the time.
 
-Limits need the concurrent runner, `heme_concurrent.serve_stdio`, or your own host built on `Execution.run`. `Server.serve_stdio`, `Server.handle` and `TestClient` have no clock. They accept a limit and never apply it.
+Limits only expire on a clock under the concurrent runner, `heme_concurrent.serve_stdio`, or your own host built on `Execution.run`. `Server.serve_stdio`, `Server.handle` and `TestClient` have no clock; they accept a limit without starting a timer. In synchronous unit tests, call `editor.timeout(id)` on `TestClient` to expire a limited request deterministically.
 
 ## What happens
 
@@ -36,6 +36,26 @@ Limits need the concurrent runner, `heme_concurrent.serve_stdio`, or your own ho
 The timed out reply has `reply.timed_out()` set and an error with code `-32803`. Check `timed_out()` and not the code, because an editor can send the same code itself.
 
 After `shutdown`, `exit` or a disconnect, pending requests are discarded without a callback, whether or not they have a limit.
+
+## Testing
+
+Use `editor.timeout(id)?` on `heme.TestClient` to exercise `Handlers.response` on timeout without waiting on a wall clock. It runs in both VM and native unit tests and calls the same timeout path as `Execution.run`:
+
+```blood
+let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+let id = editor.messages()[0].id.get()?
+editor.timeout(id)?
+assert editor.messages()[0].method == "$/cancelRequest"
+let warning = editor.messages()[1].params<heme.WindowMessage>()?
+assert warning.level == .Warning
+// A late answer is ignored.
+editor.respond(id, [Format { width: 100 }])?
+assert editor.messages().is_empty()
+```
+
+- `editor.timeout(id)` only expires a pending request that already has a limit from `Client.set_timeout`. It fails with `TestError.Unexpected` if `id` is unknown, already answered/timed out/cancelled, has no timeout limit, or the server has exited.
+- Messages emitted during the timeout (`$/cancelRequest` once initialized, followed by any logs, diagnostics or follow-up requests from `Handlers.response`) are collected in `editor.messages()` and `editor.diagnostics(...)` just like any other `TestClient` action.
+- `TestClient` completes both `initialize` and `initialized` at construction, so a limited request sent during `initialize` is still pending afterwards and emits `$/cancelRequest` when timed out. See [client_replies_tests.blood](../heme/testing/client_replies_tests.blood) for coverage of misuse, late answers, cancellation, progress tokens and early phases.
 
 ## Precision
 
