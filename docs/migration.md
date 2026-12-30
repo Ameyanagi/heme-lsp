@@ -11,6 +11,7 @@ These notes are for applications written against [`cb17d6c`](https://github.com/
 | `client.references(uri, point, true)` in a test | `client.references(uri, position: point, include_declaration: true)` |
 | `client.definition(uri, point)` in a test yields a list | It yields a `GotoResult`. Match `.Location`, `.Locations` or `.Links` |
 | `Diagnostic { code: .Some("E01"), ... }` | Use `.Some(.Text("E01"))` for a string or `.Some(.Integer(7))` for a number. `ReportedDiagnostic` uses the same type. |
+| A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` before computing edits. Editors that accept action literals can now receive commands even without versioned edits. |
 | A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
 
 `analyze`, `initialized` and `removed` already took a client and keep their signatures.

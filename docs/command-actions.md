@@ -47,13 +47,13 @@ Other helpers:
 | Client capabilities | `legacy_code_actions: false` (default) | `legacy_code_actions: true` |
 | --- | --- | --- |
 | `codeActionLiteralSupport` + `documentChanges: true` | Full `CodeAction` literals (`CodeActionOptions`) | Full `CodeAction` literals (`CodeActionOptions`) |
-| `codeActionLiteralSupport` + `documentChanges: false` | Disabled (`-32601`) | Command-only and disabled literals (`CodeActionOptions`, no `resolveProvider`) |
+| `codeActionLiteralSupport` without `documentChanges: true` | Command-only and supported disabled literals | Command-only and supported disabled literals |
 | No `codeActionLiteralSupport` (legacy client) | Disabled (`-32601`) | `codeActionProvider: true`, returns `Command[]` for command-only actions |
 | Malformed `codeAction` or `codeActionLiteralSupport` | Disabled (`-32601`) | Disabled (`-32601`) |
 
-Leaving `Handlers.legacy_code_actions` at its default (`false`) ensures edit-focused providers are not advertised to legacy or edit-incapable clients. Opt in with `legacy_code_actions: true` only when the provider offers command-only actions useful on older editors.
+A command-only choice works with any editor that accepts action literals. An editor without versioned edit support gets no action that depends on an edit, including a deferred edit. Heme sends a disabled choice with an empty workspace edit `{}` if the editor supports explanations. Use `legacy_code_actions: true` to serve bare `Command[]` on older editors.
 
-Providers can inspect the negotiated mode via `ctx.supports_action_edits()` and `ctx.supports_action_literals()` to skip building edits for legacy clients. Even without those checks, Heme filters out edit-carrying actions rather than dropping their edits, and continues to enforce `context.only` and `source`/`notebook` explicit-request filters.
+Check `ctx.supports_action_edits()` before computing edits and `ctx.supports_action_literals()` before building explanations. Heme filters the complete action if it requires an unsupported edit. The `context.only` and `source`/`notebook` filters still apply.
 
 ## Testing with `TestClient`
 

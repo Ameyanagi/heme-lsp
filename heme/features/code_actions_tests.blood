@@ -39,8 +39,8 @@ priv fn action_server() -> Server<Index> {
     })
 }
 
-test "code actions require registration, literal support and versioned workspace edits" {
-    for caps in ["{}", ACTION_CAPS.replace("true", "false"), ACTION_CAPS.replace("codeActionLiteralSupport", "old"),
+test "literal code actions require registration and a usable client declaration" {
+    for caps in ["{}", ACTION_CAPS.replace("codeActionLiteralSupport", "old"),
         ACTION_CAPS.replace(r#"["quickfix"]"#, r#"["quickfix",3]"#)] {
         let server = action_server()
         let hello = server.handle(INIT.replace("{}", caps))?
@@ -567,7 +567,7 @@ test "invalid action commands are rejected without dropping edits or commands" {
 test "legacy and minimal clients negotiate command actions safely without exposing unrelated providers" {
     // 1. An unrelated provider (legacy_code_actions: false) stays disabled on legacy/minimal clients,
     // even when workspace/executeCommand is registered.
-    for caps in ["{}", ACTION_CAPS.replace("true", "false"), ACTION_CAPS.replace("codeActionLiteralSupport", "old"),
+    for caps in ["{}", ACTION_CAPS.replace("codeActionLiteralSupport", "old"),
         r#"{"textDocument":{"codeAction":{}}}"#] {
         let s = command_action_server(false)
         let hello = s.handle(INIT.replace("{}", caps))?
@@ -654,4 +654,83 @@ test "legacy and minimal clients negotiate command actions safely without exposi
     assert cmds.len() == 2 && cmds[0].command == "notes.show" && cmds[1].command == "notes.inspect"
     assert tc.execute_command(ExecuteCommandParams.from_command(move cmds[0].clone()))?.decode<u64>()? == 3
     tc.shutdown()?
+}
+
+@tag("model")
+test "literal command actions remain available without versioned edits" {
+    let caps = r#"{"workspace":WORKSPACE,"textDocument":{"codeAction":{
+        "codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","refactor"]}},
+        "isPreferredSupport":true,"disabledSupport":true,"dataSupport":true,
+        "resolveSupport":{"properties":["edit"]}}}}"#
+    let variants = [
+        "{}",
+        r#"{"workspaceEdit":{}}"#,
+        r#"{"workspaceEdit":{"documentChanges":false}}"#,
+        r#"{"workspaceEdit":{"documentChanges":"true"}}"#,
+        r#"{"workspaceEdit":{"documentChanges":true,"documentCh\u0061nges":false}}"#,
+        r#"{"workspaceEdit":{"documentChanges":true},"workspaceEdit":{}}"#,
+    ]
+    let reach = verify.ReachTracker.new()
+    for name in ["default literals", "opted in literals", "no editing side effects", "disabled without documentChanges"] {
+        reach.expect(.Reachable, name)
+    }
+    for legacy in [false, true] {
+        for workspace in variants {
+            let server = command_action_server(legacy)
+            let init = server.handle(INIT.replace("{}", caps.replace("WORKSPACE", workspace)))?
+            let declared = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?.field("codeActionProvider")?
+            assert declared.field("codeActionKinds")?.decode<Vec<str>>()? == ["quickfix", "refactor", "source.audit"]
+            assert declared.get_field("resolveProvider")?.is_none()
+            let _ = server.handle(READY)?
+            let _ = server.handle(OPEN)?
+            let reply = server.handle(ACTION_REQUEST)?
+            assert reply.len() == 1 && server.service.visited == ["caps:LN"]
+            let result = std.json.Cursor.new(reply[0]).field("result")?
+            let actions = result.decode<Vec<CodeActionResult>>()?
+            assert actions.len() == 3
+            assert actions[0].command is .Some(show) && show.command == "notes.show"
+            assert actions[1].command is .Some(inspect) && inspect.command == "notes.inspect"
+            if legacy { reach.reachable("opted in literals") } else { reach.reachable("default literals") }
+            for action in actions {
+                assert !action.has_edit() && !action.is_deferred() && action.is_preferred.is_none()
+            }
+            assert !reply[0].to_str()?.contains("documentChanges")
+            reach.reachable("no editing side effects")
+            assert actions[2].disabled.is_some() && actions[2].command.is_none()
+            assert result.index(2)?.field("edit")?.raw()?.to_str()? == "{}"
+            reach.reachable("disabled without documentChanges")
+        }
+    }
+    reach.assert_all()
+}
+
+test "literal command negotiation rejects ambiguous capability flags" {
+    for bad in [
+        r#"{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":[],"valueSet":[]}}}"#,
+        r#"{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":[]}},"codeActionLiteralSupport":null}"#
+    ] {
+        let caps = r#"{"textDocument":{"codeAction":OPTIONS}}"#.replace("OPTIONS", bad)
+        for legacy in [false, true] {
+            let server = command_action_server(legacy)
+            let init = server.handle(INIT.replace("{}", caps))?
+            let declared = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+            assert declared.get_field("codeActionProvider")?.is_none()
+            let _ = server.handle(READY)?
+            assert error_code(server.handle(ACTION_REQUEST)?)? == -32601
+            assert server.service.visited.is_empty()
+        }
+    }
+}
+
+test "an empty workspace edit is a placeholder only for a disabled action" {
+    let active = r#"{"title":"Edit","kind":"quickfix","edit":{}}"#
+    let disabled = r#"{"title":"Off","kind":"quickfix","disabled":{"reason":"read only"},"edit":EDIT}"#
+    assert (try std.json.Cursor.new(active).decode<CodeActionResult>()).is_err()
+    for invalid in ["true", "[]", "null", r#"{"changes":{}}"#, r#"{"ignored":1}"#] {
+        let text = disabled.replace("EDIT", invalid)
+        assert (try std.json.Cursor.new(text).decode<CodeActionResult>()).is_err()
+    }
+    let placeholder = disabled.replace("EDIT", "{ }")
+    let item = std.json.Cursor.new(placeholder).decode<CodeActionResult>()?
+    assert item.disabled.is_some() && !item.has_edit() && !item.is_deferred()
 }
