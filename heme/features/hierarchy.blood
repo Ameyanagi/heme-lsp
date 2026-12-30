@@ -1,0 +1,177 @@
+namespace heme
+
+@derive(Copy, Eq, Show)
+pub enum HierarchyTag { Deprecated }
+
+impl std.Json for HierarchyTag {
+    fn to_json(_tag: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "1")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> HierarchyTag fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> HierarchyTag fails { std.json.Bad } {
+        let start = at
+        let n: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        if n == 1 { return .Deprecated }
+        fail std.json.Bad { at: start, field: .None, expected: "SymbolTag", found: .Number }
+    }
+
+    fn absent() -> HierarchyTag fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "SymbolTag", found: .Missing }
+    }
+}
+
+/// CallHierarchyItem and TypeHierarchyItem have the same LSP fields.
+@derive(std.Json)
+pub struct HierarchyItem {
+    pub name: str
+    pub kind: SymbolKind
+    @std.Json(omit_empty: true) pub tags: Vec<HierarchyTag> = []
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None
+    pub uri: str
+    pub range: Range
+    @std.Json(rename: "selectionRange") pub selection_range: Range
+    @std.Json(rename: "data", raw: true, omit_empty: true) priv data_json: str = ""
+}
+
+pub fn HierarchyItem.new(name: str, kind: SymbolKind, move location: Location, selection: Range) -> HierarchyItem {
+    HierarchyItem { name: name.clone(), kind, uri: move location.uri, range: location.range, selection_range: selection }
+}
+
+pub fn Document.hierarchy_item(doc: Document, name: str, kind: SymbolKind, range: Range, selection: Range)
+    -> HierarchyItem from {} {
+    HierarchyItem.new(name, kind, move doc.location(range), selection)
+}
+
+/// Attach an application key or record for subsequent hierarchy requests.
+pub fn HierarchyItem.set_data<T: std.Json>(mut item: HierarchyItem, value: T) {
+    item.data_json = std.json.encode(value)
+}
+
+/// The editor may change or omit the key. Check it against current service
+/// state before use. Decode an explicit null with data<Option<T>>().
+pub fn HierarchyItem.data<T: std.Json>(item: HierarchyItem) -> Option<T> fails { std.json.Bad } {
+    if item.data_json.is_empty() { return .None }
+    .Some(std.json.decode<T>(item.data_json)?)
+}
+
+@derive(std.Json)
+pub struct IncomingCall {
+    @std.Json(rename: "from") pub caller: HierarchyItem
+    /// Call sites in caller.uri.
+    @std.Json(rename: "fromRanges") pub from_ranges: Vec<Range>
+}
+
+@derive(std.Json)
+pub struct OutgoingCall {
+    @std.Json(rename: "to") pub callee: HierarchyItem
+    /// Call sites in the input item's URI, even when the callee is elsewhere.
+    @std.Json(rename: "fromRanges") pub from_ranges: Vec<Range>
+}
+
+// Reserve room for the envelope, array, optional call edge and hierarchy
+// item. A typed data value may be valid alone but too deep once embedded.
+priv fn hierarchy_data_valid(raw: str, depth: u64) -> bool {
+    if raw.is_empty() { return true }
+    let end: u64 = 0
+    if (try std.json.skip_value_at(raw, mut end, depth)).is_err() || std.json.skip_ws(raw, end) != raw.len() {
+        return false
+    }
+    let strict = std.json.Pull.with_surrogates(raw, .Reject)
+    (try strict.skip_value()).is_ok()
+}
+
+priv fn hierarchy_valid(docs: Documents, item: HierarchyItem, depth: u64) -> bool {
+    !item.name.trim_view().is_empty() && structure_target(docs, item.uri, item.range, .Some(item.selection_range)) &&
+        hierarchy_data_valid(item.data_json, depth)
+}
+
+priv fn hierarchy_items(docs: Documents, items: Vec<HierarchyItem>) -> bool {
+    for item in items {
+        if !hierarchy_valid(docs, item, 3) { return false }
+    }
+    true
+}
+
+priv fn hierarchy_callsites(docs: Documents, uri: str, ranges: Vec<Range>) -> bool {
+    if docs.get(uri) is .Some(doc) { return structure_ranges(doc, ranges) { span => span } }
+    for span in ranges {
+        if !span.valid() { return false }
+    }
+    true
+}
+
+priv fn hierarchy_incoming(docs: Documents, calls: Vec<IncomingCall>) -> bool {
+    for call in calls {
+        if !hierarchy_valid(docs, call.caller, 4) || !hierarchy_callsites(docs, call.caller.uri, call.from_ranges) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hierarchy_outgoing(docs: Documents, uri: str, calls: Vec<OutgoingCall>) -> bool {
+    for call in calls {
+        if !hierarchy_valid(docs, call.callee, 4) || !hierarchy_callsites(docs, uri, call.from_ranges) {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum HierarchyQuery<S> {
+    Incoming { run: fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<IncomingCall>> }
+    Outgoing { run: fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<OutgoingCall>> }
+    Types { run: fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<HierarchyItem>> }
+}
+
+priv fn hierarchy_query<S>(h: StructureHandlers<S>, method: str) -> Option<HierarchyQuery<S>> {
+    let calls = hierarchy_calls_enabled(h)
+    let types = hierarchy_types_enabled(h)
+    match method {
+        "callHierarchy/incomingCalls" if calls => .Some(.Incoming(h.incoming_calls?)),
+        "callHierarchy/outgoingCalls" if calls => .Some(.Outgoing(h.outgoing_calls?)),
+        "typeHierarchy/supertypes" if types => .Some(.Types(h.supertypes?)),
+        "typeHierarchy/subtypes" if types => .Some(.Types(h.subtypes?)),
+        _ => .None,
+    }
+}
+
+// A prepared symbol can belong to a dependency outside the overlay. An
+// invalidated open document is different: no stale text can be consulted.
+priv fn hierarchy_request<S: std.Storable>(mut service: S, handlers: StructureHandlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    let .Some(query) = hierarchy_query(handlers, req.method) else { return false }
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    structure_progress(params, true)?
+    let item = required_member(params, "item")?.decode<HierarchyItem>()?
+    let docs = workspace.documents
+    if docs.needs_refresh(item.uri) {
+        reject(req.id, CONTENT_MODIFIED, "Document needs a full update", mut out)
+        return true
+    }
+    if !hierarchy_valid(docs, item, 3) {
+        reject(req.id, INVALID_PARAMS, "Invalid hierarchy item", mut out)
+        return true
+    }
+    match query {
+        .Incoming(run) => {
+            let answer = run(mut service, workspace, item)
+            structure_answer(req.id, answer, mut out) { calls => hierarchy_incoming(docs, calls) }
+        },
+        .Outgoing(run) => {
+            let answer = run(mut service, workspace, item)
+            structure_answer(req.id, answer, mut out) { calls => hierarchy_outgoing(docs, item.uri, calls) }
+        },
+        .Types(run) => {
+            let answer = run(mut service, workspace, item)
+            structure_answer(req.id, answer, mut out) { items => hierarchy_items(docs, items) }
+        },
+    }
+    true
+}

@@ -1,0 +1,168 @@
+namespace heme
+
+priv fn structure_expand(mut state: StructureService, ctx: Context, points: [Position]) -> Answer<Vec<SelectionRange>> {
+    let doc = ctx.document
+    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let result: Vec<SelectionRange> = []
+    for p in points {
+        state.visits.push(p)
+        let .Some(line) = doc.line(p.line) else { return .Empty }
+        let .Some(span) = doc.line_range(p.line, 0, line.len()) else { return .Empty }
+        let selection = SelectionRange.at(p)
+        if !selection.push_parent(span) || !selection.push_parent(whole) { return .Empty }
+        result.push(move selection)
+    }
+    .Value(move result)
+}
+
+priv fn structure_pair(mut state: StructureService, ctx: Context, point: Position) -> Answer<LinkedEditingRanges> {
+    state.visits.push(point)
+    let doc = ctx.document
+    let .Some(first) = doc.line_range(0, 0, "水🔬".len()) else { return .Empty }
+    let .Some(second) = doc.line_range(1, 0, "水🔬".len()) else { return .Empty }
+    .Value(LinkedEditingRanges { ranges: [second, first], word_pattern: .Some("[水🔬]+") })
+}
+
+test "structure selection emits a parent object chain and preserves duplicate, unordered carets" {
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?
+    let params = r#"{"textDocument":{"uri":"file:///a"},"positions":[{"line":1,"character":3},{"line":0,"character":1},{"line":1,"character":3}]}"#
+    let reply = server.handle(structure_wire("textDocument/selectionRange", params))?
+    let array = std.json.Cursor.new(reply[0]).field("result")?
+    let leaf = array.index(1)?
+    assert leaf.field("range")?.decode<Range>()?.start == pos(0, 1)
+    let parent = leaf.field("parent")?
+    assert parent.field("range")?.decode<Range>()?.end == pos(0, 3)
+    assert parent.field("parent")?.field("range")?.decode<Range>()?.end == pos(1, 3)
+    assert parent.field("parent")?.get_field("parent")?.is_none()
+    let decoded = array.decode<Vec<SelectionRange>>()?
+    assert decoded.len() == 3 && decoded[0] == decoded[2] && decoded[1].parents.len() == 2
+    assert server.service.visits == [pos(1, 3), pos(0, 1), pos(1, 3)]
+    let linked = server.handle(structure_wire("textDocument/linkedEditingRange", structure_params("textDocument/linkedEditingRange", 3)))?
+    let result = std.json.Cursor.new(linked[0]).field("result")?
+    assert result.field("wordPattern")?.as_str()? == "[水🔬]+"
+    assert result.field("ranges")?.index(0)?.field("start")?.field("line")?.as_u64()? == 1
+}
+
+priv fn structure_deep_selection(mut _s: StructureService, _ctx: Context, points: [Position]) -> Answer<Vec<SelectionRange>> {
+    let result: Vec<SelectionRange> = []
+    for point in points {
+        let selection = SelectionRange.at(point)
+        for n in 1..=point.character {
+            let parent = Range { start: pos(0, point.character - n), end: point }
+            selection.parents.push(parent)
+        }
+        result.push(move selection)
+    }
+    .Value(move result)
+}
+
+test "structure selection fits the maximum JSON depth without recursive storage or over-depth output" {
+    let providers = StructureHandlers<StructureService> { selection_range: .Some(structure_deep_selection) }
+    let c = TestClient.new(structure_server(move providers))?
+    let uri = "untitled:deep"
+    let limit = MAX_SELECTION_PARENTS
+    c.open(uri, "test", "a".repeat(limit + 1))?
+    let selections = c.selection_range(uri, [pos(0, limit)])?.get()?
+    assert selections[0].parents.len() == limit
+    assert selections[0].parents[limit - 1].start == pos(0, 0)
+    let selection = selections[0].clone()
+    assert !selection.push_parent(Range { start: pos(0, 0), end: pos(0, limit + 1) })
+    let overflow = try c.selection_range(uri, [pos(0, limit + 1)])
+    assert overflow is .Err(.Rejected { code, .. }) && code == -32603
+    assert c.selection_range(uri, [])?.get()?.is_empty()
+    c.shutdown()?
+}
+
+priv fn structure_invalid_selection(mut _s: StructureService, _ctx: Context, points: [Position])
+    -> Answer<Vec<SelectionRange>> {
+    if points.is_empty() { return .Empty }
+    let point = points[0]
+    if point.character == 0 { return .Value([]) }
+    if point.character == 1 { return .Value([SelectionRange.at(pos(0, 0))]) }
+    let selection = SelectionRange.at(point)
+    let end = match point.character {
+        3 => pos(0, 1),
+        4 => pos(0, 999),
+        _ => pos(1, 0),
+    }
+    selection.parents.push(Range { start: pos(0, 0), end })
+    .Value([move selection])
+}
+
+test "structure selection validates every input and rejects mismatched, disjoint or invalid parent ranges" {
+    let providers = StructureHandlers<StructureService> { selection_range: .Some(structure_invalid_selection) }
+    let server = structure_server(move providers)
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", "水🔬ab"))?
+    let method = "textDocument/selectionRange"
+    let good = structure_params(method, 3)
+    for bad in [
+        good.replace("positions", "position"), good.replace(r#""positions":"#, r#""pos\u0069tions":[],"positions":"#),
+        good.replace("999", "2147483648"), good.replace("999", "2"), good.replace("999", "null"),
+        good.replace("999", "1.5"), good.replace("999", "-1"), good.replace("}]", "},{}]")
+    ] { structure_error(server.handle(structure_wire(method, bad))?, -32602)? }
+    for p in ["0", "1", "3", "4", "5"] {
+        structure_error(server.handle(structure_wire(method, good.replace("999", p)))?, -32603)?
+    }
+    let selection = SelectionRange.new(Range { start: pos(0, 1), end: pos(0, 3) })
+    assert !selection.push_parent(Range { start: pos(0, 0), end: pos(0, 1) })
+    assert selection.parents.is_empty()
+}
+
+priv fn structure_wrong_pair(mut _s: StructureService, _ctx: Context, p: Position) -> Answer<LinkedEditingRanges> {
+    let a = Range { start: pos(0, 0), end: pos(0, 2) }
+    let other = match p.character {
+        0 => a,
+        1 => Range { start: pos(0, 1), end: pos(0, 3) },
+        2 => Range { start: pos(0, 3), end: pos(0, 5) },
+        3 => Range { start: pos(0, 2), end: pos(0, 7) },
+        4 => Range { start: pos(0, 5), end: pos(0, 6) },
+        _ => Range { start: pos(0, 2), end: pos(0, 4) },
+    }
+    .Value(LinkedEditingRanges { ranges: [a, other] })
+}
+
+test "structure linked editing checks repeated text, disjoint locations, scalar boundaries and the requested point" {
+    let providers = StructureHandlers<StructureService> { linked_editing_range: .Some(structure_wrong_pair) }
+    let c = TestClient.new(structure_server(move providers))?
+    let uri = "untitled:pair"
+    c.open(uri, "test", "aaaab🔬")?
+    for n in [0u64, 1, 2, 3, 4, 5] {
+        let reply = try c.linked_editing_range(uri, pos(0, n))
+        assert reply is .Err(.Rejected { code, .. }) && code == -32603
+    }
+    c.shutdown()?
+}
+
+@tag("property")
+test "structure selection sweep agrees with resolving each caret independently" (seed: u64, mut t: std.Tape) {
+    let parts = ["a", "é", "🧑‍⚖️", "水", "🔬", "\r", "\n", "\r\n", "\u{0}", "é"]
+    let text = ""
+    for _ in 0..t.pick(30) { text.push(parts[t.pick(parts.len())]) }
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture(text.clone(), encoding)
+        let input: Vec<Position> = []
+        let expected: Vec<Position> = []
+        for _ in 0..t.pick(32) {
+            let offset = text.floor_char_boundary(t.pick(text.len() + 1))
+            let p = doc.position_at(offset).get()?
+            if t.pick(4) == 0 { p.character = 2147483647 }
+            input.push(p)
+            expected.push(resolve_point(doc, p).get()?.position)
+        }
+        assert structure_resolve_positions(doc, mut input)
+        assert input == expected
+        let extra = pos(t.pick(doc.line_count() + 1), t.pick(text.len() + 1))
+        input.push(extra)
+        let single = resolve_point(doc, extra)
+        assert structure_resolve_positions(doc, mut input) == single.is_some()
+        if single is .Some(point) {
+            expected.push(point.position)
+            assert input == expected
+        }
+    }
+}

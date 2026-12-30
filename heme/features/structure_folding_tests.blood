@@ -1,0 +1,96 @@
+namespace heme
+
+priv fn structure_regions(mut state: StructureService, ctx: Context, _support: FoldingSupport) -> Answer<Vec<FoldingRange>> {
+    state.visits.push(pos(0, 0))
+    let doc = ctx.document
+    let .Some(first) = doc.line_range(0, 0, "水".len()) else { return .Empty }
+    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let fold = FoldingRange.from_range(whole)
+    fold.kind = .Some(.Region)
+    fold.collapsed_text = .Some("水…")
+    let lines = FoldingRange.lines(0, 1)
+    lines.kind = .Some(.Other("custom"))
+    .Value([FoldingRange.from_range(first), move fold, move lines])
+}
+
+test "structure folding applies line-only filtering before the limit and independently negotiates labels and kinds" {
+    let caps = r#"{"textDocument":{"foldingRange":{"lineFoldingOnly":true,"rangeLimit":1,"foldingRangeKind":{"valueSet":["imports","region"]},"foldingRange":{"collapsedText":true}}}}"#
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?
+    let request = structure_wire("textDocument/foldingRange", r#"{"textDocument":{"uri":"file:///a"}}"#)
+    let reply = server.handle(request)?
+    let result = std.json.Cursor.new(reply[0]).field("result")?
+    let first = result.index(0)?
+    assert first.field("startLine")?.as_u64()? == 0 && first.field("endLine")?.as_u64()? == 1
+    assert first.get_field("startCharacter")?.is_none() && first.get_field("endCharacter")?.is_none()
+    assert first.field("kind")?.as_str()? == "region" && first.field("collapsedText")?.as_str()? == "水…"
+    assert result.decode<Vec<FoldingRange>>()?.len() == 1
+    let bare = TestClient.new(structure_server(structure_providers()))?
+    bare.open("untitled:doc", "test", STRUCTURE_TEXT)?
+    let values = bare.folding_range("untitled:doc")?.get()?
+    assert values.len() == 3 && values[1].start_character == .Some(0) && values[1].end_character == .Some(3)
+    assert values[1].kind == .Some(.Region) && values[1].collapsed_text.is_none()
+    assert values[2].kind.is_none() && values[2].start_character.is_none()
+    bare.shutdown()?
+}
+
+priv fn structure_check_folding(mut state: StructureService, _ctx: Context, support: FoldingSupport)
+    -> Answer<Vec<FoldingRange>> {
+    if support.line_folding_only || support.collapsed_text || support.range_limit != .Some(2) ||
+        support.supports_kind(.Region) || !support.supports_kind(.Other("custom")) {
+        return .Error { code: REQUEST_FAILED, message: "missing client preferences" }
+    }
+    state.visits.push(pos(0, 0))
+    let first = FoldingRange.lines(0, 1)
+    first.kind = .Some(.Region)
+    let second = FoldingRange.lines(0, 1)
+    second.kind = .Some(.Other("custom"))
+    .Value([move first, move second])
+}
+
+test "structure exposes a typed folding preference including custom kinds and ignores invalid optional fields" {
+    let providers = StructureHandlers<StructureService> { folding_range: .Some(structure_check_folding) }
+    let caps = r#"{"textDocument":{"foldingRange":{"lineFoldingOnly":"true","rangeLimit":2,"foldingRangeKind":{"valueSet":["z","custom","imports"]},"foldingRange":{"collapsedText":true,"collapsed\u0054ext":true}}}}"#
+    let opts = TestOptions { capabilities_json: .Some(caps) }
+    let c = TestClient.with_options(structure_server(move providers), move opts)?
+    c.open("file:///a", "test", STRUCTURE_TEXT)?
+    let values = c.folding_range("file:///a")?.get()?
+    assert values[0].kind.is_none() && values[1].kind == .Some(.Other("custom"))
+    c.shutdown()?
+    for limit in ["0", "-1", "2147483648", "false", "null"] {
+        let capability = r#"{"textDocument":{"foldingRange":{"rangeLimit":LIMIT}}}"#.replace("LIMIT", limit)
+        let options = TestOptions { capabilities_json: .Some(capability) }
+        let other = TestClient.with_options(structure_server(structure_providers()), move options)?
+        other.open("file:///a", "test", STRUCTURE_TEXT)?
+        let folds = other.folding_range("file:///a")?.get()?
+        let count: u64 = if limit == "0" { 0 } else { 3 }
+        assert folds.len() == count
+        other.shutdown()?
+    }
+}
+
+priv fn structure_bad_fold(mut _state: StructureService, ctx: Context, _support: FoldingSupport)
+    -> Answer<Vec<FoldingRange>> {
+    let fold = match ctx.document.uri() {
+        "untitled:missing" => FoldingRange.lines(0, 2),
+        "untitled:backwards" => FoldingRange.lines(1, 0),
+        "untitled:empty" => FoldingRange.lines(0, 0),
+        "untitled:split" => FoldingRange { start_line: 0, end_line: 1, start_character: .Some(2) },
+        "untitled:outside" => FoldingRange { start_line: 0, end_line: 1, end_character: .Some(4) },
+        _ => FoldingRange { start_line: 0, end_line: 0, start_character: .Some(3), end_character: .Some(1) },
+    }
+    .Value([move fold])
+}
+
+test "structure folding rejects invalid lines, empty or reversed intervals and imprecise columns" {
+    let providers = StructureHandlers<StructureService> { folding_range: .Some(structure_bad_fold) }
+    let c = TestClient.new(structure_server(move providers))?
+    for name in ["missing", "backwards", "empty", "split", "outside", "reverse-columns"] {
+        let uri = "untitled:$name"
+        c.open(uri, "test", STRUCTURE_TEXT)?
+        assert (try c.folding_range(uri)) is .Err(.Rejected { code, .. }) && code == -32603
+    }
+    c.shutdown()?
+}

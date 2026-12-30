@@ -1,0 +1,193 @@
+namespace heme
+
+/// A symbol's extent and the smaller selection the editor should reveal.
+@derive(std.Json)
+pub struct LocationLink {
+    @std.Json(rename: "originSelectionRange", omit_empty: true) pub origin_selection_range: Option<Range> = .None
+    @std.Json(rename: "targetUri") pub target_uri: str
+    @std.Json(rename: "targetRange") pub target_range: Range
+    @std.Json(rename: "targetSelectionRange") pub target_selection_range: Range
+}
+
+pub fn Document.location_link(doc: Document, range: Range, selection: Range) -> LocationLink from {} {
+    LocationLink { target_uri: doc.uri.clone(), target_range: range, target_selection_range: selection }
+}
+
+/// The three LSP navigation results. An empty array decodes as Locations.
+pub enum GotoResult {
+    Location { value: Location }
+    Locations { values: Vec<Location> }
+    Links { values: Vec<LocationLink> }
+}
+
+impl std.Json for GotoResult {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Location(loc) => std.Json.to_json(loc, mut out, mut at),
+            .Locations(locations) => std.Json.to_json(locations, mut out, mut at),
+            .Links(links) => std.Json.to_json(links, mut out, mut at),
+        }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> GotoResult fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> GotoResult fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '[' {
+            let array = std.json.Cursor.new(bytes[start..])
+            if array.next_elem()? is .Some(first) && first.get_field("targetUri")?.is_some() {
+                let links: Vec<LocationLink> = std.Json.from_json_at(bytes, mut at, depth)?
+                return .Links(move links)
+            }
+            let locations: Vec<Location> = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Locations(move locations)
+        }
+        let location: Location = std.Json.from_json_at(bytes, mut at, depth)?
+        .Location(move location)
+    }
+
+    fn absent() -> GotoResult fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "GotoResult", found: .Missing }
+    }
+}
+
+// Clamping is useful for input carets. A provider's stored coordinates
+// must identify exact scalar boundaries on every available snapshot.
+priv fn structure_range(doc: Document, range: Range) -> bool {
+    let cursor = EditCursor {}
+    range.valid() && advance_endpoint(mut cursor, doc, range.start).is_some() &&
+        advance_endpoint(mut cursor, doc, range.end).is_some()
+}
+
+priv fn structure_target(docs: Documents, uri: str, range: Range, selection: Option<Range>) -> bool {
+    if uri.trim_view().is_empty() || docs.needs_refresh(uri) || !range.valid() { return false }
+    if selection is .Some(inner) && !range.contains_range(inner) { return false }
+    let .Some(doc) = docs.get(uri) else { return true }
+    let cursor = EditCursor {}
+    if advance_endpoint(mut cursor, doc, range.start).is_none() { return false }
+    if selection is .Some(inner) {
+        if advance_endpoint(mut cursor, doc, inner.start).is_none() ||
+            advance_endpoint(mut cursor, doc, inner.end).is_none() { return false }
+    }
+    advance_endpoint(mut cursor, doc, range.end).is_some()
+}
+
+priv fn structure_navigation_valid(ctx: Context, value: GotoResult) -> bool {
+    let docs = ctx.workspace.documents
+    match value {
+        .Location(loc) => return structure_target(docs, loc.uri, loc.range, .None),
+        .Locations(locations) => {
+            for loc in locations {
+                if !structure_target(docs, loc.uri, loc.range, .None) { return false }
+            }
+        },
+        .Links(links) => {
+            for link in links {
+                if link.origin_selection_range is .Some(origin) && !structure_range(ctx.document, origin) { return false }
+                if !structure_target(docs, link.target_uri, link.target_range, .Some(link.target_selection_range)) {
+                    return false
+                }
+            }
+        },
+    }
+    true
+}
+
+priv fn structure_goto(id: jsonrpc.Id, mut answer: Answer<GotoResult>, ctx: Context, key: str, mut out: std.bytes.Bytes) {
+    if answer is .Value(value) && !structure_navigation_valid(ctx, value) {
+        structure_invalid(id, mut out)
+        return
+    }
+    let result = move answer
+    answer = .Empty
+    let value = match move result {
+        .Value(result) => move result,
+        .Empty => { jsonrpc.encode_result_null_into(id, mut out); return },
+        .Error { code, message } => { reject(id, code, message, mut out); return },
+    }
+    match move value {
+        .Links(links) => {
+            let supported = structure_options(ctx.workspace.settings, key) { settings => structure_flag(settings, "linkSupport") }
+            if supported ?? false {
+                jsonrpc.encode_result_into(id, links, mut out)
+                return
+            }
+            let locations = Vec.with_capacity<Location>(links.len())
+            for link in move links {
+                locations.push(Location { uri: move link.target_uri, range: link.target_selection_range })
+            }
+            jsonrpc.encode_result_into(id, locations, mut out)
+        },
+        other => jsonrpc.encode_result_into(id, other, mut out),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocumentHighlightKind { Text, Read, Write }
+
+impl std.Json for DocumentHighlightKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        let kind: u64 = match x { .Text => 1, .Read => 2, .Write => 3 }
+        std.Json.to_json(kind, mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> DocumentHighlightKind fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> DocumentHighlightKind fails { std.json.Bad } {
+        let start = at
+        let kind: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        match kind {
+            1 => .Text, 2 => .Read, 3 => .Write,
+            _ => fail std.json.Bad { at: start, field: .None, expected: "DocumentHighlightKind", found: .Number },
+        }
+    }
+
+    fn absent() -> DocumentHighlightKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "DocumentHighlightKind", found: .Missing }
+    }
+}
+
+@derive(Copy, std.Json)
+pub struct DocumentHighlight {
+    pub range: Range
+    @std.Json(omit_empty: true) pub kind: Option<DocumentHighlightKind> = .None
+}
+
+priv fn structure_highlights(doc: Document, values: Vec<DocumentHighlight>) -> bool {
+    structure_ranges(doc, values) { value => value.range }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum UniquenessLevel {
+    @std.Json(rename: "document") Document
+    @std.Json(rename: "project") Project
+    @std.Json(rename: "group") Group
+    @std.Json(rename: "scheme") Scheme
+    @std.Json(rename: "global") Global
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MonikerKind {
+    @std.Json(rename: "import") Import
+    @std.Json(rename: "export") Export
+    @std.Json(rename: "local") Local
+}
+
+@derive(std.Json)
+pub struct Moniker {
+    pub scheme: str
+    pub identifier: str
+    pub unique: UniquenessLevel
+    @std.Json(omit_empty: true) pub kind: Option<MonikerKind> = .None
+}
+
+priv fn structure_monikers(values: Vec<Moniker>) -> bool {
+    for value in values {
+        if value.scheme.trim_view().is_empty() || value.identifier.is_empty() { return false }
+    }
+    true
+}

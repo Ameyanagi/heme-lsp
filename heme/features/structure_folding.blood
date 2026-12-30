@@ -1,0 +1,126 @@
+namespace heme
+
+/// LSP defines three common kinds and allows additional client-specific names.
+@derive(Eq, Show)
+pub enum FoldingRangeKind { Comment, Imports, Region, Other { name: str } }
+
+pub fn FoldingRangeKind.name(kind: FoldingRangeKind) -> view str from { kind } {
+    match kind { .Comment => "comment", .Imports => "imports", .Region => "region", .Other(name) => name }
+}
+
+impl std.Json for FoldingRangeKind {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, x.name())
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> FoldingRangeKind fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FoldingRangeKind fails { std.json.Bad } {
+        let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+        match name {
+            "comment" => .Comment,
+            "imports" => .Imports,
+            "region" => .Region,
+            _ => .Other(move name),
+        }
+    }
+
+    fn absent() -> FoldingRangeKind fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "FoldingRangeKind", found: .Missing }
+    }
+}
+
+@derive(std.Json)
+pub struct FoldingRange {
+    @std.Json(rename: "startLine") pub start_line: u64
+    @std.Json(rename: "startCharacter", omit_empty: true) pub start_character: Option<u64> = .None
+    @std.Json(rename: "endLine") pub end_line: u64
+    @std.Json(rename: "endCharacter", omit_empty: true) pub end_character: Option<u64> = .None
+    @std.Json(omit_empty: true) pub kind: Option<FoldingRangeKind> = .None
+    @std.Json(rename: "collapsedText", omit_empty: true) pub collapsed_text: Option<str> = .None
+}
+
+/// Fold from the end of the first line through the end of the last.
+pub fn FoldingRange.lines(first: u64, last: u64) -> FoldingRange {
+    FoldingRange { start_line: first, end_line: last }
+}
+
+/// Fold the exact span, including the negotiated character offsets.
+pub fn FoldingRange.from_range(span: Range) -> FoldingRange {
+    FoldingRange {
+        start_line: span.start.line, start_character: .Some(span.start.character)
+        end_line: span.end.line, end_character: .Some(span.end.character)
+    }
+}
+
+/// Providers can choose whole-line boundaries and prioritize important
+/// regions before Heme adapts the result to the editor's preferences.
+pub struct FoldingSupport {
+    pub line_folding_only: bool = false
+    pub range_limit: Option<u64> = .None
+    pub collapsed_text: bool = false
+    priv kinds: Option<Vec<str>> = .None
+}
+
+pub fn FoldingSupport.supports_kind(support: FoldingSupport, kind: FoldingRangeKind) -> bool {
+    if support.kinds is .Some(kinds) { return (try kinds.binary_search(kind.name())).is_ok() }
+    !(kind is .Other)
+}
+
+priv fn structure_folding_support(options: std.json.Cursor) -> FoldingSupport {
+    let support = FoldingSupport {}
+    support.line_folding_only = structure_flag(options, "lineFoldingOnly")
+    if (optional_member(options, "rangeLimit") ?? .None) is .Some(n) &&
+        (try n.as_u64()) is .Ok(limit) && limit <= 2147483647 { support.range_limit = .Some(limit) }
+    if (optional_member(options, "foldingRange") ?? .None) is .Some(fold) {
+        support.collapsed_text = structure_flag(fold, "collapsedText")
+    }
+    if (optional_member(options, "foldingRangeKind") ?? .None) is .Some(kinds) &&
+        (optional_member(kinds, "valueSet") ?? .None) is .Some(values) {
+        if (try values.decode<Vec<str>>()) is .Ok(names) {
+            names.sort()
+            support.kinds = .Some(move names)
+        }
+    }
+    support
+}
+
+priv fn structure_fold_offset(doc: Document, line: u64, character: Option<u64>) -> Option<u64> {
+    let text = doc.line(line)?
+    let .Some(column) = character else { return .Some(doc.starts[line] + text.len()) }
+    let point = Position { line, character: column }
+    let resolved = resolve_point(doc, point)?
+    if resolved.position != point { return .None }
+    .Some(resolved.offset)
+}
+
+priv fn structure_folds(id: jsonrpc.Id, mut answer: Answer<Vec<FoldingRange>>, doc: Document, support: FoldingSupport,
+    mut out: std.bytes.Bytes) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+        .Value(folds) => {
+            for fold in mut folds {
+                let start = structure_fold_offset(doc, fold.start_line, fold.start_character)
+                let end = structure_fold_offset(doc, fold.end_line, fold.end_character)
+                if start.is_none() || end.is_none() || (start ?? 0) >= (end ?? 0) {
+                    structure_invalid(id, mut out)
+                    return
+                }
+                if support.line_folding_only {
+                    fold.start_character = .None
+                    fold.end_character = .None
+                }
+                if !support.collapsed_text { fold.collapsed_text = .None }
+                if fold.kind is .Some(kind) && !support.supports_kind(kind) { fold.kind = .None }
+            }
+            if support.line_folding_only { folds.retain(|fold| { fold.start_line < fold.end_line }) }
+            if support.range_limit is .Some(limit) && limit < folds.len() { folds.truncate(limit) }
+            jsonrpc.encode_result_into(id, folds, mut out)
+        },
+    }
+}

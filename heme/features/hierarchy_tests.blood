@@ -1,0 +1,268 @@
+namespace heme
+
+@derive(std.Json)
+priv struct HierarchyKey { version: i32, path: Vec<str> }
+
+priv fn hierarchy_prepare(mut state: StructureService, ctx: Context, point: Position, kind: SymbolKind)
+    -> Answer<Vec<HierarchyItem>> {
+    state.visits.push(point)
+    let doc = ctx.document
+    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let .Some(selection) = doc.line_range(0, 0, "水🔬".len()) else { return .Empty }
+    let item = doc.hierarchy_item("水🔬", kind, whole, selection)
+    item.tags = [.Deprecated]
+    item.detail = .Some("detail")
+    item.set_data(HierarchyKey { version: doc.version(), path: ["pkg", "name"] })
+    .Value([move item])
+}
+
+priv fn hierarchy_functions(mut state: StructureService, ctx: Context, point: Position) -> Answer<Vec<HierarchyItem>> {
+    hierarchy_prepare(mut state, ctx, point, .Function)
+}
+
+priv fn hierarchy_classes(mut state: StructureService, ctx: Context, point: Position) -> Answer<Vec<HierarchyItem>> {
+    hierarchy_prepare(mut state, ctx, point, .Class)
+}
+
+priv fn hierarchy_callers(mut state: StructureService, _workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<IncomingCall>> {
+    state.visits.push(item.selection_range.end)
+    let other = item.clone()
+    other.name = "caller"
+    .Value([IncomingCall { caller: move other, from_ranges: [item.selection_range] }])
+}
+
+priv fn hierarchy_callees(mut state: StructureService, _workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<OutgoingCall>> {
+    state.visits.push(item.selection_range.end)
+    let other = item.clone()
+    other.name = "callee"
+    .Value([OutgoingCall { callee: move other, from_ranges: [item.selection_range] }])
+}
+
+priv fn hierarchy_parents(mut state: StructureService, _workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<HierarchyItem>> {
+    state.visits.push(item.selection_range.end)
+    let other = item.clone()
+    other.name = "base"
+    .Value([move other])
+}
+
+priv fn hierarchy_children(mut state: StructureService, _workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<HierarchyItem>> {
+    state.visits.push(item.selection_range.end)
+    let other = item.clone()
+    other.name = "leaf"
+    .Value([move other])
+}
+
+test "hierarchy clients carry typed keys, symbol tags and the caller's ranges in every encoding" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let c = TestClient.with_options(structure_server(structure_providers()), move TestOptions { encoding })?
+        let uri = "untitled:call"
+        c.open(uri, "test", STRUCTURE_TEXT)?
+        let end = pos(0, encoding.units("水🔬"))
+        let root = c.prepare_call_hierarchy(uri, end)?.get()?
+        let function = root[0]
+        assert function.name == "水🔬" && function.kind == .Function && function.detail == .Some("detail")
+        assert function.tags == [HierarchyTag.Deprecated] && function.selection_range.end == end
+        let key = function.data<HierarchyKey>()?.get()?
+        assert key.path == ["pkg", "name"] && key.version == 1
+        let incoming = c.incoming_calls(function)?.get()?
+        assert incoming[0].caller.name == "caller" && incoming[0].from_ranges == [function.selection_range]
+        assert incoming[0].caller.data<HierarchyKey>()?.get()?.path == key.path
+        let outgoing = c.outgoing_calls(function)?.get()?
+        assert outgoing[0].callee.name == "callee" && outgoing[0].from_ranges == [function.selection_range]
+        assert outgoing[0].callee.data<HierarchyKey>()?.get()?.version == key.version
+        let classes = c.prepare_type_hierarchy(uri, end)?.get()?
+        assert classes[0].kind == .Class && classes[0].selection_range.end == end
+        let bases = c.supertypes(classes[0])?.get()?
+        let leaves = c.subtypes(classes[0])?.get()?
+        assert bases[0].name == "base" && leaves[0].name == "leaf"
+        assert bases[0].data<HierarchyKey>()?.get()?.path == key.path
+        assert leaves[0].data<HierarchyKey>()?.get()?.version == key.version
+        assert c.state().visits.len() == 6
+        c.shutdown()?
+    }
+}
+
+test "hierarchy preparation and edges use actual LSP field names and preserve opaque JSON data" {
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?
+    for method in ["textDocument/prepareCallHierarchy", "textDocument/prepareTypeHierarchy"] {
+        let output = server.handle(structure_wire(method, structure_params(method, 3)))?
+        let item = std.json.Cursor.new(output[0]).field("result")?.index(0)?
+        assert item.field("name")?.as_str()? == "水🔬" && item.field("uri")?.as_str()? == "file:///a"
+        let number: u64 = if method == "textDocument/prepareCallHierarchy" { 12 } else { 5 }
+        assert item.field("kind")?.as_u64()? == number && item.field("tags")?.index(0)?.as_u64()? == 1
+        assert item.field("selectionRange")?.field("end")?.field("character")?.as_u64()? == 3
+        assert item.field("range")?.field("end")?.field("line")?.as_u64()? == 1
+        assert item.field("data")?.field("path")?.index(1)?.as_str()? == "name"
+    }
+    for method in ["callHierarchy/incomingCalls", "callHierarchy/outgoingCalls", "typeHierarchy/supertypes", "typeHierarchy/subtypes"] {
+        let params = structure_params(method, 3)
+        for raw in [r#"{"nested" : [null,{"k":1.50e+1}],"s":"x\u0061"}"#, "null", "false", "98765432101234567890", r#""水""#, "[]"] {
+            let request = structure_wire(method, params.replace(r#""name":"#, "\"data\":$raw,\"name\":"))
+            let output = server.handle(request)?
+            let entry = std.json.Cursor.new(output[0]).field("result")?.index(0)?
+            if method.starts_with("callHierarchy/") {
+                let key = if method == "callHierarchy/incomingCalls" { "from" } else { "to" }
+                assert entry.field("fromRanges")?.index(0)?.field("end")?.field("character")?.as_u64()? == 3
+                assert std.text.from_utf8_slice(entry.field(key)?.field("data")?.raw()?)? == raw
+            } else {
+                assert std.text.from_utf8_slice(entry.field("data")?.raw()?)? == raw
+            }
+        }
+    }
+}
+
+test "hierarchy registration requires a prepare handler and both follow-up directions" {
+    for missing in 0u64..3 {
+        let h = structure_providers()
+        if missing == 0 { h.prepare_call_hierarchy = .None; h.prepare_type_hierarchy = .None }
+        if missing == 1 { h.incoming_calls = .None; h.supertypes = .None }
+        if missing == 2 { h.outgoing_calls = .None; h.subtypes = .None }
+        let server = structure_server(move h)
+        let response = server.handle(INIT)?
+        let caps = std.json.Cursor.new(response[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("callHierarchyProvider")?.is_none()
+        assert caps.get_field("typeHierarchyProvider")?.is_none()
+        assert caps.field("declarationProvider")?.as_bool()?
+        let _ = server.handle(READY)?
+        for method in structure_methods() {
+            if !method.contains("Hierarchy") { continue }
+            structure_error(server.handle(structure_wire(method, "{}"))?, -32601)?
+        }
+        assert server.service.visits.is_empty()
+    }
+}
+
+test "hierarchy rejects malformed item shapes and off-snapshot coordinates before service code" {
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?
+    let params = structure_params("typeHierarchy/supertypes", 3)
+    for bad in [
+        params.replace(r#""name":"水🔬""#, r#""name":"  ""#),
+        params.replace(r#""name":"#, r#""n\u0061me":"bad","name":"#),
+        params.replace(r#""name":"#, r#""data":null,"d\u0061ta":false,"name":"#),
+        params.replace(r#""name":"#, r#""tags":[2],"name":"#),
+        params.replace(r#""name":"#, r#""detail":3,"name":"#),
+        params.replace("file:///a", ""),
+        params.replace("12", "0"), params.replace("12", "27"),
+        params.replace("selectionRange", "selection_range"),
+        params.replace(r#""character":3"#, r#""character":2147483648"#),
+        params.replace(r#""character":3"#, r#""character":4"#),
+        params.replace(r#""character":3"#, r#""character":2"#),
+        params.replace(r#""line":1,"character":3"#, r#""line":0,"character":1"#),
+        params.replace(r#""start":{"line":0"#, r#""start":{"line":1"#)
+    ] {
+        for method in ["callHierarchy/incomingCalls", "callHierarchy/outgoingCalls", "typeHierarchy/supertypes", "typeHierarchy/subtypes"] {
+            structure_error(server.handle(structure_wire(method, bad))?, -32602)?
+        }
+    }
+    assert server.service.visits.is_empty()
+}
+
+test "hierarchy follows external items without opening a document and checks data depth inside each result" {
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let params = structure_params("typeHierarchy/subtypes", 3).replace("file:///a", "lib:external")
+    let deep = "[".repeat(std.json.MAX_DEPTH - 3)
+    let close = "]".repeat(std.json.MAX_DEPTH - 3)
+    let nested = params.replace(r#""name":"#, "\"data\":$deep$close,\"name\":")
+    let types = server.handle(structure_wire("typeHierarchy/subtypes", nested))?
+    assert std.json.Cursor.new(types[0]).field("result")?.index(0)?.field("name")?.as_str()? == "leaf"
+    structure_error(server.handle(structure_wire("callHierarchy/incomingCalls", nested))?, -32603)?
+    let result = server.handle(structure_wire("callHierarchy/outgoingCalls", params))?
+    let callee = std.json.Cursor.new(result[0]).field("result")?.index(0)?.field("to")?
+    assert callee.field("uri")?.as_str()? == "lib:external" && callee.get_field("data")?.is_none()
+    assert server.documents().len() == 0
+}
+
+priv fn hierarchy_peer_calls(mut _state: StructureService, workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<IncomingCall>> {
+    let .Some(peer) = workspace.documents.get("untitled:other") else { return .Empty }
+    let .Some(span) = peer.range(0, peer.text().len()) else { return .Empty }
+    let caller = peer.hierarchy_item("caller", .Function, span, span)
+    let site = if item.name == "bad" { Range { start: span.start, end: pos(0, 50) } } else { span }
+    .Value([IncomingCall { caller: move caller, from_ranges: [site] }])
+}
+
+priv fn hierarchy_peer_targets(mut _state: StructureService, workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<OutgoingCall>> {
+    let .Some(peer) = workspace.documents.get("untitled:other") else { return .Empty }
+    let .Some(span) = peer.range(0, peer.text().len()) else { return .Empty }
+    let callee = peer.hierarchy_item("callee", .Method, span, span)
+    let site = if item.name == "bad" { span } else { item.selection_range }
+    .Value([OutgoingCall { callee: move callee, from_ranges: [site] }])
+}
+
+test "hierarchy call sites belong to the incoming caller or the outgoing input document" {
+    let providers = structure_providers()
+    providers.incoming_calls = .Some(hierarchy_peer_calls)
+    providers.outgoing_calls = .Some(hierarchy_peer_targets)
+    let c = TestClient.new(structure_server(move providers))?
+    c.open("untitled:x", "test", STRUCTURE_TEXT)?
+    c.open("untitled:other", "test", "123456789")?
+    let items = c.prepare_call_hierarchy("untitled:x", pos(0, 1))?.get()?
+    let incoming = c.incoming_calls(items[0])?.get()?
+    let outgoing = c.outgoing_calls(items[0])?.get()?
+    assert incoming[0].caller.uri == "untitled:other" && incoming[0].from_ranges[0].end == pos(0, 9)
+    assert outgoing[0].callee.uri == "untitled:other" && outgoing[0].from_ranges[0].end == pos(0, 3)
+    items[0].name = "bad"
+    assert (try c.incoming_calls(items[0])) is .Err(.Rejected { code, .. }) && code == -32603
+    assert (try c.outgoing_calls(items[0])) is .Err(.Rejected { code, .. }) && code == -32603
+    c.shutdown()?
+}
+
+priv fn hierarchy_checked_bases(mut _s: StructureService, workspace: Workspace, item: HierarchyItem)
+    -> Answer<Vec<HierarchyItem>> {
+    let .Some(key) = item.data<HierarchyKey>() ?? .None else { return .Empty }
+    if workspace.documents.version(item.uri) != .Some(key.version) {
+        return .Error { code: CONTENT_MODIFIED, message: "Refresh the type hierarchy" }
+    }
+    .Value([item.clone()])
+}
+
+test "hierarchy service can reject stale keys after a same-length edit and tolerate changed or missing data" {
+    let providers = structure_providers()
+    providers.supertypes = .Some(hierarchy_checked_bases)
+    let c = TestClient.new(structure_server(move providers))?
+    let uri = "untitled:types"
+    c.open(uri, "test", STRUCTURE_TEXT)?
+    let items = c.prepare_type_hierarchy(uri, pos(0, 0))?.get()?
+    assert c.supertypes(items[0])?.get()?.len() == 1
+    c.replace(uri, "山🔬\r\n山🔬")?
+    assert (try c.supertypes(items[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    let point = Range { start: pos(0, 0), end: pos(0, 0) }
+    let other = HierarchyItem.new("external", .Struct, move Location { uri: uri.clone(), range: point }, point)
+    assert c.supertypes(other)?.is_none()
+    other.set_data("untrusted")
+    assert c.supertypes(other)?.is_none()
+    c.shutdown()?
+}
+
+test "hierarchy rejects invalid symbols returned during preparation or follow-up" {
+    let providers = structure_providers()
+    providers.prepare_call_hierarchy = .Some({ mut _s, ctx, p =>
+        let range = Range { start: p, end: p }
+        Answer.Value([ctx.document.hierarchy_item(" ", .Function, range, range)])
+    })
+    providers.subtypes = .Some({ mut _s, _ws, item =>
+        let other = item.clone()
+        other.selection_range.end = pos(1, 100)
+        Answer.Value([move other])
+    })
+    let c = TestClient.new(structure_server(move providers))?
+    let uri = "untitled:x"
+    c.open(uri, "test", STRUCTURE_TEXT)?
+    assert (try c.prepare_call_hierarchy(uri, pos(0, 1))) is .Err(.Rejected { code, .. }) && code == -32603
+    let items = c.prepare_type_hierarchy(uri, pos(0, 0))?.get()?
+    assert (try c.subtypes(items[0])) is .Err(.Rejected { code, .. }) && code == -32603
+    c.shutdown()?
+}

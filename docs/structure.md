@@ -1,0 +1,94 @@
+# Navigation, document structure and hierarchies
+
+Register providers in `Handlers<S>.structure`. The callbacks see the connection's service state and negotiated document coordinates. A callback returns `Answer.Value`, `Answer.Empty` for a successful null, or `Answer.Error` with an application code and message. The ordinary [definition and references handlers](../heme/features/handlers.blood) remain available alongside this group.
+
+## Expand a selection
+
+This example offers the caret, then its line and then the document. The callback receives all requested positions in the original order, including duplicate carets. Heme resolves the positions before calling the service.
+
+```blood
+namespace outline
+
+priv struct State {}
+
+priv fn expand(mut _state: State, ctx: heme.Context, points: [heme.Position])
+    -> heme.Answer<Vec<heme.SelectionRange>> {
+    let doc = ctx.document
+    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let results: Vec<heme.SelectionRange> = []
+    for point in points {
+        let .Some(text) = doc.line(point.line) else { return .Empty }
+        let .Some(line) = doc.line_range(point.line, 0, text.len()) else { return .Empty }
+        let item = heme.SelectionRange.at(point)
+        if line != item.range { let _ = item.push_parent(line) }
+        if whole != line { let _ = item.push_parent(whole) }
+        results.push(move item)
+    }
+    .Value(move results)
+}
+
+priv fn outline_server() -> heme.Server<State> {
+    let structure = heme.StructureHandlers<State> { selection_range: .Some(expand) }
+    let handlers = heme.Handlers<State> { structure: move structure }
+    heme.Server.new(move State {}, move handlers)
+}
+```
+
+Put the following test in a sibling `*_tests.blood` file. Each of the 14 requests has a typed `TestClient` method with the same name as its provider field.
+
+```blood
+namespace outline
+
+test "expand the second line" {
+    let client = heme.TestClient.new(outline_server())?
+    let uri = "untitled:sample"
+    client.open(uri, "text", "heading\r\n水🔬")?
+    let point = heme.Position { line: 1, character: 1 }
+    let items = client.selection_range(uri, [point])?.get()?
+    assert items[0].range.start == point
+    assert items[0].parents[0].end.character == 3
+    assert items[0].parents[1].start.line == 0
+    client.shutdown()?
+}
+```
+
+## Provider signatures
+
+The first argument is always `mut S`. The table shows the remaining parameters and the type inside `Answer`. The [handler group](../heme/features/structure.blood) defaults every callback to `.None`.
+
+| Provider and test client method | Callback arguments after state | Value |
+| --- | --- | --- |
+| `declaration`, `type_definition`, `implementation` | `Context, Position` | `GotoResult` |
+| `document_highlight` | `Context, Position` | `Vec<DocumentHighlight>` |
+| `moniker` | `Context, Position` | `Vec<Moniker>` |
+| `folding_range` | `Context, FoldingSupport` | `Vec<FoldingRange>` |
+| `selection_range` | `Context, [Position]` | `Vec<SelectionRange>` |
+| `linked_editing_range` | `Context, Position` | `LinkedEditingRanges` |
+| `prepare_call_hierarchy`, `prepare_type_hierarchy` | `Context, Position` | `Vec<HierarchyItem>` |
+| `incoming_calls` | `Workspace, HierarchyItem` | `Vec<IncomingCall>` |
+| `outgoing_calls` | `Workspace, HierarchyItem` | `Vec<OutgoingCall>` |
+| `supertypes`, `subtypes` | `Workspace, HierarchyItem` | `Vec<HierarchyItem>` |
+
+## Return the right span
+
+- For a single jump return `.Value(.Location(doc.location(span)))`. For a list use `.Locations`. For a full symbol plus its name use `.Links` with `doc.location_link(whole, name)`. You can set `origin_selection_range` on the link. Heme checks each method's `linkSupport` independently and sends ordinary locations at the target selections when links are unavailable. An empty array decodes as `.Locations([])`. See [LocationLink](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#locationLink).
+- `DocumentHighlight.kind` accepts `.Some(.Text)`, `.Some(.Read)` and `.Some(.Write)`. Omission means text. A `Moniker` carries a scheme, an opaque identifier and a uniqueness level. Its optional kind distinguishes imports, exports and local names.
+- Build folds with `FoldingRange.lines(first, last)` or `FoldingRange.from_range(span)`. An omitted character means the end of that line. Like [gopls](https://github.com/golang/tools/blob/master/gopls/internal/golang/folding_range.go), a service can choose different boundaries for editors that fold whole lines. Check `support.line_folding_only`, `support.range_limit`, `support.supports_kind(kind)` and `support.collapsed_text`. Heme removes single-line folds and columns in line-only mode, drops unsupported kinds and labels, then keeps the first requested number of folds. Put important folds first.
+- Return one selection per input position. Use `SelectionRange.new(span)` or `SelectionRange.at(point)` for a caret with no selection. The leaf must cover the caret. Append enclosing spans nearest first. `push_parent` returns false without changing the item if containment fails or the chain reaches `MAX_SELECTION_PARENTS`. Heme emits nested [parent objects](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_selectionRange) iteratively. The limit reserves space for the response and position fields within Blood's JSON depth bound.
+- `LinkedEditingRanges` includes the range touching the requested caret and the other matching occurrences. Supply disjoint spans containing identical text, in the order the editor should receive them. The optional `word_pattern` goes to the editor for interpretation.
+
+## Follow a hierarchy across files
+
+Each hierarchy advertises one capability. Register preparation and both directions for that family. Incomplete families stay disabled. Call and type hierarchies are independent.
+
+Use `doc.hierarchy_item(name, kind, whole, selection)` or `HierarchyItem.new(name, kind, move location, selection)` for a service-managed dependency. The selected name must be inside the symbol's extent. Both hierarchy protocols use the [same item fields](../heme/features/hierarchy.blood). Optional `detail` and `tags` can describe the symbol, including `.Deprecated`.
+
+As in [gopls call hierarchy](https://github.com/golang/tools/blob/master/gopls/internal/golang/call_hierarchy.go), group call sites for the same edge in `from_ranges`. These coordinates always belong to the caller's document. For an incoming edge that is `IncomingCall.caller.uri`. For an outgoing edge it is the input item's URI, even if `OutgoingCall.callee` points into a different file.
+
+Attach a typed lookup key with `item.set_data(key)`. A follow-up can recover it with `item.data<MyKey>()`. Missing data yields `.None`. To distinguish an explicit null use `item.data<Option<MyKey>>()`. Heme retains the opaque value across decoding and re-encoding. Treat every field as client input. Check any version, project identity or cache key against live state before using it. A valid item alone cannot identify a document revision.
+
+Document requests use the open overlay. Unopened and excluded targets return null. Hierarchy follow-ups may name external items, so the callback receives the workspace and no file is implicitly opened. A target awaiting a full update yields `CONTENT_MODIFIED`. Numeric bounds and range ordering apply everywhere. Heme also checks actual encoded boundaries when the document is open.
+
+Malformed parameters yield `INVALID_PARAMS`. Invalid provider output yields an internal error before any result is sent. Disabled requests yield `MethodNotFound` before parameter decoding. Notifications for these request methods are ignored. Providers return complete synchronous results even when the client supplies progress tokens.
+
+This group covers the corresponding [Tower LSP Server 0.23.0 methods](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html) using the [LSP language features](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#languageFeatures).
