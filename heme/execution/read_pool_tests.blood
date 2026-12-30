@@ -1,0 +1,519 @@
+namespace heme
+
+// Interleavings are explicit here too. begin and finish are the two halves of
+// a worker, so a test can place any other event between them.
+priv fn text_hover(ctx: ReadContext, _at: Position) -> Answer<Hover> {
+    .Value(Hover { text: if ctx.is_cancelled() { "partial" } else { ctx.document.text().to_owned() } })
+}
+
+priv fn text_symbols(ctx: ReadContext) -> Answer<Vec<DocumentSymbol>> {
+    let .Some(range) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([DocumentSymbol { name: ctx.document.text().to_owned(), kind: .String, range, selection_range: range }])
+}
+
+priv fn text_reads() -> Reads { Reads { hover: .Some(text_hover), document_symbols: .Some(text_symbols) } }
+
+priv const OUTLINE_READ: str = r#"{"jsonrpc":"2.0","id":"outline","method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:a"}}}"#
+
+priv fn read_server() -> Server<Probe> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Probe {}, move Handlers<Probe> { analyze: .Some(probe_analyze) })
+    server.register_reads(text_reads)?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"one"}}}"#)?
+    server.service = Probe {}
+    server
+}
+
+priv linear struct TakenRead { slot: u64, job: ReadJob, document: Shared<Document> }
+
+// Owns the service thread's state and every taken read, so that a failed
+// assertion still releases them.
+priv linear struct Rig { x: Execution, held: Option<Job> = .None, taken: Vec<TakenRead> }
+
+priv fn new_rig(reads: ReadLimits, limits: ExecutionLimits = ExecutionLimits {}) -> Rig {
+    Rig { x: Execution.with_reads(limits, reads), taken: Vec.new_linear<TakenRead>() }
+}
+
+priv fn close_rig(move rig: Rig) {
+    let Rig { x, taken, .. } = move rig
+    Vec.drain_with(move taken) { move read => {
+        let TakenRead { document, .. } = move read
+        Shared.release(move document)
+    } }
+    Execution.close(move x)
+}
+
+// Run the service thread until it would block. Returns its number of turns.
+priv fn settle_service(mut rig: Rig, mut server: Server<Probe>) -> u64 fails { ProtocolError } {
+    let turns: u64 = 0
+    while advance(rig.x, mut server, mut rig.held)? is .Ran { turns += 1 }
+    turns
+}
+
+priv fn begin(mut rig: Rig) -> bool {
+    match take_read(rig.x) {
+        .Run { slot, job, document } => {
+            rig.taken.push(TakenRead { slot, job: move job, document: move document })
+            true
+        },
+        .Idle | .Done => false,
+    }
+}
+
+priv fn finish(mut rig: Rig, index: u64, now: u64 = 0, table: Reads = text_reads()) {
+    let next = rig.taken.try_remove(index)
+    if move next is .Some(read) {
+        let TakenRead { slot, job, document } = move read
+        let out = compute_read(rig.x, table, slot, job, document)
+        finish_read(rig.x, slot, move document, move out, now)
+    }
+}
+
+priv fn finish_all(mut rig: Rig) { while begin(mut rig) { finish(mut rig, 0) } }
+
+// Pending replies as raw text, for tests that look at the results.
+priv fn bodies(x: Execution) -> Vec<str> {
+    if x.load().output_messages == 0 { return [] }
+    let batch = [bytes.to_str() ?? "" for bytes in x.next_output() ?? []]
+    x.traffic.with { mut t => { t.writing = 0; t.writing_bytes = 0 } }
+    batch
+}
+
+@tag("native")
+test "an edit passes a running read, which answers from its own snapshot" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, OUTLINE_READ)
+    assert accepted(rig.x, change_body(2, "two")) && accepted(rig.x, hover_body("2"))
+    assert settle_service(mut rig, mut server)? == 4
+    assert !rig.x.load().running && server.service.analyzed == ["two"] && sent(rig.x)?.len() == 1
+    // Both reads of the first revision share one copy.
+    let load = rig.x.read_load()
+    assert load.waiting == 3 && load.running == 0 && load.snapshots == 2
+    assert begin(mut rig) && begin(mut rig) && !begin(mut rig)
+    finish(mut rig, 1)
+    assert begin(mut rig)
+    finish(mut rig, 1)
+    finish(mut rig, 0)
+    let replies = bodies(rig.x)
+    assert replies.len() == 3
+    assert replies[0].contains("\"outline\"") && replies[0].contains("\"one\"")
+    assert replies[1].contains("\"id\":2") && replies[1].contains("\"two\"")
+    assert replies[2].contains("\"id\":1") && replies[2].contains("\"one\"")
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+}
+
+@tag("native")
+test "a cancelled read keeps its worker and cannot answer a reused id" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && settle_service(mut rig, mut server)? == 1
+    assert begin(mut rig)
+    assert accepted(rig.x, cancel_body("\"1\"")) && !rig.x.read_flags[0].is_cancelled()
+    assert accepted(rig.x, cancel_body("1")) && rig.x.read_flags[0].is_cancelled()
+    assert sent(rig.x)? == ["1 -32800"]
+    assert accepted(rig.x, cancel_body("1")) && sent(rig.x)?.is_empty()
+    // The same id again, while the old provider is still running.
+    assert accepted(rig.x, hover_body("1")) && settle_service(mut rig, mut server)? == 1
+    assert !begin(mut rig) && rig.x.read_load().running == 1 && rig.x.read_load().waiting == 1
+    finish(mut rig, 0)
+    assert sent(rig.x)?.is_empty()
+    assert begin(mut rig) && !rig.x.read_flags[0].is_cancelled()
+    finish(mut rig, 0)
+    // The reply is claimed, so this comes too late.
+    assert accepted(rig.x, cancel_body("1"))
+    assert sent(rig.x)? == ["1 ok"]
+}
+
+@tag("native")
+test "one cancellation settles an id in the queue, among waiting reads and on a worker" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    // Reusing an outstanding id breaks the protocol. Each still gets one reply.
+    for _ in 0..2 { assert accepted(rig.x, hover_body("1")) }
+    assert accepted(rig.x, hover_body("\"1\"")) && settle_service(mut rig, mut server)? == 3
+    assert begin(mut rig) && accepted(rig.x, hover_body("1"))
+    assert accepted(rig.x, cancel_body("1"))
+    assert sent(rig.x)? == ["1 -32800", "1 -32800", "1 -32800"]
+    assert rig.x.load().queued == 0 && rig.x.read_load().waiting == 1
+    finish(mut rig, 0)
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["\"1\" ok"] && rig.x.read_load().snapshots == 0
+}
+
+@tag("native")
+test "a cancellation between the queue and the workers leaves nothing behind" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    // The first fills the only place. The second stays with the service.
+    for id in ["1", "2", "3"] { assert accepted(rig.x, hover_body(id)) }
+    assert accepted(rig.x, change_body(2, "two"))
+    assert settle_service(mut rig, mut server)? == 1
+    assert rig.held.is_some() && rig.x.load().queued == 2 && rig.x.load().running
+    assert accepted(rig.x, cancel_body("2")) && sent(rig.x)? == ["2 -32800"]
+    assert settle_service(mut rig, mut server)? == 1
+    assert rig.x.load().queued == 1 && server.service.analyzed.is_empty()
+    assert begin(mut rig)
+    assert settle_service(mut rig, mut server)? == 2 && rig.held.is_none()
+    finish(mut rig, 0)
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["textDocument/publishDiagnostics", "1 ok", "3 ok"]
+    assert !rig.x.load().running
+}
+
+@tag("native")
+test "a cancellation while the snapshot is copied drops the read" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    let .Some(doc) = server.documents.get("untitled:a") else { assert false; return }
+    // Without a cancellation the same steps admit the read.
+    for cancelled in [false, true] {
+        assert accepted(rig.x, hover_body("1"))
+        let .Run(_) = next_job(rig.x) else { assert false; return }
+        if cancelled { assert accepted(rig.x, cancel_body("1")) }
+        let job = ReadJob {
+            id: .Int(1), call: .Symbols, revision: doc.revision, markdown: false, prefs: Presentation {}
+        }
+        submit_read(rig.x, move job, Shared.new(doc.to_owned()), snapshot_size(doc))
+        assert !rig.x.load().running && rig.x.read_load().waiting == (if cancelled { 0u64 } else { 1u64 })
+        finish_all(mut rig)
+        assert sent(rig.x)? == [if cancelled { "1 -32800" } else { "1 ok" }]
+    }
+}
+
+@tag("native")
+test "the snapshot budget counts line indexes once per revision" {
+    let server = read_server()?
+    let text = "\\n".repeat(1000)
+    let _ = server.handle(change_body(2, text))?
+    let .Some(doc) = server.documents.get("untitled:a") else { assert false; return }
+    let size = snapshot_size(doc)
+    assert size > 9000 && size < 9100
+    let rig = new_rig(ReadLimits { workers: 1, snapshot_bytes: 2 * size + 8 })
+    defer close_rig(move rig)
+    for version in 3..6 {
+        assert accepted(rig.x, hover_body("$version")) && accepted(rig.x, hover_body("\"$version\""))
+        assert accepted(rig.x, change_body(version, text))
+    }
+    // Two revisions fit. The third waits, and so does the edit behind it.
+    assert settle_service(mut rig, mut server)? == 6 && rig.held.is_some()
+    let load = rig.x.read_load()
+    assert load.waiting == 4 && load.snapshots == 2 && load.snapshot_bytes == 2 * size
+    assert server.documents.version("untitled:a") == .Some(4)
+    assert begin(mut rig)
+    finish(mut rig, 0)
+    assert settle_service(mut rig, mut server)? == 0
+    assert begin(mut rig) && settle_service(mut rig, mut server)? == 0
+    finish(mut rig, 0)
+    assert settle_service(mut rig, mut server)? == 3 && rig.x.read_load().snapshots == 2
+    finish_all(mut rig)
+    assert rig.x.read_load().snapshot_bytes == 0
+}
+
+@tag("native")
+test "one oversized snapshot may enter alone" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { snapshot_bytes: 0 })
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, change_body(2, "two")) && accepted(rig.x, hover_body("2"))
+    assert settle_service(mut rig, mut server)? == 2 && rig.held.is_some()
+    assert rig.x.read_load().snapshots == 1
+    finish_all(mut rig)
+    assert settle_service(mut rig, mut server)? == 1
+    finish_all(mut rig)
+    assert sent(rig.x)? == ["textDocument/publishDiagnostics", "1 ok", "2 ok"]
+}
+
+@tag("native")
+test "shutdown and exit follow the replies to earlier reads" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2"] { assert accepted(rig.x, hover_body(id)) }
+    assert accepted(rig.x, STOP_NAMED) && accepted(rig.x, EXIT)
+    assert settle_service(mut rig, mut server)? == 2 && rig.x.load().queued == 2
+    assert expire_at(rig.x, 0, 100) == .Some(100)
+    // A sleeping service has to hear about a start, which makes room, and
+    // about a completion, which may be the last one it waits for.
+    while rig.x.work.try_recv().is_ok() { }
+    assert begin(mut rig) && rig.x.work.try_recv().is_ok() && settle_service(mut rig, mut server)? == 0
+    finish(mut rig, 0, 70)
+    assert rig.x.work.try_recv().is_ok()
+    // Each completed read pushes the deadline back.
+    assert expire_at(rig.x, 120, 100) == .Some(50)
+    assert begin(mut rig) && !rig.x.read_flags[0].is_cancelled()
+    finish(mut rig, 0, 130)
+    assert settle_service(mut rig, mut server)? == 1 && server.exit_code() == .Some(0)
+    assert sent(rig.x)? == ["1 ok", "2 ok", "\"stop\" ok"]
+}
+
+@tag("native")
+test "an exit or the end of input waits for reads without a shutdown" {
+    for exits in [true, false] {
+        let server = read_server()?
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        assert accepted(rig.x, hover_body("1"))
+        if exits { assert accepted(rig.x, EXIT) } else { rig.x.end_input() }
+        assert settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+        assert next_job(rig.x) is .Idle && server.exit_code().is_none()
+        finish(mut rig, 0)
+        assert advance(rig.x, mut server, mut rig.held)? is .Done && sent(rig.x)? == ["1 ok"]
+        assert server.exit_code() == (if exits { .Some(1) } else { .None })
+    }
+}
+
+@tag("native")
+test "an expired deadline settles stubborn reads and lets shutdown answer" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2", "3", "4"] {
+        assert accepted(rig.x, hover_body(id))
+        let _ = settle_service(mut rig, mut server)?
+        let _ = begin(mut rig)
+    }
+    assert rig.held.is_some() && offer_at(rig.x, incoming(STOP_NAMED), 100).is_none()
+    assert expire_at(rig.x, 105, 10) == .Some(5) && !rig.x.read_flags[1].is_cancelled()
+    assert expire_at(rig.x, 110, 10).is_none()
+    assert rig.x.read_flags[0].is_cancelled() && rig.x.read_flags[1].is_cancelled()
+    let _ = settle_service(mut rig, mut server)?
+    let replies = sent(rig.x)?
+    assert replies.len() == 5 && replies[4] == "\"stop\" ok"
+    for id in ["1", "2", "3", "4"] { assert replies.contains("$id -32800") }
+    assert rig.x.read_load().running == 2 && rig.x.read_load().waiting == 0
+    finish(mut rig, 1)
+    finish(mut rig, 0)
+    assert sent(rig.x)?.is_empty() && rig.x.read_load().snapshots == 0
+}
+
+@tag("native")
+test "workers pause behind full output and resume when it drains" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2 }, ExecutionLimits { output_messages: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2", "3"] { assert accepted(rig.x, hover_body(id)) }
+    assert settle_service(mut rig, mut server)? == 3
+    assert begin(mut rig) && begin(mut rig)
+    // Both were running before the queue filled up. One reply per worker may
+    // cross the limit, but no further read starts.
+    finish(mut rig, 0)
+    finish(mut rig, 0)
+    assert rig.x.load().output_messages == 2 && !begin(mut rig)
+    while rig.x.reads.try_recv().is_ok() { }
+    assert (rig.x.next_output() ?? []).len() == 2 && rig.x.reads.try_recv().is_ok()
+    // Taken by the writer, but not written yet.
+    assert !begin(mut rig)
+    rig.x.traffic.with { mut t => { t.writing = 0; t.writing_bytes = 0 } }
+    assert begin(mut rig)
+    finish(mut rig, 0)
+    assert sent(rig.x)? == ["3 ok"]
+}
+
+@tag("native")
+test "an abort releases waiting reads and stops the workers" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 })
+    defer close_rig(move rig)
+    for id in ["1", "2", "3"] {
+        assert accepted(rig.x, hover_body(id))
+        let _ = settle_service(mut rig, mut server)?
+        let _ = begin(mut rig)
+    }
+    assert rig.held.is_some()
+    rig.x.abort()
+    assert rig.x.read_flags[0].is_cancelled() && rig.x.read_load().waiting == 0
+    // An idle worker would block here instead of returning.
+    rig.x.run_reads(text_reads)
+    assert settle_service(mut rig, mut server)? == 1 && next_job(rig.x) is .Done
+    finish(mut rig, 0)
+    assert rig.x.load().output_messages == 0 && rig.x.read_load().snapshots == 0
+}
+
+@tag("native")
+test "a worker without the registered provider still answers" {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, hover_body("1")) && accepted(rig.x, OUTLINE_READ)
+    assert settle_service(mut rig, mut server)? == 2
+    while begin(mut rig) { finish(mut rig, 0, 0, Reads {}) }
+    assert sent(rig.x)? == ["1 -32603", "\"outline\" -32603"]
+}
+
+@tag("native")
+test "read limits are clamped to a usable size" {
+    for (wanted, workers) in [(0u64, 1u64), (5, 5), (std.u64.MAX, 64)] {
+        let x = Execution.with_reads(ExecutionLimits {}, ReadLimits { workers: wanted, waiting: 0 })
+        defer Execution.close(move x)
+        assert x.read_workers() == workers
+        assert (x.traffic.with { mut t => t.reads.limits.waiting }) == 1
+    }
+    let plain = Execution.new(ExecutionLimits {})
+    defer Execution.close(move plain)
+    assert plain.read_workers() == 0
+    // A thread too many finds no place and stops with the others.
+    plain.abort()
+    plain.run_reads(text_reads)
+}
+
+// Every document state and request that decides which reply is sent.
+priv fn awkward_requests() -> Vec<str> {
+    let hover = hover_body("7")
+    let point = r#"{"line":0,"character":0}"#
+    [
+        hover.clone(), OUTLINE_READ, hover.replace("untitled:a", "untitled:missing"), hover.replace("untitled:a", " ")
+        OUTLINE_READ.replace("untitled:a", ""), OUTLINE_READ.replace("untitled:a", "untitled:missing")
+        hover.replace(point, r#"{"line":9,"character":0}"#), hover.replace(point, r#"{"line":0,"character":1}"#)
+        hover.replace(point, r#"{"line":0,"character":99}"#), hover.replace(point, r#"{"line":-1,"character":0}"#)
+        hover.replace(point, r#"{"line":4294967296,"character":0}"#), hover.replace(point, "null")
+        hover.replace(r#""position":"#, r#""position":{"line":0,"character":0},"position":"#)
+        hover.replace(r#""uri":"#, r#""u\u0072i":"x","uri":"#), hover.replace(r#""params""#, r#""other""#)
+        hover.replace(r#""id":7"#, r#""id":1.5"#), hover.replace(r#""id":7"#, r#""id":null"#)
+        hover.replace(r#""id":7,"#, ""), hover.replace(r#""id":7"#, r#""id":4294967296"#)
+        hover.replace(r#""params":{"#, r#""params":{"workDoneToken":"w","#), hover.replace("2.0", "1.0")
+        hover.replace("untitled:a", "\\ud800"), OUTLINE_READ.replace(r#"{"textDocument""#, r#"[{"textDocument""#)
+    ]
+}
+
+priv fn replies_to(mut rig: Rig, mut server: Server<Probe>, body: str) -> Vec<str> fails { ProtocolError } {
+    let _ = accepted(rig.x, body)
+    let _ = settle_service(mut rig, mut server)?
+    while begin(mut rig) { finish(mut rig, 0, 0, rich_reads()) }
+    bodies(rig.x)
+}
+
+// Move each session through the same phases and compare every reply.
+@tag("native")
+test "workers, inline reads and ordinary handlers send identical replies" {
+    let caps = r#"{"textDocument":{"hover":{"contentFormat":["markdown"]},"documentSymbol":{"hierarchicalDocumentSymbolSupport":true}}}"#
+    for offered in ["{}", caps] {
+        let handlers = Handlers<Probe> {
+            hover: .Some({ mut _s, ctx, at, mut _client => rich_hover(ReadContext { document: ctx.document }, at) })
+            document_symbols: .Some({ mut _s, ctx, mut _client => text_symbols(ReadContext { document: ctx.document }) })
+        }
+        let ordinary = Server.new(move Probe {}, move handlers)
+        let inline = Server.new(move Probe {}, move Handlers<Probe> {})
+        inline.register_reads(rich_reads)?
+        let pooled = Server.new(move Probe {}, move Handlers<Probe> {})
+        pooled.register_reads(rich_reads)?
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        let script = awkward_requests()
+        script.push(START.replace("{}", offered))
+        for body in awkward_requests() { script.push(body.clone()) }
+        script.push(READY.clone())
+        for text in ["one", "🔬 two", "bad range", "", "error"] {
+            let open = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"TEXT"}}}"#
+            script.push(open.replace("TEXT", text))
+            for body in awkward_requests() { script.push(body.clone()) }
+            script.push(r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"untitled:a"}}}"#)
+        }
+        // A lost edit leaves the document waiting for a full update.
+        script.push(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"x"}}}"#)
+        script.push(change_body(2, "y").replace(r#"{"text":"y"}"#, "7"))
+        for body in awkward_requests() { script.push(body.clone()) }
+        script.push(STOP_NAMED.clone())
+        for body in awkward_requests() { script.push(body.clone()) }
+        let answered: u64 = 0
+        for body in script {
+            let want = [bytes.to_str() ?? "" for bytes in ordinary.handle(body)?]
+            let direct = [bytes.to_str() ?? "" for bytes in inline.handle(body)?]
+            assert direct == want
+            assert replies_to(mut rig, mut pooled, body)? == want
+            answered += want.len()
+        }
+        assert answered > 150 && rig.x.read_load().snapshots == 0
+    }
+}
+
+priv fn rich_hover(ctx: ReadContext, at: Position) -> Answer<Hover> {
+    let text = ctx.document.text()
+    if text == "error" { return Answer.error_with_data(-32001, "No index", "retry") }
+    let end = if text == "bad range" { 99u64 } else { 0u64 }
+    let range = Range { start: at, end: Position { line: at.line, character: at.character + end } }
+    .Value(Hover { text: text.to_owned(), markdown: .Some("**${text}**"), range: .Some(range) })
+}
+
+priv fn rich_reads() -> Reads { Reads { hover: .Some(rich_hover), document_symbols: .Some(text_symbols) } }
+
+// Compare against a small independent account of who owes which reply. Ids
+// repeat on purpose, so every reply also has to come from the right read.
+@tag("native", "interleaving")
+test "random interleavings answer each admitted read exactly once" (seed: u64, mut t: std.Tape) {
+    let server = read_server()?
+    let rig = new_rig(ReadLimits { workers: 2, waiting: 2 })
+    defer close_rig(move rig)
+    let ids = ["1", "\"1\"", "2"]
+    // Outstanding reads in arrival order as (id, text), then those on workers.
+    let queued: Vec<(str, str)> = []
+    let running: Vec<Option<(str, str)>> = []
+    let version: u64 = 1
+    let text = "one"
+    let want: Vec<str> = []
+    let got: Vec<str> = []
+    for _ in 0..80 {
+        let id = ids[t.pick(3)]
+        match t.pick(7) {
+            0 | 1 => {
+                assert accepted(rig.x, hover_body(id))
+                queued.push((id.clone(), text.clone()))
+            },
+            2 => {
+                version += 1
+                text = "v$version"
+                assert accepted(rig.x, change_body(version, text))
+            },
+            3 => {
+                assert accepted(rig.x, cancel_body(id))
+                for i in 0..running.len() {
+                    let hit = if running[i] is .Some(read) { read.0 == id } else { false }
+                    if hit { running[i] = .None; want.push("$id cancelled") }
+                }
+                let i: u64 = 0
+                while i < queued.len() {
+                    if queued[i].0 == id { let _ = queued.remove(i)?; want.push("$id cancelled") } else { i += 1 }
+                }
+            },
+            4 => { let _ = settle_service(mut rig, mut server)? },
+            5 => if begin(mut rig) { running.push(.Some(queued.remove(0)?)) },
+            _ => if !running.is_empty() {
+                let i = t.pick(running.len())
+                finish(mut rig, i)
+                if running.remove(i)? is .Some(read) { want.push("${read.0} ${read.1}") }
+            },
+        }
+        let load = rig.x.read_load()
+        assert load.running == running.len() && load.running <= 2 && load.waiting <= 2
+        assert load.snapshots <= load.running + load.waiting
+    }
+    // Drain in order and check that nothing is left over.
+    while !running.is_empty() {
+        finish(mut rig, 0)
+        if running.remove(0)? is .Some(read) { want.push("${read.0} ${read.1}") }
+    }
+    loop {
+        let _ = settle_service(mut rig, mut server)?
+        if !begin(mut rig) { break }
+        finish(mut rig, 0)
+        let read = queued.remove(0)?
+        want.push("${read.0} ${read.1}")
+    }
+    assert queued.is_empty() && rig.held.is_none()
+    assert rig.x.read_load() == ReadLoad { waiting: 0, running: 0, snapshots: 0, snapshot_bytes: 0 }
+    for body in bodies(rig.x) {
+        let message = std.json.Cursor.new(body)
+        if message.get_field("method")?.is_some() { continue }
+        let id = std.text.from_utf8_slice(message.field("id")?.raw()?) ?? ""
+        got.push(if message.get_field("error")?.is_some() { "$id cancelled" } else {
+            "$id ${message.field("result")?.field("contents")?.field("value")?.as_str()?}"
+        })
+    }
+    assert got == want
+}

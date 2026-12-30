@@ -25,12 +25,42 @@ priv const STREAM: std.sys.Token = std.sys.Token { raw: 1 }
 pub fn serve_stdio<S: std.Storable>(mut server: heme.Server<S>, options: Options) -> u8
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
     fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
-    let execution = heme.Execution.new(options.limits)
+    serve(heme.Execution.new(options.limits), mut server, 0, no_reads, options)?
+}
+
+pub struct ParallelOptions {
+    pub base: Options = Options {}
+    pub reads: heme.ReadLimits = heme.ReadLimits {}
+}
+
+/// Like serve_stdio, but compute the providers returned by reads on worker
+/// threads. Every other callback still runs on the calling thread, one at a
+/// time. Pass a named function and do not call Server.register_reads yourself.
+///
+/// A read answers for the document as it was when its turn came, and may
+/// finish after later messages. One that never returns keeps its worker and
+/// keeps this function from returning.
+pub fn serve_parallel<S: std.Storable>(mut server: heme.Server<S>, reads: fn() -> heme.Reads,
+    options: ParallelOptions) -> u8
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    fails { heme.ReadsError, std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    server.register_reads(reads)?
+    let execution = heme.Execution.with_reads(options.base.limits, options.reads)
+    let workers = execution.read_workers()
+    serve(move execution, mut server, workers, reads, options.base)?
+}
+
+priv fn no_reads() -> heme.Reads { heme.Reads {} }
+
+priv fn serve<S: std.Storable>(move execution: heme.Execution, mut server: heme.Server<S>, workers: u64,
+    reads: fn() -> heme.Reads, options: Options) -> u8
+    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
     defer heme.Execution.close(move execution)
     let (ran, input, output) = scope {
         let reader = fork { read_input(execution, options) }
         let writer = fork { write_output(execution, options) }
-        let code = try execution.run(mut server)
+        let code = try run_with_readers(execution, mut server, workers, reads)
         // Everything the service sent is delivered or timed out first.
         let written = writer.join_ok()
         // Then wake a reader still blocked on the open input stream.
@@ -46,4 +76,18 @@ pub fn serve_stdio<S: std.Storable>(mut server: heme.Server<S>, options: Options
         }
     }
     code
+}
+
+// One nested scope per worker. Blood 0.0.26 checks a loop of forks beside a
+// generic mut server but refuses to build it.
+priv fn run_with_readers<S: std.Storable>(execution: heme.Execution, mut server: heme.Server<S>, workers: u64,
+    reads: fn() -> heme.Reads) -> u8 needs { std.tasks.Tasks } fails { heme.ProtocolError } {
+    if workers == 0 { return execution.run(mut server)? }
+    let result = scope {
+        let worker = fork { execution.run_reads(reads) }
+        let code = try run_with_readers(execution, mut server, workers - 1, reads)
+        worker.join_ok()
+        code
+    }
+    result?
 }

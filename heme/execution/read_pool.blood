@@ -1,0 +1,290 @@
+namespace heme
+
+/// Bounds on reads that run beside the service.
+@derive(Copy)
+pub struct ReadLimits {
+    /// Reads computed at once, from 1 to 64. A cancelled read keeps its place
+    /// until the provider returns.
+    pub workers: u64 = 4
+    /// Reads waiting for a worker.
+    pub waiting: u64 = 64
+    /// Text and line indexes held for waiting and running reads. Reads of the
+    /// same revision share one copy. One larger document may enter alone.
+    pub snapshot_bytes: u64 = 67108864
+}
+
+/// A consistent view of the reads beside the service, for metrics and tests.
+@derive(Copy, Eq, Show)
+pub struct ReadLoad {
+    pub waiting: u64
+    pub running: u64
+    pub snapshots: u64
+    pub snapshot_bytes: u64
+}
+
+priv const MAX_READ_WORKERS: u64 = 64
+
+priv struct ReadJob {
+    id: jsonrpc.Id
+    call: ReadCall
+    revision: u64
+    markdown: bool
+    prefs: Presentation
+}
+
+// A worker holds the slot until its provider returns. The id leaves earlier
+// if a cancellation answers it, so the late result has no request to answer.
+priv struct ReadSlot { busy: bool = false, id: Option<jsonrpc.Id> = .None, revision: u64 = 0 }
+
+// Lives exactly as long as a waiting or running read needs it.
+priv linear struct Snapshot { revision: u64, bytes: u64, readers: u64, document: Shared<Document> }
+
+// Part of Traffic. Every field is protected by the traffic lock.
+priv linear struct ReadPool {
+    limits: ReadLimits
+    waiting: Vec<ReadJob> = []
+    slots: Vec<ReadSlot> = []
+    snapshots: Vec<Snapshot>
+}
+
+// No slots means that every request runs on the service thread.
+priv fn new_read_pool(limits: Option<ReadLimits>) -> ReadPool {
+    let .Some(wanted) = limits else {
+        return ReadPool { limits: ReadLimits {}, snapshots: Vec.new_linear<Snapshot>() }
+    }
+    let bounded = ReadLimits {
+        workers: std.num.clamp(wanted.workers, 1, MAX_READ_WORKERS)
+        waiting: std.num.max(wanted.waiting, 1)
+        snapshot_bytes: wanted.snapshot_bytes
+    }
+    let slots: Vec<ReadSlot> = []
+    for _ in 0..bounded.workers { slots.push(ReadSlot {}) }
+    ReadPool { limits: bounded, slots: move slots, snapshots: Vec.new_linear<Snapshot>() }
+}
+
+priv fn release_snapshot(move snapshot: Snapshot) {
+    let Snapshot { document, .. } = move snapshot
+    Shared.release(move document)
+}
+
+priv fn close_read_pool(move pool: ReadPool) {
+    let ReadPool { snapshots, .. } = move pool
+    Vec.drain_with(move snapshots) { move snapshot => release_snapshot(move snapshot) }
+}
+
+priv fn ReadPool.running(pool: ReadPool) -> u64 {
+    let count: u64 = 0
+    for slot in pool.slots { if slot.busy { count += 1 } }
+    count
+}
+
+priv fn ReadPool.held_bytes(pool: ReadPool) -> u64 {
+    let total: u64 = 0
+    for snapshot in pool.snapshots { total += snapshot.bytes }
+    total
+}
+
+// The length if no read holds this revision.
+priv fn ReadPool.find(pool: ReadPool, revision: u64) -> u64 {
+    let i: u64 = 0
+    while i < pool.snapshots.len() && pool.snapshots[i].revision != revision { i += 1 }
+    i
+}
+
+priv fn ReadPool.has_room(pool: ReadPool, revision: u64, bytes: u64) -> bool {
+    if pool.waiting.len() >= pool.limits.waiting { return false }
+    if pool.snapshots.is_empty() || pool.find(revision) < pool.snapshots.len() { return true }
+    let held = pool.held_bytes()
+    held <= pool.limits.snapshot_bytes && bytes <= pool.limits.snapshot_bytes - held
+}
+
+// One reader of this revision is done. The last one frees the snapshot.
+priv fn ReadPool.release(mut pool: ReadPool, revision: u64) {
+    let i = pool.find(revision)
+    pool.snapshots[i].readers -= 1
+    if pool.snapshots[i].readers > 0 { return }
+    let last = pool.snapshots.try_remove(i)
+    if move last is .Some(snapshot) { release_snapshot(move snapshot) }
+}
+
+// True once every admitted read has its reply. A provider that ignored its
+// cancellation may still be running.
+priv fn ReadPool.settled(pool: ReadPool) -> bool {
+    if !pool.waiting.is_empty() { return false }
+    for slot in pool.slots { if slot.id.is_some() { return false } }
+    true
+}
+
+priv fn read_outstanding(pool: ReadPool, target: jsonrpc.Id) -> bool {
+    for slot in pool.slots { if same_id(slot.id, target) { return true } }
+    for job in pool.waiting { if job.id == target { return true } }
+    false
+}
+
+// The part of settle that covers reads. Waiting ones free their space now.
+priv fn settle_reads(mut t: Traffic, flags: Vec<Cancellation>, target: Option<jsonrpc.Id>) {
+    for i in 0..t.reads.slots.len() {
+        let hit = if target is .Some(id) { same_id(t.reads.slots[i].id, id) } else { t.reads.slots[i].busy }
+        if !hit { continue }
+        let owner = std.mem.take(mut t.reads.slots[i].id)
+        if owner is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
+        flags[i].cancel()
+    }
+    let i: u64 = 0
+    while i < t.reads.waiting.len() {
+        let hit = if target is .Some(id) { t.reads.waiting[i].id == id } else { true }
+        if !hit { i += 1; continue }
+        if (try t.reads.waiting.remove(i)) is .Ok(job) {
+            t.reads.release(job.revision)
+            queue_output(mut t, cancelled_reply(job.id))
+        }
+    }
+}
+
+// Shutdown and the end of the connection come after the replies to every
+// earlier read, as they would on one thread.
+priv fn waits_for_reads(t: Traffic) -> bool {
+    if t.reads.settled() { return false }
+    if t.queue.is_empty() { return true }
+    if t.queue[0].work is .Message(.Notification(note)) { return note.method == "exit" }
+    starts_shutdown(t.queue[0].work)
+}
+
+/// How many threads should call run_reads. Zero without read limits.
+pub fn Execution.read_workers(execution: Execution) -> u64 { execution.read_flags.len() }
+
+pub fn Execution.read_load(execution: Execution) -> ReadLoad {
+    execution.traffic.with { mut t => ReadLoad {
+        waiting: t.reads.waiting.len(), running: t.reads.running()
+        snapshots: t.reads.snapshots.len(), snapshot_bytes: t.reads.held_bytes()
+    } }
+}
+
+priv fn snapshot_size(doc: Document) -> u64 {
+    doc.text.len() + doc.uri.len() + doc.language_id.len() + 8 * doc.starts.len()
+}
+
+@derive(Copy)
+priv enum ReadRoute { Ordinary, Handled, Full }
+
+priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>> } }
+
+// Pass a request from the service thread to the workers. The copy happens
+// outside the lock. Only this thread adds reads, so the room cannot shrink.
+priv fn route_read<S: std.Storable>(execution: Execution, server: Server<S>, job: Job) -> ReadRoute {
+    if execution.read_flags.is_empty() || !(server.phase is .Ready) { return .Ordinary }
+    let .Message(.Request(req)) = job.work else { return .Ordinary }
+    if !valid_id(req.id) { return .Ordinary }
+    let .Some(method) = read_method(server.reads, req.method) else { return .Ordinary }
+    // The ordinary path repeats this check and sends the rejection.
+    let unused = std.bytes.Bytes.new()
+    let .Ok(.Some(plan)) = try plan_read(server.documents, method, req, mut unused) else { return .Ordinary }
+    let doc = plan.document
+    let bytes = snapshot_size(doc)
+    let room: ReadRoom = execution.traffic.with { mut t => {
+        // A cancellation or an abort already settled the request.
+        if t.closed || t.running.is_none() { t.busy = false; return ReadRoom.Gone }
+        if !t.reads.has_room(doc.revision, bytes) { return ReadRoom.Full }
+        let i = t.reads.find(doc.revision)
+        ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
+    } }
+    match move room {
+        .Gone => .Handled,
+        .Full => .Full,
+        .Ready(shared) => {
+            let document: Shared<Document> = match move shared {
+                .Some(held) => move held,
+                .None => Shared.new(doc.to_owned()),
+            }
+            let next = ReadJob {
+                id: req.id.clone(), call: plan.call, revision: doc.revision
+                markdown: server.markdown, prefs: server.presentation
+            }
+            submit_read(execution, move next, move document, bytes)
+            .Handled
+        },
+    }
+}
+
+// Ownership of the reply moves from running to the pool in one step.
+priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shared<Document>, bytes: u64) {
+    execution.traffic.with { mut t => {
+        let owned = !t.closed && t.running.is_some()
+        t.busy = false
+        t.running = .None
+        if !owned { return }
+        let i = t.reads.find(job.revision)
+        if i < t.reads.snapshots.len() {
+            t.reads.snapshots[i].readers += 1
+        } else {
+            t.reads.snapshots.push(Snapshot { revision: job.revision, bytes, readers: 1, document: document.share() })
+        }
+        t.reads.waiting.push(move job)
+    } }
+    Shared.release(move document)
+    wake(execution.reads)
+}
+
+priv enum ReadStep { Run { slot: u64, job: ReadJob, document: Shared<Document> }, Idle, Done }
+
+priv fn take_read(execution: Execution) -> ReadStep {
+    let (step, more): (ReadStep, bool) = execution.traffic.with { mut t => {
+        if t.closed { return (ReadStep.Done, true) }
+        // Do not compute an answer while there is nowhere to put it.
+        if output_full(t) { return (ReadStep.Idle, false) }
+        let slot: u64 = 0
+        while slot < t.reads.slots.len() && t.reads.slots[slot].busy { slot += 1 }
+        if slot == t.reads.slots.len() { return (ReadStep.Idle, false) }
+        let .Ok(job) = try t.reads.waiting.remove(0) else { return (ReadStep.Idle, false) }
+        let document = t.reads.snapshots[t.reads.find(job.revision)].document.share()
+        t.reads.slots[slot] = ReadSlot { busy: true, id: .Some(job.id.clone()), revision: job.revision }
+        reset_flag(execution.read_flags[slot], t.expired)
+        (ReadStep.Run { slot, job: move job, document: move document }, !t.reads.waiting.is_empty())
+    } }
+    // One signal can stand for several reads, so pass it on.
+    if more { wake(execution.reads) }
+    if step is .Run { .. } { wake(execution.work) }
+    move step
+}
+
+priv fn compute_read(execution: Execution, table: Reads, slot: u64, job: ReadJob, document: Shared<Document>)
+    -> std.bytes.Bytes from {} {
+    let runtime = callback_runtime(execution.read_flags[slot], .None)
+    let out = std.bytes.Bytes.new()
+    document.with { doc => {
+        let ctx = ReadContext { document: doc, runtime: .Some(runtime) }
+        answer_read(table, job.call, job.id, ctx, job.markdown, job.prefs, mut out)
+    } }
+    out
+}
+
+// Claim the reply under the same lock as a cancellation, then free the slot.
+// The caller's own share of the document keeps a large free out of the lock.
+priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Document>, move out: std.bytes.Bytes,
+    now: u64) {
+    execution.traffic.with { mut t => {
+        let done = std.mem.replace(mut t.reads.slots[slot], ReadSlot {})
+        t.reads.release(done.revision)
+        if t.stopping.is_some() && !t.expired { t.stopping = .Some(now) }
+        if done.id.is_some() && !t.closed { queue_output(mut t, move out) }
+    } }
+    Shared.release(move document)
+    wake(execution.output)
+    wake(execution.work)
+}
+
+/// Compute reads until the connection ends. Call this from read_workers()
+/// threads, with the function given to Server.register_reads.
+pub fn Execution.run_reads(execution: Execution, reads: fn() -> Reads) {
+    let table = reads()
+    loop {
+        match take_read(execution) {
+            .Done => return,
+            .Idle => if (try execution.reads.recv()).is_err() { return },
+            .Run { slot, job, document } => {
+                let out = compute_read(execution, table, slot, job, document)
+                finish_read(execution, slot, move document, move out, std.perf.now_ns())
+            },
+        }
+    }
+}

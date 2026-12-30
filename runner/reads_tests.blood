@@ -1,0 +1,127 @@
+namespace heme_concurrent
+
+// Real workers over an in-memory transport. The hover text proves that each
+// read saw the edit before it and none after it.
+priv fn version_hover(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    // Long enough for cancellations to land before, during and after a read.
+    for _ in 0..200 { if ctx.is_cancelled() { return .Empty } }
+    .Value(heme.Hover { text: ctx.document.text().to_owned() })
+}
+
+priv fn version_reads() -> heme.Reads { heme.Reads { hover: .Some(version_hover) } }
+
+priv fn hover_request(id: str) -> str {
+    r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#
+        .replace("ID", id)
+}
+
+priv fn deliver_start(execution: heme.Execution) {
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":0,"text":"v0"}}}"#)
+}
+
+priv fn feed_reads(execution: heme.Execution, count: u64) {
+    deliver_start(execution)
+    for i in 0..count {
+        if i % 2 == 1 {
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":"vVER"}]}}"#
+                .replace("VER", "$i"))
+        }
+        deliver(execution, hover_request("$i"))
+        if i % 3 != 0 {
+            let target = i - i % 3
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$target"))
+        }
+    }
+    deliver(execution, r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#)
+    deliver(execution, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "parallel reads racing with edits answer every request once from the right revision" {
+    let count: u64 = 3000
+    provide { std.tasks.PoolTasks } {
+        let limits = heme.ExecutionLimits { messages: 4, output_messages: 3 }
+        let reads = heme.ReadLimits { workers: 4, waiting: 3, snapshot_bytes: 200 }
+        let execution = heme.Execution.with_reads(limits, reads)
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.new(move Counter {}, move heme.Handlers<Counter> {})
+        server.register_reads(version_reads)?
+        let messages = scope {
+            let output = fork { collect(execution) }
+            let input = fork { feed_reads(execution, count) }
+            let code = run_with_readers(execution, mut server, 4, version_reads) ?? 9u8
+            assert code == 0
+            input.join_ok()
+            output.join_ok()
+        }
+        assert messages.len() == count + 2
+        // Every read is settled before shutdown answers.
+        assert std.json.Cursor.new(messages[count + 1]).field("id")?.as_i64()? == -2
+        let answers = Vec.filled(count, 0u64)
+        for text in messages {
+            let message = std.json.Cursor.new(text)
+            let id = message.field("id")?.as_i64()?
+            if id < 0 { continue }
+            let n = id.to_u64()
+            answers[n] += 1
+            if message.get_field("error")? is .Some(error) {
+                assert error.field("code")?.as_i64()? == -32800 && n % 3 == 0
+            } else {
+                let latest = if n % 2 == 1 { n } else if n == 0 { 0u64 } else { n - 1 }
+                let value = message.field("result")?.field("contents")?.field("value")?.as_str()?
+                assert value == "v$latest"
+            }
+        }
+        for n in answers { assert n == 1 }
+        let load = execution.read_load()
+        assert load.waiting == 0 && load.running == 0 && load.snapshot_bytes == 0
+    }
+}
+
+// Four reads meet only if they really overlap. The clock stops a test that
+// would otherwise wait forever on a serial host.
+priv fn meeting_hover(ctx: heme.ReadContext, _at: heme.Position) -> heme.Answer<heme.Hover> {
+    let started = std.perf.now_ns()
+    while !ctx.is_cancelled() && std.perf.now_ns() - started < 5000000000 { }
+    .Value(heme.Hover { text: "late" })
+}
+
+priv fn meeting_reads() -> heme.Reads { heme.Reads { hover: .Some(meeting_hover) } }
+
+priv fn meet(execution: heme.Execution) -> (bool, Vec<str>) {
+    deliver_start(execution)
+    for id in 0..4 { deliver(execution, hover_request("$id")) }
+    let started = std.perf.now_ns()
+    while execution.read_load().running < 4 && std.perf.now_ns() - started < 4000000000 { }
+    let met = execution.read_load().running == 4
+    // The peer leaves without a shutdown. The deadline stops all four.
+    execution.end_input()
+    let _ = execution.expire(0)
+    (met, collect(execution))
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "four reads overlap and one deadline stops them all" {
+    provide { std.tasks.PoolTasks } {
+        let execution = heme.Execution.with_reads(heme.ExecutionLimits {}, heme.ReadLimits {})
+        defer heme.Execution.close(move execution)
+        let server = heme.Server.new(move Counter {}, move heme.Handlers<Counter> {})
+        server.register_reads(meeting_reads)?
+        let (met, messages) = scope {
+            let peer = fork { meet(execution) }
+            let code = run_with_readers(execution, mut server, execution.read_workers(), meeting_reads) ?? 9u8
+            assert code == 1
+            peer.join_ok()
+        }
+        assert met && messages.len() == 5
+        for text in messages {
+            let message = std.json.Cursor.new(text)
+            if message.field("id")?.as_i64()? < 0 { continue }
+            assert message.field("error")?.field("code")?.as_i64()? == -32800
+        }
+    }
+}

@@ -1,0 +1,150 @@
+namespace checks
+
+// Drive serve_parallel over real pipes. The fixture has three workers, room
+// for four waiting reads and a grace period of 200 ms.
+priv fn begin_reads(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    let wire = std.bytes.Bytes.new()
+    start(mut wire, "utf-16")
+    for text in ["wait", "quick", "stubborn", "large"] { open_document(mut wire, "untitled:$text", text) }
+    s.child.write_all(wire)?
+    let caps = std.json.Cursor.new(expect_reply(mut s, "\"init\"", 0)?).field("result")?.field("capabilities")?
+    expect(caps.field("hoverProvider")?.as_bool()? && caps.field("documentSymbolProvider")?.as_bool()?,
+           "Reads were not advertised")?
+}
+
+priv fn outline(mut s: Session, id: str, document: str) fails { std.sys.IoError } {
+    send(mut s, r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/documentSymbol","params":{"textDocument":{"uri":"untitled:DOC"}}}"#
+        .replace("ID", id).replace("DOC", document))?
+}
+
+priv fn replace_text(mut s: Session, document: str, version: u64, text: str) fails { std.sys.IoError } {
+    send(mut s, r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:DOC","version":VER},"contentChanges":[{"text":"TEXT"}]}}"#
+        .replace("DOC", document).replace("VER", "$version").replace("TEXT", text))?
+}
+
+priv fn expect_silence(mut s: Session, message: str) fails { Failure, std.sys.IoError } {
+    if receive(mut s, 20 * MS)? is .Some(body) { fail Failure { message: "$message: $body" } }
+}
+
+// Slow reads hold two workers. Everything else has to get past them.
+priv fn overtake(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    request(mut s, "1", "wait")?
+    request(mut s, "\"1\"", "wait")?
+    request(mut s, "2", "quick")?
+    expect(expect_reply(mut s, "2", 0)?.contains("quick"), "Wrong text")?
+    for version in 2..50 {
+        replace_text(mut s, "quick", version, "text $version")?
+        request(mut s, "$version", "quick")?
+        outline(mut s, "\"$version\"", "quick")?
+        // The third worker takes them in order.
+        for id in ["$version", "\"$version\""] {
+            expect(expect_reply(mut s, id, 0)?.contains("text $version\""), "Read a stale snapshot")?
+        }
+    }
+    request(mut s, "3", "missing")?
+    let _ = expect_reply(mut s, "3", 0)?
+    send(mut s, r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:quick"}}}"#)?
+    let _ = expect_reply(mut s, "4", -32602)?
+    cancel(mut s, "1")?
+    let _ = expect_reply(mut s, "1", -32800)?
+    request(mut s, "1", "quick")?
+    let _ = expect_reply(mut s, "1", 0)?
+    expect_silence(mut s, "A cancelled read answered")?
+    cancel(mut s, "\"1\"")?
+    let _ = expect_reply(mut s, "\"1\"", -32800)?
+}
+
+// Reads that ignore their flag fill every worker. Clients do not wait, and a
+// new request with an old id gets only its own answer.
+priv fn ignore_flags(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    for id in ["1", "2", "3"] { request(mut s, id, "stubborn")? }
+    expect_silence(mut s, "A stubborn read returned early")?
+    let start = std.perf.now_ns()
+    for id in ["1", "2", "3"] {
+        cancel(mut s, id)?
+        let _ = expect_reply(mut s, id, -32800)?
+    }
+    request(mut s, "1", "quick")?
+    request(mut s, "4", "quick")?
+    cancel(mut s, "4")?
+    let _ = expect_reply(mut s, "4", -32800)?
+    expect(std.perf.now_ns() - start < 500 * MS, "A cancellation waited for a stubborn read")?
+    expect(expect_reply(mut s, "1", 0)?.contains("quick"), "A late result answered a reused id")?
+    expect_silence(mut s, "A stubborn read answered")?
+}
+
+// Three running, four waiting and one held by the service thread. The edit
+// behind it must not run early, and lifecycle replies come last.
+priv fn crowd(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    for id in 1..8 { request(mut s, "$id", "wait")? }
+    request(mut s, "8", "quick")?
+    replace_text(mut s, "quick", 2, "edited")?
+    request(mut s, "9", "quick")?
+    expect_silence(mut s, "A read ran without a worker")?
+    // Waiting reads leave at once and make room for the rest.
+    for id in ["7", "6", "5", "4"] {
+        cancel(mut s, id)?
+        let _ = expect_reply(mut s, id, -32800)?
+    }
+    expect_silence(mut s, "A read ran without a worker")?
+    cancel(mut s, "2")?
+    let _ = expect_reply(mut s, "2", -32800)?
+    expect(expect_reply(mut s, "8", 0)?.contains("quick"), "An edit overtook an earlier read")?
+    expect(expect_reply(mut s, "9", 0)?.contains("edited"), "A read overtook an earlier edit")?
+    send(mut s, r#"{"jsonrpc":"2.0","id":"stop","method":"shutdown"}"#)?
+    for id in ["1", "3"] { let _ = expect_reply(mut s, id, -32800)? }
+    let _ = expect_reply(mut s, "\"stop\"", 0)?
+    send(mut s, r#"{"jsonrpc":"2.0","method":"exit"}"#)?
+    expect_exit(mut s, 0, 2000 * MS)?
+}
+
+// Large replies from several workers arrive whole at a slow client.
+priv fn large_replies(mut s: Session) fails { Failure, std.sys.IoError, std.json.Bad } {
+    for id in 0..12 { request(mut s, "$id", "large")? }
+    let pause = std.perf.now_ns()
+    while std.perf.now_ns() - pause < 100 * MS { }
+    let seen = Vec.filled(12, false)
+    for _ in 0..12 {
+        let .Some(body) = receive(mut s, LIMIT)? else { fail Failure { message: "Missing large reply" } }
+        let id = std.json.Cursor.new(body).field("id")?.as_u64()?
+        expect(body.len() > 1048576 && !seen[id], "Reply $id was cut short or sent twice")?
+        seen[id] = true
+    }
+}
+
+@derive(Copy, Show)
+priv enum ReadScenario { Overtake, IgnoreFlags, Crowd, LargeReplies, EndOfInput, Exit, BadFrame }
+
+priv fn play_reads(mut s: Session, scenario: ReadScenario) needs { std.sys.Process }
+    fails { Failure, std.sys.IoError, std.json.Bad } {
+    let trailer = std.bytes.Bytes.new()
+    match scenario {
+        .Overtake => overtake(mut s)?,
+        .IgnoreFlags => ignore_flags(mut s)?,
+        .Crowd => crowd(mut s)?,
+        .LargeReplies => large_replies(mut s)?,
+        .EndOfInput => disconnect(mut s, trailer, 1)?,
+        .Exit => {
+            append(mut trailer, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+            disconnect(mut s, trailer, 1)?
+        },
+        .BadFrame => {
+            trailer.push_str("Content-Length: nope\r\n\r\n")
+            disconnect(mut s, trailer, 5)?
+        },
+    }
+}
+
+priv fn parallel(binary: str) needs { std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.json.Bad } {
+    for scenario in [ReadScenario.Overtake, .IgnoreFlags, .Crowd, .LargeReplies, .EndOfInput, .Exit, .BadFrame] {
+        let s = Session { child: spawn(binary)? }
+        try { begin_reads(mut s)?; play_reads(mut s, scenario)? } catch {
+            Failure { message } => { finish_session(move s); fail Failure { message: "$scenario: $message" } },
+            err => { finish_session(move s); fail err },
+        }
+        finish_session(move s)
+    }
+    stalled_output(binary)?
+    // The fixture echoes documents, so every edit can be compared.
+    edits(binary, true, 1209, 4, 150)?
+}

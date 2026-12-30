@@ -54,6 +54,8 @@ verify_protocol() {
     ./heme-checks edits ./notes-lsp
     blood build --frozen --release cancellation_fixture.main -o cancellation-fixture
     blood build --frozen --release cancellation_fixture.mirror.main -o cancellation-mirror
+    blood build --frozen --release cancellation_fixture.parallel.main -o parallel-fixture
+    ./heme-checks parallel ./parallel-fixture
     ./heme-checks cancellation ./cancellation-fixture
     ./heme-checks mirror ./cancellation-mirror
     scripts/test-consumer.sh

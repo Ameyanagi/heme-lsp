@@ -26,11 +26,11 @@ pub struct ExecutionLoad {
 // The arrival time orders input against the time limits on editor requests.
 priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0 }
 
-// Everything the three threads share. A request is outstanding while it is
-// queued or named by running. Under the lock it leaves that state exactly
-// once, through a cancellation or a completion, and that side owns its reply.
-// A reused id is therefore a new request, never the one already answered.
-priv struct Traffic {
+// Everything the threads share. A request is outstanding while it is queued,
+// named by running or held by reads. Under the lock it leaves that state
+// exactly once, through a cancellation or a completion, and that side owns its
+// reply. A reused id is therefore a new request, never the one already answered.
+priv linear struct Traffic {
     limits: ExecutionLimits
     queue: Vec<Job> = []
     bytes: u64 = 0
@@ -56,6 +56,7 @@ priv struct Traffic {
     // Shutdown requests queued or running. Nothing can cancel them.
     shutdowns: u64 = 0
     expired: bool = false
+    reads: ReadPool
 }
 
 // How soon to look again when only the executor can restore a deadline.
@@ -66,7 +67,8 @@ priv enum Step { Run { job: Job }, Idle, Done }
 /// Runs one connection with cancellation, independent of any transport. Use
 /// one thread for each role. An input thread calls offer, wait_room, expire
 /// and end_input. The thread that owns the service calls run. An output
-/// thread calls next_output. The heme_concurrent package does this for stdio.
+/// thread calls next_output. With read limits, more threads call run_reads.
+/// The heme_concurrent package does this for stdio.
 pub struct Execution {
     priv traffic: std.sync.Mutex<Traffic>
     priv current: Cancellation
@@ -76,9 +78,20 @@ pub struct Execution {
     priv input_room: std.sync.Channel<()>
     priv output_room: std.sync.Channel<()>
     priv output: std.sync.Channel<()>
+    priv reads: std.sync.Channel<()>
+    // One flag for each place in ReadPool.slots.
+    priv read_flags: Vec<Cancellation>
 }
 
-pub fn Execution.new(limits: ExecutionLimits) -> Execution {
+pub fn Execution.new(limits: ExecutionLimits) -> Execution { new_execution(limits, .None) }
+
+/// Let threads in run_reads answer the reads registered on the server.
+/// Without such threads those requests would never get a reply.
+pub fn Execution.with_reads(limits: ExecutionLimits, reads: ReadLimits) -> Execution {
+    new_execution(limits, .Some(reads))
+}
+
+priv fn new_execution(limits: ExecutionLimits, reads: Option<ReadLimits>) -> Execution {
     // A zero limit would accept nothing and wait forever.
     let bounded = ExecutionLimits {
         messages: std.num.max(limits.messages, 1)
@@ -86,26 +99,33 @@ pub fn Execution.new(limits: ExecutionLimits) -> Execution {
         output_messages: std.num.max(limits.output_messages, 1)
         output_bytes: std.num.max(limits.output_bytes, 1)
     }
+    let pool = new_read_pool(reads)
+    let read_flags: Vec<Cancellation> = []
+    for _ in 0..pool.slots.len() { read_flags.push(Cancellation.new()) }
     Execution {
-        traffic: std.sync.Mutex.new(Traffic { limits: bounded })
+        traffic: std.sync.Mutex.new(Traffic { limits: bounded, reads: move pool })
         current: Cancellation.new()
         work: std.sync.Channel.new(1)
         input_room: std.sync.Channel.new(1)
         output_room: std.sync.Channel.new(1)
         output: std.sync.Channel.new(1)
+        reads: std.sync.Channel.new(1)
+        read_flags: move read_flags
     }
 }
 
-/// Release the queues after all three roles have returned.
+/// Release the queues after every role has returned.
 pub fn Execution.close(move execution: Execution) {
-    let Execution { traffic, current, work, input_room, output_room, output } = move execution
-    let _ = std.sync.Mutex.into_inner(move traffic)
+    let Execution { traffic, current, work, input_room, output_room, output, reads, .. } = move execution
+    let Traffic { reads: pool, .. } = std.sync.Mutex.into_inner(move traffic)
+    close_read_pool(move pool)
     let Cancellation { flag } = move current
     let _ = std.sync.Atomic.into_inner(move flag)
     std.sync.Channel.release(move work)
     std.sync.Channel.release(move input_room)
     std.sync.Channel.release(move output_room)
     std.sync.Channel.release(move output)
+    std.sync.Channel.release(move reads)
 }
 
 priv fn wake(channel: std.sync.Channel<()>) { let _ = channel.try_send(()) }
@@ -115,6 +135,7 @@ priv fn Execution.wake_all(execution: Execution) {
     wake(execution.input_room)
     wake(execution.output_room)
     wake(execution.output)
+    wake(execution.reads)
 }
 
 pub fn Execution.load(execution: Execution) -> ExecutionLoad {
@@ -146,13 +167,14 @@ priv fn same_id(id: Option<jsonrpc.Id>, target: jsonrpc.Id) -> bool {
 
 // Answer every outstanding request with this id, or all of them for None.
 // Queued work disappears at once. A running callback only learns of it.
-priv fn settle(mut t: Traffic, current: Cancellation, target: Option<jsonrpc.Id>) {
+priv fn settle(mut t: Traffic, execution: Execution, target: Option<jsonrpc.Id>) {
+    settle_reads(mut t, execution.read_flags, target)
     let matches = if target is .Some(id) { same_id(t.running, id) } else { t.running.is_some() }
     if matches {
         end_live_work(mut t)
         let running = std.mem.replace(mut t.running, move Option<jsonrpc.Id>.None)
         if move running is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
-        current.cancel()
+        execution.current.cancel()
     }
     let i: u64 = 0
     while i < t.queue.len() {
@@ -168,7 +190,7 @@ priv fn settle(mut t: Traffic, current: Cancellation, target: Option<jsonrpc.Id>
 priv fn is_outstanding(t: Traffic, target: jsonrpc.Id) -> bool {
     if same_id(t.running, target) { return true }
     for job in t.queue { if same_id(job.id, target) { return true } }
-    false
+    read_outstanding(t.reads, target)
 }
 
 // The only messages that still matter after the peer has left.
@@ -195,7 +217,7 @@ pub fn Execution.offer(execution: Execution, move incoming: Incoming) -> Option<
 }
 
 priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
-    let left = execution.traffic.with { mut t => admit(mut t, execution.current, move incoming, now) }
+    let left = execution.traffic.with { mut t => admit(mut t, execution, move incoming, now) }
     if left.is_none() {
         wake(execution.work)
         wake(execution.output)
@@ -203,13 +225,13 @@ priv fn offer_at(execution: Execution, move incoming: Incoming, now: u64) -> Opt
     left
 }
 
-priv fn admit(mut t: Traffic, current: Cancellation, move incoming: Incoming, now: u64) -> Option<Incoming> {
+priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now: u64) -> Option<Incoming> {
     if t.ended || t.closed || incoming.work is .Nothing { return .None }
     if incoming.work is .Cancel(target) {
         if !is_outstanding(t, target) { return .None }
         if output_full(t) { return .Some(move incoming) }
         let id = target.clone()
-        settle(mut t, current, .Some(move id))
+        settle(mut t, execution, .Some(move id))
         return .None
     }
     if t.expired && t.departed && incoming.id is .Some(id) {
@@ -282,7 +304,7 @@ priv fn expire_at(execution: Execution, now: u64, grace_ns: u64) -> Option<u64> 
         if waited < grace_ns { return (.Some(grace_ns - waited), false) }
         t.expired = true
         // Every reply here replaces one a client is already waiting for.
-        settle(mut t, execution.current, .None)
+        settle(mut t, execution, .None)
         execution.current.cancel()
         (recheck(t), true)
     } }
@@ -291,7 +313,7 @@ priv fn expire_at(execution: Execution, now: u64, grace_ns: u64) -> Option<u64> 
     left
 }
 
-/// Output can no longer be delivered. Drop the queues, tell the running
+/// Output can no longer be delivered. Drop the queues, tell every running
 /// callback, and make every role return.
 pub fn Execution.abort(execution: Execution) {
     execution.traffic.with { mut t => {
@@ -303,6 +325,7 @@ pub fn Execution.abort(execution: Execution) {
         t.queue.clear()
         t.shutdowns = 0
         t.bytes = 0
+        settle_reads(mut t, execution.read_flags, .None)
         t.output.clear()
         t.output_bytes = 0
         execution.current.cancel()
@@ -323,6 +346,7 @@ priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u
         let job = if overdue_call(t, limit, now) is .Some(id) {
             Job { work: .Overdue(id), id: .None, size: 0 }
         } else {
+            if waits_for_reads(t) { return Step.Idle }
             let .Ok(next) = try t.queue.remove(0) else { return if t.ended { Step.Done } else { Step.Idle } }
             t.bytes -= next.size
             move next
@@ -389,29 +413,54 @@ priv fn Execution.finish_output(execution: Execution) {
     execution.traffic.with { mut t => {
         t.ended = true
         t.closed = true
+        for i in 0..execution.read_flags.len() { execution.read_flags[i].cancel() }
     } }
     execution.wake_all()
 }
 
 /// Run callbacks on the calling thread, one at a time and in order, until
 /// exit or the end of input. Returns the process exit code. Only this method
-/// touches the server, so a service needs no locks.
+/// touches the server, so a service needs no locks. Registered reads go to
+/// the threads in run_reads if the execution has read limits.
 pub fn Execution.run<S: std.Storable>(execution: Execution, mut server: Server<S>) -> u8 fails { ProtocolError } {
     defer execution.finish_output()
     defer close_client(mut server.client)
+    let held: Option<Job> = .None
     loop {
         // Everything sent so far has reached the output queue.
         let now = std.perf.now_ns()
         start_limits(mut server.client, now)
         let limit = next_limit(server.client)
-        match next_job(execution, limit, now) {
-            .Done => return server.exit_code() ?? 1u8,
+        match advance(execution, mut server, mut held, limit, now)? {
+            .Ran => (),
             .Idle => if !wait_for_work(execution, limit, now) { return server.exit_code() ?? 1u8 },
-            .Run(job) => {
-                if !perform_job(execution, mut server, move job)? { return server.exit_code() ?? 1u8 }
-                if server.exit_code() is .Some(code) { return code }
-            },
+            .Done => return server.exit_code() ?? 1u8,
         }
+    }
+}
+
+@derive(Copy)
+priv enum Progress { Ran, Idle, Done }
+
+// One turn of the service thread. A read without room stays in held, and
+// everything behind it waits, so documents keep changing in order.
+priv fn advance<S: std.Storable>(execution: Execution, mut server: Server<S>, mut held: Option<Job>,
+    limit: Option<ReplyLimit> = .None, now: u64 = 0) -> Progress fails { ProtocolError } {
+    let waiting = std.mem.replace(mut held, move Option<Job>.None)
+    let job = if move waiting is .Some(old) { move old } else {
+        match next_job(execution, limit, now) {
+            .Run(next) => move next,
+            .Idle => return .Idle,
+            .Done => return .Done,
+        }
+    }
+    match route_read(execution, server, job) {
+        .Handled => .Ran,
+        .Full => { held = .Some(move job); .Idle },
+        .Ordinary => {
+            if !perform_job(execution, mut server, move job)? || server.exit_code().is_some() { return .Done }
+            .Ran
+        },
     }
 }
 
@@ -441,6 +490,7 @@ pub fn Execution.next_output(execution: Execution) -> Option<Vec<std.bytes.Bytes
         } }
         wake(execution.input_room)
         wake(execution.output_room)
+        wake(execution.reads)
         if !batch.is_empty() { return .Some(move batch) }
         if closed || (try execution.output.recv()).is_err() { return .None }
     }
