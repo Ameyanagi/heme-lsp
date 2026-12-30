@@ -154,17 +154,46 @@ priv fn finish_edit(move edit: Staged, doc: Document, version: i32) -> Option<Do
     })
 }
 
-// Preserve the unchanged prefix. Rescan the preceding line in case a lone
-// carriage return meets a newline across either side of the replacement.
-priv fn finish_splice(doc: Document, version: i32, first_line: u64, move data: std.bytes.Bytes) -> Option<Document> {
-    let keep = std.num.max(1u64, std.num.min(first_line, doc.starts.len() - 1))
-    let starts = doc.starts.slice(0, keep)
-    finish_edit(move Staged { data, starts, encoding: doc.encoding }, doc, version)
-}
-
 priv fn edit_offset(doc: Document, point: Position) -> Option<u64> {
     if point.line == doc.starts.len() && point.character == 0 { return .Some(doc.text.len()) }
     doc.offset_at(point)
+}
+
+// Splice endpoints cannot fall inside CRLF. Old line starts through the
+// first endpoint stay in place. Those strictly after the other endpoint
+// shift together. Only new separators and the two joins need inspecting.
+priv fn splice_index(doc: Document, range: Range, start: u64, end: u64, inserted: str) -> Vec<u64> {
+    let count = doc.line_count()
+    // An edit can also spell EOF as (line_count, 0).
+    let keep = std.num.min(count, range.start.line + 1)
+    let tail = std.num.min(count, range.end.line + 1)
+    let right_lf = end < doc.text.len() && doc.text.byte(end) == '\n'
+    let first_lf = if inserted.is_empty() { right_lf } else { inserted.byte(0) == '\n' }
+    if first_lf && start > 0 && doc.text.byte(start - 1) == '\r' { keep -= 1 }
+    // For a batch the span includes gaps. Reserve for their old line
+    // starts too, bounded by the size of the rendered replacement.
+    let estimate = std.num.min(tail - keep, inserted.len()) + 1
+    let starts = Vec.with_capacity<u64>(keep + (count - tail) + estimate)
+    starts.items.copy_from_slice(0, doc.starts, 0, keep)
+    let at: u64 = 0
+    while next_line_start(inserted, at) is .Some(next) {
+        // The untouched suffix already accounts for this LF.
+        if next == inserted.len() && right_lf && inserted.byte(next - 1) == '\r' { break }
+        starts.push(start + next)
+        at = next
+    }
+    let suffix = starts.len()
+    let remaining = count - tail
+    starts.reserve(remaining)
+    starts.items.copy_from_slice(suffix, doc.starts, tail, remaining)
+    let after = start + inserted.len()
+    if after != end {
+        let shifted = starts.slice_mut(suffix, suffix + remaining)
+        for offset in mut shifted {
+            offset = offset - end + after
+        }
+    }
+    starts
 }
 
 /// Return a fresh snapshot without modifying the old text.
@@ -173,11 +202,17 @@ pub fn Document.replace(doc: Document, range: Range, replacement: str, version: 
     let start = edit_offset(doc, range.start)?
     let end = if range.start == range.end { start } else { edit_offset(doc, range.end)? }
     let size = changed_size(doc.text.len(), start, end, replacement.len())?
-    let data = std.bytes.Bytes.with_capacity(size)
-    data.push_str_range(doc.text, 0, start)
-    data.push_str(replacement)
-    data.push_str_range(doc.text, end, doc.text.len() - end)
-    finish_splice(doc, version, range.start.line, move data)
+    // Both offsets are scalar boundaries. Concatenate valid slices directly
+    // so the unchanged bytes never need to be validated as UTF-8 again.
+    let builder = std.text.Builder.with_capacity(size)
+    builder.push_str_range(doc.text, 0, start)
+    builder.push_str(replacement)
+    builder.push_str_range(doc.text, end, doc.text.len() - end)
+    let text = builder.finish()
+    let starts = splice_index(doc, range, start, end, replacement)
+    .Some(Document {
+        uri: doc.uri.clone(), language_id: doc.language_id.clone(), version, text, encoding: doc.encoding, starts
+    })
 }
 
 // All entries must be structurally valid. A full snapshot supersedes the

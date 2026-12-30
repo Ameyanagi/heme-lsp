@@ -247,10 +247,13 @@ When the requested batch size is at least two, the peer also measures two single
 
 The [column benchmarks](../verification/coordinates_tests.blood) query a point and an offset near the end of a 30-byte, 5,000-byte or 1,000,000-byte line. Each line repeats ASCII, accented Latin, Japanese and an emoji. The timed loop excludes snapshot construction, transport and analysis. A separate test walks scalars across all alignments to check both conversions. The seeded test in [coordinates_tests.blood](../heme/text/coordinates_tests.blood) also compares backward scans with the lengths of individual input scalars.
 
+The [snapshot benchmarks](../verification/document_edit_tests.blood) time a single UTF-16 edit on 8 KiB and 1 MiB documents with 64-byte lines. The larger cases vary the position, byte count and line count. Each iteration starts from the same immutable snapshot. The dirty-lines case measures only the comparison of two prepared snapshots. CI stores the samples in `snapshots.json`. Two native tests limit allocations for an early edit and a planned batch in documents with 131,072 line breaks. The fixtures use short inline URIs and language IDs. Longer metadata or many inserted lines may require more allocations.
+
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --release --seeds 16384 -k 'ordered inserts'
 blood test --release --seeds 65536 -k 'mixed edits'
