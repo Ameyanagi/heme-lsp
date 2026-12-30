@@ -27,7 +27,7 @@ Review the lock file diff and work through the table. Run `blood test` once the 
 | `capabilities().notebooks` compares `selector[0].notebook` with a string | Compare with `.Some(.Type("lab"))`. The field also holds [notebook filters](notebooks.md#select-by-scheme-pattern-or-cell-language). |
 | `AssistHandlers.resolve_document_link` returns `Answer<str>` | Return `Answer<DocumentLinkResolution>` with `.Value(heme.DocumentLinkResolution.target(uri))` or `.Value(heme.DocumentLinkResolution.with_tooltip(uri, tooltip))` |
 | Your tests expect the default editor to require a rename range | The standard test profile now supports the editor's default rename behavior. Call `selection_range()` to check whether Heme supplied an explicit range. |
-| A `match` lists every `EditError` | Handle `InvalidAnnotation`, `ConfirmationUnsupported` and the file operation errors or add a `_` case |
+| A `match` lists every `EditError` | Handle `InvalidAnnotation`, `ConfirmationUnsupported`, `DocumentOpen`, `InvalidText` and the file operation errors or add a `_` case |
 
 `analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.26 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.
 

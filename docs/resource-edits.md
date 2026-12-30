@@ -35,7 +35,7 @@ Check `ctx.workspace.resource_support()` to offer an alternative. It returns a `
 
 One invalid step rejects the entire edit. `workspace.prepare_edit(move edit)` runs the same checks and fails with an `EditError`.
 
-- Text edits need a current snapshot of an open document, and each document appears once, apart from [annotated groups](change-annotations.md). Add them **before** any file operation that affects the document. A later one fails with `LateTextEdit`.
+- Text edits need a current snapshot of an open document or the [contents of a closed file](closed-files.md), and each document appears once, apart from [annotated groups](change-annotations.md). Add them **before** any file operation that affects the document. A later one fails with `LateTextEdit`.
 - A file operation needs an absolute URI that names something below the root. Dot segments such as `/../` are refused (`InvalidUri`).
 - A rename cannot target itself, its parent or its own child (`InvalidRename`).
 - A step cannot use a file that an earlier step deleted or renamed (`TargetMissing`). It cannot create a file twice (`TargetExists`).
@@ -46,11 +46,11 @@ A before callback has one more rule. Its edit runs before the operation the user
 
 ## Initial contents
 
-`contents` is sent as a create operation followed by an insertion at the start of the file, with a `null` document version. This is the only versionless edit Heme writes. The create fails if the file exists, and the editor then stops before the insertion. There is no way to edit any other closed file, because its text cannot be checked.
+`contents` is sent as a create operation followed by an insertion at the start of the file, with a `null` document version. The create fails if the file exists, and the editor then stops before the insertion. To change an existing file that is not open, [supply its contents](closed-files.md).
 
 ## Read a prepared edit
 
-`PreparedEdit.changes` still holds the text edits. `PreparedEdit.resources` holds the file operations. Each has an `after` field, the number of text changes that come before it. Code that only handles plain text edits must check `edit.is_text_only()` first. Encoding always writes both in order.
+`PreparedEdit.changes` still holds the text edits. `PreparedEdit.resources` holds the file operations. Each has an `after` field, the number of text changes that come before it. Edits of [closed files](closed-files.md) are in `PreparedEdit.external`. Code that only handles plain text edits must check `edit.is_text_only()` first. Encoding always writes both in order.
 
 `TestClient` advertises all three operations by default. Inspect `resources` in a test. `TestClient.apply` has no file tree, so it refuses an edit with file operations before it sends any change.
 

@@ -1,0 +1,281 @@
+namespace heme
+
+/// Text of a file that is not open in the editor, as the caller read it. Heme
+/// never reads the file. Create one with Workspace.closed_document, right
+/// before computing edits. Any later open or change in the editor makes it
+/// stale, and a change on disk stays invisible to Heme.
+pub struct ClosedDocument {
+    priv document: Document
+    // Documents.revision at creation. Every open moves it.
+    priv seen: u64
+}
+
+/// The contents in the negotiated encoding, for use with range, position_at
+/// and the other read-only methods. It is not an open document. Its version
+/// has no meaning, and WorkspaceEdit.add refuses it as stale.
+pub fn ClosedDocument.document(closed: ClosedDocument) -> view Document from { closed } { closed.document }
+
+/// The text edits of one closed file. They are correct only for the contents
+/// the server supplied. There is no version that could prove this, so keep
+/// them apart from the versioned edits in PreparedEdit.changes.
+pub struct ExternalTextEdit {
+    pub uri: str
+    pub edits: Vec<TextEdit>
+    pub annotated: Vec<AnnotatedTextEdit> = []
+    /// The number of entries in PreparedEdit.changes that come before it.
+    pub after_changes: u64 = 0
+    /// The number of entries in PreparedEdit.resources that come before it.
+    pub after_resources: u64 = 0
+}
+
+/// Whether the editor accepts text edits for closed files. An edit that needs
+/// them is otherwise refused as a whole.
+pub fn Workspace.can_edit_closed(workspace: Workspace) -> bool {
+    let caps = std.json.Cursor.new(workspace.settings.capabilities)
+    project_flag(project_section(project_section(caps, "workspace"), "workspaceEdit"), "documentChanges")
+}
+
+/// Declare the current contents of a file that is not open. Pass the complete
+/// text without a byte order mark. Fails with DocumentOpen if the editor has
+/// the file open, or if Heme cannot rule that out.
+pub fn Workspace.closed_document(workspace: Workspace, uri: view str, move text: str)
+    -> ClosedDocument from {} fails { EditError } {
+    let name = uri.to_owned()
+    let .Some(key) = closed_key(name) else { fail EditError.InvalidUri }
+    if maybe_open(workspace.documents, key) { fail EditError.DocumentOpen }
+    // Editors remove the mark, which would shift every column on line zero.
+    if text.starts_with("\u{feff}") { fail EditError.InvalidText }
+    if text.len() > MAX_MESSAGE_BYTES { fail EditError.TooLarge }
+    ClosedDocument {
+        document: Document.new(move name, "", 0, move text, workspace.encoding), seen: workspace.documents.revision
+    }
+}
+
+/// Add text edits for a closed file. A file takes one plain call and any
+/// number of annotated groups, all from the same contents.
+pub fn WorkspaceEdit.add_closed(mut edit: WorkspaceEdit, closed: ClosedDocument, move edits: Vec<TextEdit>) {
+    edit.steps.push(.Closed { source: closed.clone(), edits, note: .None })
+}
+
+/// Like add_closed, with an annotation.
+pub fn WorkspaceEdit.add_closed_annotated(mut edit: WorkspaceEdit, closed: ClosedDocument, move edits: Vec<TextEdit>,
+    annotation: ChangeAnnotation) {
+    edit.steps.push(.Closed { source: closed.clone(), edits, note: .Some(annotation.clone()) })
+}
+
+// A key that is equal for the common spellings of one file: letter case,
+// percent encoding, a localhost authority, backslashes and repeated slashes.
+// It can also match two distinct files on a case-sensitive disk. That only
+// refuses an edit, while a missed match could damage unsaved text.
+priv fn file_key(uri: str) -> Option<str> {
+    let .Ok(colon) = try uri.find(":") else { return .None }
+    let scheme = std.text.lower(uri[..colon])
+    // An open cell names its notebook file under a scheme of the editor.
+    if scheme != "file" && !scheme.contains("notebook") { return .None }
+    let start = colon + 1
+    let host = ""
+    if uri[start..].starts_with("//") {
+        start += 2
+        let from = start
+        while start < uri.len() && uri.byte(start) != '/' && uri.byte(start) != '?' && uri.byte(start) != '#' { start += 1 }
+        host = std.text.lower(uri[from..start])
+        if host == "localhost" { host = "" }
+    }
+    let end = start
+    while end < uri.len() && uri.byte(end) != '?' && uri.byte(end) != '#' { end += 1 }
+    // A malformed escape cannot name a valid closed file. Compare it as is.
+    let path = percent_text(uri[start..end]) ?? uri[start..end].clone()
+    let key = std.text.Builder.new()
+    key.push_str(host)
+    for part in std.text.lower(path.replace("\\", "/")).split("/") {
+        if part.is_empty() { continue }
+        key.push_str("/")
+        key.push_str(part)
+    }
+    .Some(key.to_str())
+}
+
+priv fn percent_text(raw: str) -> Option<str> {
+    let .Ok(bytes) = try std.enc.percent_decode_bytes(raw) else { return .None }
+    let .Ok(text) = try std.text.from_utf8(bytes) else { return .None }
+    .Some(move text)
+}
+
+// Only a file has its contents on disk. Refuse folders, queries, fragments
+// and any path whose decoded form contains a dot segment or a control code.
+priv fn closed_key(uri: str) -> Option<str> {
+    if !resource_uri(uri) || uri.contains("?") || uri.contains("#") || uri.ends_with("/") { return .None }
+    let .Ok(colon) = try uri.find(":") else { return .None }
+    if std.text.lower(uri[..colon]) != "file" { return .None }
+    let path = percent_text(uri)?
+    for c in path.chars() { if c < 32 || c == 127 { return .None } }
+    let key = file_key(uri)?
+    for part in key.split("/") { if part == "." || part == ".." { return .None } }
+    .Some(move key)
+}
+
+// Every URI the editor may hold a buffer for, whether or not its text is
+// readable. Cells excluded by a language filter appear only in owners.
+priv fn maybe_open(docs: Documents, key: str) -> bool {
+    if docs.missed_open { return true }
+    let groups: Vec<[str]> = [docs.open.keys_view(), docs.invalid.keys_view(), docs.unread.items_view(),
+        docs.notebooks.open.keys_view(), docs.notebooks.lost.keys_view(), docs.notebooks.owners.keys_view()]
+    for uris in groups {
+        for uri in uris { if file_key(uri) is .Some(other) && other == key { return true } }
+    }
+    false
+}
+
+// The groups collected so far for one closed file.
+priv struct ClosedTarget {
+    key: str
+    source: ClosedDocument
+    plain: bool = false
+    change: TextDocumentEdit
+    notes: Vec<Option<ChangeAnnotation>> = []
+    after_changes: u64
+    after_resources: u64
+}
+
+priv struct ClosedPlan {
+    targets: Vec<ClosedTarget> = []
+    index: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn plan_closed(mut plan: ClosedPlan, workspace: Workspace, prepared: PreparedEdit, source: ClosedDocument,
+    move edits: Vec<TextEdit>, move note: Option<ChangeAnnotation>, plain: bool) fails { EditError } {
+    if !workspace.can_edit_closed() { fail EditError.Unsupported }
+    if source.seen != workspace.documents.revision || source.document.encoding != workspace.encoding { fail EditError.Stale }
+    let uri = source.document.uri
+    let .Some(key) = closed_key(uri) else { fail EditError.InvalidUri }
+    for item in prepared.resources { if operation_touches(item.operation, key) { fail EditError.LateTextEdit } }
+    if edits.is_empty() { fail EditError.Empty }
+    let at = plan.targets.len()
+    if plan.index.lookup(key) is .Some(found) {
+        // Two spellings, or two readings, cannot describe one original text.
+        let known = plan.targets[found].source.document
+        if known.uri != uri || (plain && plan.targets[found].plain) { fail EditError.DuplicateDocument }
+        if known.text != source.document.text { fail EditError.Stale }
+        at = found
+    } else {
+        plan.index.insert(key.clone(), at)
+        let document = VersionedDocument { uri: uri.clone(), version: 0 }
+        plan.targets.push(ClosedTarget {
+            key, source: source.clone(), change: TextDocumentEdit { document, edits: [] }
+            after_changes: prepared.changes.len(), after_resources: prepared.resources.len()
+        })
+    }
+    if plain { plan.targets[at].plain = true }
+    for item in move edits {
+        plan.targets[at].change.edits.push(move item)
+        plan.targets[at].notes.push(note.clone())
+    }
+}
+
+priv fn finish_closed(move plan: ClosedPlan) -> Vec<ExternalTextEdit> from {} fails { EditError } {
+    let result: Vec<ExternalTextEdit> = []
+    for target in move plan.targets {
+        separate_edits(target.source.document, mut target.change, std.mem.take(mut target.notes))?
+        result.push(ExternalTextEdit {
+            uri: move target.change.document.uri, edits: move target.change.edits
+            annotated: move target.change.annotated
+            after_changes: target.after_changes, after_resources: target.after_resources
+        })
+    }
+    result
+}
+
+priv fn operation_touches(operation: ResourceOperation, key: str) -> bool {
+    match operation {
+        .Create { uri, .. } | .Delete { uri, .. } => key_covers(uri, key),
+        .Rename { old_uri, new_uri, .. } => key_covers(old_uri, key) || key_covers(new_uri, key),
+    }
+}
+
+priv fn key_covers(parent: str, key: str) -> bool {
+    let .Some(folder) = file_key(parent) else { return false }
+    resource_covers(folder, key)
+}
+
+// An editor keeps a buffer for a closed file it just edited. As with an open
+// document, a later step cannot replace it or put initial contents there.
+priv fn check_closed_targets(plan: ClosedPlan, files: ResourcePlan, operation: ResourceOperation) fails { EditError } {
+    if plan.targets.is_empty() || operation is .Delete { return }
+    let source: Option<str> = .None
+    let uri = ""
+    let policy = IfExists.Fail
+    let filled = false
+    match operation {
+        .Create { uri: created, if_exists, contents } => {
+            uri = created.clone()
+            policy = if_exists
+            filled = !contents.is_empty()
+        },
+        .Rename { old_uri, new_uri, if_exists } => {
+            uri = new_uri.clone()
+            policy = if_exists
+            source = .Some(old_uri.clone())
+        },
+        .Delete => return,
+    }
+    if !filled && (policy is .Ignore || resource_state(files, resource_key(uri)) is .Some(.Absent)) { return }
+    for target in plan.targets {
+        if !key_covers(uri, target.key) { continue }
+        // A change of letter case moves the edited file itself.
+        if source is .Some(old) && key_covers(old, target.key) { continue }
+        fail EditError.TargetExists
+    }
+}
+
+// The pending operation has yet to put a file at its target, so contents
+// claimed for that place cannot be the ones the editor will find.
+priv fn closed_at_pending(prepared: PreparedEdit, pending: PendingFiles) -> bool {
+    for item in prepared.external {
+        let .Some(key) = file_key(item.uri) else { return true }
+        let source = false
+        for uri in pending.sources { if key_covers(uri, key) { source = true } }
+        for uri in pending.targets {
+            if resource_covers(resource_key(uri), item.uri) || (!source && key_covers(uri, key)) { return true }
+        }
+    }
+    false
+}
+
+priv fn put_external(mut out: [u8], mut at: u64, item: ExternalTextEdit, table: AnnotationTable) {
+    put_member(mut out, mut at, r#"{"textDocument":{"uri":"#, item.uri)
+    std.json.put(mut out, mut at, r#","version":null}"#)
+    put_text_edits(mut out, mut at, item.edits, item.annotated, table)
+}
+
+// Write the entries that belong before the next change or operation.
+priv fn put_externals(mut out: [u8], mut at: u64, mut next: u64, mut first: bool, edit: PreparedEdit, changes: u64,
+    resources: u64, table: AnnotationTable) {
+    while next < edit.external.len() {
+        let item = edit.external[next]
+        // A caller can shorten the other lists. Nothing may be dropped then.
+        if (item.after_changes > changes && changes < edit.changes.len()) ||
+            (item.after_resources > resources && resources < edit.resources.len()) { return }
+        if !first { std.json.put(mut out, mut at, ",") }
+        first = false
+        put_external(mut out, mut at, item, table)
+        next += 1
+    }
+}
+
+// Accept a null version only for a file no earlier operation touched. Unlike
+// a versioned change, it never enters PreparedEdit.changes.
+priv fn receive_external(mut result: PreparedEdit, uri: str, move edits: Vec<WireTextEdit>,
+    mut received: ReceivedAnnotations, at: u64) fails { std.json.Bad } {
+    let .Some(key) = closed_key(uri) else { fail bad_step(at, "a document version") }
+    for item in result.resources {
+        if operation_touches(item.operation, key) { fail bad_step(at, "a document version") }
+    }
+    for item in result.external {
+        if file_key(item.uri) is .Some(other) && other == key { fail bad_step(at, "one edit for each closed file") }
+    }
+    let change = receive_edits(move VersionedDocument { uri: uri.clone(), version: 0 }, move edits, mut received, at)?
+    result.external.push(ExternalTextEdit {
+        uri: move change.document.uri, edits: move change.edits, annotated: move change.annotated
+        after_changes: result.changes.len(), after_resources: result.resources.len()
+    })
+}

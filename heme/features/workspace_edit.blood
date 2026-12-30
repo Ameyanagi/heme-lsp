@@ -44,19 +44,24 @@ pub struct TextDocumentEdit {
 }
 
 /// Checked wire form. Text changes only target open, versioned documents.
-/// A consumer of changes must also handle resources, or check is_text_only.
+/// A consumer of changes must also handle resources and external, or check
+/// is_text_only.
 pub struct PreparedEdit {
     pub changes: Vec<TextDocumentEdit>
     /// Ordered file operations, each placed between the text changes.
     pub resources: Vec<PreparedResource> = []
+    /// Text edits of closed files. They carry no version to check.
+    pub external: Vec<ExternalTextEdit> = []
 }
 
-pub fn PreparedEdit.is_empty(edit: PreparedEdit) -> bool { edit.changes.is_empty() && edit.resources.is_empty() }
+pub fn PreparedEdit.is_empty(edit: PreparedEdit) -> bool {
+    edit.changes.is_empty() && edit.resources.is_empty() && edit.external.is_empty()
+}
 
 /// Whether the plain edits in changes describe the entire edit. False if it
-/// has a file operation or an annotated text edit.
+/// has a file operation, an annotated text edit or an edit of a closed file.
 pub fn PreparedEdit.is_text_only(edit: PreparedEdit) -> bool {
-    if !edit.resources.is_empty() { return false }
+    if !edit.resources.is_empty() || !edit.external.is_empty() { return false }
     for change in edit.changes { if !change.annotated.is_empty() { return false } }
     true
 }
@@ -64,6 +69,7 @@ pub fn PreparedEdit.is_text_only(edit: PreparedEdit) -> bool {
 priv enum EditStep {
     Text { change: TextDocumentEdit, note: Option<ChangeAnnotation> }
     Resource { operation: ResourceOperation, note: Option<ChangeAnnotation> }
+    Closed { source: ClosedDocument, edits: Vec<TextEdit>, note: Option<ChangeAnnotation> }
 }
 
 /// Gather steps in the order the editor should apply them. Text edits come
@@ -93,7 +99,8 @@ pub fn Document.edit(doc: Document, range: Range, move new_text: str) -> Workspa
 @derive(Copy, Eq, Show)
 pub enum EditError {
     Stale, DuplicateDocument, Empty, InvalidRange, Overlap, TooLarge
-    /// The editor did not offer one of the file operations.
+    /// The editor did not offer one of the file operations, or edits of
+    /// closed files.
     Unsupported
     /// A file operation needs an absolute URI below its root.
     InvalidUri
@@ -111,6 +118,10 @@ pub enum EditError {
     InvalidAnnotation
     /// The editor cannot ask for a confirmation this edit requires.
     ConfirmationUnsupported
+    /// Contents given for a closed file that is, or may be, open.
+    DocumentOpen
+    /// Contents of a closed file start with a byte order mark.
+    InvalidText
 }
 
 priv fn edit_order(a: TextEdit, b: TextEdit) -> std.Ordering {
@@ -171,6 +182,7 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
     let result = PreparedEdit { changes: [] }
     let targets: Vec<TextTarget> = []
     let plan: Option<ResourcePlan> = .None
+    let closed: Option<ClosedPlan> = .None
     let support: Option<AnnotationSupport> = .None
     for step in move edit.steps {
         match move step {
@@ -213,11 +225,20 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
             },
             .Resource { operation, note } => {
                 let files = std.mem.replace(mut plan, .None) ?? ResourcePlan { support: workspace.resource_support() }
+                if closed is .Some(edited) { check_closed_targets(edited, files, operation)? }
                 plan_resource(mut files, workspace.documents, operation)?
                 plan = .Some(move files)
                 if note.is_some() && support.is_none() { support = .Some(workspace.annotation_support()) }
                 let annotation = settle_annotation(move note, support ?? AnnotationSupport {}, route)?
                 result.resources.push(PreparedResource { after: result.changes.len(), operation, annotation })
+            },
+            .Closed { source, edits, note } => {
+                let plain = note.is_none()
+                if !plain && support.is_none() { support = .Some(workspace.annotation_support()) }
+                let kept = settle_annotation(move note, support ?? AnnotationSupport {}, route)?
+                let pending = std.mem.replace(mut closed, .None) ?? ClosedPlan {}
+                plan_closed(mut pending, workspace, result, source, move edits, move kept, plain)?
+                closed = .Some(move pending)
             },
         }
     }
@@ -226,6 +247,7 @@ pub fn Workspace.prepare_edit(workspace: Workspace, move edit: WorkspaceEdit, ro
         let .Some(doc) = workspace.documents.get(result.changes[i].document.uri) else { fail EditError.Stale }
         separate_edits(doc, mut result.changes[i], std.mem.take(mut targets[i].notes))?
     }
+    if move closed is .Some(pending) { result.external = finish_closed(move pending)? }
     // Refusing annotated text can still leave an unrelated create, rename
     // or delete active. Inspect the complete plan in either operation order.
     if !result.resources.is_empty() && support is .Some(caps) && !caps.can_confirm_files(route) &&

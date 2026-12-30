@@ -13,7 +13,12 @@ pub struct Documents {
     priv notebooks: Notebooks = Notebooks {}
     priv open: Map<str, Document> = Map.new<str, Document>()
     priv invalid: Map<str, Missing> = Map.new<str, Missing>()
+    // Advances with every open and change, including opens without a snapshot.
     priv revision: u64 = 0
+    // Documents the editor opened whose text Heme never held, and notebooks.
+    priv unread: Set<str> = Set.new<str>()
+    // An open without a readable URI. The set of open files is now unknown.
+    priv missed_open: bool = false
 }
 
 pub fn Documents.new() -> Documents { Documents {} }
@@ -45,8 +50,49 @@ priv fn Documents.accepts(store: Documents, uri: str, version: i32) -> bool {
     version > doc.version
 }
 
+priv fn is_open_method(method: str) -> bool {
+    method == "textDocument/didOpen" || method == "notebookDocument/didOpen"
+}
+
+// Record an open before any filter or validation can drop it. Contents given
+// for a closed file must never reach a buffer Heme happens to ignore.
+priv fn observe_open(mut store: Documents, params: std.json.Cursor) {
+    let uri = observed_uri(params) ?? .None
+    if move uri is .Some(name) {
+        store.revision += 1
+        let _ = store.unread.insert(move name)
+    } else { miss_open(mut store) }
+}
+
+priv fn miss_open(mut store: Documents) {
+    store.revision += 1
+    store.missed_open = true
+}
+
+priv fn observed_uri(params: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let text = unique_member(params, "textDocument")?
+    let book = unique_member(params, "notebookDocument")?
+    if text.is_some() == book.is_some() { return .None }
+    let .Some(item) = (if text.is_some() { text } else { book }) else { return .None }
+    let strict = std.json.Pull.with_surrogates(required_member(item, "uri")?.raw()?, .Reject)
+    .Some(strict.read_str()?)
+}
+
+// The envelope of a complete notification was unusable. A repeated method
+// can hide an open, so look at each one.
+priv fn observe_rejected(mut store: Documents, body: [u8]) {
+    let fields = std.json.Cursor.new(body)
+    while (fields.next_field() ?? .None) is .Some(member) {
+        if !member.key_eq("method") { continue }
+        if (try member.value.as_str()) is .Ok(name) && !is_open_method(name) { continue }
+        let params = unique_member(std.json.Cursor.new(body), "params") ?? .None
+        if params is .Some(value) { observe_open(mut store, value) } else { miss_open(mut store) }
+    }
+}
+
 priv fn overlay_commit(mut store: Documents, move doc: Document) -> Option<Document> {
     let _ = store.invalid.remove(doc.uri)
+    let _ = store.unread.remove(doc.uri)
     store.revision += 1
     doc.revision = store.revision
     store.open.replace(doc.uri.clone(), move doc)
@@ -167,6 +213,7 @@ priv fn overlay_detach(mut store: Documents, uri: str, clear: bool, mut client: 
 
 priv fn close_document<S: std.Storable>(mut server: Server<S>, uri: str, mut client: Client,
     runtime: Option<view CallbackRuntime> = .None) {
+    let _ = server.documents.unread.remove(uri)
     if server.documents.notebooks.owners.contains(uri) { return }
     if !overlay_detach(mut server.documents, uri, server.handlers.analyze.is_some(), mut client) { return }
     removed(mut server, uri, .Closed, mut client, runtime)
@@ -262,6 +309,7 @@ priv fn overlay_analyze<S: std.Storable>(mut server: Server<S>, uri: str, previo
 
 priv fn rejected_notification<S: std.Storable>(mut server: Server<S>, body: [u8], change: bool, mut client: Client,
     runtime: Option<view CallbackRuntime>) {
+    observe_rejected(mut server.documents, body)
     if !(server.phase is .Ready) { return }
     notebook_unreadable(mut server, body, mut client, runtime)
     if !change {

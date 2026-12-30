@@ -69,6 +69,9 @@ of each target. Without that capability, Heme uses the unversioned
 `changes` map only for a single edit group on the request document.
 Any other target requires versioned edits and yields `REQUEST_FAILED`.
 
+To rename in files that are not open, [supply their contents](closed-files.md).
+The editor cannot check those edits, so they need a separate call.
+
 ## Formatting the whole document or a selection
 
 [Document formatting](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_formatting),

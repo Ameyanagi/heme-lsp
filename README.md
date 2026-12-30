@@ -209,6 +209,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Compute details, edits or commands on demand | `resolve_completion`, `resolve_code_action` | [Lazy resolution](docs/resolution.md) |
 | Show inline suggestions | `inline_completion` | [Inline completion](docs/inline-and-ranges.md) |
 | Rename and format | `rename`, `formatting` and related fields | [Editing](docs/editing.md) and [multi-range formatting](docs/inline-and-ranges.md#multi-range-formatting) |
+| Edit files that are not open | `Workspace.closed_document`, `WorkspaceEdit.add_closed` | [Closed files](docs/closed-files.md) |
 | Create, rename or delete files in an edit | `WorkspaceEdit` | [File operations](docs/resource-edits.md) |
 | Describe changes or ask before applying them | `ChangeAnnotation` | [Change annotations](docs/change-annotations.md) |
 | Navigate, outline and fold | `definition`, `references`, `document_symbols`, `structure` | [Navigation and structure](docs/structure.md) |

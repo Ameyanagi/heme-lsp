@@ -1,0 +1,384 @@
+namespace heme
+
+priv const CLOSED_CAPS: str = r#"{"workspace":{"applyEdit":true,"workspaceEdit":{"documentChanges":true,"resourceOperations":["create","rename","delete"],"changeAnnotationSupport":{}},"fileOperations":{"willCreate":true,"willRename":true,"willDelete":true}},"textDocument":{"rename":{"honorsChangeAnnotations":true},"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix"]}},"dataSupport":true,"resolveSupport":{"properties":["edit"]}}}}"#
+
+priv fn closed_error(workspace: Workspace, uri: str, text: str = "abc") -> Option<EditError> {
+    match try workspace.closed_document(uri, text.clone()) { .Ok(_) => .None, .Err(error) => .Some(error) }
+}
+
+// One plain edit of a closed file, on top of the given steps.
+priv fn also_closed(workspace: Workspace, edit: WorkspaceEdit, uri: str) -> WorkspaceEdit from {} fails { EditError } {
+    let next = edit.clone()
+    next.add_closed(workspace.closed_document(uri, "abc")?, move [replacement(0, 1, "X")])
+    next
+}
+
+test "a rename across open, closed and moved files has an exact wire form" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    let edit = also_closed(w, WorkspaceEdit.new(), "file:///b")?
+    let open = w.documents.get("file:///a").get()?
+    edit.add(open, move [replacement(0, 1, "J")])
+    edit.rename_file("file:///b", "file:///c")
+    let closed = w.closed_document("file:///d", "one\r\ntwo 🔬x")?
+    let end = closed.document().range(5, 13).get()?
+    edit.add_closed(closed, move [TextEdit { range: end, new_text: "2" }, replacement(0, 0, "!")])
+    edit.create_file("file:///e", contents: "new")
+    let expected = r#"{"documentChanges":[{"textDocument":{"uri":"file:///b","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"X"}]},{"textDocument":{"uri":"file:///a","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"newText":"J"}]},{"kind":"rename","oldUri":"file:///b","newUri":"file:///c"},{"textDocument":{"uri":"file:///d","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"!"},{"range":{"start":{"line":1,"character":0},"end":{"line":1,"character":6}},"newText":"2"}]},{"kind":"create","uri":"file:///e"},{"textDocument":{"uri":"file:///e","version":null},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"newText":"new"}]}]}"#
+    s.service.edit = move edit
+    let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+    assert raw_text(project_test_result(reply)?.raw()?)? == expected
+    let decoded = std.json.Cursor.new(expected).decode<PreparedEdit>()?
+    assert decoded.changes.len() == 1 && decoded.external.len() == 2 && decoded.resources.len() == 2
+    assert !decoded.is_text_only() && !decoded.needs_confirmation() && std.json.encode(decoded) == expected
+    // Dropping the other lists cannot drop or reorder an edit of a closed file.
+    decoded.changes.clear()
+    let rest = std.json.Cursor.new(std.json.encode(decoded)).decode<PreparedEdit>()?
+    assert rest.external.len() == 2 && rest.external[0].after_resources == 0 && rest.external[1].after_resources == 1
+    decoded.resources.clear()
+    // Nothing but closed files is still not a plain checked edit.
+    assert !decoded.is_text_only() && !decoded.is_empty()
+    assert std.json.Cursor.new(std.json.encode(decoded)).decode<PreparedEdit>()?.external.len() == 2
+}
+
+test "every route refuses closed files without documentChanges" {
+    for flag in ["", r#""documentChanges":false,"#] {
+        let s = resource_ready(CLOSED_CAPS.replace(r#""documentChanges":true,"#, flag))?
+        assert !s.workspace().can_edit_closed()
+        for with_open in [false, true] {
+            let base = if with_open { first_letter(s.documents(), "J") } else { WorkspaceEdit.new() }
+            s.service.edit = also_closed(s.workspace(), base, "file:///b")?
+            assert prepare_error(s.workspace(), s.service.edit) == .Some(.Unsupported)
+            let renames = r#"{"files":[{"oldUri":"file:///y","newUri":"file:///z"}]}"#
+            // Without documentChanges the before callbacks are not offered at all.
+            for (method, params, code) in [("textDocument/rename", RESOURCE_RENAME, -32803i64), ("workspace/willRenameFiles", renames, -32601i64)] {
+                let reply = s.handle(project_test_request(method, params))?
+                assert project_test_error(reply)? == code && !reply[0].to_str()?.contains("newText")
+            }
+            // This editor cannot receive action edits either.
+            let replies = s.handle(project_test_request("textDocument/codeAction", RESOURCE_ACTIONS))?
+            for reply in replies { assert !reply.to_str()?.contains("newText") }
+        }
+    }
+    let s = resource_ready(CLOSED_CAPS)?
+    assert s.workspace().can_edit_closed()
+    s.service.edit = also_closed(s.workspace(), WorkspaceEdit.new(), "file:///b")?
+    let list = project_test_result(s.handle(project_test_request("textDocument/codeAction", RESOURCE_ACTIONS))?)?
+        .decode<Vec<CodeActionResult>>()?
+    assert list.len() == 2 && list[0].edit.external.len() == 1 && !list[0].is_deferred()
+}
+
+test "closed contents need the exact URI of a file" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    for uri in ["", "relative", "file:", "file:///", "file:///c:", "file:///b/", "file:///b?q", "file:///b#1", "file:///b c",
+        "file:///x/../b", "file:///x/%2e%2E/b", "file:///x%2F..%2Fb", "file:///x%5C..%5Cb", "file:///b%00", "file:///b%0a",
+        "file:///b%", "file:///b%zz", "file:///b%ff", "untitled:b", "untitled:/x/b", "vscode-notebook-cell:/x/b", "https://h/x/b"] {
+        assert closed_error(w, uri) == .Some(.InvalidUri)
+    }
+    for uri in ["file:///b", "FILE:///b", "file:/b", "file:///c%3A/b", "file:///c:/b", "file://host/share/b", "file:///x/%E8%8C%B6",
+        "file:///x/茶", "file:///x/..b", "file:///x/b%20c", "file:///x/b%23c"] {
+        assert closed_error(w, uri).is_none()
+    }
+    assert closed_error(w, "file:///b", "\u{feff}abc") == .Some(.InvalidText)
+    assert closed_error(w, "file:///b", "").is_none()
+}
+
+test "an open document cannot be passed off as closed under another spelling" {
+    for (open, others) in [
+        ("file:///Dir/a b.txt", ["file:///Dir/a%20b.txt", "file:///dir/A%20B.TXT", "file://localhost/Dir/a%20b.txt",
+            "file:/Dir/a%20b.txt", "file:///Dir//a%20b.txt", "file:///%44ir%2Fa%20b.txt", "file:///Dir%5Ca%20b.txt"]),
+        ("file:///c%3A/x/%E8%8C%B6", ["file:///C:/x/茶", "file:///c:/X/%e8%8c%b6", "FILE:///c%3a/x/茶",
+            "file:///c%3A/x/%E8%8C%B6", "file://LOCALHOST/C%3A/x/茶", "file:/c:/x/茶", "file:///c://x/茶"]),
+        ("vscode-notebook-cell:/n/b.ipynb#W0", ["file:///n/b.ipynb", "file:///N/b.ipynb", "file:/n/b.ipynb",
+            "file:///n//b.ipynb", "file:///n/%62.ipynb", "file://localhost/n/b.ipynb", "file:///n/b.IPYNB"])
+    ] {
+        let s = resource_ready(CLOSED_CAPS)?
+        for uri in others { assert closed_error(s.workspace(), uri).is_none() }
+        let _ = s.handle(OPEN.replace("file:///a", open))?
+        for uri in others { assert closed_error(s.workspace(), uri) == .Some(.DocumentOpen) }
+        assert closed_error(s.workspace(), "file:///other").is_none()
+        let _ = s.handle(CLOSE.replace("file:///a", open))?
+        for uri in others { assert closed_error(s.workspace(), uri).is_none() }
+    }
+}
+
+test "hidden and desynchronized buffers are not closed files" {
+    let handlers = Handlers<Echo> { language_ids: ["test"] }
+    let s = Server.new(move Echo {}, move handlers)
+    // Even an open sent too early for Heme to accept it leaves a buffer.
+    let _ = s.handle(OPEN.replace("file:///a", "file:///early"))?
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    assert closed_error(s.workspace(), "file:///early") == .Some(.DocumentOpen)
+    // The language filter hides the text, not the fact that it is open.
+    let hidden = OPEN.replace(r#""test""#, r#""other""#)
+    let before = s.workspace().closed_document("file:///b", "abc")?
+    let saved = WorkspaceEdit.new()
+    saved.add_closed(before, move [replacement(0, 1, "X")])
+    let _ = s.handle(hidden)?
+    assert s.documents().version("file:///a").is_none() && closed_error(s.workspace(), "file:///A") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///b").is_none()
+    let _ = s.handle(CLOSE)?
+    assert closed_error(s.workspace(), "file:///a").is_none()
+    // A damaged open still names its document.
+    let _ = s.handle(hidden.replace(r#""text":"hello","#, ""))?
+    assert closed_error(s.workspace(), "file:///a") == .Some(.DocumentOpen)
+    let _ = s.handle(CLOSE)?
+    // A lost change leaves an open document without text.
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{}]}}"#)?
+    assert s.documents().needs_refresh("file:///a") && closed_error(s.workspace(), "file:///a") == .Some(.DocumentOpen)
+    let _ = s.handle(CLOSE)?
+    assert closed_error(s.workspace(), "file:///a").is_none()
+}
+
+test "an open without a readable target rules out every closed file" {
+    for damaged in [
+        "{", OPEN.replace(r#""uri":"file:///a","#, ""), OPEN.replace(r#""uri":"file:///a""#, r#""uri":"file:///a","uri":"file:///b""#),
+        OPEN.replace(r#""uri":"file:///a""#, r#""uri":7"#), OPEN.replace("file:///a", "file:///\\ud800"),
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen"}"#,
+        r#"{"jsonrpc":"2.0","method":"textDocument/didSave","method":"textDocument/didOpen"}"#
+    ] {
+        let s = resource_ready(CLOSED_CAPS)?
+        let saved = also_closed(s.workspace(), WorkspaceEdit.new(), "file:///b")?
+        assert prepare_error(s.workspace(), saved).is_none()
+        let _ = s.handle(damaged)?
+        assert closed_error(s.workspace(), "file:///z") == .Some(.DocumentOpen)
+        assert prepare_error(s.workspace(), saved) == .Some(.Stale)
+    }
+    // A repeated method can hide an open whose target is still readable.
+    let s = resource_ready(CLOSED_CAPS)?
+    let twice = OPEN.replace("file:///a", "file:///b").replace(r#""method":"#, r#""method":"textDocument/didSave","method":"#)
+    let _ = s.handle(twice)?
+    assert closed_error(s.workspace(), "file:///b") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///z").is_none()
+    let _ = s.handle(r#"{"jsonrpc":"2.0","method":"textDocument/didSave","method":"textDocument/didSave"}"#)?
+    assert closed_error(s.workspace(), "file:///z").is_none()
+}
+
+@tag("native")
+test "an oversized open still marks its file as open" {
+    let s = Server.new(move Echo {}, move Handlers<Echo> { language_ids: ["test"] })
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let text = std.text.Builder.new()
+    for _ in 0..(MAX_MESSAGE_BYTES / 64 + 1) { text.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") }
+    let big = OPEN.replace("hello", text.to_str()).replace(r#""test""#, r#""other""#)
+    let _ = s.handle(big)?
+    assert closed_error(s.workspace(), "file:///a") == .Some(.DocumentOpen)
+    assert closed_error(s.workspace(), "file:///z").is_none()
+    assert closed_error(s.workspace(), "file:///z", "${text.to_str()}") == .Some(.TooLarge)
+}
+
+test "an open or lost notebook is not a closed file" {
+    let s = notebook_server()?
+    assert closed_error(s.workspace(), "file:///book").is_none()
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert closed_error(s.workspace(), "file:///book") == .Some(.DocumentOpen)
+    let _ = s.handle(notebook_edit(5, "{\"cells\":7}"))?
+    assert s.notebooks().needs_refresh("file:///book") && closed_error(s.workspace(), "file:///BOOK") == .Some(.DocumentOpen)
+    let _ = s.handle(NOTEBOOK_CLOSE)?
+    assert closed_error(s.workspace(), "file:///book").is_none()
+}
+
+test "closed contents become stale after any open or change" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let saved = also_closed(s.workspace(), WorkspaceEdit.new(), "file:///b")?
+    // Opened and closed again. The file can now have been saved.
+    let _ = s.handle(OPEN.replace("file:///a", "file:///b"))?
+    assert prepare_error(s.workspace(), saved) == .Some(.Stale)
+    let _ = s.handle(CLOSE.replace("file:///a", "file:///b"))?
+    assert prepare_error(s.workspace(), saved) == .Some(.Stale)
+    s.service.edit = move saved
+    let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+    assert project_test_error(reply)? == -32801 && !reply[0].to_str()?.contains("newText")
+    let filtered = also_closed(s.workspace(), WorkspaceEdit.new(), "file:///b")?
+    assert prepare_error(s.workspace(), filtered).is_none()
+    // The closed text is no open document, so the ordinary path refuses it.
+    let closed = s.workspace().closed_document("file:///b", "abc")?
+    let strict = WorkspaceEdit.new()
+    strict.add(closed.document(), move [replacement(0, 1, "X")])
+    assert prepare_error(s.workspace(), strict) == .Some(.Stale)
+}
+
+test "ranges of closed files are checked in every encoding" {
+    // "a🔬b": the scalar has 4, 2 or 1 units.
+    for (name, width) in [("utf-8", 4u64), ("utf-16", 2u64), ("utf-32", 1u64)] {
+        let caps = r#"{"general":{"positionEncodings":["NAME"]},"workspace":{"workspaceEdit":{"documentChanges":true}}}"#
+        let s = resource_ready(caps.replace("NAME", name))?
+        let w = s.workspace()
+        let closed = w.closed_document("file:///b", "a🔬b\n")?
+        assert closed.document().range(1, 5) == .Some(Range { start: pos(0, 1), end: pos(0, 1 + width) })
+        let samples: Vec<(Vec<TextEdit>, Option<EditError>)> = [
+            ([replacement(1, 1 + width, "x")], .None), ([replacement(0, 3 + width, "x")], .Some(.InvalidRange)),
+            ([replacement(0, 1, "x"), replacement(0, 1 + width, "y")], .Some(.Overlap)),
+            ([replacement(1, 0, "x")], .Some(.InvalidRange)), ([], .Some(.Empty))
+        ]
+        for (edits, want) in samples {
+            let edit = WorkspaceEdit.new()
+            edit.add_closed(closed, move edits.clone())
+            assert prepare_error(w, edit) == want
+        }
+        if width > 1 {
+            let split = WorkspaceEdit.new()
+            split.add_closed(closed, move [replacement(1, 2, "x")])
+            assert prepare_error(w, split) == .Some(.InvalidRange)
+        }
+    }
+}
+
+test "a closed file has one reading and one spelling per edit" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    let one = also_closed(w, WorkspaceEdit.new(), "file:///b")?
+    for uri in ["file:///b", "file:///B", "file:///%62", "file://localhost/b"] {
+        assert prepare_error(w, also_closed(w, one, uri)?) == .Some(.DuplicateDocument)
+    }
+    assert prepare_error(w, also_closed(w, one, "file:///bb")?).is_none()
+    let grouped = one.clone()
+    grouped.add_closed_annotated(w.closed_document("file:///b", "abc")?, move [replacement(2, 3, "Z")], tell("Tail"))
+    let prepared = w.prepare_edit(move grouped)?
+    assert prepared.external.len() == 1 && prepared.external[0].edits.len() == 1 && prepared.external[0].annotated.len() == 1
+    let spelled = one.clone()
+    spelled.add_closed_annotated(w.closed_document("file:///B", "abc")?, move [replacement(2, 3, "Z")], tell("Tail"))
+    assert prepare_error(w, spelled) == .Some(.DuplicateDocument)
+    let differs = one.clone()
+    differs.add_closed_annotated(w.closed_document("file:///b", "abC")?, move [replacement(2, 3, "Z")], tell("Tail"))
+    assert prepare_error(w, differs) == .Some(.Stale)
+    let overlaps = one.clone()
+    overlaps.add_closed_annotated(w.closed_document("file:///b", "abc")?, move [replacement(0, 2, "Z")], tell("Tail"))
+    assert prepare_error(w, overlaps) == .Some(.Overlap)
+}
+
+test "file operations and closed files keep a safe order" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let w = s.workspace()
+    for touched in ["file:///d/b", "file:///d", "file:///D/%62"] {
+        let steps: Vec<WorkspaceEdit> = [WorkspaceEdit.new(), WorkspaceEdit.new(), WorkspaceEdit.new(), WorkspaceEdit.new()]
+        steps[0].delete_file(touched)
+        steps[1].rename_file(touched, "file:///z")
+        steps[2].rename_file("file:///z", touched)
+        steps[3].create_file(touched)
+        for step in steps { assert prepare_error(w, also_closed(w, step, "file:///d/b")?) == .Some(.LateTextEdit) }
+        // The other way around, the edited file may move or go, but nothing
+        // may take its place.
+        let first = also_closed(w, WorkspaceEdit.new(), "file:///d/b")?
+        for policy in [IfExists.Fail, IfExists.Overwrite, IfExists.Ignore] {
+            let want: Option<EditError> = if policy == .Ignore { .None } else { .Some(.TargetExists) }
+            let create = first.clone()
+            create.create_file(touched, if_exists: policy)
+            assert prepare_error(w, create) == want
+            let rename = first.clone()
+            rename.rename_file("file:///z", touched, if_exists: policy)
+            assert prepare_error(w, rename) == want
+        }
+        let moved = first.clone()
+        moved.rename_file(touched, "file:///z")
+        assert prepare_error(w, moved).is_none()
+        let gone = first.clone()
+        gone.delete_file(touched, recursive: true)
+        gone.create_file(touched)
+        assert prepare_error(w, gone).is_none()
+        let filled = first.clone()
+        filled.delete_file(touched, recursive: true)
+        filled.create_file(touched, contents: "new")
+        assert prepare_error(w, filled) == .Some(.TargetExists)
+    }
+    let cased = also_closed(w, WorkspaceEdit.new(), "file:///d/b")?
+    cased.rename_file("file:///d/b", "file:///d/B")
+    assert prepare_error(w, cased).is_none()
+}
+
+test "a before callback cannot edit a closed file at a pending target" {
+    let s = resource_ready(CLOSED_CAPS)?
+    let renames = r#"{"files":[{"oldUri":"file:///src/old","newUri":"file:///lib/new"}]}"#
+    let creates = r#"{"files":[{"uri":"file:///lib/new"}]}"#
+    let deletes = r#"{"files":[{"uri":"file:///src/old"}]}"#
+    let cased = r#"{"files":[{"oldUri":"file:///src/old","newUri":"file:///src/Old"}]}"#
+    for (method, params, uri, refused) in [
+        ("willRenameFiles", renames.clone(), "file:///src/old", false), ("willRenameFiles", renames.clone(), "file:///lib/new", true),
+        ("willRenameFiles", renames.clone(), "file:///lib/New/x", true), ("willRenameFiles", renames.clone(), "file:///lib/other", false),
+        ("willCreateFiles", creates.clone(), "file:///lib/n%65w", true), ("willCreateFiles", creates.clone(), "file:///lib/other", false),
+        ("willDeleteFiles", deletes, "file:///user", false),
+        ("willRenameFiles", cased.clone(), "file:///src/old", false), ("willRenameFiles", cased.clone(), "file:///src/Old", true)
+    ] {
+        s.service.edit = also_closed(s.workspace(), WorkspaceEdit.new(), uri)?
+        let reply = s.handle(project_test_request("workspace/$method", params))?
+        if refused { assert project_test_error(reply)? == -32603 }
+        else { assert project_test_result(reply)?.decode<PreparedEdit>()?.external.len() == 1 }
+    }
+}
+
+test "confirmations of closed files hold on every route" {
+    for (caps, honored) in [(CLOSED_CAPS, true), (CLOSED_CAPS.replace(r#""rename":{"honorsChangeAnnotations":true},"#, ""), false)] {
+        let s = resource_ready(caps)?
+        let w = s.workspace()
+        let edit = first_letter(w.documents, "J")
+        edit.add_closed_annotated(w.closed_document("file:///b", "abc")?, move [replacement(0, 1, "X")], ask("Closed file"))
+        for (route, allowed) in [(EditRoute.Rename, honored), (.CodeAction, false), (.FileOperation, true), (.ApplyEdit, true)] {
+            let result = try w.prepare_edit(move edit.clone(), route)
+            assert if allowed { result is .Ok(value) && value.needs_confirmation() } else { result is .Err(.ConfirmationUnsupported) }
+        }
+        s.service.edit = move edit
+        let reply = s.handle(project_test_request("textDocument/rename", RESOURCE_RENAME))?
+        if !honored {
+            assert project_test_error(reply)? == -32803
+            continue
+        }
+        let result = project_test_result(reply)?
+        let wire = raw_text(result.raw()?)?
+        assert wire.contains(r#""newText":"X","annotationId":"1"}]}],"changeAnnotations":{"1":{"label":"Closed file","needsConfirmation":true}}"#)
+        let decoded = result.decode<PreparedEdit>()?
+        assert decoded.needs_confirmation() && decoded.external[0].edits.is_empty() && std.json.encode(decoded) == wire
+        // A lost reference must not turn into an unconditional edit.
+        let lost = wire.replace(r#","annotationId":"1""#, "")
+        assert (try std.json.Cursor.new(lost).decode<PreparedEdit>()).is_err()
+    }
+    // Neovim runs file operations even if the user declines the text.
+    let s = resource_server()
+    let raw = r#""clientInfo":{"name":"Neovim"},"capabilities":CAPS"#.replace("CAPS", CLOSED_CAPS)
+    let _ = s.handle(INIT.replace(r#""capabilities":{}"#, raw))?
+    let _ = s.handle(READY)?
+    let w = s.workspace()
+    let mixed = WorkspaceEdit.new()
+    mixed.add_closed_annotated(w.closed_document("file:///b", "abc")?, move [replacement(0, 1, "X")], ask("Closed file"))
+    assert prepare_error(w, mixed).is_none()
+    mixed.delete_file("file:///z")
+    assert prepare_error(w, mixed) == .Some(.ConfirmationUnsupported)
+}
+
+test "the test editor applies closed files only with their contents" {
+    let c = TestClient.new(echo_server())?
+    c.open("file:///a", "test", "hello")?
+    let edit = also_closed(c.workspace(), first_letter(c.workspace().documents, "J"), "file:///b")?
+    let prepared = c.workspace().prepare_edit(move edit)?
+    assert (try c.apply(move prepared.clone())) is .Err(.Unexpected)
+    assert (try c.apply_reviewed(move prepared.clone(), |_note: ChangeAnnotation| -> bool { true })) is .Err(.Unexpected)
+    let b = c.workspace().closed_document("file:///b", "abc")?
+    let other = c.workspace().closed_document("file:///B", "abc")?
+    let short = c.workspace().closed_document("file:///b", "")?
+    for files in [Vec.new<ClosedDocument>(), [other.clone()], [short.clone()], [b.clone(), b.clone()]] {
+        assert (try c.apply_external(move prepared.clone(), files)) is .Err(.Unexpected)
+        assert c.messages().is_empty() && c.workspace().documents.get("file:///a").get()?.text() == "hello"
+    }
+    let asked = prepared.clone()
+    let item = asked.external[0].edits[0].clone()
+    asked.external[0].edits.clear()
+    asked.external[0].annotated.push(AnnotatedTextEdit { after: 0, edit: move item, annotation: ask("Ask") })
+    assert (try c.apply_external(move asked, [b.clone()])) is .Err(.Unexpected)
+    let operation = prepared.clone()
+    operation.resources.push(PreparedResource { after: 1, operation: .Delete { uri: "file:///z", recursive: false, ignore_missing: false } })
+    assert (try c.apply_external(move operation, [b.clone()])) is .Err(.Unexpected)
+    assert c.messages().is_empty()
+    let written = c.apply_external(move prepared.clone(), [b.clone()])?
+    assert written.len() == 1 && written.lookup("file:///b") == .Some("Xbc")
+    assert c.workspace().documents.get("file:///a").get()?.text() == "Jello" && c.messages().len() == 1
+    assert c.workspace().documents.version("file:///b").is_none()
+    // The change above retired the contents along with the edit.
+    prepared.changes.clear()
+    assert (try c.apply_external(move prepared.clone(), [b.clone()])) is .Err(.Unexpected)
+    let fresh = c.workspace().closed_document("file:///b", "abc")?
+    assert c.apply_external(move prepared, [fresh])?.lookup("file:///b") == .Some("Xbc") && c.messages().is_empty()
+    c.shutdown()?
+}

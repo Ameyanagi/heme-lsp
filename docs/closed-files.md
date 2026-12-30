@@ -1,0 +1,84 @@
+# Edit files that are not open
+
+A project-wide rename often reaches files the editor has not opened. Heme has no snapshot or version of them, so it cannot check such an edit against the file. You can still send one by supplying the current contents yourself. Heme never reads or writes the file.
+
+```blood
+priv fn rename_everywhere(mut _service: Mirror, ctx: heme.Context, _at: heme.Position, name: str, mut _client: heme.Client)
+    -> heme.Answer<heme.WorkspaceEdit> {
+    if !ctx.workspace.can_edit_closed() {
+        return .Error { code: heme.REQUEST_FAILED, message: "This editor cannot rename across files" }
+    }
+    let .Some(title) = ctx.document.range(0, 5) else { return .Empty }
+    let edit = ctx.document.edit(title, name.clone())
+    // The path and contents come from the server's own project reader.
+    let closed = ctx.workspace.closed_document("file:///notes/index", "See draft") catch {
+        heme.EditError.DocumentOpen => {
+            return .Error { code: heme.REQUEST_FAILED, message: "Save and close notes/index, then rename again" }
+        },
+        error => return .Error { code: heme.REQUEST_FAILED, message: "Cannot edit notes/index ($error)" },
+    }
+    let .Some(mention) = closed.document().range(4, 9) else { return .Empty }
+    edit.add_closed(closed, move [heme.TextEdit { range: mention, new_text: name.clone() }])
+    .Value(edit)
+}
+```
+
+If `workspace.documents.get(uri)` returns a document, use that snapshot with `edit.add`. Call `closed_document` only for the other files. Read the file again in the same callback instead of keeping its text from an earlier analysis.
+
+| You have | Use | What protects it |
+| --- | --- | --- |
+| An open document | `edit.add(doc, edits)` | Its version and revision. A later change makes the edit stale |
+| A new file | `edit.create_file(uri, contents: text)` | The create fails if the file exists |
+| A closed file | `edit.add_closed(closed, edits)` | Only the contents you supplied |
+
+`add_closed_annotated(closed, edits, note)` adds a [change annotation](change-annotations.md). A required confirmation works as it does for an open document, with the same capability for each route.
+
+## What Heme checks
+
+`workspace.closed_document(uri, text)` fails with:
+
+| Error | Reason |
+| --- | --- |
+| `DocumentOpen` | The file is open, or Heme cannot rule it out |
+| `InvalidUri` | Not a `file:` URI of a file, or it has a query, a fragment, a dot segment or a damaged escape |
+| `InvalidText` | The text starts with a byte order mark. Editors hide it, which would shift the first line |
+| `TooLarge` | The text exceeds the message limit |
+
+A file counts as open in each of these cases:
+
+- The editor opened it under another spelling. Heme ignores letter case, percent encoding, a `localhost` authority, backslashes and repeated slashes.
+- `language_ids` excludes it, or its text was too large or damaged.
+- It lost synchronization and needs a full update.
+- It is an open notebook, or an open cell belongs to it.
+- An earlier message was unreadable and may have been an open. This lasts until the editor reconnects.
+
+The whole edit is refused when it is sent if:
+
+- The editor lacks `workspace.workspaceEdit.documentChanges` (`Unsupported`, sent as `-32803`). Heme never falls back to the `changes` map.
+- Any document was opened or changed after `closed_document` (`Stale`, sent as `-32801`). Closed contents are meant for one callback.
+- A range is outside the contents, splits a character or overlaps another (`InvalidRange`, `Overlap`).
+- A file occurs twice, under any spelling (`DuplicateDocument`), or annotated groups were computed from different contents (`Stale`).
+- An earlier step created, renamed or deleted the file or its folder (`LateTextEdit`). A later step may move or delete the file, but cannot put another one in its place (`TargetExists`).
+- A before callback edits a file at the pending target (`-32603`).
+
+## Read a prepared edit
+
+`PreparedEdit.external` holds these edits. They never appear in `changes`, so code that applies `changes` with a version check cannot mistake one for a checked edit. `is_text_only()` is false. `after_changes` and `after_resources` give the position between the other entries. On the wire each is a text document edit with `"version": null`.
+
+`TestClient.apply` and `apply_reviewed` refuse such an edit. Supply the files to `apply_external`, which returns their new contents by URI:
+
+```blood
+let index = client.workspace().closed_document("file:///notes/index", "See draft")?
+let files = client.apply_external(move edit, [index])?
+assert files.lookup("file:///notes/index") == .Some("See final")
+```
+
+It refuses edits with file operations or a required confirmation.
+
+## Limits
+
+- **The editor does not check the contents.** If the file changes on disk after you read it, the edit lands in the wrong place. LSP has no precondition for a closed file.
+- **An editor can hold a buffer it never reported**, for instance for a language your client extension does not select. A null version applies to that buffer, including its unsaved text. Edit only files whose language the extension synchronizes.
+- Links, short file names and different Unicode normalization can give a file a second name. Heme does not detect these.
+- On a case-sensitive disk, `Notes` and `notes` are separate files. Heme still refuses to edit one while the other is open, and to edit both at once.
+- The editor may leave edited files open and unsaved. Its `failureHandling` strategy decides what happens if one of several files fails.

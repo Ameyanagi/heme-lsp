@@ -26,6 +26,7 @@ priv fn careful(mut _service: Mirror, ctx: heme.Context, _at: heme.Position, nam
 | Plain | Annotated |
 | --- | --- |
 | `edit.add(doc, edits)` | `edit.add_annotated(doc, edits, note)` |
+| `edit.add_closed(closed, edits)` | `edit.add_closed_annotated(closed, edits, note)` |
 | `edit.create_file(uri, ...)` | `edit.create_file_annotated(uri, note, ...)` |
 | `edit.rename_file(old, new, ...)` | `edit.rename_file_annotated(old, new, note, ...)` |
 | `edit.delete_file(uri, ...)` | `edit.delete_file_annotated(uri, note, ...)` |
@@ -58,7 +59,7 @@ A code action that needs confirmation is never marked preferred. If only the res
 
 ## Read a prepared edit
 
-`change.edits` holds only the plain edits. `change.annotated` holds the others, each with its `annotation`, the `edit`, and `after`, the number of plain edits before it. A file operation has an `annotation` field. `edit.is_text_only()` is false if any text edit is annotated, so existing code that checks it does not apply half of an edit. Use `edit.needs_confirmation()` before you carry out anything.
+`change.edits` holds only the plain edits. `change.annotated` holds the others, each with its `annotation`, the `edit`, and `after`, the number of plain edits before it. [Closed files](closed-files.md) in `edit.external` have the same two lists. A file operation has an `annotation` field. `edit.is_text_only()` is false if any text edit is annotated, so existing code that checks it does not apply half of an edit. Use `edit.needs_confirmation()` before you carry out anything.
 
 Decoding is strict. It fails for an unknown, null or repeated identifier, a repeated or damaged definition, and a confirmation that no edit refers to.
 
