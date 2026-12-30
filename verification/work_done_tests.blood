@@ -126,7 +126,7 @@ priv fn work_done_label(editor: u64, key: str) -> str { "editor $editor $key" }
 
 // Compare whole capability objects: the marked members gain exactly one
 // option, and every other member keeps its order and value.
-priv fn work_done_compare(mut reach: verify.ReachTracker, editor: u64, before: std.json.Value, after: std.json.Value,
+priv fn work_done_compare(mut matrix: heme.Matrix, editor: u64, before: std.json.Value, after: std.json.Value,
     chosen: Vec<heme.WorkDoneProvider>) needs { std.test.Asserts } {
     let expected = std.json.Value.parse("{}") ?? .Null
     if !(before is .Object { .. }) { std.test.fail_msg("capabilities are not an object") }
@@ -137,15 +137,15 @@ priv fn work_done_compare(mut reach: verify.ReachTracker, editor: u64, before: s
             for row in work_done_rows() {
                 if row.key != keys[i] || !chosen.contains(row.provider) { continue }
                 if work_done_boolean_only(editor, row.provider) {
-                    let _ = reach.always("boolean only", values[i].as_bool() == .Some(true))
+                    let _ = matrix.always("boolean only", values[i].as_bool() == .Some(true))
                     continue
                 }
-                reach.reachable(row.key)
+                matrix.reachable(row.key)
                 if values[i].is_object() && values[i].len() > 0 {
-                    reach.reachable("extends options")
+                    matrix.reachable("extends options")
                     text = "${text[0..text.len() - 1]},\"workDoneProgress\":true}"
                 } else {
-                    reach.reachable("replaces a boolean or empty object")
+                    matrix.reachable("replaces a boolean or empty object")
                     text = r#"{"workDoneProgress":true}"#
                 }
             }
@@ -157,33 +157,44 @@ priv fn work_done_compare(mut reach: verify.ReachTracker, editor: u64, before: s
     std.test.assert_eq(work_done_label(editor, "capabilities"), after.encode(), expected.encode())
 }
 
-@tag("model")
-test "work-done opt-in marks exactly the chosen provider and keeps its other options" {
-    let reach = verify.ReachTracker.new()
-    for row in work_done_rows() { reach.expect(.Reachable, row.key) }
-    reach.expect(.Reachable, "extends options")
-    reach.expect(.Reachable, "replaces a boolean or empty object")
-    reach.expect(.Always, "boolean only")
-    assert reach.sites_len() == 33
+priv fn work_done_opt_in_matrix() -> heme.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let matrix = heme.Matrix.new()
+    for row in work_done_rows() { matrix.expect(.Reachable, row.key) }
+    matrix.expect(.Reachable, "extends options")
+    matrix.expect(.Reachable, "replaces a boolean or empty object")
+    matrix.expect(.Always, "boolean only")
+    matrix.expect(.Always, "plain omits workDoneProgress")
+    assert matrix.sites_len() == 34
     let editors = work_done_editors()
     for e in 0..editors.len() {
         let plain = tower_session(work_done_service(), editors[e])?.capabilities.clone()
-        assert !plain.encode().contains("workDoneProgress")
+        assert matrix.always("plain omits workDoneProgress", !plain.encode().contains("workDoneProgress"))
+        matrix.case_checked()
         let choices: Vec<Vec<heme.WorkDoneProvider>> = [[row.provider] for row in work_done_rows()]
         choices.push(work_done_everything())
         for chosen in choices {
             let handlers = work_done_service()
             handlers.work_done_progress = chosen.clone()
             let s = tower_session(move handlers, editors[e])?
-            work_done_compare(mut reach, e, plain, s.capabilities, chosen)
+            work_done_compare(mut matrix, e, plain, s.capabilities, chosen)
+            matrix.case_checked()
         }
     }
-    reach.assert_all()
+    matrix.finish("Work-done opt-in", 96)
 }
 
-@tag("model")
-test "work-done opt-in never enables a missing provider" {
-    let reach = verify.ReachTracker.new()
+priv fn work_done_missing_matrix() -> heme.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let matrix = heme.Matrix.new()
+    for row in work_done_rows() { matrix.expect(.Reachable, row.key) }
+    matrix.expect(.Reachable, "extends options")
+    matrix.expect(.Reachable, "replaces a boolean or empty object")
+    matrix.expect(.Always, "missing provider stays absent")
+    matrix.expect(.Always, "missing method returns -32601")
+    matrix.expect(.Always, "empty handlers stay unchanged")
+    matrix.expect(.Always, "dependent handlers stay unchanged")
+    assert matrix.sites_len() == 36
     for row in work_done_rows() {
         let plain = work_done_service()
         work_done_remove(mut plain, row.provider)
@@ -192,13 +203,18 @@ test "work-done opt-in never enables a missing provider" {
         work_done_remove(mut handlers, row.provider)
         handlers.work_done_progress = work_done_everything()
         let s = tower_session(move handlers, work_done_editors()[0])?
-        if s.capabilities.get_view(row.key).is_some() { std.test.fail_msg("${row.key} was enabled") }
-        work_done_compare(mut reach, 0, before, s.capabilities, work_done_everything())
+        let absent = s.capabilities.get_view(row.key).is_none()
+        if !absent { std.test.fail_msg("${row.key} was enabled") }
+        let _ = matrix.always("missing provider stays absent", absent)
+        work_done_compare(mut matrix, 0, before, s.capabilities, work_done_everything())
         let replies = s.server.handle(
             r#"{"jsonrpc":"2.0","id":9,"method":"METHOD","params":{"workDoneToken":1}}"#.replace("METHOD", row.method))?
         std.test.assert_eq(row.method, replies.len(), 1)
         let code = tower_at(std.json.Value.parse_bytes(replies[0])?, "error.code")
-        std.test.assert_eq(row.method, code.is_some() && code == .Some(std.json.Value.parse("-32601")?), true)
+        let rejected = code.is_some() && code == .Some(std.json.Value.parse("-32601")?)
+        std.test.assert_eq(row.method, rejected, true)
+        let _ = matrix.always("missing method returns -32601", rejected)
+        matrix.case_checked()
     }
     for editor in work_done_editors() {
         for unregistered in [true, false] {
@@ -206,9 +222,49 @@ test "work-done opt-in never enables a missing provider" {
             let marked = if unregistered { heme.Handlers<TowerLog> {} } else { tower_dependents() }
             marked.work_done_progress = work_done_everything()
             let before = tower_session(move plain, editor)?.capabilities.encode()
-            assert tower_session(move marked, editor)?.capabilities.encode() == before
+            let unchanged = tower_session(move marked, editor)?.capabilities.encode() == before
+            assert matrix.always(
+                if unregistered { "empty handlers stay unchanged" } else { "dependent handlers stay unchanged" },
+                unchanged)
+            matrix.case_checked()
         }
     }
+    matrix.finish("Work-done missing providers", 36)
+}
+
+priv fn work_done_matrices() -> Vec<heme.MatrixCoverage> needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    [
+        work_done_opt_in_matrix()?,
+        work_done_missing_matrix()?,
+    ]
+}
+
+@tag("model")
+test "work-done opt-in marks exactly the chosen provider and keeps its other options" {
+    let _ = work_done_opt_in_matrix()?
+}
+
+@tag("model")
+test "work-done opt-in never enables a missing provider" {
+    let _ = work_done_missing_matrix()?
+}
+
+@tag("native")
+test "work-done capability matrices report every row, case and goal" {
+    let rows = work_done_matrices()?
+    assert rows.len() == 2
+    let seen: Vec<str> = []
+    let cases: u64 = 0
+    let goals: u64 = 0
+    for row in rows {
+        assert !seen.contains(row.name)
+        seen.push(row.name.clone())
+        cases += row.cases
+        goals += row.goals.len()
+        assert std.json.Cursor.new(std.json.encode(row)).decode<heme.MatrixCoverage>()? == row
+    }
+    assert cases == 132 && goals == 70
 }
 
 @tag("model")
