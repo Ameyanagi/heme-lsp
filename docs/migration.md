@@ -10,7 +10,7 @@ blood check --all-errors
 
 Review the lock file diff and use the section for your starting revision. Run `blood test` once the server builds.
 
-## From `9c306de`
+## From `5007a17`
 
 Providers keep their function signatures. Check these points when updating a server or its tests.
 

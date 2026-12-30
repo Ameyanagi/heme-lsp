@@ -54,7 +54,7 @@ pub fn analyze(ctx: Context, known: bool) -> u64 {
 
 `blood check` refuses the last read. It accepts the program if `hook` is a `u64`, or if `let hit = false` moves above the `if`.
 
-`heme.Context` has contained function values since [`57d28d7`](https://github.com/Ameyanagi/heme-lsp/commit/57d28d7), in the private record behind `is_cancelled` and `flush`. The same handler passes on the parent of that commit. The spelling of `Server.new` makes no difference.
+`heme.Context` has contained function values since [`e75b17c`](https://github.com/Ameyanagi/heme-lsp/commit/e75b17c), in the private record behind `is_cancelled` and `flush`. The same handler passes on the parent of that commit. The spelling of `Server.new` makes no difference.
 
 ### Why Heme keeps the function values
 

@@ -33,7 +33,7 @@ if [[ $profile == true ]]; then
         exit 2
     fi
 fi
-revision=bcfa2280fa78525006e5081ff891602979141709
+revision=4fb9160e289230631d226d8f422edb8c038aa694
 if (( $# == 1 )); then
     repo=$(cd "$1" && pwd)
 fi

@@ -8,7 +8,7 @@ scripts/bench-workload.sh > workload.json
 ```
 
 The [build script](../scripts/bench-workload.sh) fetches the source of
-[Heme Python at bcfa228](https://github.com/Ameyanagi/heme-python-lsp/tree/bcfa2280fa78525006e5081ff891602979141709/src)
+[Heme Python at 4fb9160](https://github.com/Ameyanagi/heme-python-lsp/tree/4fb9160e289230631d226d8f422edb8c038aa694/src)
 and compiles it against the Heme sources in this checkout. It uses the workspace lockfile
 and a temporary directory. You can supply a local clone containing that commit
 with `scripts/bench-workload.sh ../heme-python-lsp`. Changes in that clone's
