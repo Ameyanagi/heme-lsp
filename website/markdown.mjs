@@ -109,6 +109,9 @@ function parse(page, source) {
       token.attrSet("id", section.id)
     } else if (token.type === "inline" && tokens[i - 1].type !== "heading_open") {
       const text = plain(token)
+      if (!text && tokens[i - 1].type === "th_open") {
+        throw new Error(`Empty table heading in ${page.source} under "${section.title}"`)
+      }
       if (tokens[i - 1].type === "paragraph_open") description ??= text
       section?.text.push(text)
     } else if (token.type === "table_open") {

@@ -133,7 +133,7 @@ This costs one resolver call for each such item, and again each time the editor 
 
 Neovim cannot resolve additional edits or a command, although it declares both. It inserts an accepted item first and resolves it afterwards. The document has then changed, so Heme [rejects the request](#identity-checks). Heme recognizes the client names `Neovim` and `nvim` in any case and ignores the version, because 0.11.6 and 0.13.0 both work this way. The rule also covers completion plugins, which report the same name. A client without a name keeps the properties it declares.
 
-| | Neovim 0.11.6 | Neovim 0.13.0 |
+| Completion behavior | Neovim 0.11.6 | Neovim 0.13.0 |
 | --- | --- | --- |
 | Declares | `additionalTextEdits`, `command` | The same, `documentation` and `detail` |
 | Lazy with Heme | Nothing, so there is no `resolveProvider` and lists have all promised properties | `documentation` and `detail` |
