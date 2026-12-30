@@ -1,0 +1,246 @@
+namespace heme
+
+// Owner index for cells of a notebook that lost synchronization. It keeps
+// their URIs reserved without naming an entry in Notebooks.open.
+priv const LOST_NOTEBOOK: u64 = 18446744073709551615
+
+/// True after a missed change left the notebook's cells or order unknown.
+/// It accepts no further edits until the editor closes or reopens it.
+pub fn Notebooks.needs_refresh(books: Notebooks, uri: str) -> bool { books.lost.contains(uri) }
+
+// Release the notebook and every cell URI, whether it is current or lost.
+priv fn notebook_take(mut books: Notebooks, uri: str) -> Option<NotebookDocument> {
+    let index = books.open.index_of_str_opt(uri)
+    let taken = if index.is_some() { books.open.remove(uri) } else { books.lost.remove(uri) }
+    let .Some(book) = move taken else { return .None }
+    for cell in book.cells.keys_view() { let _ = books.owners.remove(cell) }
+    // Map.remove fills the hole with the last entry. Repair its reverse index.
+    if index is .Some(i) && i < books.open.len() {
+        for cell in books.open.values_view()[i].cells.keys_view() { books.owners.insert(cell.clone(), i) }
+    }
+    .Some(move book)
+}
+
+// Withdraw whole notebooks and their diagnostics. The caller runs callbacks
+// only after every affected snapshot is gone. Returns the cells it cleared.
+priv fn notebook_detach<S: std.Storable>(mut server: Server<S>, uris: [str], mut client: Client) -> Vec<str> {
+    let cleared: Vec<str> = []
+    for uri in uris {
+        let .Some(book) = notebook_take(mut server.documents.notebooks, uri) else { continue }
+        for cell in book.cells.keys_view() {
+            server.documents.notebooks.owners.insert(cell.clone(), LOST_NOTEBOOK)
+            if withdraw(mut server, cell, .None, mut client) { cleared.push(cell.clone()) }
+        }
+        server.documents.notebooks.lost.insert(uri.clone(), move book)
+    }
+    cleared
+}
+
+priv fn notebook_invalidated<S: std.Storable>(mut server: Server<S>, uris: [str], mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    let .Some(callback) = server.handlers.notebooks.did_invalidate else { return }
+    for uri in uris {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
+        let .Some(notebook) = workspace.notebooks().lost.get_view(uri) else { continue }
+        callback(mut server.service, NotebookContext { notebook, workspace }, mut client)
+    }
+}
+
+priv fn notebook_lose<S: std.Storable>(mut server: Server<S>, uris: [str], mut client: Client,
+    cancellation: Option<view Cancellation>) -> bool {
+    if uris.is_empty() { return false }
+    let cells = notebook_detach(mut server, uris, mut client)
+    for cell in cells { removed(mut server, cell, .Invalidated, mut client, cancellation) }
+    notebook_invalidated(mut server, uris, mut client, cancellation)
+    true
+}
+
+priv fn notebook_strict_uri(item: std.json.Cursor) -> str fails { std.json.Bad } {
+    let strict = std.json.Pull.with_surrogates(required_member(item, "uri")?.raw()?, .Reject)
+    strict.read_str()?
+}
+
+priv struct NotebookTarget { uri: str, version: Option<i32> = .None }
+
+priv fn notebook_target(params: std.json.Cursor) -> NotebookTarget fails { std.json.Bad } {
+    let item = required_member(params, "notebookDocument")?
+    let target = NotebookTarget { uri: notebook_strict_uri(item)? }
+    if (unique_member(item, "version") ?? .None) is .Some(field) && (try field.decode<i32>()) is .Ok(n) {
+        target.version = .Some(n)
+    }
+    target
+}
+
+// Name the cells of a rejected change only if it provably left metadata,
+// membership, order and cell data alone. Their text is then the sole loss.
+priv fn notebook_text_targets(params: std.json.Cursor, book: NotebookDocument) -> Option<Vec<NotebookTarget>>
+    fails { std.json.Bad } {
+    let change = required_member(params, "change")?
+    if unique_member(change, "metadata")?.is_some() { return .None }
+    let cells = required_member(change, "cells")?
+    if unique_member(cells, "structure")?.is_some() || unique_member(cells, "data")?.is_some() { return .None }
+    let items = required_member(cells, "textContent")?
+    let targets: Vec<NotebookTarget> = []
+    while items.next_elem()? is .Some(item) {
+        let document = required_member(item, "document")?
+        let target = NotebookTarget { uri: notebook_strict_uri(document)? }
+        if !book.cells.contains(target.uri) { return .None }
+        if (unique_member(document, "version") ?? .None) is .Some(field) && (try field.decode<i32>()) is .Ok(n) {
+            target.version = .Some(n)
+        }
+        targets.push(move target)
+    }
+    .Some(move targets)
+}
+
+priv fn notebook_lose_text<S: std.Storable>(mut server: Server<S>, targets: Vec<NotebookTarget>, mut client: Client,
+    cancellation: Option<view Cancellation>) -> bool {
+    let cleared: Vec<str> = []
+    for target in targets {
+        // A stale nested version must not lower the cell's watermark.
+        let version = target.version
+        if version is .Some(n) && server.documents.version(target.uri) is .Some(seen) && n < seen { version = .Some(seen) }
+        if withdraw(mut server, target.uri, version, mut client) { cleared.push(target.uri.clone()) }
+    }
+    for uri in cleared { removed(mut server, uri, .Invalidated, mut client, cancellation) }
+    !cleared.is_empty()
+}
+
+// A change that never reached commit leaves the current snapshots behind the
+// editor. Returns the notebook to name in one warning, or "" for several.
+priv fn notebook_reject<S: std.Storable>(mut server: Server<S>, params: Option<std.json.Cursor>, mut client: Client,
+    cancellation: Option<view Cancellation>) -> Option<str> {
+    let target: Option<NotebookTarget> = if params is .Some(value) { try notebook_target(value) } else { .None }
+    let .Some(known) = move target else {
+        // Any open notebook could be the target. Ordinary buffers could not.
+        let uris = server.documents.notebooks.open.keys()
+        if !notebook_lose(mut server, uris, mut client, cancellation) { return .None }
+        return .Some(if uris.len() == 1 { uris[0].clone() } else { "" })
+    }
+    let .Some(index) = server.documents.notebooks.open.index_of_str_opt(known.uri) else { return .None }
+    let book = server.documents.notebooks.open.values_view()[index]
+    if known.version is .Some(version) {
+        if version <= book.version { return .None }
+        let cells: Option<Vec<NotebookTarget>> = if params is .Some(value) { notebook_text_targets(value, book) ?? .None } else { .None }
+        if move cells is .Some(targets) {
+            server.documents.notebooks.open.with_value_mut(index, |mut current| { current.version = version })
+            if !notebook_lose_text(mut server, targets, mut client, cancellation) { return .None }
+            return .Some(move known.uri)
+        }
+    }
+    if !notebook_lose(mut server, [known.uri.clone()], mut client, cancellation) { return .None }
+    .Some(move known.uri)
+}
+
+priv fn notebook_recover<S: std.Storable>(mut server: Server<S>, params: Option<std.json.Cursor>, mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    if notebook_reject(mut server, params, mut client, cancellation) is .Some(uri) { warn_refresh(mut client, uri) }
+}
+
+priv fn notebook_release<S: std.Storable>(mut server: Server<S>, uri: str, mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    let .Some(notebook) = notebook_take(mut server.documents.notebooks, uri) else { return }
+    notebook_commit_text(mut server, notebook.cells.keys_view(), move NotebookEdits {}, mut client, cancellation)
+    if server.handlers.notebooks.did_close is .Some(callback) {
+        let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
+        callback(mut server.service, NotebookContext { notebook, workspace }, mut client)
+    }
+}
+
+// The JSON is complete but its envelope or an untouched string is unusable.
+// A repeated method may hide a change. A close needs one readable method.
+priv fn notebook_unreadable<S: std.Storable>(mut server: Server<S>, body: [u8], mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    if !notebook_enabled(server.handlers.notebooks) { return }
+    let fields = std.json.Cursor.new(body)
+    let change = false
+    while (fields.next_field() ?? .None) is .Some(member) {
+        if member.key_eq("method") && (member.value.as_str() ?? "") == "notebookDocument/didChange" { change = true }
+    }
+    let params = unique_member(std.json.Cursor.new(body), "params") ?? .None
+    if change {
+        notebook_recover(mut server, params, mut client, cancellation)
+        return
+    }
+    let .Some(method) = unique_member(std.json.Cursor.new(body), "method") ?? .None else { return }
+    if (method.as_str() ?? "") != "notebookDocument/didClose" { return }
+    if params is .Some(value) && (try notebook_target(value)) is .Ok(target) {
+        notebook_release(mut server, target.uri, mut client, cancellation)
+    }
+}
+
+// Only routing fields survive the bounded summary. Never apply its content.
+priv fn notebook_skipped<S: std.Storable>(mut server: Server<S>, method: str, body: [u8], mut client: Client,
+    cancellation: Option<view Cancellation>) {
+    if !notebook_enabled(server.handlers.notebooks) { return }
+    let params = unique_member(std.json.Cursor.new(body), "params") ?? .None
+    if method == "notebookDocument/didChange" {
+        if notebook_reject(mut server, params, mut client, cancellation).is_some() {
+            client.show_message(.Warning, SIZE_WARNING)
+        }
+        return
+    }
+    let .Some(value) = params else { return }
+    let .Ok(target) = try notebook_target(value) else { return }
+    if method == "notebookDocument/didClose" {
+        notebook_release(mut server, target.uri, mut client, cancellation)
+    } else if method == "notebookDocument/didOpen" && !server.documents.notebooks.open.contains(target.uri) {
+        let .Some(book) = unique_member(value, "notebookDocument") ?? .None else { return }
+        let .Some(field) = unique_member(book, "notebookType") ?? .None else { return }
+        if notebook_accepts(server.handlers.notebooks, field.as_str() ?? "") {
+            client.show_message(.Warning, SIZE_WARNING)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct TextSpan { start: u64, end: u64 }
+
+// Array elements are independent cursors. Recover their absolute offset from
+// the array's own position, as sync_fields does for object members.
+priv fn notebook_text_field(item: std.json.Cursor, base: u64, mut spans: Vec<TextSpan>) fails { std.json.Bad } {
+    let text = required_member(std.json.Cursor.new(item.raw()?), "text")?
+    let start = base + text.offset()
+    spans.push(TextSpan { start, end: start + text.raw()?.len() })
+}
+
+priv fn notebook_text_fields(array: std.json.Cursor, base: u64, mut spans: Vec<TextSpan>) fails { std.json.Bad } {
+    let items = array
+    while items.next_elem()? is .Some(item) {
+        notebook_text_field(item, base + items.offset() - item.raw()?.len(), mut spans)?
+    }
+}
+
+// Replace unpaired UTF-16 units in the text of opened cells and content
+// edits. Metadata, URIs and all other strings stay byte for byte unchanged
+// for the strict parser.
+priv fn notebook_recover_text(body: [u8], method: str, params: std.json.Cursor) -> std.bytes.Bytes
+    fails { std.json.Bad } {
+    let spans: Vec<TextSpan> = []
+    if method == "notebookDocument/didOpen" {
+        notebook_text_fields(required_member(params, "cellTextDocuments")?, 0, mut spans)?
+    } else {
+        let cells = required_member(required_member(params, "change")?, "cells")?
+        if unique_member(cells, "structure")? is .Some(structure) && unique_member(structure, "didOpen")? is .Some(opened) {
+            notebook_text_fields(opened, 0, mut spans)?
+        }
+        if unique_member(cells, "textContent")? is .Some(content) {
+            let batches = content
+            while batches.next_elem()? is .Some(item) {
+                let raw = item.raw()?
+                let base = batches.offset() - raw.len()
+                notebook_text_fields(required_member(std.json.Cursor.new(raw), "changes")?, base, mut spans)?
+            }
+        }
+    }
+    spans.sort_by_key(|span| span.start)
+    let fixed = std.bytes.Bytes.with_capacity(body.len())
+    let at: u64 = 0
+    for span in spans {
+        fixed.push_bytes(body[at..span.start])
+        fixed.push_str(std.json.encode(std.json.Cursor.new(body[span.start..span.end]).as_str()?))
+        at = span.end
+    }
+    fixed.push_bytes(body[at..])
+    fixed
+}

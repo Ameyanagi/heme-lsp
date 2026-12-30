@@ -3,7 +3,7 @@ namespace conformance
 // Two notebooks and an ordinary document compete for the same opaque cell
 // URI. An open, empty notebook can coexist with either competing owner.
 @derive(Copy, Eq, std.Hash)
-priv enum NotebookLife { Closed, Original, Edited, Vacant, Refilled, Unexpected }
+priv enum NotebookLife { Closed, Original, Edited, Vacant, Refilled, Damaged, Restored, Lost, Unexpected }
 
 @derive(Copy, Eq, std.Hash)
 priv enum NotebookOwner { Free, Book, Peer, File, ChangedFile }
@@ -16,7 +16,7 @@ priv struct NotebookState {
 
 @derive(Copy, Eq, Show)
 priv enum NotebookAction {
-    Open, Edit, BadBatch, Remove, Insert, Save, Close, CloseVacant,
+    Open, Edit, BadBatch, FullText, BadStructure, Remove, Insert, Save, Close, CloseVacant,
     PeerOpen, PeerClose, FileOpen, FileEdit, FileClose, Foreign, Extension
 }
 
@@ -26,7 +26,9 @@ priv struct NotebookModel {}
 priv fn notebook_step(state: NotebookState, op: NotebookAction) -> NotebookState {
     let next = state
     match op {
-        .Open => if state.life is .Closed && state.owner is .Free {
+        // A lost notebook reopens unless another owner took the cell.
+        .Open => if (state.life is .Closed && state.owner is .Free) ||
+            (state.life is .Lost && (state.owner is .Free | .Book)) {
             next.life = .Original
             next.owner = .Book
         },
@@ -38,15 +40,32 @@ priv fn notebook_step(state: NotebookState, op: NotebookAction) -> NotebookState
         .Insert => if state.life is .Vacant && state.owner is .Free {
             next.life = .Refilled
             next.owner = .Book
+        } else if state.life is .Original | .Edited | .Vacant {
+            // The editor inserted a cell that Heme still assigns elsewhere.
+            next.life = .Lost
         },
-        .Close => if state.owner is .Book { return NotebookState {} },
-        .CloseVacant => if state.life is .Vacant { next.life = .Closed },
+        // Only a text change to a member cell keeps the notebook itself. A
+        // structural failure, or text for a foreign cell, retires all of it.
+        .BadBatch => match state.life {
+            .Original | .Edited | .Refilled => next.life = .Damaged,
+            .Vacant => next.life = .Lost,
+            _ => (),
+        },
+        .FullText => match state.life {
+            .Original | .Edited | .Refilled | .Damaged => next.life = .Restored,
+            .Vacant => next.life = .Lost,
+            _ => (),
+        },
+        .BadStructure => if !(state.life is .Closed) { next.life = .Lost },
+        .Close => if state.owner is .Book { return NotebookState {} } else if state.life is .Lost { next.life = .Closed },
+        .CloseVacant => if state.life is .Lost && state.owner is .Book { return NotebookState {} }
+            else if state.life is .Vacant | .Lost { next.life = .Closed },
         .PeerOpen => if state.owner is .Free { next.owner = .Peer },
         .PeerClose => if state.owner is .Peer { next.owner = .Free },
         .FileOpen => if state.owner is .Free { next.owner = .File },
         .FileEdit => if state.owner is .File { next.owner = .ChangedFile },
         .FileClose => if state.owner is .File | .ChangedFile { next.owner = .Free },
-        .BadBatch | .Save | .Foreign | .Extension => (),
+        .Save | .Foreign | .Extension => (),
     }
     next
 }
@@ -58,7 +77,8 @@ impl verify.Named<NotebookAction> for NotebookModel {
 impl verify.Model<NotebookState, NotebookAction> for NotebookModel {
     fn init(_m: Self, mut out: Vec<NotebookState>) { out.push(NotebookState {}) }
     fn actions(_m: Self, _s: NotebookState, mut out: Vec<NotebookAction>) {
-        for op in [NotebookAction.Open, NotebookAction.Edit, NotebookAction.BadBatch, NotebookAction.Remove,
+        for op in [NotebookAction.Open, NotebookAction.Edit, NotebookAction.BadBatch,
+            NotebookAction.FullText, NotebookAction.BadStructure, NotebookAction.Remove,
             NotebookAction.Insert, NotebookAction.Save, NotebookAction.Close, NotebookAction.CloseVacant,
             NotebookAction.PeerOpen, NotebookAction.PeerClose, NotebookAction.FileOpen, NotebookAction.FileEdit,
             NotebookAction.FileClose, NotebookAction.Foreign, NotebookAction.Extension] {
@@ -91,6 +111,8 @@ priv fn notebook_input(op: NotebookAction) -> str {
             {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":3}},"text":"X"}]}]}"#),
         .BadBatch => notebook_delta(5, r#"{"textContent":[{"document":{"uri":"cell:x","version":5},"changes":[
             {"text":"🔬"},{"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":2}},"text":"X"}]}]}"#),
+        .FullText => notebook_delta(6, r#"{"textContent":[{"document":{"uri":"cell:x","version":6},"changes":[{"text":"full"}]}]}"#),
+        .BadStructure => notebook_delta(7, r#"{"structure":{"array":{"start":9,"deleteCount":0}}}"#),
         .Remove => notebook_delta(3, r#"{"structure":{"array":{"start":0,"deleteCount":1},"didClose":[{"uri":"cell:x"}]}}"#),
         .Insert => notebook_delta(4, r#"{"structure":{"array":{"start":0,"deleteCount":0,"cells":[{"kind":2,"document":"cell:x"}]},
             "didOpen":[{"uri":"cell:x","version":1,"languageId":"x","text":"new"}]}}"#),
@@ -113,7 +135,7 @@ priv fn notebook_connected() -> heme.Server<Empty> {
     let hooks = heme.NotebookHandlers<Empty> {
         notebook_types: ["lab"], did_open: .Some(notebook_event), did_save: .Some(notebook_event)
         did_change: .Some({ mut s, ctx, _change, mut client => notebook_event(mut s, ctx, mut client) })
-        did_close: .Some(notebook_event)
+        did_close: .Some(notebook_event), did_invalidate: .Some(notebook_event)
     }
     let server = heme.Server.new(move Empty {}, move heme.Handlers<Empty> { notebooks: hooks })
     let _ = exchange(mut server, .Initialize)
@@ -130,7 +152,8 @@ priv fn notebook_observe(server: heme.Server<Empty>) -> NotebookState {
     if books.get("book:a") is .Some(book) {
         count += 1
         state.life = match book.version() {
-            1 => .Original, 2 => .Edited, 3 => .Vacant, 4 => .Refilled, _ => .Unexpected,
+            1 => .Original, 2 => .Edited, 3 => .Vacant, 4 => .Refilled,
+            5 => .Damaged, 6 => .Restored, _ => .Unexpected,
         }
         if state.life is .Vacant {
             if !book.cells().is_empty() { return unexpected }
@@ -139,14 +162,26 @@ priv fn notebook_observe(server: heme.Server<Empty>) -> NotebookState {
             state.owner = .Book
         }
     }
+    let lost = books.needs_refresh("book:a")
+    if lost {
+        if books.get("book:a").is_some() { return unexpected }
+        state.life = .Lost
+    }
     if books.get("book:b") is .Some(peer) {
         count += 1
         if !(state.owner is .Free) || peer.version() != 1 ||
             peer.cells().len() != 1 || peer.cells()[0].document != "cell:x" { return unexpected }
         state.owner = .Peer
     }
-    if books.len() != count || docs.needs_refresh("cell:x") { return unexpected }
+    if books.len() != count { return unexpected }
     let owner = books.for_cell("cell:x")
+    if docs.needs_refresh("cell:x") {
+        if docs.len() != 0 { return unexpected }
+        if lost && owner.is_none() && state.owner is .Free { state.owner = .Book }
+        else if !(state.life is .Damaged) || owner.is_none() { return unexpected }
+        return state
+    }
+    if state.life is .Damaged { return unexpected }
     let .Some(doc) = docs.get("cell:x") else {
         if docs.len() != 0 || owner.is_some() || !(state.owner is .Free) { return unexpected }
         return state
@@ -157,8 +192,8 @@ priv fn notebook_observe(server: heme.Server<Empty>) -> NotebookState {
             if book.uri() != "book:b" || doc.version() != 1 || doc.text() != "peer" { return unexpected }
         } else {
             if !(state.owner is .Book) || book.uri() != "book:a" { return unexpected }
-            let version: i32 = if state.life is .Edited { 2 } else { 1 }
-            let text = match state.life { .Original => "a🔬b", .Edited => "aXb", _ => "new" }
+            let version: i32 = match state.life { .Edited => 2, .Restored => 6, _ => 1 }
+            let text = match state.life { .Original => "a🔬b", .Edited => "aXb", .Restored => "full", _ => "new" }
             if doc.version() != version || doc.text() != text { return unexpected }
         }
     } else {
@@ -173,22 +208,42 @@ priv fn notebook_observe(server: heme.Server<Empty>) -> NotebookState {
 priv fn notebook_output(before: NotebookState, op: NotebookAction, messages: Vec<std.bytes.Bytes>) -> bool
     fails { std.json.Bad } {
     if op is .FileOpen | .FileEdit | .FileClose { return messages.is_empty() }
-    let saving = op is .Save && !(before.life is .Closed)
+    let saving = op is .Save && !(before.life is .Closed | .Lost)
     if !saving && notebook_step(before, op) == before { return messages.is_empty() }
-    if messages.len() != 1 { return false }
-    let msg = std.json.Cursor.new(messages[0])
+    let after = notebook_step(before, op)
     let uri = if op is .PeerOpen | .PeerClose { "book:b" } else { "book:a" }
-    msg.field("jsonrpc")?.as_str()? == "2.0" && msg.get_field("id")?.is_none() &&
-        msg.field("method")?.as_str()? == "window/logMessage" && msg.field("params")?.field("message")?.as_str()? == uri
+    // Each loss warns once. A lost notebook also runs its own hook first.
+    // Reopening it closes the old lifetime before the new one opens.
+    if after.life is .Damaged && op is .BadBatch {
+        return messages.len() == 1 && notebook_message(messages[0], "window/showMessage", "")?
+    }
+    if after.life is .Lost && !(before.life is .Lost) {
+        return messages.len() == 2 && notebook_message(messages[0], "window/logMessage", uri)? &&
+            notebook_message(messages[1], "window/showMessage", "")?
+    }
+    let count: u64 = if op is .Open && before.life is .Lost { 2 } else { 1 }
+    if messages.len() != count { return false }
+    for message in messages {
+        if !notebook_message(message, "window/logMessage", uri)? { return false }
+    }
+    true
 }
 
-priv struct NotebookSession { server: heme.Server<Empty>, drop_close: bool = false }
+priv fn notebook_message(raw: std.bytes.Bytes, method: str, text: str) -> bool fails { std.json.Bad } {
+    let msg = std.json.Cursor.new(raw)
+    msg.field("jsonrpc")?.as_str()? == "2.0" && msg.get_field("id")?.is_none() &&
+        msg.field("method")?.as_str()? == method &&
+        (text.is_empty() || msg.field("params")?.field("message")?.as_str()? == text)
+}
+
+priv struct NotebookSession { server: heme.Server<Empty>, drop_close: bool = false, drop_damage: bool = false }
 
 impl verify.Sut<NotebookState, NotebookAction> for NotebookSession {
     fn reset(mut s: Self) { s.server = notebook_connected() }
     fn observe(s: Self) -> NotebookState { notebook_observe(s.server) }
     fn apply(mut s: Self, op: NotebookAction) fails { verify.Refused } {
         if s.drop_close && op is .Close { return }
+        if s.drop_damage && op is .BadBatch { return }
         let before = s.observe()
         let .Ok(messages) = try s.server.handle(notebook_input(op)) else { fail verify.Refused {} }
         if !(notebook_output(before, op, messages) ?? false) { fail verify.Refused {} }
@@ -199,10 +254,13 @@ test "notebook and ordinary text ownership conform across all reachable lifetime
     let spec = verify.spec<NotebookModel, NotebookState, NotebookAction>(NotebookModel {})
     let space = spec.explore(.{ name: "notebook", deadlock: true })
     assert space.is_exhausted()
-    assert space.states_len() == 11
-    assert space.generated_edges() == 165
+    assert space.states_len() == 18
+    assert space.generated_edges() == 306
     let session = NotebookSession { server: notebook_connected() }
     spec.conform(space, mut session, .{ name: "notebook" })
     let mutant = NotebookSession { server: notebook_connected(), drop_close: true }
     assert spec.try_conform(space, mut mutant, .{ name: "missed notebook close" }) is .Violated
+    // The original defect: a newer unusable change left stale text current.
+    let silent = NotebookSession { server: notebook_connected(), drop_damage: true }
+    assert spec.try_conform(space, mut silent, .{ name: "missed notebook damage" }) is .Violated
 }
