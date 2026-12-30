@@ -1,0 +1,286 @@
+namespace heme
+
+priv fn selector_handlers(move selectors: Vec<NotebookSelector>, languages: Vec<str> = []) -> Handlers<NotebookLog> {
+    Handlers<NotebookLog> {
+        language_ids: languages.clone()
+        notebooks: NotebookHandlers {
+            selectors: move selectors
+            did_open: .Some({ mut log, ctx, mut _c => log.calls.push("open ${ctx.notebook.uri()}") })
+            did_change: .Some(notebook_record)
+            did_close: .Some({ mut log, ctx, mut _c => log.calls.push("close ${ctx.notebook.uri()}") })
+        }
+        hover: .Some({ mut _s, ctx, _pos, mut _client => Answer.Value(Hover { text: ctx.document.text().to_owned() }) })
+    }
+}
+
+priv fn selector_init(filters: str) -> str {
+    r#"{"jsonrpc":"2.0","id":"1","method":"initialize","params":{"processId":null,"rootUri":null,
+        "capabilities":{"textDocument":{"filters":FILTERS}}}}"#.replace("FILTERS", filters)
+}
+
+// The raw notebookDocumentSync value, or "" if the server omits it.
+priv fn selector_offer(mut s: Server<NotebookLog>, filters: str = "{}") -> str from {}
+    fails { ProtocolError, std.json.Bad, std.Malformed } {
+    let init = s.handle(selector_init(filters))?
+    let _ = s.handle(READY)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    let .Some(sync) = caps.get_field("notebookDocumentSync")? else { return "" }
+    sync.raw()?.to_str()?
+}
+
+priv fn selector_server(move selectors: Vec<NotebookSelector>, languages: Vec<str> = [])
+    -> Server<NotebookLog> fails { RegistrationError, ProtocolError, std.json.Bad, std.Malformed } {
+    let s = Server.checked(move NotebookLog {}, move selector_handlers(move selectors, languages))?
+    let _ = selector_offer(mut s, r#"{"relativePatternSupport":true}"#)?
+    s
+}
+
+priv fn selector_file(notebook_type: str) -> NotebookDocumentFilter {
+    NotebookDocumentFilter { notebook_type: .Some(notebook_type.clone()), scheme: .Some("file") }
+}
+
+// NOTEBOOK_OPEN has a "markup" cell untitled:title, then a "test" cell cell:code.
+priv fn selector_open(uri: str, notebook_type: str) -> str {
+    NOTEBOOK_OPEN.replace("file:///book", uri).replace(r#""lab""#, r#""TYPE""#.replace("TYPE", notebook_type))
+}
+
+test "notebook selectors advertise every filter shape in order without empty members" {
+    let selectors: Vec<NotebookSelector> = [
+        NotebookSelector.of_type("lab"),
+        NotebookSelector.of_type("*").with_languages(["test"]),
+        NotebookSelector.any_notebook(["test", "markup"]),
+        NotebookSelector.matching(NotebookDocumentFilter { notebook_type: .Some("lab") }),
+        NotebookSelector.matching(NotebookDocumentFilter { scheme: .Some("untitled") }),
+        NotebookSelector.matching(NotebookDocumentFilter { pattern: .Some(GlobPattern.pattern("**/books1/**")) }),
+        NotebookSelector.matching(NotebookDocumentFilter {
+            notebook_type: .Some("lab"), scheme: .Some("file")
+            pattern: .Some(GlobPattern.relative_uri("file:///w", "*.{nb,lab}"))
+        }).with_languages(["test"])
+    ]
+    let s = Server.checked(move NotebookLog {}, move selector_handlers(move selectors))?
+    assert selector_offer(mut s, r#"{"relativePatternSupport":true}"#)? == r#"{"notebookSelector":[{"notebook":"lab"},{"notebook":"*","cells":[{"language":"test"}]},
+        {"cells":[{"language":"test"},{"language":"markup"}]},{"notebook":{"notebookType":"lab"}},
+        {"notebook":{"scheme":"untitled"}},{"notebook":{"pattern":"**/books1/**"}},
+        {"notebook":{"notebookType":"lab","scheme":"file","pattern":{"baseUri":"file:///w","pattern":"*.{nb,lab}"}},
+        "cells":[{"language":"test"}]}],"save":false}"#.replace("\n        ", "")
+}
+
+test "notebook selectors inherit language_ids only where an entry names no cells" {
+    let selectors: Vec<NotebookSelector> = [NotebookSelector.matching(selector_file("lab")).with_languages(["test"]), NotebookSelector.of_type("*")]
+    let s = Server.checked(move NotebookLog {}, move selector_handlers(move selectors, ["test", "markup"]))?
+    assert selector_offer(mut s)? == r#"{"notebookSelector":[{"notebook":{"notebookType":"lab","scheme":"file"},"cells":[{"language":"test"}]},
+        {"notebook":"*","cells":[{"language":"test"},{"language":"markup"}]}],"save":false}"#.replace("\n        ", "")
+}
+
+test "relative notebook patterns are offered and honored only with a readable client flag" {
+    for flag in ["{}", "null", r#"{"relativePatternSupport":false}"#, r#"{"relativePatternSupport":1}"#,
+        r#"{"relativePatternSupport":true,"relativePattern\u0053upport":true}"#, r#"{"relativePatternSupport":true}"#] {
+        let relative = NotebookSelector.matching(NotebookDocumentFilter {
+            pattern: .Some(GlobPattern.relative_uri("file:///", "**"))
+        })
+        let offered = flag == r#"{"relativePatternSupport":true}"#
+        // Alone, an unsupported entry disables the feature.
+        let alone = Server.checked(move NotebookLog {}, move selector_handlers([relative.clone()]))?
+        assert selector_offer(mut alone, flag)?.is_empty() == !offered
+        assert alone.handle(NOTEBOOK_OPEN)?.is_empty() && alone.notebooks().len() == (if offered { 1 } else { 0 })
+        // Beside another entry it disappears without widening that entry.
+        let mixed = Server.checked(move NotebookLog {},
+            move selector_handlers([relative.clone(), NotebookSelector.of_type("other")]))?
+        let wire = selector_offer(mut mixed, flag)?
+        assert wire.contains("baseUri") == offered && wire.contains(r#"{"notebook":"other"}"#)
+        assert mixed.handle(NOTEBOOK_OPEN)?.is_empty() && mixed.notebooks().len() == (if offered { 1 } else { 0 })
+        assert skipped_message(mut mixed, summary_of(selector_open("file:///b", "lab")))?.len() == (if offered { 1 } else { 0 })
+    }
+}
+
+test "a refused initialize keeps relative notebook selectors for the next editor" {
+    let hooks = selector_handlers([NotebookSelector.matching(NotebookDocumentFilter {
+        pattern: .Some(GlobPattern.relative_uri("file:///", "**"))
+    })])
+    hooks.initialize = .Some({ mut log, _ws, mut _reply, mut _client =>
+        log.calls.push("initialize")
+        if log.calls.len() == 1 { return .Err(InitializeError { message: "again" }) }
+        .Ok(())
+    })
+    let s = Server.new(move NotebookLog {}, move hooks)
+    assert error_code(s.handle(selector_init("{}"))?)? != 0
+    assert selector_offer(mut s, r#"{"relativePatternSupport":true}"#)?.contains("baseUri")
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty() && s.notebooks().len() == 1
+}
+
+test "notebook filters require every named property and ignore other notebooks silently" {
+    // uri, type, then acceptance by type, scheme, both, pattern alone and any cell
+    for (uri, name, by_type, by_scheme, both) in [
+        ("file:///book", "lab", true, true, true),
+        ("FILE:///book%20a", "lab", true, true, true),
+        ("file:///book", "Lab", false, true, false),
+        ("untitled:file:1", "lab", true, false, false),
+        ("files:///book", "lab", true, false, false),
+        ("file", "lab", true, false, false),
+        ("vscode-remote://host/book", "other", false, false, false)
+    ] {
+        let glob = NotebookDocumentFilter { pattern: .Some(GlobPattern.pattern("**/nowhere")) }
+        for (item, want) in [
+            (NotebookSelector.of_type("lab"), by_type),
+            (NotebookSelector.matching(NotebookDocumentFilter { notebook_type: .Some("lab") }), by_type),
+            (NotebookSelector.matching(NotebookDocumentFilter { scheme: .Some("file") }), by_scheme),
+            (NotebookSelector.matching(selector_file("lab")), both),
+            // Only the editor evaluates a glob, so its open is accepted.
+            (NotebookSelector.matching(glob), true),
+            (NotebookSelector.any_notebook(["test"]), true),
+            (NotebookSelector.of_type("*"), true)
+        ] {
+            let s = selector_server([item.clone()])?
+            let open = selector_open(uri, name)
+            assert skipped_message(mut s, summary_of(open))?.len() == (if want { 1 } else { 0 })
+            assert s.handle(open)?.is_empty()
+            assert s.notebooks().get(uri).is_some() == want && s.notebooks().for_cell("cell:code").is_some() == want
+            assert s.service.calls.len() == (if want { 1 } else { 0 })
+            if want { continue }
+            // Later messages for an ignored notebook have no target.
+            for note in [notebook_edit(6, NOTEBOOK_MIXED), NOTEBOOK_SAVE, NOTEBOOK_CLOSE] {
+                assert s.handle(note.replace("file:///book", uri))?.is_empty() && s.service.calls.is_empty()
+            }
+            // Its cells are not reserved either.
+            assert s.handle(OPEN.replace("file:///a", "cell:code"))?.is_empty()
+            assert s.documents().get("cell:code").get()?.text() == "hello"
+        }
+    }
+}
+
+test "notebook selectors choose cell languages per notebook through open, splice and close" {
+    let s = selector_server([
+        NotebookSelector.matching(selector_file("lab")).with_languages(["test"]),
+        NotebookSelector.matching(NotebookDocumentFilter { notebook_type: .Some("lab"), scheme: .Some("untitled") })
+            .with_languages(["markup"]),
+        NotebookSelector.any_notebook(["sql"])
+    ])?
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty()
+    let draft = selector_open("untitled:draft", "lab").replace("cell:code", "draft:code").replace("untitled:title", "draft:title")
+    assert s.handle(draft)?.is_empty()
+    // The same two languages swap roles between the notebooks.
+    assert s.documents().version("cell:code").is_some() && s.documents().version("untitled:title").is_none()
+    assert s.documents().version("draft:code").is_none() && s.documents().version("draft:title").is_some()
+    assert s.notebooks().get("file:///book").get()?.cells().len() == 2
+    // An ignored cell stays unreadable to requests and reserved for its book.
+    let hover = s.handle(HOVER.replace("file:///a", "draft:code"))?
+    let missing = s.handle(HOVER.replace("file:///a", "cell:none"))?
+    assert hover.len() == 1 && hover[0].to_str()? == missing[0].to_str()?
+    assert s.handle(OPEN.replace("file:///a", "draft:code"))?.is_empty() && s.documents().version("draft:code").is_none()
+    // A splice uses the languages of its own notebook, including a cells-only entry.
+    let splice = r#"{"cells":{"structure":{"array":{"start":1,"deleteCount":0,"cells":[
+        {"document":"new:a","kind":2},{"document":"new:b","kind":2},{"document":"new:c","kind":2}]},
+        "didOpen":[{"uri":"new:a","languageId":"test","version":1,"text":"a"},
+            {"uri":"new:b","languageId":"sql","version":1,"text":"b"},
+            {"uri":"new:c","languageId":"markup","version":1,"text":"c"}]},
+        "textContent":[{"document":{"uri":"new:b","version":2},"changes":[{"text":"B"}]},
+            {"document":{"uri":"new:a","version":2},"changes":[{"text":"A"}]}]}}"#
+    assert s.handle(notebook_edit(5, splice).replace("file:///book", "untitled:draft"))?.is_empty()
+    assert s.documents().version("new:a").is_none() && s.documents().get("new:b").get()?.text() == "B"
+    assert s.documents().get("new:c").get()?.text() == "c" && s.service.changes[0].text_content.len() == 1
+    let book = s.notebooks().get("untitled:draft").get()?
+    assert book.version() == 5 && book.index_of("new:c") == .Some(3) && book.index_of("draft:code") == .Some(4)
+    // Closing one notebook releases ignored cells and leaves its peer alone.
+    let close = NOTEBOOK_CLOSE.replace("file:///book", "untitled:draft")
+        .replace(r#"[{"uri":"cell:code"},{"uri":"untitled:title"}]"#, r#"[{"uri":"draft:title"},{"uri":"new:b"},{"uri":"new:c"}]"#)
+    assert s.handle(close.replace(r#",{"uri":"new:c"}"#, ""))?.is_empty() && s.notebooks().len() == 2
+    assert s.handle(close)?.is_empty() && s.notebooks().len() == 1 && s.documents().len() == 1
+    assert s.handle(OPEN.replace("file:///a", "new:a"))?.is_empty() && s.documents().version("new:a").is_some()
+}
+
+test "overlapping notebook selectors accept a cell chosen by any matching entry" {
+    // Editors may apply the first match or all of them. Neither may lose text.
+    let s = selector_server([
+        NotebookSelector.matching(NotebookDocumentFilter {
+            notebook_type: .Some("lab"), pattern: .Some(GlobPattern.pattern("**/a/**"))
+        }).with_languages(["test"]),
+        NotebookSelector.of_type("lab").with_languages(["markup"])
+    ])?
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty() && s.documents().len() == 2
+    assert s.handle(NOTEBOOK_OPEN.replace("file:///book", "file:///c").replace("cell:code", "c:1")
+        .replace("untitled:title", "c:2").replace(r#""languageId":"test""#, r#""languageId":"sql""#))?.is_empty()
+    assert s.notebooks().len() == 2 && s.documents().len() == 3 && s.documents().version("c:1").is_none()
+}
+
+test "a notebook selector without cells requires text for every descriptor" {
+    let omitted = NOTEBOOK_OPEN.replace(r#",
+        {"uri":"untitled:title","version":1,"languageId":"markup","text":"Title"}"#, "")
+    let all = NotebookSelector.matching(selector_file("lab"))
+    let s = selector_server([all.clone()])?
+    assert s.handle(omitted)?.is_empty() && s.notebooks().len() == 0 && s.service.calls.is_empty()
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty() && s.documents().len() == 2
+    // A filter elsewhere in the list says nothing about this notebook.
+    let foreign = NotebookSelector.of_type("other").with_languages(["test"])
+    let t = selector_server([all.clone(), move foreign])?
+    assert t.handle(omitted)?.is_empty() && t.notebooks().len() == 0
+    let u = selector_server([move all.with_languages(["test"])])?
+    assert u.handle(omitted)?.is_empty() && u.notebooks().len() == 1 && u.documents().len() == 1
+}
+
+test "malformed messages for a selected notebook leave text, order and ownership unchanged" {
+    let s = selector_server([NotebookSelector.matching(selector_file("lab")).with_languages(["test"])])?
+    for bad in [
+        NOTEBOOK_OPEN.replace(r#""notebookType":"lab""#, r#""notebookType":"lab","notebookType":"lab""#),
+        NOTEBOOK_OPEN.replace(r#""notebookType":"lab""#, r#""notebookType":["lab"]"#),
+        NOTEBOOK_OPEN.replace(r#""notebookType":"lab","#, ""),
+        NOTEBOOK_OPEN.replace(r#""uri":"file:///book""#, r#""uri":7"#),
+        // An ignored cell still needs a complete text item.
+        NOTEBOOK_OPEN.replace(r#""text":"Title""#, r#""text":null"#),
+        NOTEBOOK_OPEN.replace(r#""languageId":"markup""#, r#""languageId":null"#),
+        NOTEBOOK_OPEN.replace(r#""version":1,"languageId":"markup""#, r#""languageId":"markup""#)
+    ] {
+        assert s.handle(bad)?.is_empty() && s.notebooks().len() == 0 && s.documents().len() == 0
+        assert s.notebooks().for_cell("cell:code").is_none() && s.service.calls.is_empty()
+    }
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty()
+    // The selected cell opens, then the ignored one fails. Nothing commits.
+    let half = r#"{"cells":{"structure":{"array":{"start":0,"deleteCount":0,"cells":[
+        {"document":"new:a","kind":2},{"document":"new:b","kind":2}]},
+        "didOpen":[{"uri":"new:a","languageId":"test","version":1,"text":"a"},
+            {"uri":"new:b","languageId":"markup","version":1,"text":false}]}}}"#
+    assert s.handle(notebook_edit(5, half))?.len() == 1
+    assert s.notebooks().needs_refresh("file:///book") && s.service.calls == ["open file:///book"]
+    assert s.documents().version("new:a").is_none() && s.documents().needs_refresh("cell:code")
+    // Reopening under another type is no longer selected, so the loss stands.
+    assert s.handle(NOTEBOOK_OPEN.replace(r#""lab""#, r#""other""#))?.is_empty()
+    assert s.notebooks().needs_refresh("file:///book")
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty() && s.documents().get("cell:code").get()?.text() == "a🔬b"
+}
+
+test "Server.new drops unusable notebook selectors without widening the rest" {
+    let empty = NotebookSelector.matching(NotebookDocumentFilter {})
+    let excluded = NotebookSelector.of_type("*").with_languages(["other"])
+    let s = Server.new(move NotebookLog {}, move selector_handlers([
+        empty.clone(), excluded.clone(), NotebookSelector {}, NotebookSelector.of_type("lab"), NotebookSelector.of_type("lab")
+    ], ["test"]))
+    assert selector_offer(mut s)? ==
+        r#"{"notebookSelector":[{"notebook":"lab","cells":[{"language":"test"}]}],"save":false}"#
+    // Hooks and notebook_types cannot turn an unusable list into a wildcard.
+    let hooks = selector_handlers([move empty, move excluded], ["test"])
+    hooks.notebooks.notebook_types = ["*"]
+    let t = Server.new(move NotebookLog {}, move hooks)
+    assert selector_offer(mut t)?.is_empty()
+    assert t.handle(NOTEBOOK_OPEN)?.is_empty() && t.notebooks().len() == 0 && t.service.calls.is_empty()
+}
+
+test "notebook selector JSON round trips and rejects shapes outside LSP 3.18" {
+    for raw in [
+        r#"{"notebook":"*"}"#, r#"{"cells":[{"language":"x"}]}"#, r#"{"notebook":"a","cells":[{"language":"x"}]}"#,
+        r#"{"notebook":{"notebookType":"a"}}"#, r#"{"notebook":{"scheme":"file"}}"#, r#"{"notebook":{"pattern":"**"}}"#,
+        r#"{"notebook":{"scheme":"file","pattern":{"baseUri":{"uri":"file:///w","name":"w"},"pattern":"*"}}}"#
+    ] {
+        assert std.json.encode(std.json.decode<NotebookSelector>(raw)?) == raw
+        assert std.json.decode<Vec<NotebookSelector>>("[ $raw ,$raw]")?.len() == 2
+    }
+    for raw in [
+        "{}", "null", "[]", r#""lab""#, r#"{"language":"x"}"#, r#"{"notebook":{}}"#, r#"{"notebook":null}"#,
+        r#"{"notebook":null,"cells":[{"language":"x"}]}"#, r#"{"notebook":7}"#, r#"{"notebook":["lab"]}"#,
+        r#"{"cells":[]}"#, r#"{"notebook":"a","cells":[]}"#, r#"{"notebook":"a","cells":null}"#,
+        r#"{"notebook":"a","cells":["x"]}"#, r#"{"notebook":"a","cells":[{}]}"#,
+        r#"{"notebook":"a","note\u0062ook":"b"}"#, r#"{"notebook":{"scheme":null,"pattern":"*"}}"#,
+        r#"{"notebook":{"notebookType":"a","notebookType":"b"}}"#, r#"{"notebook":{"pattern":{"pattern":"*"}}}"#,
+        r#"{"notebook":{"pattern":7}}"#, r#"{"notebook":{"language":"x"}}"#
+    ] {
+        assert (try std.json.decode<NotebookSelector>(raw)).is_err()
+    }
+}

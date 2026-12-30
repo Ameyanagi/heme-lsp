@@ -43,7 +43,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ```
 
-An empty `NotebookHandlers` disables notebook synchronization. Register any hook to enable the whole lifecycle. A nonempty `notebook_types` also enables synchronization on its own, useful for existing text providers. An empty list with a hook, or `["*"]`, matches all notebook types. Other names match exactly.
+An empty `NotebookHandlers` disables notebook synchronization. Register any hook to enable the whole lifecycle. A nonempty `notebook_types` also enables synchronization on its own, useful for existing text providers. An empty list with a hook, or `["*"]`, matches all notebook types. Other names match exactly. Use [`selectors`](#select-by-scheme-pattern-or-cell-language) for anything more specific.
 
 Heme advertises static `notebookDocumentSync` options with a `notebookSelector` entry per type. Each entry uses the string form of `notebook` and inherits `Handlers.language_ids` as its `cells` filters. An empty language list omits the filter. The `save` flag is true only with `did_save` registered. The example advertises the following options.
 
@@ -57,6 +57,38 @@ Heme advertises static `notebookDocumentSync` options with a `notebookSelector` 
   }
 }
 ```
+
+## Select by scheme, pattern or cell language
+
+`selectors` replaces `notebook_types` and covers every `notebookSelector` entry in LSP 3.18. Set one or the other.
+
+```blood
+priv fn selected_notebooks() -> Vec<heme.NotebookSelector> {
+    [
+        // Python cells of Jupyter notebooks on disk below a books directory.
+        heme.NotebookSelector.matching(heme.NotebookDocumentFilter {
+            notebook_type: .Some("jupyter-notebook")
+            scheme: .Some("file")
+            pattern: .Some(heme.GlobPattern.pattern("**/books/**"))
+        }).with_languages(["python"]),
+        // SQL cells of any other notebook.
+        heme.NotebookSelector.any_notebook(["sql"]),
+    ]
+}
+```
+
+| Entry | Selects |
+| --- | --- |
+| `NotebookSelector.of_type("lab")` | Notebooks of one type. `"*"` matches every type. |
+| `NotebookSelector.matching(filter)` | Notebooks that match every property set in the `NotebookDocumentFilter`. At least one is required. |
+| `NotebookSelector.any_notebook(["sql"])` | Any notebook with at least one matching cell |
+| `.with_languages(["python"])` | Limits any entry to these cell languages |
+
+- **Put the most specific entry first.** LSP does not say how overlapping entries combine. VS Code applies only the first one whose notebook matches, so list all cell languages for a notebook in that entry. Heme accepts a cell that any matching entry selects, which suits both readings.
+- **`language_ids` still bounds every cell.** An entry without languages inherits the list. An entry cannot name a language outside a nonempty list.
+- **The editor evaluates globs.** Heme checks the type exactly and the URI scheme without regard to case, and ignores other notebooks. It does not evaluate `pattern`, because a small difference between glob dialects would silently drop a notebook the editor has opened.
+- **Relative patterns are negotiated.** `GlobPattern.relative_uri` and `relative_folder` need the client capability `textDocument.filters.relativePatternSupport`. Without it Heme leaves out the whole entry. If no entry remains, notebook synchronization is off for that session. Add an entry with a plain pattern if you need a fallback.
+- **`Server.checked` rejects unusable entries,** including empty filters, `"*"` inside a filter and a scheme that contradicts a relative base. `Server.new` drops them and never widens the rest. See [the rules](registration.md#rules-checked).
 
 ## Inspect snapshots and events
 
@@ -80,7 +112,7 @@ In `NotebookChange`, `structure` gives the splice start, deletion count and inse
 
 - Only ready sessions process the four notifications. Unregistered and unknown notifications stay silent. These methods have no JSON-RPC response. Service messages and diagnostic publications still go to the client.
 - The editor sends a complete `notebookDocument` and `cellTextDocuments` on open. A cell URI can belong to only one open notebook, and cannot take over an ordinary open or invalidated text buffer. While owned, ordinary `textDocument/didOpen`, `didChange` and `didClose` cannot change that cell.
-- Without a language filter each new descriptor needs one matching text item. With a filter the editor can omit unselected text, or supply it with a different language ID. Heme preserves the descriptor and reserves its URI so future splice indexes stay correct. Excluded text never enters `Documents` or triggers analysis. Use `ctx.workspace.documents.get(cell.document)` to borrow readable text.
+- Unless a matching selector filters cell languages, each new descriptor needs one matching text item. With a filter the editor can omit unselected text, or supply it with a different language ID. Heme preserves the descriptor and reserves its URI so future splice indexes stay correct. Excluded text never enters `Documents` or triggers analysis. Use `ctx.workspace.documents.get(cell.document)` to borrow readable text.
 - Apply structure first, then cell data and text against the resulting membership. Every supplied `didOpen` or `didClose` item must match the actual additions or removals exactly once. A close lists all synchronized cell URIs in `cellTextDocuments`. Filtered descriptors without text may be omitted. A close and fresh open start a new lifetime, even at the same version.
 - Notebook and cell versions are independent signed 32-bit integers. Each must increase on change and can skip numbers. Nested edits use the existing [text edit rules](architecture.md#document-contract), including negotiated encoding, line endings and sequential coordinates.
 - Heme validates a whole notification before committing. An unknown target, duplicate consumed field, invalid splice, inconsistent membership or unusable nested edit rejects the transaction. No part of the rejected change reaches a snapshot or the change hook. A rejected open, save or strict close has no effect. A rejected change follows the [recovery rules](#recover-from-a-missed-change).
@@ -106,6 +138,8 @@ The editor has already applied a change that Heme rejects or skips, so the old s
 
 ## Verify the lifecycle
 
-Run `blood test --frozen -k notebook`. The [sibling examples](../heme/session/notebook_tests.blood) exercise real protocol exchanges, including a typed `TestClient.notify` and an ordinary hover. [Synchronization tests](../heme/session/notebook_sync_tests.blood) cover ownership and filtering. [Change tests](../heme/session/notebook_change_tests.blood) cover atomicity, encodings and edit lifetimes. [Recovery tests](../heme/session/notebook_recovery_tests.blood) cover surrogates, rejected, skipped and ambiguous changes, reopening and cancellation. A seeded property compares splices, including moves, against a list of integer cell IDs.
+Run `blood test --frozen -k notebook`. The [sibling examples](../heme/session/notebook_tests.blood) exercise real protocol exchanges, including a typed `TestClient.notify` and an ordinary hover. [Synchronization tests](../heme/session/notebook_sync_tests.blood) cover ownership and filtering. [Change tests](../heme/session/notebook_change_tests.blood) cover atomicity, encodings and edit lifetimes. [Selector tests](../heme/session/notebook_selector_tests.blood) cover every filter shape, negotiation, ignored cells and malformed input. [Recovery tests](../heme/session/notebook_recovery_tests.blood) cover surrogates, rejected, skipped and ambiguous changes, reopening and cancellation. A seeded property compares splices, including moves, against a list of integer cell IDs.
 
 The separate [finite model](../verification/notebook_tests.blood) explores 18 reachable states and 306 directed transitions using 17 inputs. Two notebooks and one ordinary document compete for a cell URI. The model checks ownership, text, versions, lost state, warnings and hook notifications through the public API. Two negative controls drop a close and a rejected change. Each must produce a counterexample. These bounds describe that abstraction only.
+
+An [independent editor](../verification/notebook_selector_tests.blood) reads only the advertised JSON and decides what to send. It tries every ordered pair of 23 entries with two language settings and both relative pattern flags, against two notebook types at three URIs.

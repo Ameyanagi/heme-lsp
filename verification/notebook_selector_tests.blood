@@ -1,0 +1,170 @@
+namespace conformance
+
+// An editor reads the advertised JSON alone and decides what to synchronize.
+// It shares no matching code with Heme. The bounds are every ordered pair of
+// 23 selector entries, two language settings and both relative pattern flags,
+// against two types at three URIs, each with an "x" and a "y" cell.
+priv const SELECTOR_TYPES: [str; 2] = ["lab", "other"]
+priv const SELECTOR_URIS: [str; 3] = ["file:///w/1.nb", "file:///1.txt", "untitled:1.nb"]
+
+priv fn selector_entry(shape: u64, cells: u64) -> heme.NotebookSelector {
+    let filter = heme.NotebookDocumentFilter {}
+    match shape {
+        3 => filter.notebook_type = .Some("lab"),
+        4 => filter.scheme = .Some("file"),
+        5 => {
+            filter.notebook_type = .Some("lab")
+            filter.scheme = .Some("untitled")
+        },
+        6 => filter.pattern = .Some(heme.GlobPattern.pattern("**/*.nb")),
+        7 => {
+            filter.notebook_type = .Some("other")
+            filter.pattern = .Some(heme.GlobPattern.relative_uri("file:///w", "*"))
+        },
+        _ => (),
+    }
+    let entry = match shape {
+        0 => heme.NotebookSelector {},
+        1 => heme.NotebookSelector.of_type("*"),
+        2 => heme.NotebookSelector.of_type("lab"),
+        _ => heme.NotebookSelector.matching(move filter),
+    }
+    match cells { 1 => entry.with_languages(["x"]), 2 => entry.with_languages(["y"]), _ => entry }
+}
+
+// The two globs above, decided by hand for the three URIs. A server that
+// leaves globs to the editor passes globs: false.
+priv fn editor_matches(entry: std.json.Value, name: str, uri: str, globs: bool) -> bool {
+    let .Some(book) = entry.get_view("notebook") else { return true }
+    if book.as_str() is .Some(text) { return text == "*" || text == name }
+    if book.get_view("notebookType") is .Some(want) && want.as_str() != .Some(name.clone()) { return false }
+    if book.get_view("scheme") is .Some(want) && !uri.starts_with("${want.as_str() ?? "?"}:") { return false }
+    if book.get_view("pattern") is .Some(glob) && globs {
+        return if glob.is_object() { uri.starts_with("file:///w/") } else { uri.ends_with(".nb") }
+    }
+    true
+}
+
+priv fn editor_takes(entry: std.json.Value, language: str) -> bool {
+    let .Some(cells) = entry.get_view("cells") else { return true }
+    for i in 0..cells.len() {
+        if cells.at_view(i) is .Some(cell) && cell.get_view("language") is .Some(id) &&
+            id.as_str() == .Some(language.clone()) { return true }
+    }
+    false
+}
+
+priv fn selector_message(method: str, uri: str, name: str, cells: [str], texts: [str]) -> str {
+    let descriptors = ""
+    for id in cells {
+        if !descriptors.is_empty() { descriptors.push(",") }
+        descriptors.push(r#"{"kind":2,"document":"URI#ID"}"#.replace("ID", id))
+    }
+    let items = ""
+    for id in texts {
+        if !items.is_empty() { items.push(",") }
+        items.push(r#"{"uri":"URI#ID","languageId":"ID","version":1,"text":"ID"}"#.replace("ID", id))
+    }
+    r#"{"jsonrpc":"2.0","method":"notebookDocument/METHOD","params":{"notebookDocument":{"uri":"URI","notebookType":"NAME",
+        "version":1,"cells":[CELLS]},"cellTextDocuments":[TEXTS]}}"#.replace("METHOD", method)
+        .replace("NAME", name).replace("CELLS", descriptors).replace("TEXTS", items).replace("URI", uri)
+}
+
+// Returns the notebooks a first-match editor opened, or None on disagreement.
+priv fn check_selection(move entries: Vec<heme.NotebookSelector>, languages: Vec<str>, relative: bool) -> Option<u64>
+    fails { heme.ProtocolError, std.json.Bad } {
+    let server = heme.Server.new(move Empty {}, move heme.Handlers<Empty> {
+        language_ids: languages.clone(), notebooks: heme.NotebookHandlers { selectors: move entries }
+    })
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":null,
+        "capabilities":{"textDocument":{"filters":{"relativePatternSupport":FLAG}}}}}"#
+    let reply = std.json.Value.parse_bytes(server.handle(init.replace("FLAG", "$relative"))?[0])?
+    let _ = server.handle(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)?
+    let offered: Vec<std.json.Value> = []
+    if tower_at(reply, "result.capabilities.notebookDocumentSync.notebookSelector") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(entry) { offered.push(entry.to_owned()) } }
+        if offered.is_empty() { return .None }
+    }
+    let opened: u64 = 0
+    for name in SELECTOR_TYPES {
+        for uri in SELECTOR_URIS {
+            // Everything the advertisement allows once globs are left aside.
+            let allowed: Vec<str> = []
+            let known = false
+            let filtered = false
+            for entry in offered {
+                if !editor_matches(entry, name, uri, false) { continue }
+                known = true
+                if entry.get_view("cells").is_some() { filtered = true }
+                for id in ["x", "y"] { if editor_takes(entry, id) && !allowed.contains(id) { allowed.push(id.clone()) } }
+            }
+            // An editor that sends every cell and its text.
+            if !server.handle(selector_message("didOpen", uri, name, ["x", "y"], ["x", "y"]))?.is_empty() { return .None }
+            if server.notebooks().get(uri).is_some() != known { return .None }
+            for id in ["x", "y"] {
+                if server.documents().get("$uri#$id").is_some() != allowed.contains(id) { return .None }
+                if server.notebooks().for_cell("$uri#$id").is_some() != known { return .None }
+            }
+            let _ = server.handle(selector_message("didClose", uri, name, [], ["x", "y"]))?
+            if server.notebooks().len() != 0 || server.documents().len() != 0 { return .None }
+            // Descriptors may lack text only if a matching entry filters cells.
+            let _ = server.handle(selector_message("didOpen", uri, name, ["x", "y"], []))?
+            if server.notebooks().get(uri).is_some() != (known && filtered) { return .None }
+            let _ = server.handle(selector_message("didClose", uri, name, [], []))?
+            // VS Code applies the first matching entry and sends only its cells.
+            for entry in offered {
+                if !editor_matches(entry, name, uri, true) { continue }
+                let chosen = [id.clone() for id in ["x", "y"] if editor_takes(entry, id)]
+                let _ = server.handle(selector_message("didOpen", uri, name, chosen, chosen))?
+                if server.notebooks().get(uri).is_none() || server.documents().len() != chosen.len() { return .None }
+                let _ = server.handle(selector_message("didClose", uri, name, [], chosen))?
+                opened += 1
+                break
+            }
+            if server.notebooks().len() != 0 || server.documents().len() != 0 { return .None }
+        }
+    }
+    .Some(opened)
+}
+
+priv fn check_selection_shape(shape: u64) -> u64 fails { heme.ProtocolError, std.json.Bad } {
+    let opened: u64 = 0
+    for cells in 0..3 {
+        for peer in 1..24 { // Skip the entry with neither notebook nor cells.
+            for relative in [true, false] {
+                for languages in [Vec.new<str>(), ["x"]] {
+                    let entries: Vec<heme.NotebookSelector> = [selector_entry(shape, cells), selector_entry(peer / 3, peer % 3)]
+                    let result = check_selection(move entries, languages, relative)?
+                    assert result.is_some()
+                    opened += result ?? 0
+                }
+            }
+        }
+    }
+    opened
+}
+
+@tag("native")
+test "notebook selection matches an independent editor for cells-only, wildcard and plain type entries" {
+    for shape in 0..3 { assert check_selection_shape(shape)? > 0 }
+}
+
+@tag("native")
+test "notebook selection matches an independent editor for type and scheme filters" {
+    for shape in 3..6 { assert check_selection_shape(shape)? > 0 }
+}
+
+@tag("native")
+test "notebook selection matches an independent editor for glob and relative filters" {
+    for shape in 6..8 { assert check_selection_shape(shape)? > 0 }
+}
+
+// The complete sweep exceeds the VM's step budget. Each seed checks one pair.
+test "sampled notebook selection matches an independent editor" (seed: u64) {
+    let pick = seed * 7 + 3
+    let entries: Vec<heme.NotebookSelector> = [
+        selector_entry(1 + pick % 7, pick % 3), selector_entry(1 + (pick / 3) % 7, (pick / 7) % 3)
+    ]
+    let languages: Vec<str> = if seed % 4 < 2 { [] } else { ["x"] }
+    assert check_selection(move entries, languages, seed % 2 == 0)?.is_some()
+}

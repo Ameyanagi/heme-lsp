@@ -22,6 +22,7 @@ Review the lock file diff and work through the table. Run `blood test` once the 
 | A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` before computing edits. Editors that accept action literals can now receive commands even without versioned edits. |
 | `resolve_code_action` returns `Answer<WorkspaceEdit>` | Return `Answer<ActionResolution>` and wrap the edit in `.Edit`. See [below](#update-the-action-resolver) |
 | A `match` lists every `DeferredField` | Handle `.ActionCommand` or add a `_` case |
+| `capabilities().notebooks` compares `selector[0].notebook` with a string | Compare with `.Some(.Type("lab"))`. The field also holds [notebook filters](notebooks.md#select-by-scheme-pattern-or-cell-language). |
 | A `match` lists every `EditError` | Handle the new file operation errors or add a `_` case |
 
 `analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.26 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.

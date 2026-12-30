@@ -1,0 +1,272 @@
+namespace heme
+
+@derive(Eq, Show, std.Json)
+pub struct NotebookCellLanguage { pub language: str }
+
+/// Match a notebook by properties. Every property that is set must match, and
+/// at least one is required. The editor evaluates pattern against the notebook
+/// URI. Heme advertises it and trusts the editor's result.
+@derive(Eq, Show)
+pub struct NotebookDocumentFilter {
+    /// An exact type. Leave it unset to match every type.
+    pub notebook_type: Option<str> = .None
+    /// A URI scheme such as "file" or "untitled".
+    pub scheme: Option<str> = .None
+    /// A relative pattern needs textDocument.filters.relativePatternSupport.
+    pub pattern: Option<GlobPattern> = .None
+}
+
+/// The two forms of a selector's notebook. Type("*") matches every notebook.
+@derive(Eq, Show)
+pub enum NotebookFilter {
+    Type { notebook_type: str }
+    Document { filter: NotebookDocumentFilter }
+}
+
+/// One notebookSelector entry. Set notebook, cells or both. Without notebook
+/// the editor syncs any notebook with a matching cell. Empty cells select the
+/// cells that Handlers.language_ids accepts.
+@derive(Eq, Show)
+pub struct NotebookSelector {
+    pub notebook: Option<NotebookFilter> = .None
+    pub cells: Vec<NotebookCellLanguage> = []
+}
+
+pub fn NotebookSelector.of_type(notebook_type: str) -> NotebookSelector {
+    NotebookSelector { notebook: .Some(.Type(notebook_type.clone())) }
+}
+
+pub fn NotebookSelector.matching(move filter: NotebookDocumentFilter) -> NotebookSelector {
+    NotebookSelector { notebook: .Some(.Document(move filter)) }
+}
+
+/// Select cells by language in notebooks of every type and location.
+pub fn NotebookSelector.any_notebook(languages: [str]) -> NotebookSelector {
+    NotebookSelector {}.with_languages(languages)
+}
+
+pub fn NotebookSelector.with_languages(move selector: NotebookSelector, languages: [str]) -> NotebookSelector {
+    selector.cells = [NotebookCellLanguage { language: id.clone() } for id in languages]
+    selector
+}
+
+@derive(std.Json)
+priv struct WireNotebookFilter {
+    @std.Json(rename: "notebookType", omit_empty: true) notebook_type: Option<str> = .None
+    @std.Json(omit_empty: true) scheme: Option<str> = .None
+    @std.Json(omit_empty: true) pattern: Option<GlobPattern> = .None
+}
+
+@derive(std.Json)
+priv struct WireNotebookSelector {
+    @std.Json(omit_empty: true) notebook: Option<NotebookFilter> = .None
+    @std.Json(omit_empty: true) cells: Vec<NotebookCellLanguage> = []
+}
+
+// Absence has its own meaning here. A null or repeated member has none.
+priv fn notebook_members(raw: [u8], names: [str]) -> u64 fails { std.json.Bad } {
+    let found: u64 = 0
+    for name in names {
+        let .Some(value) = unique_member(std.json.Cursor.new(raw), name)? else { continue }
+        if value.kind()? is .Null { fail notebook_bad(name) }
+        found += 1
+    }
+    found
+}
+
+impl std.Json for NotebookFilter {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Type(name) => std.Json.to_json(name, mut out, mut at),
+            .Document(filter) => std.Json.to_json(WireNotebookFilter {
+                notebook_type: filter.notebook_type.clone(), scheme: filter.scheme.clone(), pattern: filter.pattern.clone()
+            }, mut out, mut at),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        if start < bytes.len() && bytes[start] == '"' {
+            let name: str = std.Json.from_json_at(bytes, mut at, depth)?
+            return .Type(move name)
+        }
+        let wire: WireNotebookFilter = std.Json.from_json_at(bytes, mut at, depth)?
+        if notebook_members(bytes[start..at], ["notebookType", "scheme", "pattern"])? == 0 { fail notebook_bad("notebook") }
+        .Document(NotebookDocumentFilter {
+            notebook_type: move wire.notebook_type, scheme: move wire.scheme, pattern: move wire.pattern
+        })
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail notebook_bad("notebook") }
+}
+
+impl std.Json for NotebookSelector {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(WireNotebookSelector { notebook: x.notebook.clone(), cells: x.cells.clone() }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = std.json.skip_ws(bytes, at)
+        let wire: WireNotebookSelector = std.Json.from_json_at(bytes, mut at, depth)?
+        let found = notebook_members(bytes[start..at], ["notebook", "cells"])?
+        // An explicit empty list selects no cells. Never read it as all cells.
+        if found == 0 || (wire.cells.is_empty() && notebook_members(bytes[start..at], ["cells"])? != 0) {
+            fail notebook_bad("cells")
+        }
+        NotebookSelector { notebook: move wire.notebook, cells: move wire.cells }
+    }
+    fn absent() -> Self fails { std.json.Bad } { fail notebook_bad("notebookSelector") }
+}
+
+priv struct SelectorProblem { path: str, message: str }
+
+priv fn selector_problem(move path: str, move message: str) -> Option<SelectorProblem> {
+    .Some(SelectorProblem { path, message })
+}
+
+priv fn selector_name(text: str) -> bool { action_label(text) && text.trim() == text }
+
+priv fn filter_problem(filter: NotebookDocumentFilter) -> Option<SelectorProblem> {
+    if filter.notebook_type.is_none() && filter.scheme.is_none() && filter.pattern.is_none() {
+        return selector_problem(".notebook", "a notebook filter needs notebook_type, scheme or pattern")
+    }
+    if filter.notebook_type is .Some(name) && (name == "*" || !selector_name(name)) {
+        return selector_problem(".notebook.notebook_type",
+            "notebook_type must be an exact non-blank single-line type. Leave it unset to match every type")
+    }
+    if filter.scheme is .Some(scheme) && !project_scheme(scheme) {
+        return selector_problem(".notebook.scheme",
+            "invalid URI scheme '$scheme'. Start with an ASCII letter and use only ASCII letters, digits, '+', '-' or '.'")
+    }
+    match filter.pattern {
+        .Some(.Pattern(pattern)) => if !action_label(pattern) {
+            return selector_problem(".notebook.pattern", "a notebook pattern must be a non-blank single-line glob")
+        },
+        .Some(.Relative(relative)) => {
+            let base = match relative.base_uri { .Uri(uri) => uri.clone(), .Folder(folder) => folder.uri.clone() }
+            if !project_uri(base) {
+                return selector_problem(".notebook.pattern.base_uri", "a relative notebook pattern needs an absolute base URI")
+            }
+            if filter.scheme is .Some(scheme) && !uri_has_scheme(base, scheme) {
+                return selector_problem(".notebook.scheme", "scheme '$scheme' can never match the relative pattern's base URI")
+            }
+            if !action_label(relative.pattern) {
+                return selector_problem(".notebook.pattern.pattern", "a notebook pattern must be a non-blank single-line glob")
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
+// The first static mistake in one entry. Server.checked reports it and
+// Server.new drops the entry, so neither can advertise an unusable selector.
+priv fn notebook_selector_problem(item: NotebookSelector, languages: Vec<str>) -> Option<SelectorProblem> {
+    match item.notebook {
+        .None => if item.cells.is_empty() {
+            return selector_problem("", "a notebook selector needs notebook, cells or both")
+        },
+        .Some(.Type(name)) => if !selector_name(name) {
+            return selector_problem(".notebook", "a notebook type must be a non-blank single-line string without leading or trailing whitespace")
+        },
+        .Some(.Document(filter)) => if filter_problem(filter) is .Some(problem) { return .Some(problem.clone()) },
+    }
+    for i in 0..item.cells.len() {
+        let id = item.cells[i].language
+        if id == "*" || !selector_name(id) {
+            return selector_problem(".cells[$i]", "a cell language must be an exact non-blank single-line ID. Leave cells empty to accept every language in language_ids")
+        }
+        for j in 0..i {
+            if item.cells[j].language == id { return selector_problem(".cells[$i]", "duplicate cell language '$id'") }
+        }
+        if !languages.is_empty() && !languages.contains(id) {
+            return selector_problem(".cells[$i]", "language_ids excludes cell language '$id'. Add it to language_ids or remove it here")
+        }
+    }
+    .None
+}
+
+// Replace both registration forms with the one list that the capability and
+// the document lifecycle share. An empty result disables synchronization.
+priv fn configure_notebooks<S>(mut handlers: Handlers<S>) {
+    let hooks = handlers.notebooks
+    let resolved: Vec<NotebookSelector> = []
+    if !hooks.selectors.is_empty() {
+        for item in hooks.selectors {
+            if notebook_selector_problem(item, handlers.language_ids).is_some() || resolved.contains(item) { continue }
+            resolved.push(item.clone())
+        }
+    } else if !hooks.notebook_types.is_empty() && !hooks.notebook_types.contains("*") {
+        for name in hooks.notebook_types { resolved.push(NotebookSelector.of_type(name)) }
+    } else if !hooks.notebook_types.is_empty() || hooks.did_open.is_some() || hooks.did_change.is_some() ||
+        hooks.did_save.is_some() || hooks.did_close.is_some() || hooks.did_invalidate.is_some() {
+        resolved.push(NotebookSelector.of_type("*"))
+    }
+    for i in 0..resolved.len() {
+        if resolved[i].cells.is_empty() {
+            resolved[i].cells = [NotebookCellLanguage { language: id.clone() } for id in handlers.language_ids]
+        }
+    }
+    handlers.notebooks.selectors = move resolved
+}
+
+priv fn selector_relative(item: NotebookSelector) -> bool {
+    let .Some(.Document(filter)) = item.notebook else { return false }
+    let .Some(pattern) = filter.pattern else { return false }
+    pattern.is_relative()
+}
+
+// Leave out each entry with a relative pattern that the editor cannot read.
+// Dropping only its pattern would select more notebooks than the service asked for.
+priv fn notebook_negotiate(selectors: Vec<NotebookSelector>, settings: Settings) -> Vec<NotebookSelector> {
+    let text = optional_member(std.json.Cursor.new(settings.capabilities), "textDocument") ?? .None
+    let relative = if text is .Some(options) { feature_flag(options, "filters", "relativePatternSupport") } else { false }
+    [item.clone() for item in selectors if relative || !selector_relative(item)]
+}
+
+priv fn uri_has_scheme(uri: str, scheme: str) -> bool {
+    let .Ok(colon) = try uri.find(":") else { return false }
+    std.text.eq_ignore_ascii_case(uri[..colon], scheme)
+}
+
+// Check what the protocol defines exactly. Glob dialects differ, so a second
+// opinion on pattern could drop a notebook that the editor believes is open.
+priv fn selector_matches(item: NotebookSelector, notebook_type: str, uri: str) -> bool {
+    match item.notebook {
+        .None => true,
+        .Some(.Type(name)) => name == "*" || name == notebook_type,
+        .Some(.Document(filter)) => {
+            if filter.notebook_type is .Some(name) && name != notebook_type { return false }
+            if filter.scheme is .Some(scheme) && !uri_has_scheme(uri, scheme) { return false }
+            true
+        },
+    }
+}
+
+// The entries that can have made the editor sync one notebook. An editor can
+// apply the first or every match, so a cell needs only one of them.
+priv fn notebook_scope<S: std.Storable>(server: Server<S>, notebook_type: str, uri: str)
+    -> Vec<NotebookSelector> from {} {
+    let scope: Vec<NotebookSelector> = []
+    for item in server.handlers.notebooks.selectors {
+        if selector_matches(item, notebook_type, uri) { scope.push(item.clone()) }
+    }
+    scope
+}
+
+priv fn scope_accepts(scope: [NotebookSelector], language: str) -> bool {
+    for item in scope {
+        if item.cells.is_empty() { return true }
+        for cell in item.cells { if cell.language == language { return true } }
+    }
+    false
+}
+
+// True if a selector can leave a cell descriptor without synchronized text.
+priv fn scope_filters_cells(scope: [NotebookSelector]) -> bool {
+    for item in scope { if !item.cells.is_empty() { return true } }
+    false
+}

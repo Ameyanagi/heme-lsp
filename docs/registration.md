@@ -39,7 +39,7 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 | --- | --- |
 | Identity and document selection | Blank or multi-line `server_info.name` or `server_info.version`, blank, padded, duplicate or `"*"` entries in `language_ids` (leave `language_ids` empty to accept all languages) |
 | [Work-done progress](work-done.md) | A repeated entry in `work_done_progress` or an entry without its corresponding provider. |
-| Notebooks | Blank, padded or duplicate entries in `notebooks.notebook_types`, combining `"*"` with specific notebook types in `notebooks.notebook_types` |
+| Notebooks | Blank, padded or duplicate entries in `notebooks.notebook_types`, combining `"*"` with specific notebook types in `notebooks.notebook_types`, setting both `notebooks.notebook_types` and `notebooks.selectors`, a selector with neither a notebook nor cells, a filter without any property, `"*"` as a filter's `notebook_type` or a cell language, invalid schemes, globs or relative base URIs, a scheme that differs from the relative base, cell languages that are repeated or outside `language_ids`, and duplicate selectors |
 | Rename and formatting | `prepare_rename` without `rename`, `ranges_formatting` without `range_formatting`, `on_type_formatting` without `formatting_triggers`, `formatting_triggers` without `on_type_formatting`, multi-scalar, empty or duplicate triggers |
 | [Symbols](symbols.md) | `document_symbol_label` or positive `document_symbol_batch_size` without `document_symbols`, a blank or multi-line `document_symbol_label`, positive `project.workspace_symbol_batch_size` without `project.workspace_symbols` |
 | Code actions | `code_action_kinds`, `legacy_code_actions: true`, or `resolve_code_action` without `code_actions`, malformed or duplicate entries in `code_action_kinds` |
@@ -55,7 +55,7 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 
 - Empty `Handlers<S> {}` and standalone providers (`hover`, `inline_completion`, `formatting`, `semantic.inline_value`, `semantic.inlay_hint`, etc.).
 - Optional features left unset, such as `code_actions` with empty `code_action_kinds` (defaults to `["quickfix"]`), `completion` or `assists.signature_help` with empty triggers, `rename` without `prepare_rename`, `range_formatting` without `ranges_formatting`, and `semantic_tokens_range` without `semantic_tokens_full`.
-- Notebook synchronization enabled via `notebooks.notebook_types: ["*"]` or specific types without hooks, or via hooks with empty `notebook_types`.
+- Notebook synchronization enabled via `notebooks.notebook_types: ["*"]`, specific types or `notebooks.selectors` without hooks, or via hooks with neither list.
 - A server created with `Server.checked` still degrades gracefully when an editor lacks optional client capabilities (for example `prepareSupport`, `rangesSupport`, or `documentChanges`).
 
 ## Scope and limitations
