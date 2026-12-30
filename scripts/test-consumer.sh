@@ -41,6 +41,7 @@ if grep -q 'name: "verify"' package.lock; then
 fi
 blood check --frozen
 blood test --frozen
+blood test --frozen --engine vm
 blood build --release --frozen downstream.main -o mirror
 "$work/checks" mirror ./mirror
 
@@ -50,6 +51,17 @@ cd "$work"
 blood new greeting
 cd greeting
 blood pkg add "file://$work/repo" --name heme --branch main --path heme --caps Stdio
-awk '/^```blood$/ { example = 1; next } /^```$/ && example { exit } example { print }' "$readme" > main.blood
+extract_example() {
+  awk -v wanted="$1" '
+    /^```blood$/ { block++; next }
+    /^```$/ && block == wanted { exit }
+    block == wanted { print }
+  ' "$readme" > "$2"
+  test -s "$2"
+}
+extract_example 1 main.blood
+extract_example 2 main_tests.blood
 blood check --frozen
+blood test --frozen
+blood test --frozen --engine vm
 blood build --frozen --release greeting.main -o greeting-lsp

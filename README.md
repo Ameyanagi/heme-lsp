@@ -44,6 +44,29 @@ blood build --frozen --release greeting.main -o greeting-lsp
 
 Configure your editor to launch `greeting-lsp` over standard I/O. Hovering on a line reports its Unicode scalar count. The process waits for an LSP client. Keep stdout reserved for the protocol.
 
+## Test the handler without launching an editor
+
+Save this sibling file as `main_tests.blood` and run `blood test --frozen`. The test client negotiates capabilities and feeds real messages through the same dispatcher that serves the editor.
+
+```blood
+namespace greeting
+
+test "hover counts Unicode scalars after a change" {
+    let handlers = heme.Handlers<Greeting> { hover: .Some(hover) }
+    let server = heme.Server.new(move Greeting {}, move handlers)
+    let client = heme.TestClient.new(move server)?
+    let uri = "untitled:sample"
+    client.open(uri, "greeting", "Hello")?
+    client.replace(uri, "水🔬")?
+    let point = heme.Position { line: 0, character: 1 }
+    let result = client.hover(uri, point)?.get()?
+    assert result.contents.value == "This line contains 2 Unicode scalars."
+    client.shutdown()?
+}
+```
+
+Use `client.change` for sequential ranged edits. Inspect `client.messages()` or `client.diagnostics(uri)` immediately after an operation. They contain the side effects of **that operation**, so you can distinguish clearing the warnings from sending no update. With `TestClient.with_options` you can exercise a different position encoding, locale, root, workspace folders or initialization options. See the [typed examples](heme/testing/client_tests.blood).
+
 ## Try the included VS Code example
 
 From a checkout of **this repository**, build the Notes sample, install the example client dependencies, and launch a development window.

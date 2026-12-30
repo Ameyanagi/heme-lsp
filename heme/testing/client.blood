@@ -1,0 +1,158 @@
+namespace heme
+
+/// A protocol rejection preserves the service's error code and message.
+/// An unexpected reply or invalid fixture is a failure of the test exchange.
+@derive(Eq, Show)
+pub enum TestError {
+    Rejected { code: i32, message: str }
+    Unexpected { message: str }
+}
+
+/// A notification (or a server request with its own id) from the last action.
+pub struct TestMessage {
+    pub method: str
+    pub id: Option<i64> = .None
+    priv params: str
+    priv publication: Option<PublishedDiagnostics> = .None
+}
+
+pub fn TestMessage.params<T: std.Json>(message: TestMessage) -> T fails { TestError } {
+    decode_test<T>(message.params)?
+}
+
+/// A response to a custom method. Decode the complete result, including null.
+pub struct TestResult { priv raw: str }
+
+pub fn TestResult.decode<T: std.Json>(result: TestResult) -> T fails { TestError } {
+    decode_test<T>(result.raw)?
+}
+
+priv fn decode_test<T: std.Json>(value: str) -> T fails { TestError } {
+    let .Ok(result) = try std.json.Cursor.new(value).decode<T>() else {
+        fail TestError.Unexpected("Response did not match the expected type")
+    }
+    result
+}
+
+/// An in-process editor for synchronous tests. Every action travels through
+/// the public message dispatcher, including initialization and shutdown.
+pub struct TestClient<S> {
+    priv server: Server<S>
+    priv initial: InitializeResult
+    priv messages: Vec<TestMessage> = []
+    priv versions: Map<str, i32> = Map.new<str, i32>()
+    priv next_id: i64 = 1
+}
+
+pub fn TestClient.capabilities<S: std.Storable>(c: TestClient<S>) -> view ServerCapabilities from { c } {
+    c.initial.capabilities
+}
+
+pub fn TestClient.server_info<S: std.Storable>(c: TestClient<S>) -> Option<view ServerInfo> from { c } {
+    if c.initial.server_info is .Some(info) { return .Some(info) }
+    .None
+}
+
+pub fn TestClient.workspace<S: std.Storable>(c: TestClient<S>) -> Workspace from { c } {
+    c.server.workspace()
+}
+
+pub fn TestClient.state<S: std.Storable>(c: TestClient<S>) -> view S from { c } {
+    c.server.service
+}
+
+pub fn TestClient.exit_code<S: std.Storable>(c: TestClient<S>) -> Option<u8> {
+    c.server.exit_code()
+}
+
+/// All side effects of the last action in emission order.
+pub fn TestClient.messages<S: std.Storable>(c: TestClient<S>) -> [TestMessage] from { c } {
+    c.messages
+}
+
+/// The last publication for this URI from the last action. An empty
+/// publication clears diagnostics. None means no such message was sent.
+pub fn TestClient.diagnostics<S: std.Storable>(c: TestClient<S>, uri: str)
+    -> Option<view PublishedDiagnostics> from { c } {
+    let i = c.messages.len()
+    while i > 0 {
+        i -= 1
+        if c.messages[i].publication is .Some(p) && p.uri == uri { return .Some(p) }
+    }
+    .None
+}
+
+priv fn test_exchange<S: std.Storable>(mut server: Server<S>, mut messages: Vec<TestMessage>,
+    wire: [u8], expected: Option<i64>) -> TestResult fails { TestError } {
+    messages.clear()
+    if server.exit_code().is_some() { fail TestError.Unexpected("The server has already exited") }
+    let .Ok(replies) = try server.handle(wire) else { fail TestError.Unexpected("Invalid server output") }
+    let result: Option<str> = .None
+    for reply in replies {
+        let .Ok(packet) = try jsonrpc.parse_message_bytes(reply) else {
+            fail TestError.Unexpected("Server returned invalid JSON-RPC")
+        }
+        match move packet {
+            .Notification(note) => {
+                let params = note.params ?? "null"
+                let publication: Option<PublishedDiagnostics> = if note.method == "textDocument/publishDiagnostics" {
+                    .Some(decode_test<PublishedDiagnostics>(params)?)
+                } else { .None }
+                messages.push(TestMessage { method: move note.method, params, publication })
+            },
+            .Request(req) => {
+                let .Int(id) = req.id else { fail TestError.Unexpected("Expected a numeric editor request id") }
+                messages.push(TestMessage { method: move req.method, id: .Some(id), params: req.params ?? "null" })
+            },
+            .Response(response) => {
+                if result.is_some() || expected.is_none() || response.id != jsonrpc.Id.Int(expected ?? 0) {
+                    fail TestError.Unexpected("Duplicate or unexpected response id")
+                }
+                match move response.outcome {
+                    .Result(value) => { result = .Some(move value) },
+                    .Error(error) => fail TestError.Rejected { code: error.code, message: move error.message },
+                }
+            },
+        }
+    }
+    if expected.is_some() && result.is_none() { fail TestError.Unexpected("Missing synchronous reply") }
+    TestResult { raw: result ?? "null" }
+}
+
+priv fn test_call<S: std.Storable, P: std.Json>(mut server: Server<S>, mut messages: Vec<TestMessage>,
+    id: i64, method: str, params: P) -> TestResult fails { TestError } {
+    let wire = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_request_typed_into(.Int(id), method, params, mut wire)).is_err() {
+        messages.clear()
+        fail TestError.Unexpected("Request parameters must encode an object or array")
+    }
+    test_exchange(mut server, mut messages, wire, .Some(id))?
+}
+
+pub fn TestClient.request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
+    -> TestResult fails { TestError } {
+    let id = c.next_id
+    c.next_id = if id == 2147483647 { 1 } else { id + 1 }
+    test_call(mut c.server, mut c.messages, id, method, params)?
+}
+
+pub fn TestClient.notify<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
+    fails { TestError } {
+    let wire = std.bytes.Bytes.new()
+    if (try jsonrpc.encode_notification_typed_into(method, params, mut wire)).is_err() {
+        c.messages.clear()
+        fail TestError.Unexpected("Notification parameters must encode an object or array")
+    }
+    let _ = test_exchange(mut c.server, mut c.messages, wire, .None)?
+}
+
+pub fn TestClient.shutdown<S: std.Storable>(mut c: TestClient<S>) fails { TestError } {
+    let wire = std.bytes.Bytes.new()
+    jsonrpc.encode_request_no_params_into(.Int(c.next_id), "shutdown", mut wire)
+    let result = test_exchange(mut c.server, mut c.messages, wire, .Some(c.next_id))?
+    if result.raw != "null" { fail TestError.Unexpected("Expected a null shutdown result") }
+    wire.clear()
+    jsonrpc.encode_notification_no_params_into("exit", mut wire)
+    let _ = test_exchange(mut c.server, mut c.messages, wire, .None)?
+    if c.exit_code() != .Some(0) { fail TestError.Unexpected("Expected a clean exit") }
+}

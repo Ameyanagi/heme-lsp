@@ -1,0 +1,111 @@
+namespace heme
+
+test "test fixture mistakes cannot expose old diagnostics or mark a stopped document open" {
+    let c = TestClient.new(echo_server())?
+    let uri = "untitled:duplicate"
+    c.open(uri, "text", "one")?
+    assert c.diagnostics(uri).is_some()
+    assert (try c.open(uri, "text", "two")) is .Err(.Unexpected)
+    assert c.messages().is_empty()
+    assert c.workspace().documents.get(uri).get()?.text() == "one"
+    c.replace(uri, "abc")?
+    assert (try c.notify("custom", 4u64)) is .Err(.Unexpected)
+    assert c.messages().is_empty()
+    c.shutdown()?
+    assert (try c.open("untitled:new", "text", "x")) is .Err(.Unexpected)
+    assert (try c.replace(uri, "lost")) is .Err(.Unexpected)
+    assert c.workspace().documents.get(uri).get()?.text() == "abc"
+}
+
+test "typed client opens, edits, queries and closes without manufacturing a protocol envelope" {
+    let c = TestClient.new(echo_server())?
+    let uri = "untitled:FILE/URI/ITEM/PATCHES/\"/日本語"
+    assert c.capabilities().encoding == "utf-16"
+    assert c.capabilities().hover == .Some(true) && c.capabilities().definition.is_none()
+    c.open(uri, "notes", "A🔬\r\nB")?
+    let published = c.diagnostics(uri).get()?
+    assert published.uri == uri && published.version == .Some(1) && published.diagnostics.is_empty()
+    let response = c.hover(uri, pos(0, 3))?.get()?
+    assert response.contents.value == "A🔬\r\nB"
+    assert c.diagnostics(uri).is_none()
+    assert (try c.hover(uri, pos(0, 2))) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+    c.change(uri, move [
+        TextEdit { range: Range { start: pos(0, 1), end: pos(0, 3) }, new_text: "水\n" },
+        TextEdit { range: Range { start: pos(2, 0), end: pos(2, 1) }, new_text: "🍡" }
+    ])?
+    assert c.diagnostics(uri).get()?.version == .Some(2)
+    assert c.hover(uri, pos(0, 1))?.get()?.contents.value == "A水\n\r\n🍡"
+    c.replace(uri, "restored")?
+    assert c.diagnostics(uri).get()?.version == .Some(3)
+    assert c.workspace().documents.get(uri).get()?.text() == "restored"
+    c.close(uri)?
+    assert c.diagnostics(uri).get()?.diagnostics.is_empty()
+    assert c.hover(uri, pos(0, 0))?.is_none()
+    assert (try c.definition(uri, pos(0, 0))) is .Err(.Rejected { code, .. }) && code == -32601
+    c.open(uri, "notes", "again")?
+    assert c.diagnostics(uri).get()?.version == .Some(1)
+    c.shutdown()?
+    assert c.exit_code() == .Some(0)
+}
+
+test "typed navigation client preserves null, empty, declaration filters, children and trigger kind" {
+    let c = TestClient.new(navigation_server())?
+    let uri = "untitled:note"
+    c.open(uri, "test", "hello")?
+    let symbols = c.symbols(uri)?.get()?
+    assert symbols[0].children[0].name == "f" && symbols[0].kind == .Struct
+    let list = c.completion(uri, pos(0, 5))?.get()?
+    assert list.items[0].detail == .Some("manual")
+    let triggered = c.complete_with(uri, pos(0, 5), .Character("第"))?.get()?
+    assert triggered.items[0].detail == .Some("第")
+    c.shutdown()?
+
+    let d = TestClient.new(index_server())?
+    d.open(uri, "test", "Hello")?
+    assert d.definition(uri, pos(0, 0))?.is_none()
+    assert d.definition(uri, pos(0, 1))?.get()?[0].uri == uri
+    assert d.references(uri, pos(0, 1), false)?.get()?.is_empty()
+    assert d.references(uri, pos(0, 1), true)?.get()?.len() == 1
+    assert d.state().visited == ["Hello"]
+    d.shutdown()?
+}
+
+test "typed client negotiates encodings, initialization, message collection and Markdown" {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let options = TestOptions { encoding: enc, prefer_markdown: true, locale: .Some("ja-JP") }
+        options.set_initialization_options(Options { mode: "fast" })
+        let handlers = Handlers<Index> {
+            initialized: .Some(record_settings), hover: .Some(cross_file)
+            server_info: .Some(ServerInfo { name: "Test" })
+        }
+        let s = Server.new(move Index {}, move handlers)
+        let c = TestClient.with_options(move s, move options)?
+        assert c.capabilities().encoding == enc.name()
+        assert c.server_info().get()?.name == "Test"
+        assert c.state().visited == ["fast"]
+        assert c.workspace().settings.locale == .Some("ja-JP")
+        c.open("untitled:a", "test", "A")?
+        c.open("untitled:b", "test", "🍵")?
+        let result = c.hover("untitled:a", pos(0, 0))?.get()?
+        assert result.contents.kind == "markdown" && result.contents.value == "**🍵**"
+        assert c.workspace().documents.get("untitled:b").get()?.encoding() == enc
+        c.shutdown()?
+    }
+}
+
+test "typed client exposes only messages emitted by the latest call and can repair invalidation" {
+    let client = TestClient.new(linked_server())?
+    let uri = "untitled:draft"
+    client.open(uri, "text", "AB")?
+    assert client.diagnostics(uri).get()?.diagnostics[0].related_information[0].location.uri == uri
+    client.change(uri, move [TextEdit { range: Range { start: pos(3, 0), end: pos(3, 0) }, new_text: "?" }])?
+    assert client.messages().len() == 2
+    assert client.messages()[0].method == "textDocument/publishDiagnostics"
+    assert client.messages()[1].method == "window/showMessage"
+    assert client.diagnostics(uri).get()?.diagnostics.is_empty()
+    client.replace(uri, "AB")?
+    assert client.messages().len() == 1
+    assert client.diagnostics(uri).get()?.diagnostics.len() == 1
+    assert client.diagnostics(uri).get()?.version == .Some(3)
+    client.shutdown()?
+}

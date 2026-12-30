@@ -11,6 +11,18 @@ blood test --engine vm --skip-tag native
 blood test --release
 ```
 
+## Testing a language service
+
+Use `heme.TestClient` in sibling tests when the behavior is visible to an editor. The [README example](../README.md#test-the-handler-without-launching-an-editor) runs in a clean package with no direct dependency on the JSON-RPC package. Both the consumer and the example run on the native and VM engines in `scripts/test-consumer.sh`.
+
+- Start the client from the real server constructor. Inspect `capabilities()` and `server_info()` to check registration.
+- Use `open`, `change`, `replace` and `close`. The client maintains its own per-document versions. Each change range uses the text produced by the previous change in the batch.
+- Read `messages()` before sending another message. `diagnostics(uri)` returns the last publication for that URI from this one action. An empty list clears existing diagnostics. No publication means the editor should keep the old ones.
+- Check the difference between a missing result, a list with zero matches and `TestError.Rejected`. Use `shutdown()` to check both the shutdown reply and the exit code.
+- For custom methods, pass a `std.Json` type to `request` or `notify`. For malformed envelopes or lifecycle violations use `Server.handle` directly.
+
+The in-process client uses Heme's JSON shapes and dispatcher. A separate std-only [peer](../checks/peer.blood) checks framing, wire data and process exit without importing Heme. Keep both sets of tests.
+
 ## Layers and evidence
 
 1. Sibling `*_tests.blood` files exercise each package boundary and include small regression examples. Seeded `std.Tape` tests check frame fragmentation, Unicode coordinate conversions and reconstruction from changed lines. Retain a deterministic example for any defect found during shrinking.
