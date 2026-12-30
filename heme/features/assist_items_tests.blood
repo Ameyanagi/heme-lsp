@@ -1,0 +1,192 @@
+namespace heme
+
+@derive(std.Json)
+priv struct AssistKey { uri: str, version: i32 }
+
+priv fn assist_links(mut state: Index, ctx: Context) -> Answer<Vec<DocumentLink>> {
+    state.visited.push("links")
+    let .Some(range) = ctx.document.range(5, 8) else { return .Empty }
+    let link = DocumentLink { range, tooltip: .Some("Find 水") }
+    link.set_data(AssistKey { uri: ctx.document.uri().to_owned(), version: ctx.document.version() })
+    let .Some(first) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([move link, DocumentLink { range: first, target: .Some("file:///first") }])
+}
+
+priv fn assist_resolve_link(mut state: Index, workspace: Workspace, link: DocumentLink) -> Answer<str> {
+    state.visited.push("target")
+    let .Some(key) = link.data<AssistKey>() ?? .None else { return .Error { code: INVALID_PARAMS, message: "Missing link key" } }
+    if workspace.documents.version(key.uri) != .Some(key.version) { return .Error { code: CONTENT_MODIFIED, message: "Stale link" } }
+    .Value("untitled:water")
+}
+
+priv fn assist_lenses(mut state: Index, ctx: Context) -> Answer<Vec<CodeLens>> {
+    state.visited.push("lenses")
+    let .Some(range) = ctx.document.range(5, 8) else { return .Empty }
+    let lens = CodeLens { range }
+    lens.set_data(ctx.document.uri())
+    .Value([move lens, CodeLens { range, command: .Some(Command { title: "Run", command: "example.run" }) }])
+}
+
+priv fn assist_resolve_lens(mut state: Index, workspace: Workspace, lens: CodeLens) -> Answer<Command> {
+    state.visited.push("command")
+    if lens.command.is_some() { return .Empty }
+    let .Some(uri) = lens.data<str>() ?? .None else { return .Error { code: INVALID_PARAMS, message: "Missing lens key" } }
+    let .Some(doc) = workspace.documents.get(uri) else { return .Error { code: CONTENT_MODIFIED, message: "Closed lens" } }
+    let command = Command { title: "Look up 水", command: "example.lookup", tooltip: .Some("Dictionary") }
+    command.add_argument(uri)
+    command.add_argument(lens.range)
+    command.add_argument(doc.version())
+    command.add_argument<Option<str>>(.None)
+    .Value(move command)
+}
+
+priv fn assist_items() -> AssistHandlers<Index> {
+    AssistHandlers {
+        document_links: .Some(assist_links), resolve_document_link: .Some(assist_resolve_link)
+        code_lenses: .Some(assist_lenses), resolve_code_lens: .Some(assist_resolve_lens)
+    }
+}
+
+test "assist item resolve retains the negotiated range, data, tooltip and typed arguments" {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let caps = r#"{"general":{"positionEncodings":["ENC"]},"textDocument":{"documentLink":{"tooltipSupport":true}}}"#
+        let init = INIT.replace("{}", caps.replace("ENC", encoding.name()))
+        let s = assist_fixture(move assist_items(), init)?
+        let range = assist_span(encoding)
+        let links = s.handle(assist_wire("textDocument/documentLink", ASSIST_DOC))?
+        let listed = assist_reply(links)?.field("result")?
+        let link = listed.index(0)?
+        assert link.field("range")?.decode<Range>()? == range
+        assert link.get_field("target")?.is_none()
+        assert link.field("tooltip")?.as_str()? == "Find 水"
+        assert link.field("data")?.field("version")?.as_u64()? == 1
+        assert listed.index(1)?.field("target")?.as_str()? == "file:///first"
+        let request = assist_wire("documentLink/resolve", std.text.from_utf8_slice(link.raw()?)?)
+        let resolved = s.handle(request)?
+        let target = assist_reply(resolved)?.field("result")?
+        assert target.field("target")?.as_str()? == "untitled:water"
+        assert target.field("tooltip")?.as_str()? == "Find 水"
+        assert target.field("range")?.decode<Range>()? == range
+        assert target.field("data")?.field("uri")?.as_str()? == "file:///a"
+        assert error_code(s.handle(request.replace(r#""version":1"#, r#""version":2"#))?)? == -32801
+
+        let lenses = s.handle(assist_wire("textDocument/codeLens", ASSIST_DOC))?
+        let items = assist_reply(lenses)?.field("result")?
+        let lens = items.index(0)?
+        assert lens.field("range")?.decode<Range>()? == range
+        assert lens.get_field("command")?.is_none()
+        assert items.index(1)?.field("command")?.get_field("arguments")?.is_none()
+        let call = assist_wire("codeLens/resolve", std.text.from_utf8_slice(lens.raw()?)?)
+        let answer = s.handle(call)?
+        let result = assist_reply(answer)?.field("result")?
+        assert result.field("range")?.decode<Range>()? == range
+        assert result.field("data")?.as_str()? == "file:///a"
+        let wire = result.field("command")?
+        assert wire.field("title")?.as_str()? == "Look up 水"
+        assert wire.field("command")?.as_str()? == "example.lookup"
+        assert wire.field("tooltip")?.as_str()? == "Dictionary"
+        let args = wire.field("arguments")?
+        assert args.index(0)?.as_str()? == "file:///a"
+        assert args.index(1)?.decode<Range>()? == range
+        assert args.index(2)?.as_u64()? == 1
+        args.index(3)?.as_null()?
+        let command = wire.decode<Command>()?
+        assert command.argument<Range>(1)? == .Some(range)
+        assert command.argument<Option<str>>(3)? == .Some(.None)
+        assert command.argument<str>(4)?.is_none()
+        assert (try command.argument<str>(1)).is_err()
+    }
+}
+
+test "assist resolve capabilities are independent and an orphan resolver stays disabled" {
+    let handlers = assist_items()
+    handlers.resolve_code_lens = .None
+    let s = Server.new(move Index {}, move Handlers<Index> { assists: move handlers })
+    let init = s.handle(INIT)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert caps.field("documentLinkProvider")?.field("resolveProvider")?.as_bool()?
+    assert !caps.field("codeLensProvider")?.field("resolveProvider")?.as_bool()?
+    let _ = s.handle(READY)?
+    let _ = s.handle(assist_open())?
+    let links = s.handle(assist_wire("textDocument/documentLink", ASSIST_DOC))?
+    assert assist_reply(links)?.field("result")?.index(0)?.get_field("tooltip")?.is_none()
+    assert assist_error(mut s, "codeLens/resolve", "{}")? == -32601
+    // Returning an unusable lazy item to a client with no resolve route is a provider error.
+    assert assist_error(mut s, "textDocument/codeLens", ASSIST_DOC)? == -32603
+
+    let orphan = AssistHandlers<Index> {
+        resolve_code_lens: .Some(assist_resolve_lens), resolve_document_link: .Some(assist_resolve_link)
+    }
+    let c = TestClient.new(move Server.new(move Index {}, move Handlers<Index> { assists: move orphan }))?
+    assert c.capabilities().document_links.is_none() && c.capabilities().code_lenses.is_none()
+    for method in ["documentLink/resolve", "codeLens/resolve"] {
+        assert (try c.request(method, EmptyParams {})) is .Err(.Rejected { code: -32601, .. })
+    }
+    assert c.state().visited.is_empty()
+}
+
+test "assist command preserves absent and empty argument lists, heterogeneous arguments and opaque data" {
+    let command = Command { title: "Run", command: "example.run" }
+    assert std.json.Cursor.new(std.json.encode(command)).get_field("arguments")?.is_none()
+    command.set_arguments<str>([])
+    assert std.json.encode(command).contains(r#""arguments":[]"#)
+    command.set_arguments(["first", "second"])
+    assert command.argument<str>(1)? == .Some("second")
+    let s = assist_fixture(move assist_items(), INIT)?
+    let extra = r#""data":{"ids":[true,null,1.2300],"label":"\u6c34"},"command":{"title":"go","command":"run","arguments":[1.2300,null,{"k":[0,"x"]}]},"range":"#
+    let params = ASSIST_ITEM.replace(r#""range":"#, extra)
+    let reply = s.handle(assist_wire("codeLens/resolve", params))?
+    let item = assist_reply(reply)?.field("result")?
+    assert std.text.from_utf8_slice(item.field("data")?.raw()?)? == r#"{"ids":[true,null,1.2300],"label":"\u6c34"}"#
+    assert std.text.from_utf8_slice(item.field("command")?.field("arguments")?.raw()?)? == r#"[1.2300,null,{"k":[0,"x"]}]"#
+    let with_null = params.replace(r#"{"ids":[true,null,1.2300],"label":"\u6c34"}"#, "null")
+    let null_reply = s.handle(assist_wire("codeLens/resolve", with_null))?
+    assist_reply(null_reply)?.field("result")?.field("data")?.as_null()?
+}
+
+test "assist resolvers reject malformed ranges, commands and ambiguous data before callbacks" {
+    let s = assist_fixture(move assist_items(), INIT)?
+    for method in ["documentLink/resolve", "codeLens/resolve"] {
+        for params in [
+            ASSIST_ITEM.replace(r#""character":3"#, r#""character":5"#),
+            ASSIST_ITEM.replace(r#""character":3"#, r#""character":2147483648"#),
+            ASSIST_ITEM.replace(r#""range":"#, r#""range":{},"r\u0061nge":"#),
+            ASSIST_ITEM.replace(r#""range":"#, r#""data":null,"da\u0074a":1,"range":"#),
+            ASSIST_ITEM.replace(r#""line":0"#, r#""line":0,"li\u006ee":1"#)
+        ] {
+            assert assist_error(mut s, method, params)? == -32602
+        }
+    }
+    for target in [r#""target":false"#, r#""target":"" "#, r#""tooltip":{}"#, r#""target":"a","target":"b""#] {
+        let params = ASSIST_ITEM.replace(r#""range":"#, "$target,\"range\":")
+        assert assist_error(mut s, "documentLink/resolve", params)? == -32602
+    }
+    for command in [
+        r#"{"title":"x"}"#, r#"{"title":"x","command":""}"#, r#"{"title":0,"command":"x"}"#,
+        r#"{"title":"x","command":"run","arguments":{}}"#,
+        r#"{"title":"x","command":"run","arguments":[],"arguments":[]}"#
+    ] {
+        let params = ASSIST_ITEM.replace(r#""range":"#, "\"command\":$command,\"range\":")
+        assert assist_error(mut s, "codeLens/resolve", params)? == -32602
+    }
+    let multiline = ASSIST_ITEM.replace(r#""end":{"line":0"#, r#""end":{"line":1"#)
+    assert assist_error(mut s, "codeLens/resolve", multiline)? == -32602
+    assert s.service.visited.is_empty()
+}
+
+test "assist raw provider data cannot inject fields, contain invalid Unicode or silently become null" {
+    let handlers = AssistHandlers<Index> {
+        document_links: .Some({ mut _s, ctx =>
+            let range = assist_span(ctx.workspace.encoding)
+            Answer.Value([DocumentLink { range, target: .Some("untitled:key"), data_json: r#"0,"range":{}"# }])
+        })
+        code_lenses: .Some({ mut _s, ctx =>
+            let range = assist_span(ctx.workspace.encoding)
+            let command = Command { title: "Run", command: "run" }
+            Answer.Value([CodeLens { range, command: .Some(move command), data_json: r#""\ud800""# }])
+        })
+    }
+    let s = assist_fixture(move handlers, INIT)?
+    assert assist_error(mut s, "textDocument/documentLink", ASSIST_DOC)? == -32603
+    assert assist_error(mut s, "textDocument/codeLens", ASSIST_DOC)? == -32603
+}

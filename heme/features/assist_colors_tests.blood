@@ -1,0 +1,132 @@
+namespace heme
+
+priv fn assist_colors(mut state: Index, ctx: Context) -> Answer<Vec<ColorInformation>> {
+    state.visited.push("colors")
+    let .Some(range) = ctx.document.range(5, 8) else { return .Empty }
+    .Value([ColorInformation { range, color: Color.rgba8(0, 51, 255, 204) }])
+}
+
+priv fn assist_presentations(mut state: Index, ctx: Context, range: Range, color: Color)
+    -> Answer<Vec<ColorPresentation>> {
+    let start = ctx.offset_at(range.start) ?? 0
+    let end = ctx.offset_at(range.end) ?? 0
+    state.visited.push("$start-$end")
+    if color.red != 0.25 || color.green != 0.0 || color.blue != 1.0 || color.alpha != 0.75 { return .Empty }
+    let .Some(first) = ctx.document.range(0, 1) else { return .Empty }
+    .Value([
+        ColorPresentation { label: "cool" },
+        ColorPresentation {
+            label: "blue", text_edit: .Some(TextEdit { range, new_text: "water" })
+            additional_text_edits: [TextEdit { range: first, new_text: "ink" }]
+        }
+    ])
+}
+
+priv fn assist_color_handlers() -> AssistHandlers<Index> {
+    AssistHandlers { document_colors: .Some(assist_colors), color_presentations: .Some(assist_presentations) }
+}
+
+test "assist color domain includes both boundaries and excludes non-finite provider values" {
+    assert Color.rgba8(0, 255, 255, 0).valid()
+    assert Color.rgb(1.0, 0.0, 0.5).valid()
+    assert !Color.rgb(std.f64.NAN, 1.0, 0.0).valid()
+    assert !Color.rgb(0.0, std.f64.INFINITY, 0.0).valid()
+    assert !Color.rgb(0.0, 0.0, std.f64.NEG_INFINITY).valid()
+}
+
+test "assist shared color registration requires both discovery and presentation" {
+    for discovery in [true, false] {
+        let handlers = assist_color_handlers()
+        if discovery { handlers.color_presentations = .None } else { handlers.document_colors = .None }
+        let s = Server.new(move Index {}, move Handlers<Index> { assists: move handlers })
+        let init = s.handle(INIT)?
+        let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("colorProvider")?.is_none()
+        let _ = s.handle(READY)?
+        assert assist_error(mut s, "textDocument/documentColor", "{}")? == -32601
+        assert assist_error(mut s, "textDocument/colorPresentation", "{}")? == -32601
+    }
+}
+
+test "assist color components and simultaneous presentation edits use exact positions in every encoding" {
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let name = encoding.name()
+        let s = assist_fixture(move assist_color_handlers(), negotiated("[\"$name\"]"))?
+        let span = assist_span(encoding)
+        let colors = s.handle(assist_wire("textDocument/documentColor", ASSIST_DOC))?
+        let item = assist_reply(colors)?.field("result")?.index(0)?
+        assert item.field("range")?.decode<Range>()? == span
+        let rgba = item.field("color")?
+        assert rgba.field("red")?.as_f64()? == 0.0 && rgba.field("blue")?.as_f64()? == 1.0
+        assert rgba.field("green")?.as_f64()? == 0.2 && rgba.field("alpha")?.as_f64()? == 0.8
+        let params = ASSIST_COLOR.replace(std.json.encode(assist_span(.Utf16)), std.json.encode(span))
+        let answers = s.handle(assist_wire("textDocument/colorPresentation", params))?
+        let result = assist_reply(answers)?.field("result")?
+        assert result.index(0)?.field("label")?.as_str()? == "cool"
+        assert result.index(0)?.get_field("textEdit")?.is_none()
+        assert result.index(0)?.get_field("additionalTextEdits")?.is_none()
+        let presentation = result.index(1)?
+        assert presentation.field("label")?.as_str()? == "blue"
+        let main = presentation.field("textEdit")?.decode<TextEdit>()?
+        assert main.new_text == "water" && main.range == span
+        let extra = presentation.field("additionalTextEdits")?.index(0)?.decode<TextEdit>()?
+        let doc = s.documents().get("file:///a").get()?
+        assert doc.apply_edits(move [move main, move extra])? == "ink🔬waterx\r\nb"
+        assert doc.text() == "a🔬水x\r\nb" && s.service.visited[1] == "5-8"
+    }
+}
+
+test "assist color presentations validate numeric domains and positions before invoking the provider" {
+    let s = assist_fixture(move assist_color_handlers(), INIT)?
+    let method = "textDocument/colorPresentation"
+    for bad in [
+        ASSIST_COLOR.replace("0.25", "-0.01"), ASSIST_COLOR.replace("0.25", "1.00001"),
+        ASSIST_COLOR.replace("0.25", "1e999"), ASSIST_COLOR.replace("0.75", "null"),
+        ASSIST_COLOR.replace("0.75", r#""0.75""#), ASSIST_COLOR.replace(r#""green":0"#, r#""green":true"#),
+        ASSIST_COLOR.replace("alpha", "opacity"), ASSIST_COLOR.replace(r#""blue":1"#, r#""blue":1,"blu\u0065":0"#),
+        ASSIST_COLOR.replace(r#""color":"#, r#""color":{},"color":"#),
+        ASSIST_COLOR.replace(r#""range":"#, r#""range":{},"range":"#),
+        ASSIST_COLOR.replace(r#""character":3"#, r#""character":2"#),
+        ASSIST_COLOR.replace(r#""character":3"#, r#""character":5"#),
+        ASSIST_COLOR.replace(r#""character":4"#, r#""character":2147483648"#),
+        ASSIST_COLOR.replace(r#""end":{"line":0"#, r#""end":{"line":2"#)
+    ] {
+        assert assist_error(mut s, method, bad)? == -32602
+    }
+    assert s.service.visited.is_empty()
+    let clamped = ASSIST_COLOR.replace(r#""character":4"#, r#""character":999"#)
+    let response = s.handle(assist_wire(method, clamped))?
+    let edit = assist_reply(response)?.field("result")?.index(1)?.field("textEdit")?.decode<TextEdit>()?
+    assert edit.range.end.character == 5 && s.service.visited[0] == "5-9"
+}
+
+priv fn broken_presentations(mut _state: Index, ctx: Context, requested: Range, color: Color)
+    -> Answer<Vec<ColorPresentation>> {
+    let .Some(prefix) = ctx.document.range(0, 5) else { return .Empty }
+    let item = ColorPresentation { label: "green" }
+    let overlap = TextEdit { range: requested, new_text: "clash" }
+    if color.red == 0.0 {
+        item.additional_text_edits.push(move overlap)
+    } else if color.red == 0.25 {
+        item.text_edit = .Some(TextEdit { range: requested, new_text: "main" })
+        item.additional_text_edits.push(move overlap)
+    } else if color.red == 0.5 {
+        item.additional_text_edits = [TextEdit { range: prefix, new_text: "a" }, TextEdit { range: prefix, new_text: "b" }]
+    } else {
+        let invalid = requested
+        invalid.end.character = 999
+        item.text_edit = .Some(TextEdit { range: invalid, new_text: "clamped" })
+    }
+    .Value([move item])
+}
+
+test "assist color presentation rejects overlapping explicit, implicit and additional edits and inexact endpoints" {
+    let handlers = assist_color_handlers()
+    handlers.color_presentations = .Some(broken_presentations)
+    let s = assist_fixture(move handlers, INIT)?
+    for red in ["0", "0.25", "0.5", "1"] {
+        let params = ASSIST_COLOR.replace("0.25", red)
+        assert assist_error(mut s, "textDocument/colorPresentation", params)? == -32603
+    }
+    assert s.documents().get("file:///a").get()?.text() == "a🔬水x\r\nb"
+}

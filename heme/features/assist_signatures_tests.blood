@@ -1,0 +1,187 @@
+namespace heme
+
+priv const SIGNATURE_CAPS: str = r#"{
+    "general":{"positionEncodings":["ENC"]},
+    "textDocument":{"signatureHelp":{"contextSupport":true,"signatureInformation":{
+        "documentationFormat":["markdown","plaintext"],"parameterInformation":{"labelOffsetSupport":true},
+        "activeParameterSupport":true,"noActiveParameterSupport":true
+    }}}
+}"#
+
+priv fn assist_signatures(mut state: Index, ctx: Context, at: Position, context: SignatureHelpContext)
+    -> Answer<SignatureHelp> {
+    let .Some(prefix) = ctx.line_prefix(at) else { return .Empty }
+    let action = match context.trigger {
+        .Invoked => "manual",
+        .Character(c) => c.clone(),
+        .ContentChange => "change",
+    }
+    let again = context.is_retrigger
+    state.visited.push("$prefix/$action/$again")
+    if context.active_signature_help is .Some(previous) { return .Value(previous.clone()) }
+    let label = "fn(🔬, 水)"
+    let .Some(first) = ParameterInformation.from_bytes(label, 3, 7) else { return .Empty }
+    let .Some(second) = ParameterInformation.from_bytes(label, 9, 12) else { return .Empty }
+    second.documentation = .Some(.Markdown("**Water**"))
+    .Value(SignatureHelp {
+        active_signature: .Some(1), active_parameter: .Inactive
+        signatures: [
+            SignatureInformation { label: "fn(x)", parameters: [ParameterInformation.named("x")], active_parameter: .Inactive },
+            SignatureInformation {
+                label, documentation: .Some(.Text("Two arguments"))
+                parameters: [move first, move second], active_parameter: .Index(1)
+            }
+        ]
+    })
+}
+
+priv fn assist_signatures_handler() -> AssistHandlers<Index> {
+    AssistHandlers {
+        signature_help: .Some(assist_signatures)
+        signature_triggers: ["(", "", "((", "🔬", "("]
+        signature_retriggers: [",", "、", "", ",", ".."]
+    }
+}
+
+priv fn assist_signature_params(encoding: Encoding, context: str) -> str {
+    let column = assist_span(encoding).start.character
+    let doc = ASSIST_POINT.replace(r#""character":3"#, "\"character\":$column")
+    if context.is_empty() { return doc }
+    doc.replace(r#""position":"#, "\"context\":$context,\"position\":")
+}
+
+test "assist signature triggers advertise single scalars only when registered" {
+    let handlers = Handlers<Index> { assists: assist_signatures_handler() }
+    let client = TestClient.new(move Server.new(move Index {}, move handlers))?
+    let .Some(caps) = client.capabilities().signature_help else { fail std.NotFound {} }
+    assert caps.triggers.len() == 2 && caps.triggers[0] == "(" && caps.triggers[1] == "🔬"
+    assert caps.retriggers.len() == 2 && caps.retriggers[0] == "," && caps.retriggers[1] == "、"
+    let off = assist_signatures_handler()
+    off.signature_help = .None
+    let c = TestClient.new(move Server.new(move Index {}, move Handlers<Index> { assists: move off }))?
+    assert c.capabilities().signature_help.is_none()
+}
+
+test "assist signature parameter offsets stay UTF-16 and prior help survives rich retriggers" {
+    let method = "textDocument/signatureHelp"
+    for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+        let init = INIT.replace("{}", SIGNATURE_CAPS.replace("ENC", encoding.name()))
+        let s = assist_fixture(move assist_signatures_handler(), init)?
+        let context = r#"{"triggerKind":2,"triggerCharacter":"🔬","isRetrigger":false}"#
+        let replies = s.handle(assist_wire(method, assist_signature_params(encoding, context)))?
+        let result = assist_reply(replies)?.field("result")?
+        assert result.field("activeSignature")?.as_u64()? == 1
+        result.field("activeParameter")?.as_null()?
+        let signatures = result.field("signatures")?
+        signatures.index(0)?.field("activeParameter")?.as_null()?
+        let sig = signatures.index(1)?
+        assert sig.field("activeParameter")?.as_u64()? == 1
+        assert sig.field("documentation")?.as_str()? == "Two arguments"
+        let parameters = sig.field("parameters")?
+        assert std.text.from_utf8_slice(parameters.index(0)?.field("label")?.raw()?)? == "[3,5]"
+        assert std.text.from_utf8_slice(parameters.index(1)?.field("label")?.raw()?)? == "[7,8]"
+        let docs = parameters.index(1)?.field("documentation")?
+        assert docs.field("kind")?.as_str()? == "markdown" && docs.field("value")?.as_str()? == "**Water**"
+        let prior = std.text.from_utf8_slice(result.raw()?)?.replace(r#""activeSignature":1"#, r#""activeSignature":0"#)
+        let again = r#"{"triggerKind":3,"isRetrigger":true,"activeSignatureHelp":PRIOR}"#.replace("PRIOR", prior)
+        let next = s.handle(assist_wire(method, assist_signature_params(encoding, again)))?
+        let typed = assist_reply(next)?.field("result")?.decode<SignatureHelp>()?
+        assert typed.active_signature == .Some(0) && typed.active_parameter == .Inactive
+        assert typed.signatures[0].active_parameter == .Inactive
+        assert typed.signatures[1].active_parameter == .Index(1)
+        assert typed.signatures[1].parameters[1].documentation == .Some(.Markdown("**Water**"))
+        assert s.service.visited[0] == "a🔬/🔬/false" && s.service.visited[1] == "a🔬/change/true"
+    }
+}
+
+test "assist signature adapts parameter highlights and documentation for older editors" {
+    let method = "textDocument/signatureHelp"
+    for init in [INIT, INIT.replace("{}", SIGNATURE_CAPS.replace("ENC", "utf-16")
+        .replace("true", "false").replace(r#""markdown","plaintext""#, r#""plaintext","markdown""#))] {
+        let s = assist_fixture(move assist_signatures_handler(), init)?
+        let request = assist_wire(method, ASSIST_POINT.replace(r#""character":3"#, r#""character":400"#))
+        let reply = s.handle(request)?
+        let result = assist_reply(reply)?.field("result")?
+        let sig = result.field("signatures")?.index(1)?
+        assert result.field("activeParameter")?.as_u64()? == 1
+        assert sig.get_field("activeParameter")?.is_none()
+        let params = sig.field("parameters")?
+        assert params.index(0)?.field("label")?.as_str()? == "🔬"
+        assert params.index(1)?.field("label")?.as_str()? == "水"
+        assert params.index(1)?.field("documentation")?.as_str()? == "**Water**"
+        assert s.service.visited[0] == "a🔬水x/manual/false"
+    }
+}
+
+test "assist signature rejects broken context, labels and positions before touching state" {
+    let s = assist_fixture(move assist_signatures_handler(), INIT)?
+    let method = "textDocument/signatureHelp"
+    for context in [
+        "[]", "{}", r#"{"triggerKind":1}"#, r#"{"triggerKind":0,"isRetrigger":false}"#,
+        r#"{"triggerKind":1,"isRetrigger":1}"#, r#"{"triggerKind":1,"triggerCharacter":"(","isRetrigger":false}"#,
+        r#"{"triggerKind":2,"isRetrigger":true}"#, r#"{"triggerKind":2,"triggerCharacter":"..","isRetrigger":false}"#,
+        r#"{"triggerKind":2,"triggerCharacter":"","isRetrigger":true}"#,
+        r#"{"triggerKind":1,"trigger\u004bind":2,"isRetrigger":false}"#,
+        r#"{"triggerKind":3,"isRetrigger":true,"isRetrigger":false}"#
+    ] {
+        assert assist_error(mut s, method, assist_signature_params(.Utf16, context))? == -32602
+    }
+    for prior in [
+        "{}", r#"{"signatures":[]}"#, r#"{"signatures":[{}]}"#, r#"{"signatures":[{"label":3}]}"#,
+        r#"{"signatures":[{"label":"fn()","documentation":{"kind":"bad","value":"x"}}]}"#,
+        r#"{"signatures":[{"label":"fn()","activeParameter":-1}]}"#,
+        r#"{"signatures":[{"label":"fn()"}],"activeSignature":2147483648}"#,
+        r#"{"signatures":[{"label":"fn()"}],"activeParameter":"none"}"#,
+        r#"{"signatures":[{"label":"fn()","parameters":[{"label":"y"}]}]}"#,
+        r#"{"signatures":[{"label":"🔬","parameters":[{"label":[0,1]}]}]}"#,
+        r#"{"signatures":[{"label":"🔬","parameters":[{"label":[1,2]}]}]}"#,
+        r#"{"signatures":[{"label":"🔬","parameters":[{"label":[0,3]}]}]}"#,
+        r#"{"signatures":[{"label":"ab","parameters":[{"label":[1,0]}]}]}"#,
+        r#"{"signatures":[{"label":"ab","parameters":[{"label":[1,2,3]}]}]}"#
+    ] {
+        let context = r#"{"triggerKind":3,"isRetrigger":true,"activeSignatureHelp":PRIOR}"#.replace("PRIOR", prior)
+        assert assist_error(mut s, method, assist_signature_params(.Utf16, context))? == -32602
+    }
+    for bad in [r#""character":2"#, r#""character":-1"#, r#""character":2147483648"#, r#""character":0,"character":1"#] {
+        assert assist_error(mut s, method, ASSIST_POINT.replace(r#""character":3"#, bad))? == -32602
+    }
+    assert assist_error(mut s, method, ASSIST_POINT.replace(r#""line":0"#, r#""line":3"#))? == -32602
+    assert s.service.visited.is_empty()
+}
+
+test "assist signature selection falls back to the first overload and ignores indices without parameters" {
+    let context = r#"{
+        "triggerKind":3,"isRetrigger":true,
+        "activeSignatureHelp":{
+            "activeSignature":8,"activeParameter":5,
+            "signatures":[
+                {"label":"f(a)","parameters":[{"label":"a"}],"activeParameter":9},
+                {"label":"f()","activeParameter":4}
+            ]
+        }
+    }"#
+    let init = INIT.replace("{}", SIGNATURE_CAPS.replace("ENC", "utf-16"))
+    let s = assist_fixture(move assist_signatures_handler(), init)?
+    let request = assist_wire("textDocument/signatureHelp", assist_signature_params(.Utf16, context))
+    let reply = s.handle(request)?
+    let help = assist_reply(reply)?.field("result")?.decode<SignatureHelp>()?
+    assert help.active_signature == .Some(0) && help.active_parameter == .Index(0)
+    assert help.signatures[0].active_parameter == .Index(0)
+    assert help.signatures[1].active_parameter == .Default
+}
+
+@tag("property")
+test "assist signature byte spans round trip through UTF-16 labels without splitting scalars" (seed: u64, mut t: std.Tape) {
+    let parts = ["A", "🔬", "水", "é", "🧑‍⚖️", "é", "\r\n", "\t", "\u{0}"]
+    let label = ""
+    for _ in 0..t.pick(32) { label.push(parts[t.pick(parts.len())]) }
+    let a = t.pick(label.len() + 2)
+    let b = t.pick(label.len() + 2)
+    let item = ParameterInformation.from_bytes(label, a, b)
+    if a <= b && b <= label.len() && label.is_char_boundary(a) && label.is_char_boundary(b) {
+        let parameter = item.get()?
+        let wire = std.json.encode(parameter)
+        let decoded = std.json.decode<ParameterInformation>(wire)?
+        assert parameter_text(label, decoded.label).get()? == label[a..b]
+    } else { assert item.is_none() }
+}
