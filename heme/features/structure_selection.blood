@@ -1,0 +1,175 @@
+namespace heme
+
+// Reserve the envelope, result array, leaf selection, range and position.
+pub const MAX_SELECTION_PARENTS: u64 = std.json.MAX_DEPTH - 5
+
+/// The innermost range followed by its parents, nearest first. A flat
+/// representation keeps construction, encoding and destruction iterative.
+@derive(Eq, Show)
+pub struct SelectionRange {
+    pub range: Range
+    pub parents: Vec<Range> = []
+}
+
+pub fn SelectionRange.new(range: Range) -> SelectionRange { SelectionRange { range } }
+
+/// An empty selection for a position with no interesting enclosing token.
+pub fn SelectionRange.at(point: Position) -> SelectionRange {
+    SelectionRange.new(Range { start: point, end: point })
+}
+
+/// Append only an enclosing parent that fits in the JSON response.
+pub fn SelectionRange.push_parent(mut item: SelectionRange, parent: Range) -> bool {
+    let count = item.parents.len()
+    if count >= MAX_SELECTION_PARENTS { return false }
+    let child = if count == 0 { item.range } else { item.parents[count - 1] }
+    if !parent.contains_range(child) { return false }
+    item.parents.push(parent)
+    true
+}
+
+impl std.Json for SelectionRange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"range\":")
+        std.Json.to_json(x.range, mut out, mut at)
+        for parent in x.parents {
+            std.json.put(mut out, mut at, ",\"parent\":{\"range\":")
+            std.Json.to_json(parent, mut out, mut at)
+        }
+        for _ in 0..=x.parents.len() { std.json.put(mut out, mut at, "}") }
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> SelectionRange fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> SelectionRange fails { std.json.Bad } {
+        let start = at
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let current = std.json.Cursor.new(bytes[start..at])
+        let result = SelectionRange.new(required_member(current, "range")?.decode<Range>()?)
+        while optional_member(current, "parent")? is .Some(next) {
+            let parent = required_member(next, "range")?.decode<Range>()?
+            if !result.push_parent(parent) {
+                fail std.json.Bad { at: start, field: .Some("parent"), expected: "enclosing range", found: .Open }
+            }
+            current = next
+        }
+        result
+    }
+
+    fn absent() -> SelectionRange fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "SelectionRange", found: .Missing }
+    }
+}
+
+priv fn structure_order(a: Position, b: Position) -> std.Ordering {
+    if a.line == b.line { a.character.cmp(b.character) } else { a.line.cmp(b.line) }
+}
+
+// Sort indices, never the user's carets. Sweep each requested line once,
+// even for repeated or descending positions in a very long Unicode line.
+priv fn structure_resolve_positions(doc: Document, mut positions: Vec<Position>) -> bool {
+    let order = Vec.with_capacity<u64>(positions.len())
+    for i in 0..positions.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| { structure_order(positions[a], positions[b]) })
+    let cursor = EditCursor {}
+    for i in order {
+        let pos = positions[i]
+        let .Some(text) = doc.line(pos.line) else { return false }
+        let line: [u8] = text
+        let same = cursor.point.line == pos.line
+        let byte = if same { cursor.byte_in_line } else { 0u64 }
+        let column = if same { cursor.point.character } else { 0u64 }
+        let .Some((used, units)) = resolve_column(line[byte..], pos.character - column, doc.encoding) else {
+            return false
+        }
+        cursor.byte_in_line = byte + used
+        cursor.point = Position { line: pos.line, character: column + units }
+        positions[i] = cursor.point
+    }
+    true
+}
+
+priv fn structure_endpoints(doc: Document, move points: Vec<Position>) -> bool {
+    points.sort_unstable_by(structure_order)
+    let cursor = EditCursor {}
+    for point in points {
+        if advance_endpoint(mut cursor, doc, point).is_none() { return false }
+    }
+    true
+}
+
+// Highlights and call sites commonly arrive in document order. Validate
+// those without allocations. Overlap and any other order are legal too.
+priv fn structure_ranges<T>(doc: Document, items: [T], range_of: T -> Range) -> bool {
+    let cursor = EditCursor {}
+    for item in items {
+        let span = range_of(item)
+        if !span.valid() { return false }
+        if !cursor.point.at_or_before(span.start) {
+            let endpoints = Vec.with_capacity<Position>(items.len() * 2)
+            for value in items {
+                let range = range_of(value)
+                if !range.valid() { return false }
+                endpoints.push(range.start)
+                endpoints.push(range.end)
+            }
+            return structure_endpoints(doc, move endpoints)
+        }
+        if advance_endpoint(mut cursor, doc, span.start).is_none() ||
+            advance_endpoint(mut cursor, doc, span.end).is_none() { return false }
+    }
+    true
+}
+
+priv fn structure_selections(doc: Document, points: Vec<Position>, selections: Vec<SelectionRange>) -> bool {
+    if selections.len() != points.len() { return false }
+    let endpoints: Vec<Position> = []
+    for i in 0..points.len() {
+        let selection = selections[i]
+        let child = selection.range
+        if !child.valid() || !child.touches(points[i]) || selection.parents.len() > MAX_SELECTION_PARENTS {
+            return false
+        }
+        endpoints.push(child.start)
+        endpoints.push(child.end)
+        for parent in selection.parents {
+            if !parent.contains_range(child) { return false }
+            endpoints.push(parent.start)
+            endpoints.push(parent.end)
+            child = parent
+        }
+    }
+    structure_endpoints(doc, move endpoints)
+}
+
+@derive(std.Json)
+pub struct LinkedEditingRanges {
+    pub ranges: Vec<Range>
+    @std.Json(rename: "wordPattern", omit_empty: true) pub word_pattern: Option<str> = .None
+}
+
+// Check in document order while retaining the provider's primary range
+// and original order on the wire. Comparing the actual bytes also checks
+// identical lengths in every negotiated coordinate system.
+priv fn structure_linked(doc: Document, point: Position, ranges: Vec<Range>) -> bool {
+    let ordered = ranges.clone()
+    ordered.sort_by(|a: Range, b: Range| { structure_order(a.start, b.start) })
+    let cursor = EditCursor {}
+    let first_start: u64 = 0
+    let first_end: u64 = 0
+    let includes_point = false
+    for i in 0..ordered.len() {
+        let span = ordered[i]
+        if !span.valid() || (i > 0 && ordered[i - 1].start == span.start) { return false }
+        let .Some(start) = advance_endpoint(mut cursor, doc, span.start) else { return false }
+        let .Some(end) = advance_endpoint(mut cursor, doc, span.end) else { return false }
+        if i == 0 {
+            first_start = start
+            first_end = end
+        } else if doc.text[first_start..first_end] != doc.text[start..end] { return false }
+        if span.touches(point) { includes_point = true }
+    }
+    includes_point
+}

@@ -1,0 +1,185 @@
+namespace heme
+
+/// Navigation and document structure providers. Each hierarchy has one
+/// capability and requires its prepare callback and both directions.
+pub struct StructureHandlers<S> {
+    pub declaration: Option<fn(mut S, Context, Position) -> Answer<GotoResult>> = .None
+    pub type_definition: Option<fn(mut S, Context, Position) -> Answer<GotoResult>> = .None
+    pub implementation: Option<fn(mut S, Context, Position) -> Answer<GotoResult>> = .None
+    pub document_highlight: Option<fn(mut S, Context, Position) -> Answer<Vec<DocumentHighlight>>> = .None
+    pub folding_range: Option<fn(mut S, Context, FoldingSupport) -> Answer<Vec<FoldingRange>>> = .None
+    pub selection_range: Option<fn(mut S, Context, [Position]) -> Answer<Vec<SelectionRange>>> = .None
+    pub linked_editing_range: Option<fn(mut S, Context, Position) -> Answer<LinkedEditingRanges>> = .None
+    pub moniker: Option<fn(mut S, Context, Position) -> Answer<Vec<Moniker>>> = .None
+    pub prepare_call_hierarchy: Option<fn(mut S, Context, Position) -> Answer<Vec<HierarchyItem>>> = .None
+    pub incoming_calls: Option<fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<IncomingCall>>> = .None
+    pub outgoing_calls: Option<fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<OutgoingCall>>> = .None
+    pub prepare_type_hierarchy: Option<fn(mut S, Context, Position) -> Answer<Vec<HierarchyItem>>> = .None
+    pub supertypes: Option<fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<HierarchyItem>>> = .None
+    pub subtypes: Option<fn(mut S, Workspace, HierarchyItem) -> Answer<Vec<HierarchyItem>>> = .None
+}
+
+pub fn StructureHandlers.new<S: ?Discard>() -> StructureHandlers<S> { StructureHandlers<S> {} }
+
+priv fn hierarchy_calls_enabled<S>(h: StructureHandlers<S>) -> bool {
+    h.prepare_call_hierarchy.is_some() && h.incoming_calls.is_some() && h.outgoing_calls.is_some()
+}
+
+priv fn hierarchy_types_enabled<S>(h: StructureHandlers<S>) -> bool {
+    h.prepare_type_hierarchy.is_some() && h.supertypes.is_some() && h.subtypes.is_some()
+}
+
+priv fn structure_capabilities<S>(h: StructureHandlers<S>, mut caps: ServerCapabilities) {
+    if h.declaration.is_some() { caps.declaration = .Some(true) }
+    if h.type_definition.is_some() { caps.type_definition = .Some(true) }
+    if h.implementation.is_some() { caps.implementation = .Some(true) }
+    if h.document_highlight.is_some() { caps.document_highlight = .Some(true) }
+    if h.folding_range.is_some() { caps.folding_range = .Some(true) }
+    if h.selection_range.is_some() { caps.selection_range = .Some(true) }
+    if h.linked_editing_range.is_some() { caps.linked_editing_range = .Some(true) }
+    if h.moniker.is_some() { caps.moniker = .Some(true) }
+    if hierarchy_calls_enabled(h) { caps.call_hierarchy = .Some(true) }
+    if hierarchy_types_enabled(h) { caps.type_hierarchy = .Some(true) }
+}
+
+// Parse preferences only for results that can use them. Missing, ambiguous
+// and ill-typed optional capabilities have conservative defaults.
+priv fn structure_options<T: std.Storable>(settings: Settings, key: str, read: std.json.Cursor -> T) -> Option<T> {
+    let caps = std.json.Cursor.new(settings.capabilities)
+    let text = (optional_member(caps, "textDocument") ?? .None)?
+    let options = (optional_member(text, key) ?? .None)?
+    .Some(read(options))
+}
+
+priv fn structure_flag(options: std.json.Cursor, key: str) -> bool {
+    let .Some(flag) = optional_member(options, key) ?? .None else { return false }
+    flag.as_bool() ?? false
+}
+
+@derive(Copy)
+priv enum StructureQuery<S> {
+    Goto { run: fn(mut S, Context, Position) -> Answer<GotoResult>, key: view str }
+    Highlight { run: fn(mut S, Context, Position) -> Answer<Vec<DocumentHighlight>> }
+    Folding { run: fn(mut S, Context, FoldingSupport) -> Answer<Vec<FoldingRange>> }
+    Selection { run: fn(mut S, Context, [Position]) -> Answer<Vec<SelectionRange>> }
+    Linked { run: fn(mut S, Context, Position) -> Answer<LinkedEditingRanges> }
+    Moniker { run: fn(mut S, Context, Position) -> Answer<Vec<Moniker>> }
+    Prepare { run: fn(mut S, Context, Position) -> Answer<Vec<HierarchyItem>> }
+}
+
+priv fn structure_query<S>(h: StructureHandlers<S>, method: str) -> Option<StructureQuery<S>> {
+    let calls = hierarchy_calls_enabled(h)
+    let types = hierarchy_types_enabled(h)
+    match method {
+        "textDocument/declaration" => .Some(.Goto { run: h.declaration?, key: "declaration" }),
+        "textDocument/typeDefinition" => .Some(.Goto { run: h.type_definition?, key: "typeDefinition" }),
+        "textDocument/implementation" => .Some(.Goto { run: h.implementation?, key: "implementation" }),
+        "textDocument/documentHighlight" => .Some(.Highlight(h.document_highlight?)),
+        "textDocument/foldingRange" => .Some(.Folding(h.folding_range?)),
+        "textDocument/selectionRange" => .Some(.Selection(h.selection_range?)),
+        "textDocument/linkedEditingRange" => .Some(.Linked(h.linked_editing_range?)),
+        "textDocument/moniker" => .Some(.Moniker(h.moniker?)),
+        "textDocument/prepareCallHierarchy" if calls => .Some(.Prepare(h.prepare_call_hierarchy?)),
+        "textDocument/prepareTypeHierarchy" if types => .Some(.Prepare(h.prepare_type_hierarchy?)),
+        _ => .None,
+    }
+}
+
+// Providers return the complete answer synchronously. Clients can still
+// supply progress tokens, which must be LSP integers or strings.
+priv fn structure_progress(params: std.json.Cursor, partial: bool) fails { std.json.Bad } {
+    for key in ["workDoneToken", "partialResultToken"] {
+        if key == "partialResultToken" && !partial { continue }
+        if unique_member(params, key)? is .Some(token) && !valid_id(token.decode<jsonrpc.Id>()?) {
+            fail std.json.Bad { at: token.offset(), field: .Some(key.clone()), expected: "ProgressToken", found: .Str }
+        }
+    }
+}
+
+priv fn structure_invalid(id: jsonrpc.Id, mut out: std.bytes.Bytes) {
+    reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid structure provider result", mut out)
+}
+
+priv fn structure_answer<T: std.Json>(id: jsonrpc.Id, answer: Answer<T>, mut out: std.bytes.Bytes, valid: T -> bool) {
+    if answer is .Value(value) && !valid(value) {
+        structure_invalid(id, mut out)
+        return
+    }
+    encode_answer(id, answer, mut out)
+}
+
+priv fn structure_request<S: std.Storable>(mut service: S, handlers: StructureHandlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let .Some(query) = structure_query(handlers, req.method) else {
+        return hierarchy_request(mut service, handlers, workspace, req, mut out)?
+    }
+    let raw = req.params ?? ""
+    let params = std.json.Cursor.new(raw)
+    structure_progress(params, !(query is .Prepare | .Linked))?
+    let document = required_member(params, "textDocument")?
+    let uri = required_member(document, "uri")?.as_str()?
+    if uri.trim_view().is_empty() {
+        reject(req.id, INVALID_PARAMS, "Expected a document URI", mut out)
+        return true
+    }
+    if query is .Selection(run) {
+        let positions = required_member(params, "positions")?.decode<Vec<Position>>()?
+        for pos in positions {
+            if !pos.valid() {
+                reject(req.id, INVALID_PARAMS, "Invalid selection position", mut out)
+                return true
+            }
+        }
+        let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+        if !structure_resolve_positions(doc, mut positions) {
+            reject(req.id, INVALID_PARAMS, "Invalid selection position", mut out)
+            return true
+        }
+        let answer = run(mut service, Context { document: doc, workspace }, positions)
+        structure_answer(req.id, answer, mut out) { values => structure_selections(doc, positions, values) }
+        return true
+    }
+    if query is .Folding(run) {
+        let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+        let support = structure_options(workspace.settings, "foldingRange", structure_folding_support) ?? FoldingSupport {}
+        let answer = run(mut service, Context { document: doc, workspace }, support)
+        structure_folds(req.id, mut answer, doc, support, mut out)
+        return true
+    }
+    let pos = required_member(params, "position")?.decode<Position>()?
+    if !pos.valid() {
+        reject(req.id, INVALID_PARAMS, "Invalid position", mut out)
+        return true
+    }
+    let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+    let .Some(resolved) = resolve_point(doc, pos) else {
+        reject(req.id, INVALID_PARAMS, "Invalid position", mut out)
+        return true
+    }
+    let point = resolved.position
+    let ctx = Context { document: doc, workspace, resolved: .Some(resolved) }
+    match query {
+        .Goto { run, key } => {
+            let answer = run(mut service, ctx, point)
+            structure_goto(req.id, mut answer, ctx, key, mut out)
+        },
+        .Highlight(run) => {
+            let answer = run(mut service, ctx, point)
+            structure_answer(req.id, answer, mut out) { values => structure_highlights(doc, values) }
+        },
+        .Linked(run) => {
+            let answer = run(mut service, ctx, point)
+            structure_answer(req.id, answer, mut out) { value => structure_linked(doc, point, value.ranges) }
+        },
+        .Moniker(run) => {
+            let answer = run(mut service, ctx, point)
+            structure_answer(req.id, answer, mut out, structure_monikers)
+        },
+        .Prepare(run) => {
+            let answer = run(mut service, ctx, point)
+            structure_answer(req.id, answer, mut out) { values => hierarchy_items(workspace.documents, values) }
+        },
+        .Selection(_) | .Folding(_) => (),
+    }
+    true
+}

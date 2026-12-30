@@ -1,0 +1,274 @@
+namespace heme
+
+priv struct StructureService { visits: Vec<Position> = [] }
+
+priv fn structure_declare(mut state: StructureService, ctx: Context, point: Position) -> Answer<GotoResult> {
+    state.visits.push(point)
+    let .Some(offset) = ctx.offset_at(point) else { return .Empty }
+    let .Some(range) = ctx.document.range(0, offset) else { return .Empty }
+    .Value(.Location(ctx.document.location(range)))
+}
+
+test "structure declaration uses the negotiated caret and advertises only its own method" {
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let handlers = Handlers<StructureService> { structure: StructureHandlers { declaration: .Some(structure_declare) } }
+        let server = Server.new(move StructureService {}, move handlers)
+        let client = TestClient.with_options(move server, move TestOptions { encoding })?
+        assert client.capabilities().declaration == .Some(true)
+        assert client.capabilities().type_definition.is_none()
+        let uri = "untitled:test"
+        client.open(uri, "test", "水🔬")?
+        let point = Position { line: 0, character: 999 }
+        let result = client.declaration(uri, point)?.get()?
+        assert result is .Location(loc) && loc.uri == uri && loc.range.end.character == encoding.units("水🔬")
+        assert client.state().visits[0].character == encoding.units("水🔬")
+        client.shutdown()?
+    }
+}
+
+priv const STRUCTURE_TEXT: str = "水🔬\r\n水🔬"
+
+priv fn structure_types(mut state: StructureService, ctx: Context, point: Position) -> Answer<GotoResult> {
+    state.visits.push(point)
+    let span = Range { start: point, end: point }
+    .Value(.Locations([ctx.document.location(span), Location { uri: "lib:types", range: span }]))
+}
+
+priv fn structure_links(mut state: StructureService, ctx: Context, point: Position) -> Answer<GotoResult> {
+    state.visits.push(point)
+    let doc = ctx.document
+    let .Some(outer) = doc.range(0, doc.text().len()) else { return .Empty }
+    let link = doc.location_link(outer, Range { start: pos(0, 0), end: point })
+    link.origin_selection_range = .Some(Range { start: point, end: point })
+    .Value(.Links([move link]))
+}
+
+priv fn structure_marks(mut state: StructureService, ctx: Context, point: Position) -> Answer<Vec<DocumentHighlight>> {
+    state.visits.push(point)
+    let .Some(whole) = ctx.document.range(0, ctx.document.text().len()) else { return .Empty }
+    .Value([
+        DocumentHighlight { range: Range { start: whole.start, end: point }, kind: .Some(.Read) },
+        DocumentHighlight { range: Range { start: point, end: whole.end }, kind: .Some(.Write) },
+        DocumentHighlight { range: whole, kind: .Some(.Text) }, DocumentHighlight { range: whole }
+    ])
+}
+
+priv fn structure_names(mut state: StructureService, _ctx: Context, point: Position) -> Answer<Vec<Moniker>> {
+    state.visits.push(point)
+    .Value([
+        Moniker { scheme: "pkg", identifier: "a/水", unique: .Scheme, kind: .Some(.Export) },
+        Moniker { scheme: "pkg", identifier: "b", unique: .Document }
+    ])
+}
+
+priv fn structure_server(move providers: StructureHandlers<StructureService>) -> Server<StructureService> {
+    let handlers = Handlers<StructureService> { structure: move providers }
+    Server.new(move StructureService {}, move handlers)
+}
+
+priv fn structure_providers() -> StructureHandlers<StructureService> {
+    StructureHandlers<StructureService> {
+        declaration: .Some(structure_declare), type_definition: .Some(structure_types)
+        implementation: .Some(structure_links), document_highlight: .Some(structure_marks)
+        moniker: .Some(structure_names), folding_range: .Some(structure_regions)
+        selection_range: .Some(structure_expand), linked_editing_range: .Some(structure_pair)
+        prepare_call_hierarchy: .Some(hierarchy_functions), incoming_calls: .Some(hierarchy_callers)
+        outgoing_calls: .Some(hierarchy_callees), prepare_type_hierarchy: .Some(hierarchy_classes)
+        supertypes: .Some(hierarchy_parents), subtypes: .Some(hierarchy_children)
+    }
+}
+
+priv fn structure_methods() -> Vec<str> {
+    [
+        "textDocument/declaration", "textDocument/typeDefinition", "textDocument/implementation",
+        "textDocument/documentHighlight", "textDocument/moniker", "textDocument/foldingRange",
+        "textDocument/selectionRange", "textDocument/linkedEditingRange", "textDocument/prepareCallHierarchy",
+        "textDocument/prepareTypeHierarchy", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
+        "typeHierarchy/supertypes", "typeHierarchy/subtypes"
+    ]
+}
+
+priv fn structure_wire(method: str, params: str) -> str {
+    let request = r#"{"jsonrpc":"2.0","id":"03/水","method":"METHOD","params":PARAMS}"#
+    request.replace("METHOD", method).replace("PARAMS", params)
+}
+
+priv fn structure_params(method: str, width: u64) -> str {
+    let doc = r#"{"textDocument":{"uri":"file:///a"}}"#
+    if method == "textDocument/foldingRange" { return doc }
+    if method == "textDocument/selectionRange" {
+        return r#"{"textDocument":{"uri":"file:///a"},"positions":[{"line":0,"character":999}]}"#
+    }
+    if method.starts_with("textDocument/") {
+        return r#"{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":999}}"#
+    }
+    let item = r#"{"item":{"name":"水🔬","kind":12,"uri":"file:///a","range":{"start":{"line":0,"character":0},"end":{"line":1,"character":W}},"selectionRange":{"start":{"line":0,"character":0},"end":{"line":0,"character":W}}}}"#
+    item.replace("W", "$width")
+}
+
+priv fn structure_error(replies: Vec<std.bytes.Bytes>, code: i64) needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert replies.len() == 1 && error_code(replies)? == code
+    let packet = std.json.Cursor.new(replies[0])
+    assert packet.field("id")?.as_str()? == "03/水" && packet.get_field("result")?.is_none()
+}
+
+test "structure registration and exact response IDs cover every route, including disabled and silent messages" {
+    let off = structure_server(move StructureHandlers<StructureService> {})
+    let on = structure_server(structure_providers())
+    let empty = off.handle(INIT)?
+    let full = on.handle(INIT)?
+    let absent = std.json.Cursor.new(empty[0]).field("result")?.field("capabilities")?
+    let advertised = std.json.Cursor.new(full[0]).field("result")?.field("capabilities")?
+    for name in [
+        "declarationProvider", "typeDefinitionProvider", "implementationProvider", "documentHighlightProvider",
+        "foldingRangeProvider", "selectionRangeProvider", "linkedEditingRangeProvider", "monikerProvider",
+        "callHierarchyProvider", "typeHierarchyProvider"
+    ] {
+        assert absent.get_field(name)?.is_none()
+        assert advertised.field(name)?.as_bool()?
+    }
+    assert off.handle(READY)?.is_empty() && on.handle(READY)?.is_empty()
+    assert on.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?.is_empty()
+    for method in structure_methods() {
+        let request = structure_wire(method, structure_params(method, 3))
+        let malformed = structure_wire(method, "{}")
+        structure_error(off.handle(request)?, -32601)?
+        structure_error(off.handle(malformed)?, -32601)?
+        structure_error(on.handle(malformed)?, -32602)?
+        let note = request.replace(r#""id":"03/水","#, "")
+        assert off.handle(note)?.is_empty() && on.handle(note)?.is_empty()
+        assert on.handle(malformed.replace(r#""id":"03/水","#, ""))?.is_empty()
+        let good = on.handle(request)?
+        assert good.len() == 1
+        let response = std.json.Cursor.new(good[0])
+        assert response.field("id")?.as_str()? == "03/水"
+        assert response.get_field("error")?.is_none() && !(response.field("result")?.kind()? is .Null)
+        let number = on.handle(request.replace(r#""03/水""#, "-2147483648"))?
+        assert number.len() == 1
+        let second = std.json.Cursor.new(number[0])
+        assert second.field("id")?.as_i64()? == -2147483648 && second.get_field("result")?.is_some()
+    }
+    assert on.service.visits.len() == 28 && off.service.visits.is_empty()
+}
+
+test "structure document methods preserve all three encodings, clamp valid carets and reject split scalars" {
+    let uri = "untitled:水"
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let options = TestOptions { encoding }
+        let c = TestClient.with_options(structure_server(structure_providers()), move options)?
+        c.open(uri, "test", STRUCTURE_TEXT)?
+        let p = pos(0, 999)
+        let end = pos(0, encoding.units("水🔬"))
+        let declared = c.declaration(uri, p)?.get()?
+        assert declared is .Location(loc) && loc.uri == uri && loc.range.end == end
+        let types = c.type_definition(uri, p)?.get()?
+        assert types is .Locations(locs) && locs.len() == 2 && locs[0].range.start == end && locs[1].uri == "lib:types"
+        let implementation = c.implementation(uri, p)?.get()?
+        assert implementation is .Locations(locs) && locs[0].range.end == end && locs[0].uri == uri
+        let highlights = c.document_highlight(uri, p)?.get()?
+        assert highlights[0].kind == .Some(.Read) && highlights[0].range.end == end
+        assert highlights[1].kind == .Some(.Write) && highlights[1].range.start == end
+        assert highlights[2].kind == .Some(.Text) && highlights[3].kind.is_none()
+        let monikers = c.moniker(uri, p)?.get()?
+        assert monikers[0].kind == .Some(.Export) && monikers[0].unique == .Scheme && monikers[0].identifier == "a/水"
+        assert monikers[1].kind.is_none() && monikers[1].unique == .Document
+        let folds = c.folding_range(uri)?.get()?
+        assert folds[0].end_character == .Some(encoding.units("水"))
+        assert folds[1].end_character == .Some(end.character) && folds[1].collapsed_text.is_none()
+        let selections = c.selection_range(uri, [pos(1, 999), pos(0, 0), p])?.get()?
+        assert selections.len() == 3 && selections[2].range.end == end
+        assert selections[0].range.start == pos(1, end.character) && selections[1].range.start == pos(0, 0)
+        let linked = c.linked_editing_range(uri, p)?.get()?
+        assert linked.ranges[0].start == pos(1, 0) && linked.ranges[1].end == end
+        assert linked.word_pattern == .Some("[水🔬]+")
+        let bad = match encoding { .Utf8 => pos(0, 1), .Utf16 => pos(0, 2), .Utf32 => pos(2, 0) }
+        let before = c.state().visits.len()
+        assert (try c.declaration(uri, bad)) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert (try c.selection_range(uri, [p, bad])) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert (try c.prepare_call_hierarchy(uri, bad)) is .Err(.Rejected { code, .. }) && code == INVALID_PARAMS
+        assert c.state().visits.len() == before
+        c.shutdown()?
+    }
+}
+
+test "structure queries distinguish an unopened document, a broken overlay and a recovered snapshot" {
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    for method in structure_methods() {
+        if !method.starts_with("textDocument/") { continue }
+        let reply = server.handle(structure_wire(method, structure_params(method, 3)))?
+        let root = std.json.Cursor.new(reply[0])
+        assert root.field("id")?.as_str()? == "03/水"
+        root.field("result")?.as_null()?
+    }
+    let _ = server.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?
+    let lost = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{}]}}"#
+    let _ = server.handle(lost)?
+    assert server.documents().needs_refresh("file:///a")
+    for method in structure_methods() {
+        structure_error(server.handle(structure_wire(method, structure_params(method, 3)))?, -32801)?
+    }
+    assert server.service.visits.is_empty()
+    let restored = lost.replace(r#""version":2"#, r#""version":3"#).replace("[{}]", r#"[{"text":"水🔬\r\n水🔬"}]"#)
+    let _ = server.handle(restored)?
+    for method in structure_methods() {
+        let reply = server.handle(structure_wire(method, structure_params(method, 3)))?
+        assert std.json.Cursor.new(reply[0]).get_field("result")?.is_some()
+    }
+    assert server.service.visits.len() == 14
+}
+
+test "structure parameters reject duplicate escaped keys and malformed progress before callbacks" {
+    let server = structure_server(structure_providers())
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", r#"水🔬\r\n水🔬"#))?
+    for method in structure_methods() {
+        let params = structure_params(method, 3)
+        let request = structure_wire(method, params)
+        let duplicate = if method.starts_with("textDocument/") {
+            request.replace(r#""uri":"#, r#""u\u0072i":"file:///a","uri":"#)
+        } else {
+            request.replace(r#""item":"#, r#""it\u0065m":{},"item":"#)
+        }
+        structure_error(server.handle(duplicate)?, -32602)?
+        for invalid in ["null", "{}", "2147483648", "-2147483649", "1.5", "true"] {
+            let bad = request.replace(r#""params":{"#, "\"params\":{\"workDoneToken\":$invalid,")
+            structure_error(server.handle(bad)?, -32602)?
+        }
+    }
+    for method in ["textDocument/typeDefinition", "textDocument/moniker", "textDocument/prepareTypeHierarchy"] {
+        let request = structure_wire(method, structure_params(method, 3))
+        for bad in [
+            request.replace(r#""position":"#, r#""pos\u0069tion":null,"position":"#),
+            request.replace(r#""position":"#, r#""text\u0044ocument":{},"position":"#),
+            request.replace(r#""character":"#, r#""char\u0061cter":2,"character":"#),
+            request.replace("999", "2147483648"), request.replace("999", "-1"),
+            request.replace("999", "2"), request.replace(r#""line":0"#, r#""line":2"#)
+        ] { structure_error(server.handle(bad)?, -32602)? }
+    }
+    assert server.service.visits.is_empty()
+    let params = structure_params("textDocument/selectionRange", 3)
+    let good = params.replace(r#""positions":"#, r#""workDoneToken":-2,"partialResultToken":"03","positions":"#)
+    let request = structure_wire("textDocument/selectionRange", good)
+    structure_error(server.handle(request.replace(r#""03""#, "false"))?, -32602)?
+    let reply = server.handle(request)?
+    assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "03/水" && server.service.visits.len() == 1
+}
+
+test "structure does not dispatch for excluded language modes" {
+    let handlers = Handlers<StructureService> { language_ids: ["supported"], structure: structure_providers() }
+    let server = Server.new(move StructureService {}, move handlers)
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    for method in structure_methods() {
+        if !method.starts_with("textDocument/") { continue }
+        let response = server.handle(structure_wire(method, structure_params(method, 3)))?
+        let root = std.json.Cursor.new(response[0])
+        assert root.field("id")?.as_str()? == "03/水"
+        root.field("result")?.as_null()?
+    }
+    assert server.documents().len() == 0 && server.service.visits.is_empty()
+}
