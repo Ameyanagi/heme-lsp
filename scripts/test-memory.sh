@@ -8,14 +8,14 @@ if (( $# > 1 )) || [[ ! $suite =~ ^(all|asan|underflow)$ ]]; then
     exit 2
 fi
 export BLOOD_NO_VERDICT_CACHE=1
+# The combined report replays every model in one test. Memory instrumentation
+# can take several minutes here. Keep normal and per-model limits intact.
+report_timeout='conformance.report successful graph replays and named transition coverage=900'
 if [[ $suite != underflow ]]; then
-    blood test --frozen --asan
+    blood test --frozen --asan --timeout="$report_timeout"
 fi
 if [[ $suite != asan ]]; then
-    # The report replays every model in one test. Guarding each allocation
-    # takes several minutes here. Keep normal and per-model limits intact.
-    blood test --frozen --guard=underflow \
-        --timeout='conformance.report successful graph replays and named transition coverage=900'
+    blood test --frozen --guard=underflow --timeout="$report_timeout"
 fi
 if [[ $suite == underflow ]]; then
     exit 0
