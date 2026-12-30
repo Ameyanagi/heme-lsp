@@ -1,0 +1,266 @@
+namespace conformance
+
+// Per-method protocol evidence. A row is derived from the bytes of a finished
+// exchange, never from an inventory, so listing a method or calling a helper
+// that sends nothing leaves a gap. The inventories only say what to expect.
+@derive(Copy, Eq, Show)
+priv enum WireDirection { Incoming, Outgoing }
+
+@derive(Copy, Eq, Show)
+priv enum WireKind { Request, Notification }
+
+@derive(Eq, Show)
+priv struct WireEvidence {
+    method: str
+    direction: WireDirection
+    kind: WireKind
+    /// The response ID, or what a notification was seen to do.
+    observed: str
+}
+
+/// The last body a session handed to Heme, and everything Heme sent back.
+priv struct WireExchange {
+    sent: str = ""
+    received: Vec<std.bytes.Bytes> = []
+}
+
+// Read the direction-independent part of a request or notification.
+priv fn wire_message(body: [u8], direction: WireDirection) -> Option<WireEvidence> from {} {
+    let message = (try std.json.Value.parse_bytes(body)).ok()?
+    if message.get_view("jsonrpc") != .Some(.Str("2.0")) { return .None }
+    if message.get_view("result").is_some() || message.get_view("error").is_some() { return .None }
+    let method = message.get_view("method")?.as_str()?
+    if method.is_empty() { return .None }
+    let id = message.get_view("id")
+    .Some(WireEvidence {
+        method, direction
+        kind: if id.is_some() { .Request } else { .Notification }
+        observed: if id is .Some(value) { "id ${value.encode()}" } else { "emitted" }
+    })
+}
+
+/// An incoming request counts once its last message is a result for its own ID.
+priv fn wire_answered(x: WireExchange) -> Option<WireEvidence> from {} {
+    let row = wire_message(std.bytes.of_str(x.sent), .Incoming)?
+    if row.kind is .Notification || x.received.is_empty() { return .None }
+    let request = (try std.json.Value.parse(x.sent)).ok()?
+    let reply = (try std.json.Value.parse_bytes(x.received[x.received.len() - 1])).ok()?
+    if reply.len() != 3 || reply.get_view("jsonrpc") != .Some(.Str("2.0")) { return .None }
+    if reply.get_view("id") != request.get_view("id") || reply.get_view("result").is_none() { return .None }
+    .Some(row)
+}
+
+/// An incoming notification has no reply. It counts by its effect, which the
+/// caller reads back from a callback log, the server state or later output.
+priv fn wire_noticed(x: WireExchange, effect: str) -> Option<WireEvidence> from {} {
+    let row = wire_message(std.bytes.of_str(x.sent), .Incoming)?
+    if row.kind is .Request || effect.trim_view().is_empty() { return .None }
+    row.observed = effect.clone()
+    .Some(row)
+}
+
+@derive(Eq)
+priv struct ProtocolContract {
+    suite: str
+    method: str
+    direction: WireDirection
+    kind: WireKind
+    /// Static server capability of an incoming method, or the client
+    /// capability gating an outgoing one. None if the suite knows of neither.
+    capability: Option<str>
+}
+
+priv fn protocol_contract(suite: str, method: str, direction: WireDirection, kind: WireKind, capability: str)
+    -> ProtocolContract {
+    ProtocolContract {
+        suite: suite.clone(), method: method.clone(), direction, kind
+        capability: if capability.is_empty() { .None } else { .Some(capability.clone()) }
+    }
+}
+
+priv fn protocol_contracts() -> Vec<ProtocolContract> {
+    let all: Vec<ProtocolContract> = []
+    for route in tower_routes() {
+        let kind: WireKind = if route.kind is .Request { .Request } else { .Notification }
+        all.push(protocol_contract("tower", route.method, .Incoming, kind, route.capability))
+    }
+    for (method, kind, capability) in incoming_inventory() {
+        all.push(protocol_contract("incoming", method, .Incoming, kind, capability))
+    }
+    for op in s2c_inventory() {
+        let kind: WireKind = if op.kind is .Request { .Request } else { .Notification }
+        all.push(protocol_contract("outgoing", op.method, .Outgoing, kind, op.capability))
+    }
+    all
+}
+
+/// Every difference between the contracts and the evidence. A wrong kind or
+/// direction is an unexpected row and also leaves its contract missing.
+priv fn protocol_gaps(contracts: [ProtocolContract], evidence: [WireEvidence]) -> Vec<str> {
+    let gaps: Vec<str> = []
+    let declared = Set.new<str>()
+    let expected = Set.new<str>()
+    for c in contracts {
+        if !declared.insert("${c.direction} ${c.method}") { gaps.push("declared twice: ${c.direction} ${c.method}") }
+        let _ = expected.insert("${c.direction} ${c.kind} ${c.method}")
+    }
+    let seen = Set.new<str>()
+    for row in evidence {
+        let key = "${row.direction} ${row.kind} ${row.method}"
+        if !expected.contains(key) { gaps.push("unexpected: $key") }
+        if !seen.insert(key.clone()) { gaps.push("duplicate: $key") }
+    }
+    for c in contracts {
+        let key = "${c.direction} ${c.kind} ${c.method}"
+        if !seen.contains(key) { gaps.push("missing: $key") }
+    }
+    gaps
+}
+
+@derive(std.Json, Eq)
+priv struct ProtocolRow {
+    method: str
+    direction: str
+    kind: str
+    suite: str
+    capability: Option<str>
+    observed: str
+}
+
+@derive(std.Json, Eq)
+priv struct ProtocolReport {
+    schema_version: u32 = 1
+    directional: u64 = 0
+    distinct: u64 = 0
+    tower: u64 = 0
+    incoming: u64 = 0
+    outgoing: u64 = 0
+    methods: Vec<ProtocolRow> = []
+}
+
+// Count rows of evidence. A contract without evidence never adds to a total.
+priv fn protocol_report(contracts: [ProtocolContract], evidence: [WireEvidence]) -> ProtocolReport {
+    let report = ProtocolReport {}
+    let names = Set.new<str>()
+    for row in evidence {
+        for c in contracts {
+            if c.method != row.method || c.direction != row.direction || c.kind != row.kind { continue }
+            match c.suite {
+                "tower" => { report.tower += 1 },
+                "incoming" => { report.incoming += 1 },
+                _ => { report.outgoing += 1 },
+            }
+            report.directional += 1
+            let _ = names.insert(row.method.clone())
+            report.methods.push(ProtocolRow {
+                method: row.method.clone()
+                direction: if row.direction is .Incoming { "incoming" } else { "outgoing" }
+                kind: if row.kind is .Request { "request" } else { "notification" }
+                suite: c.suite.clone(), capability: c.capability.clone(), observed: row.observed.clone()
+            })
+        }
+    }
+    report.distinct = names.len()
+    report
+}
+
+// Run the original checked conversations again and collect what they saw.
+priv fn protocol_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
+    let all: Vec<WireEvidence> = []
+    for suite in [tower_evidence()?, incoming_evidence()?, s2c_evidence()?] {
+        for row in suite { all.push(row.clone()) }
+    }
+    all
+}
+
+@tag("native", "coverage")
+@timeout(ms: 120000)
+test "report each LSP method observed on the wire in its direction and kind" {
+    let contracts = protocol_contracts()
+    let evidence = protocol_evidence()?
+    std.test.assert_eq("protocol gaps", protocol_gaps(contracts, evidence), [])
+    let report = protocol_report(contracts, evidence)
+    assert report.tower == 67 && report.incoming == 8 && report.outgoing == 22
+    assert report.directional == 97 && report.distinct == 95 && report.methods.len() == 97
+    let payload = std.json.encode(report)
+    assert std.json.Cursor.new(payload).decode<ProtocolReport>()? == report
+    provide { std.sys.Host } { std.sys.Stdio.eprintln("HEME_PROTOCOL_COVERAGE $payload") }
+}
+
+@tag("native")
+test "protocol coverage names every omitted, repeated and misdirected method" {
+    let contracts = protocol_contracts()
+    let evidence = protocol_evidence()?
+    // Dropping any single row names exactly that method and lowers the count.
+    for i in 0..evidence.len() {
+        let partial = evidence.clone()
+        let lost = partial.remove(i)?
+        assert protocol_gaps(contracts, partial) == ["missing: ${lost.direction} ${lost.kind} ${lost.method}"]
+        assert protocol_report(contracts, partial).directional == 96
+    }
+    let repeated = evidence.clone()
+    repeated.push(evidence[0].clone())
+    assert protocol_gaps(contracts, repeated) == ["duplicate: ${evidence[0].direction} ${evidence[0].kind} ${evidence[0].method}"]
+
+    let hover = 0u64
+    for i in 0..evidence.len() { if evidence[i].method == "textDocument/hover" { hover = i } }
+    let kind = evidence.clone()
+    kind[hover].kind = .Notification
+    assert protocol_gaps(contracts, kind) == [
+        "unexpected: WireDirection.Incoming WireKind.Notification textDocument/hover",
+        "missing: WireDirection.Incoming WireKind.Request textDocument/hover",
+    ]
+    let direction = evidence.clone()
+    direction[hover].direction = .Outgoing
+    assert protocol_gaps(contracts, direction) == [
+        "unexpected: WireDirection.Outgoing WireKind.Request textDocument/hover",
+        "missing: WireDirection.Incoming WireKind.Request textDocument/hover",
+    ]
+    // A second contract for one direction cannot hide behind another kind.
+    let twice = contracts.clone()
+    twice.push(protocol_contract("tower", "textDocument/hover", .Incoming, .Notification, ""))
+    assert protocol_gaps(twice, evidence) == [
+        "declared twice: WireDirection.Incoming textDocument/hover",
+        "missing: WireDirection.Incoming WireKind.Notification textDocument/hover",
+    ]
+    // The inventories alone are worth nothing.
+    assert protocol_gaps(contracts, []).len() == 97 && protocol_report(contracts, []).directional == 0
+}
+
+priv fn wire_exchange(sent: str, received: Vec<str>) -> WireExchange {
+    let bodies: Vec<std.bytes.Bytes> = []
+    for body in received { bodies.push(std.bytes.Bytes.from_vec(std.bytes.of_str(body))) }
+    WireExchange { sent: sent.clone(), received: move bodies }
+}
+
+priv const WIRE_ASK: str = r#"{"jsonrpc":"2.0","id":"a/1","method":"test/ask"}"#
+priv const WIRE_NOTE: str = r#"{"jsonrpc":"2.0","method":"test/note"}"#
+priv const WIRE_GOOD: str = r#"{"jsonrpc":"2.0","id":"a/1","result":null}"#
+
+test "wire evidence requires a finished exchange" {
+    let row = wire_answered(wire_exchange(WIRE_ASK, [WIRE_NOTE, WIRE_GOOD])).get()?
+    assert row == WireEvidence { method: "test/ask", direction: .Incoming, kind: .Request, observed: r#"id "a/1""# }
+
+    let refused: Vec<Vec<str>> = [
+        [], [WIRE_NOTE], [WIRE_GOOD, WIRE_NOTE],
+        [r#"{"jsonrpc":"2.0","id":1,"result":null}"#],
+        [r#"{"jsonrpc":"2.0","id":"a/1","error":{"code":-32601,"message":"No"}}"#],
+        [r#"{"jsonrpc":"2.0","id":"a/1"}"#], ["{"],
+    ]
+    for received in refused { assert wire_answered(wire_exchange(WIRE_ASK, received)).is_none() }
+    assert wire_answered(wire_exchange(WIRE_NOTE, [WIRE_GOOD])).is_none()
+    assert wire_answered(WireExchange {}).is_none()
+
+    let heard = wire_noticed(wire_exchange(WIRE_NOTE, []), "changed").get()?
+    assert heard == WireEvidence { method: "test/note", direction: .Incoming, kind: .Notification, observed: "changed" }
+    assert wire_noticed(wire_exchange(WIRE_NOTE, []), " ").is_none()
+    assert wire_noticed(wire_exchange(WIRE_ASK, []), "changed").is_none()
+    assert wire_noticed(WireExchange {}, "changed").is_none()
+
+    assert wire_message(std.bytes.of_str(WIRE_ASK), .Outgoing).get()?.kind == .Request
+    assert wire_message(std.bytes.of_str(WIRE_NOTE), .Outgoing).get()?.kind == .Notification
+    for body in [WIRE_GOOD, "{}", r#"{"method":"test/note"}"#, r#"{"jsonrpc":"2.0","method":""}"#] {
+        assert wire_message(std.bytes.of_str(body), .Outgoing).is_none()
+    }
+}

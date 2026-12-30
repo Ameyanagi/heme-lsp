@@ -26,6 +26,9 @@ priv struct TowerSession {
     capabilities: std.json.Value = .Null
     results: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
     sent: i64 = 0
+    last: WireExchange = WireExchange {}
+    evidence: Vec<WireEvidence> = []
+    handshake: Vec<WireExchange> = []
 }
 
 @derive(Eq)
@@ -79,7 +82,9 @@ priv fn TowerSession.send(mut s: TowerSession, id: str, method: str, params: str
     wire.push(r#""method":"NAME""#.replace("NAME", method))
     if !params.is_empty() { wire.push(r#","params":PARAMS"#.replace("PARAMS", params)) }
     wire.push("}")
-    s.server.handle(wire)?
+    let received = s.server.handle(wire)?
+    s.last = WireExchange { sent: move wire, received: received.clone() }
+    received
 }
 
 // The method names Heme sends on receiving a notification. Anything with an
@@ -141,8 +146,9 @@ priv fn tower_params(s: TowerSession, route: TowerRoute) -> Option<str> from {} 
 
 // Send one valid message and require its own callback to run exactly once.
 // A request provider must also have reached the editor before its response.
-priv fn TowerSession.deliver(mut s: TowerSession, route: TowerRoute) needs { std.test.Asserts }
-    fails { heme.ProtocolError, std.json.Bad } {
+// Evidence is added last, from the exchange itself.
+priv fn TowerSession.deliver(mut s: TowerSession, route: TowerRoute) from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad, std.NotFound } {
     let .Some(params) = tower_params(s, route) else {
         std.test.fail_msg("${route.method} has no offer to follow")
         return
@@ -151,10 +157,14 @@ priv fn TowerSession.deliver(mut s: TowerSession, route: TowerRoute) needs { std
         // Closing a document also clears the diagnostics of an analyzer.
         let sent: Vec<str> = if route.method == "textDocument/didClose" { ["textDocument/publishDiagnostics"] } else { [] }
         std.test.assert_eq("${route.method} output", s.notify(route.method, params)?, sent)
-        std.test.assert_eq(route.method, s.calls()?, [route.expected.clone()])
+        let exchange = s.last.clone()
+        let calls = s.calls()?
+        std.test.assert_eq(route.method, calls, [route.expected.clone()])
+        s.evidence.push(wire_noticed(exchange, if calls.is_empty() { "" } else { calls[0] }).get()?)
         return
     }
     let reply = s.ask_logged(route.method, params, [route.method.clone()])?
+    let exchange = s.last.clone()
     std.test.assert_eq(route.method, s.calls()?, [route.method.clone()])
     let .Result(value) = reply else {
         std.test.fail_msg("${route.method} did not log through its client and return a result")
@@ -162,7 +172,9 @@ priv fn TowerSession.deliver(mut s: TowerSession, route: TowerRoute) needs { std
     }
     if !tower_covers(value, std.json.Value.parse(route.expected)?) {
         std.test.fail_msg("${route.method} returned ${value.encode()}")
+        return
     }
+    s.evidence.push(wire_answered(exchange).get()?)
     s.results.insert(route.method.clone(), value.clone())
 }
 
@@ -171,63 +183,110 @@ priv fn tower_session(move handlers: heme.Handlers<TowerLog>, editor: str) -> To
     handlers.custom_request("conformance/calls", tower_calls)?
     let s = TowerSession { server: heme.Server.new(move TowerLog {}, move handlers) }
     let reply = s.ask("initialize", r#"{"capabilities":EDITOR}"#.replace("EDITOR", editor))?
+    let initialize = s.last.clone()
     if reply is .Result(value) { s.capabilities = tower_at(value, "capabilities") ?? .Null }
     if !s.capabilities.is_object() { std.test.fail_msg("initialize did not return capabilities") }
     if !s.notify("initialized", "{}")?.is_empty() { std.test.fail_msg("initialized sent a message") }
+    s.handshake = [initialize, s.last.clone()]
     s
 }
 
 // Drop the hook entries of the handshake, then open the shared document.
+// Opening it here is a precondition, so it leaves no evidence.
 priv fn tower_ready(editor: str) -> TowerSession from {} needs { std.test.Asserts }
-    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
     let s = tower_session(tower_complete(), editor)?
     std.test.assert_eq("handshake", s.calls()?, ["initialize", "initialized"])
     s.deliver(tower_documents()[0])?
+    s.evidence = []
     s
 }
 
-priv fn tower_deliver_all(routes: Vec<TowerRoute>) needs { std.test.Asserts }
-    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+priv fn tower_deliver_all(routes: Vec<TowerRoute>) -> Vec<WireEvidence> from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
     let s = tower_ready(TOWER_EDITOR)?
     for route in routes { s.deliver(route)? }
+    s.evidence.clone()
 }
 
-test "Tower lifecycle requests run their hooks and shutdown answers with null" {
+priv fn tower_lifecycle_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
     let s = tower_session(tower_complete(), TOWER_EDITOR)?
-    assert s.calls()? == ["initialize", "initialized"]
+    let calls = s.calls()?
+    assert calls == ["initialize", "initialized"]
     let messages = s.send("\"stop\"", "shutdown", "")?
+    let stopped = s.last.clone()
     assert messages.len() == 2
     let log = std.json.Value.parse_bytes(messages[0])?
     assert tower_at(log, "method").get()?.as_str() == .Some("window/logMessage")
     assert tower_at(log, "params.message").get()?.as_str() == .Some("shutdown")
     assert tower_response(messages[1], "\"stop\"")? == .Result(.Null)
     assert s.ask("shutdown", "")? == .Error(-32600)
+    [wire_answered(s.handshake[0]).get()?, wire_noticed(s.handshake[1], calls[1]).get()?, wire_answered(stopped).get()?]
 }
 
-test "Tower document notifications and save requests reach their callbacks" {
+test "Tower lifecycle requests run their hooks and shutdown answers with null" {
+    assert tower_lifecycle_evidence()?.len() == 3
+}
+
+priv fn tower_document_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
     let s = tower_session(tower_complete(), TOWER_EDITOR)?
     let _ = s.calls()?
     for route in tower_documents() { s.deliver(route)? }
+    s.evidence.clone()
 }
 
-test "Tower notebook notifications reach their callbacks" { tower_deliver_all(tower_notebooks())? }
+test "Tower document notifications and save requests reach their callbacks" {
+    assert tower_document_evidence()?.len() == tower_documents().len()
+}
 
-test "Tower navigation requests reach their callbacks" { tower_deliver_all(tower_navigation())? }
+test "Tower notebook notifications reach their callbacks" {
+    assert tower_deliver_all(tower_notebooks())?.len() == tower_notebooks().len()
+}
 
-test "Tower structure requests reach their callbacks" { tower_deliver_all(tower_structure())? }
+test "Tower navigation requests reach their callbacks" {
+    assert tower_deliver_all(tower_navigation())?.len() == tower_navigation().len()
+}
 
-test "Tower hierarchy requests follow a prepared item" { tower_deliver_all(tower_hierarchies())? }
+test "Tower structure requests reach their callbacks" {
+    assert tower_deliver_all(tower_structure())?.len() == tower_structure().len()
+}
 
-test "Tower assist requests resolve offered links, lenses and colors" { tower_deliver_all(tower_assists())? }
+test "Tower hierarchy requests follow a prepared item" {
+    assert tower_deliver_all(tower_hierarchies())?.len() == tower_hierarchies().len()
+}
 
-test "Tower semantic requests follow offered tokens and hints" { tower_deliver_all(tower_semantic())? }
+test "Tower assist requests resolve offered links, lenses and colors" {
+    assert tower_deliver_all(tower_assists())?.len() == tower_assists().len()
+}
 
-test "Tower diagnostic pulls reach their callbacks" { tower_deliver_all(tower_diagnostics())? }
+test "Tower semantic requests follow offered tokens and hints" {
+    assert tower_deliver_all(tower_semantic())?.len() == tower_semantic().len()
+}
 
-test "Tower editing requests resolve offered completions and actions" { tower_deliver_all(tower_editing())? }
+test "Tower diagnostic pulls reach their callbacks" {
+    assert tower_deliver_all(tower_diagnostics())?.len() == tower_diagnostics().len()
+}
+
+test "Tower editing requests resolve offered completions and actions" {
+    assert tower_deliver_all(tower_editing())?.len() == tower_editing().len()
+}
 
 test "Tower workspace messages reach their callbacks and resolve an offered symbol" {
-    tower_deliver_all(tower_workspace())?
+    assert tower_deliver_all(tower_workspace())?.len() == tower_workspace().len()
+}
+
+// All families through the same conversations as the tests above.
+priv fn tower_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
+    let all = tower_lifecycle_evidence()?
+    for row in tower_document_evidence()? { all.push(row.clone()) }
+    for family in [tower_notebooks(), tower_navigation(), tower_structure(), tower_hierarchies(), tower_assists(),
+        tower_semantic(), tower_diagnostics(), tower_editing(), tower_workspace()] {
+        for row in tower_deliver_all(family)? { all.push(row.clone()) }
+    }
+    all
 }
 
 priv fn tower_expect_capabilities(s: TowerSession, expected: str) needs { std.test.Asserts } fails { std.json.Bad } {
