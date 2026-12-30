@@ -42,7 +42,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ```
 
-An empty `NotebookHandlers` disables notebook synchronization. Register any of the four hooks to enable the whole lifecycle. A nonempty `notebook_types` also enables synchronization on its own, useful for existing text providers. An empty list with a hook, or `["*"]`, matches all notebook types. Other names match exactly.
+An empty `NotebookHandlers` disables notebook synchronization. Register any hook to enable the whole lifecycle. A nonempty `notebook_types` also enables synchronization on its own, useful for existing text providers. An empty list with a hook, or `["*"]`, matches all notebook types. Other names match exactly.
 
 Heme advertises static `notebookDocumentSync` options with a `notebookSelector` entry per type. Each entry uses the string form of `notebook` and inherits `Handlers.language_ids` as its `cells` filters. An empty language list omits the filter. The `save` flag is true only with `did_save` registered. The example advertises the following options.
 
@@ -71,6 +71,7 @@ The service receives its mutable state, a `NotebookContext` and a mutable `Clien
 | `did_change` | The notebook has its new version. The event records the previous version, metadata replacement, optional splice bounds and the URIs of added, removed and updated cell descriptors. |
 | `did_save` | The current notebook is unchanged. Saving neither creates a document nor increments a version. |
 | `did_close` | `ctx.notebook` borrows the last descriptor snapshot. The workspace has already released the notebook and its cell text. |
+| `did_invalidate` | A missed change made the notebook unusable. `ctx.notebook` borrows the last known snapshot. The workspace already excludes it and its cell text. |
 
 In `NotebookChange`, `structure` gives the splice start, deletion count and insertion count. `opened` and `closed` report membership changes. A move within the splice appears in neither list. `data` identifies full descriptor replacements. `text_content` contains each selected cell's URI, version and ordered `NotebookTextEdit` values. `.Full` carries replacement text. `.Ranged` carries a range, optional `range_length` and inserted text. Repeated batches for one cell remain distinct. A version-only batch has an empty edit list.
 
@@ -81,11 +82,29 @@ In `NotebookChange`, `structure` gives the splice start, deletion count and inse
 - Without a language filter each new descriptor needs one matching text item. With a filter the editor can omit unselected text, or supply it with a different language ID. Heme preserves the descriptor and reserves its URI so future splice indexes stay correct. Excluded text never enters `Documents` or triggers analysis. Use `ctx.workspace.documents.get(cell.document)` to borrow readable text.
 - Apply structure first, then cell data and text against the resulting membership. Every supplied `didOpen` or `didClose` item must match the actual additions or removals exactly once. A close lists all synchronized cell URIs in `cellTextDocuments`. Filtered descriptors without text may be omitted. A close and fresh open start a new lifetime, even at the same version.
 - Notebook and cell versions are independent signed 32-bit integers. Each must increase on change and can skip numbers. Nested edits use the existing [text edit rules](architecture.md#document-contract), including negotiated encoding, line endings and sequential coordinates.
-- Heme validates a whole notification before committing. An unknown target, duplicate consumed field, stale version, invalid splice, inconsistent membership or unusable nested edit rejects the transaction. No partial descriptor, text, callback or diagnostic update escapes. A corrected notification can retry against the last accepted versions. If the editor has lost that base, close and reopen. A completely unreadable message still invalidates text overlays. A newer full cell replacement or a fresh lifetime restores the text.
-- After commit Heme clears diagnostics for removed readable cells when analysis is enabled. It runs `removed` for detached text overlays, then `analyze` once per newly opened or edited text with its final snapshot. `ctx.previous` holds the prior readable text for a change. Metadata, moves and version-only changes need no text analysis. The notebook hook runs last and can refresh dependent cells.
+- Heme validates a whole notification before committing. An unknown target, duplicate consumed field, invalid splice, inconsistent membership or unusable nested edit rejects the transaction. No part of the rejected change reaches a snapshot or the change hook. A rejected open, save or strict close has no effect. A rejected change follows the [recovery rules](#recover-from-a-missed-change).
+- An unpaired UTF-16 unit in the text of an opened cell or a content edit becomes U+FFFD, as in an ordinary document. Metadata, URIs and every other string stay strict.
+- After commit Heme clears diagnostics for removed readable cells when analysis is enabled. It runs `removed` for detached text overlays, then `analyze` once per newly opened or edited text with its final snapshot. `ctx.previous` holds the prior readable text for a change. Metadata, moves and version-only changes need no text analysis. A version-only cell change still retires earlier `SnapshotId` values. The notebook hook runs last and can refresh dependent cells.
+
+## Recover from a missed change
+
+The editor has already applied a change that Heme rejects or skips, so the old snapshot is no longer a safe base for the next edit. An old or duplicate notebook version is ignored. A newer or unreadable version has one of these effects.
+
+| Missed change | Effect | Recovery |
+| --- | --- | --- |
+| A readable change that carries only `textContent`, each entry naming a cell of the notebook | Every named cell loses its text, even if only one edit was unusable. The notebook stays open and advances to the new version. | A newer full replacement for each cell, or a reopen |
+| Any other change to a known notebook, including structure, data, metadata, an unreadable version or a body over 16 MiB | The whole notebook is lost. | Close or reopen the notebook |
+| A change whose notebook URI is missing, repeated or unreadable | Every open notebook is lost. Ordinary buffers are unaffected. | Close or reopen each notebook |
+| A message that is not readable JSON | Every open notebook and ordinary buffer is lost. | Reopen them |
+
+- A lost notebook disappears from `get`, `for_cell`, `uris` and `len`. `Notebooks.needs_refresh(uri)` reports it, and `Documents.needs_refresh(uri)` reports a cell whose text was lost. Its cell URIs stay reserved, so neither an ordinary buffer nor another notebook can claim them.
+- With analysis enabled, Heme first clears the diagnostics of every affected cell. It then runs `removed` with `.Invalidated` for each cell, then `did_invalidate` for each lost notebook, and shows one warning. Further changes to a lost notebook stay silent.
+- These callbacks receive the cancellation flag of the current message. `did_invalidate` does not run when only cell text was lost. The next `NotebookChange.previous_version` then names the rejected version.
+- LSP has no full replacement for notebook structure, so no later change can restore a lost notebook. A `didClose` for one needs only a readable notebook URI, because its cell list can differ from the last known one. A valid `didOpen` ends the lost lifetime, including `removed` and `did_close`, before it starts a fresh one. An invalid open leaves the notebook lost.
+- A skipped or damaged `didClose` with a readable method and notebook URI releases the notebook. A skipped `didOpen` of an accepted type shows a warning and opens nothing.
 
 ## Verify the lifecycle
 
-Run `blood test --frozen -k notebook`. The [sibling examples](../heme/session/notebook_tests.blood) exercise real protocol exchanges, including a typed `TestClient.notify` and an ordinary hover. [Synchronization tests](../heme/session/notebook_sync_tests.blood) cover ownership and filtering. [Change tests](../heme/session/notebook_change_tests.blood) cover atomicity, encodings, recovery and edit lifetimes. A seeded property compares splices, including moves, against a list of integer cell IDs.
+Run `blood test --frozen -k notebook`. The [sibling examples](../heme/session/notebook_tests.blood) exercise real protocol exchanges, including a typed `TestClient.notify` and an ordinary hover. [Synchronization tests](../heme/session/notebook_sync_tests.blood) cover ownership and filtering. [Change tests](../heme/session/notebook_change_tests.blood) cover atomicity, encodings and edit lifetimes. [Recovery tests](../heme/session/notebook_recovery_tests.blood) cover surrogates, rejected, skipped and ambiguous changes, reopening and cancellation. A seeded property compares splices, including moves, against a list of integer cell IDs.
 
-The separate [finite model](../verification/notebook_tests.blood) explores 11 reachable states and 165 directed transitions using 15 inputs. Two notebooks and one ordinary document compete for a cell URI. The model checks ownership, text, versions and hook notifications through the public API. A negative control drops a close and must produce a counterexample. These bounds describe that abstraction only.
+The separate [finite model](../verification/notebook_tests.blood) explores 18 reachable states and 306 directed transitions using 17 inputs. Two notebooks and one ordinary document compete for a cell URI. The model checks ownership, text, versions, lost state, warnings and hook notifications through the public API. Two negative controls drop a close and a rejected change. Each must produce a counterexample. These bounds describe that abstraction only.

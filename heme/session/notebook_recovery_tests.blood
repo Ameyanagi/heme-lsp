@@ -1,0 +1,246 @@
+namespace heme
+
+priv const NOTEBOOK_FULL: str = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":V},"changes":[{"text":"TEXT"}]}]}}"#
+
+priv fn notebook_full(version: i64, cell: i64, text: str) -> str {
+    notebook_edit(version, NOTEBOOK_FULL.replace(":V", ":$cell").replace("TEXT", text))
+}
+
+test "a lone surrogate in notebook text is replaced in every text field and later ranges stay aligned" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN.replace("Title", r#"T\udc00"#))?
+    assert s.documents().get("untitled:title").get()?.text() == "T�"
+    assert s.handle(notebook_full(5, 8, r#"\ud800\\ud800"#))?.len() == 1
+    assert s.notebooks().get("file:///book").get()?.version() == 5
+    assert s.documents().get("cell:code").get()?.text() == "�\\ud800"
+    let next = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":9},"changes":[
+        {"range":{"start":{"line":0,"character":1},"end":{"line":0,"character":7}},"text":"x\ud83d"},
+        {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"text":""}]}]}}"#
+    assert s.handle(notebook_edit(6, next))?.len() == 1
+    assert s.documents().get("cell:code").get()?.text() == "x�"
+}
+
+test "a version-only notebook cell change retires snapshot keys without another analysis" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let code = s.documents().get("cell:code").get()?.snapshot_id()
+    let title = s.documents().get("untitled:title").get()?.snapshot_id()
+    let bump = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":8},"changes":[]}]}}"#
+    assert s.handle(notebook_edit(5, bump))?.is_empty()
+    assert s.documents().lookup(code).is_none() && s.documents().lookup(title).is_some()
+    let after = s.documents().get("cell:code").get()?.snapshot_id()
+    assert s.documents().lookup(after).get()?.version() == 8
+    assert s.handle(notebook_edit(5, bump))?.is_empty() && s.documents().lookup(after).is_some()
+}
+
+test "a rejected text-only notebook change invalidates every named cell until newer full text" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let _ = s.handle(OPEN)?
+    let bad = r#"{"cells":{"textContent":[{"document":{"uri":"cell:code","version":9},"changes":[
+        {"range":{"start":{"line":7,"character":0},"end":{"line":3,"character":0}},"text":"x"}]}]}}"#
+    let notes = s.handle(notebook_edit(6, bad))?
+    assert notes.len() == 2
+    assert std.json.Cursor.new(notes[0]).field("method")?.as_str()? == "textDocument/publishDiagnostics"
+    assert std.json.Cursor.new(notes[0]).field("params")?.field("uri")?.as_str()? == "cell:code"
+    assert std.json.Cursor.new(notes[1]).field("method")?.as_str()? == "window/showMessage"
+    assert s.documents().needs_refresh("cell:code") && s.documents().version("cell:code") == .Some(9)
+    assert s.documents().len() == 2 && s.notebooks().get("file:///book").get()?.version() == 6
+    // Old, duplicate and relative edits cannot restore the text or warn again.
+    assert s.handle(notebook_edit(6, bad))?.is_empty() && s.handle(notebook_full(5, 20, "old"))?.is_empty()
+    assert s.handle(notebook_edit(7, bad.replace(":9", ":10")))?.is_empty()
+    assert s.handle(notebook_full(8, 10, "stale"))?.is_empty() && s.documents().needs_refresh("cell:code")
+    assert s.handle(notebook_full(9, 11, "fresh"))?.len() == 1
+    assert s.documents().get("cell:code").get()?.text() == "fresh"
+    let mixed = r#"{"cells":{"textContent":[{"document":{"uri":"untitled:title","version":2},"changes":[{"text":"ok"}]},
+        {"document":{"uri":"cell:code","version":12},"changes":[{}]}]}}"#
+    assert s.handle(notebook_edit(10, mixed))?.len() == 3
+    assert s.documents().needs_refresh("cell:code") && s.documents().needs_refresh("untitled:title")
+    assert s.documents().get("file:///a").get()?.text() == "hello"
+}
+
+test "a skipped newer notebook change cannot leave text that a later patch would edit" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let _ = s.handle(OPEN)?
+    assert skipped_message(mut s, summary_of(notebook_full(4, 8, "old")))?.is_empty()
+    assert s.documents().len() == 3
+    let large = notebook_full(5, 8, "x".repeat(SUMMARY_STRING + 1))
+    assert skipped_message(mut s, summary_of(large))?.len() == 3 && s.documents().len() == 1
+    assert s.documents().needs_refresh("cell:code") && s.documents().needs_refresh("untitled:title")
+    assert skipped_message(mut s, summary_of(large))?.is_empty() && s.handle(notebook_full(6, 9, "blocked"))?.is_empty()
+    assert s.documents().get("file:///a").get()?.text() == "hello"
+}
+
+test "an ambiguous notebook change blocks every notebook but no ordinary buffer" {
+    let s = notebook_server()?
+    let peer = NOTEBOOK_OPEN.replace("file:///book", "file:///peer").replace("untitled:title", "x:title").replace("cell:code", "x:code")
+    let good = notebook_full(5, 8, "new")
+    for bad in [
+        good.replace("notebookDocument\":", "unknown\":"),
+        good.replace(r#""notebookDocument":"#, r#""notebookDocument":{},"notebookDocument":"#),
+        good.replace(r#""uri":"file:///book""#, r#""uri":"file:///book","ur\u0069":"file:///peer""#),
+        good.replace("file:///book", r#"file:///book\ud800"#),
+        good.replace(r#""params":"#, r#""params":{},"params":"#),
+        good.replace(r#""params":"#, r#""ignored":"#),
+        good.replace(r#""uri":"file:///book""#, r#""uri":7"#)
+    ] {
+        let _ = s.handle(OPEN)?
+        assert s.handle(NOTEBOOK_OPEN)?.len() == 2 && s.handle(peer)?.len() == 2
+        s.service.calls.clear()
+        let notes = s.handle(bad)?
+        assert notes.len() == 5 && s.service.calls.len() == 6
+        for i in 0..4 {
+            assert std.json.Cursor.new(notes[i]).field("params")?.field("diagnostics")?.raw()?.len() == 2
+            assert s.service.calls[i].starts_with("invalidated") && s.service.calls[i].ends_with(" 1")
+        }
+        assert s.service.calls[4] == "lost 4 0 1" && s.service.calls[5] == "lost 4 0 1"
+        assert s.documents().get("file:///a").get()?.text() == "hello"
+        assert s.handle(bad)?.is_empty() && s.service.calls.len() == 6
+        for id in ["file:///book", "file:///peer"] { let _ = s.handle(NOTEBOOK_CLOSE.replace("file:///book", id))? }
+        assert s.documents().version("x:code").is_none() && s.documents().version("cell:code").is_none()
+    }
+    // A readable but unknown notebook is not ambiguous.
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert s.handle(good.replace("file:///book", "file:///other"))?.is_empty() && s.documents().len() == 3
+}
+
+test "a damaged envelope or unreadable metadata follows the same notebook recovery" {
+    let s = notebook_server()?
+    let good = notebook_full(5, 8, "new")
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert s.handle(notebook_full(4, 8, "old").replace(r#""jsonrpc":"2.0","#, ""))?.is_empty()
+    assert s.handle(good.replace(r#""jsonrpc":"2.0","#, ""))?.len() == 2
+    assert s.documents().needs_refresh("cell:code") && !s.notebooks().needs_refresh("file:///book")
+    let metadata = r#"{"metadata":{"name":"\ud800"}}"#
+    assert s.handle(notebook_edit(6, metadata))?.len() == 2 && s.notebooks().needs_refresh("file:///book")
+    // A damaged close still ends the lifetime it names.
+    assert s.handle(NOTEBOOK_CLOSE.replace(r#""jsonrpc":"2.0","#, ""))?.is_empty()
+    assert !s.notebooks().needs_refresh("file:///book") && s.documents().version("cell:code").is_none()
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert s.handle(good.replace(r#""method":"#, r#""method":"x","method":"#))?.len() == 2
+    assert s.documents().needs_refresh("cell:code")
+}
+
+test "an unreadable message withdraws notebooks and buffers with one warning" {
+    let s = notebook_server()?
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    s.service.calls.clear()
+    let notes = s.handle("{")?
+    assert notes.len() == 5 && error_code(notes)? == -32700 && s.documents().len() == 0
+    assert std.json.Cursor.new(notes[4]).field("method")?.as_str()? == "window/showMessage"
+    assert s.service.calls.len() == 4 && s.service.calls[3] == "lost 4 0 0"
+    assert s.handle("{")?.len() == 1 && s.handle(notebook_full(9, 9, "guess"))?.is_empty()
+    assert s.handle(NOTEBOOK_SAVE)?.is_empty() && s.service.calls.len() == 4
+}
+
+test "a lost notebook reserves its cells and a complete open starts one fresh lifetime" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let old = s.documents().get("cell:code").get()?.snapshot_id()
+    let _ = s.handle(notebook_edit(5, "{\"cells\":{\"structure\":{}}}"))?
+    for blocked in [OPEN, change(30, r#"[{"text":"wrong"}]"#), CLOSE] {
+        assert s.handle(blocked.replace("file:///a", "cell:code"))?.is_empty()
+        assert s.documents().needs_refresh("cell:code")
+    }
+    let other = NOTEBOOK_OPEN.replace("file:///book", "file:///other")
+    assert s.handle(other)?.is_empty() && s.handle(other.replace("cell:code", "file:///book"))?.is_empty()
+    s.service.calls.clear()
+    // An invalid open leaves the lost notebook in place.
+    assert s.handle(NOTEBOOK_OPEN.replace(r#""kind":1"#, r#""kind":3"#))?.is_empty()
+    assert s.notebooks().needs_refresh("file:///book") && s.service.calls.is_empty()
+    assert s.handle(NOTEBOOK_OPEN)?.len() == 2 && !s.notebooks().needs_refresh("file:///book")
+    assert s.service.calls == ["removed untitled:title 0", "removed cell:code 0", "close 4 0 0",
+        "analyze cell:code - a🔬b 2 4", "analyze untitled:title - Title 2 4", "open 4 2"]
+    assert s.documents().lookup(old).is_none()
+    assert s.handle(notebook_full(5, 8, "live"))?.len() == 1
+    assert s.notebooks().for_cell("cell:code").get()?.uri() == "file:///book"
+}
+
+test "losing one notebook repairs the ownership of its peers" {
+    let s = notebook_server()?
+    for id in ["1", "2", "3"] {
+        let _ = s.handle(NOTEBOOK_OPEN.replace("book\"", "$id\"").replace("untitled:title", "t:$id").replace("cell:code", "c:$id"))?
+    }
+    let _ = s.handle(notebook_edit(5, "null").replace("file:///book", "file:///1"))?
+    assert s.notebooks().len() == 2 && s.notebooks().for_cell("c:1").is_none()
+    for id in ["2", "3"] { assert s.notebooks().for_cell("c:$id").get()?.uri() == "file:///$id" }
+    let edit = notebook_full(5, 8, "still live").replace("file:///book", "file:///3").replace("cell:code", "c:3")
+    assert s.handle(edit)?.len() == 1 && s.documents().get("c:3").get()?.text() == "still live"
+    let _ = s.handle(NOTEBOOK_CLOSE.replace("file:///book", "file:///1"))?
+    for id in ["2", "3"] { assert s.notebooks().for_cell("t:$id").get()?.uri() == "file:///$id" }
+}
+
+test "skipped notebook opens warn only for accepted types and skipped closes release the lifetime" {
+    let handlers = Handlers<Echo> { notebooks: NotebookHandlers { notebook_types: ["lab"] } }
+    let s = Server.new(move Echo {}, move handlers)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    assert skipped_message(mut s, summary_of(NOTEBOOK_OPEN))?.len() == 1
+    assert skipped_message(mut s, summary_of(NOTEBOOK_OPEN.replace("lab", "other")))?.is_empty()
+    assert s.notebooks().len() == 0 && s.documents().len() == 0
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert skipped_message(mut s, summary_of(NOTEBOOK_OPEN))?.is_empty() && s.documents().len() == 2
+    // The warning is the only output without an analyzer.
+    assert skipped_message(mut s, summary_of(notebook_edit(5, "{}")))?.len() == 1
+    assert skipped_message(mut s, summary_of(NOTEBOOK_CLOSE))?.is_empty()
+    assert s.handle(NOTEBOOK_OPEN)?.is_empty() && s.documents().len() == 2
+    let long = notebook_edit(6, "{}").replace("file:///book", "x".repeat(SUMMARY_STRING + 1))
+    assert skipped_message(mut s, summary_of(long))?.len() == 1 && s.notebooks().needs_refresh("file:///book")
+}
+
+test "notebook surrogate recovery covers opened cells but keeps metadata and identities strict" {
+    let s = notebook_server()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let edit = notebook_edit(8, NOTEBOOK_MIXED)
+    // textContent before structure exercises spans outside document order.
+    let split = edit.replace(r#""text":"start""#, r#""text":"\udfff""#).replace(r#""text":"ready""#, r#""text":"r\ud800""#)
+        .replace(r#""text":"猫""#, r#""text":"猫\ud800""#)
+    assert s.handle(split)?.len() == 3
+    assert s.documents().get("cell:new").get()?.text() == "r�"
+    assert s.documents().get("cell:code").get()?.text() == "a\r\n猫�!"
+    assert s.notebooks().get("file:///book").get()?.metadata<NotebookMetadata>()?.get()?.name == "new"
+    let reversed = r#"{"cells":{"textContent":[{"document":{"uri":"cell:late","version":2},"changes":[{"text":"b\ud800"}]}],
+        "structure":{"array":{"start":0,"deleteCount":0,"cells":[{"kind":2,"document":"cell:late"}]},
+            "didOpen":[{"uri":"cell:late","languageId":"test","version":1,"text":"a\ud800"}]}}}"#
+    assert s.handle(notebook_edit(9, reversed))?.len() == 1
+    assert s.documents().get("cell:late").get()?.text() == "b�"
+    let bad = NOTEBOOK_OPEN.replace("file:///book", "file:///new").replace("untitled:title", r#"x:\ud800"#).replace("cell:code", "x:1")
+    assert s.handle(bad)?.is_empty() && s.notebooks().len() == 1
+}
+
+@tag("native")
+test "notebook invalidation callbacks observe cancellation on every rejection route" {
+    let handlers = Handlers<Index> {
+        notebooks: NotebookHandlers { did_invalidate: .Some({ mut index, ctx, mut _client =>
+            if ctx.workspace.is_cancelled() { index.visited.push("lost") }
+        }) }
+        removed: .Some({ mut index, workspace, _uri, _reason, mut _client =>
+            if workspace.is_cancelled() { index.visited.push("removed") }
+        })
+    }
+    let s = Server.new(move Index {}, move handlers)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let flag = Cancellation.new()
+    flag.cancel()
+    let bad = notebook_edit(5, "null")
+    for body in [bad.clone(), bad.replace(r#""jsonrpc":"2.0","#, ""), "{", notebook_full(5, 8, "x".repeat(MAX_MESSAGE_BYTES))] {
+        let _ = s.handle(NOTEBOOK_OPEN)?
+        s.service.visited.clear()
+        let _ = s.handle_cancellable(body, flag)?
+        assert s.service.visited == ["removed", "removed", "lost"]
+    }
+}
+
+test "a rejected notebook change that mixes text with structure or data retires the whole notebook" {
+    let s = notebook_server()?
+    let text = r#""textContent":[{"document":{"uri":"cell:code","version":8},"changes":[{"text":"new"}]}]"#
+    for other in [r#""structure":{"array":{"start":9,"deleteCount":0}}"#, r#""data":[{"kind":2,"document":"cell:gone"}]"#] {
+        let _ = s.handle(NOTEBOOK_OPEN)?
+        assert s.handle(notebook_edit(5, "{\"cells\":{$other,$text}}"))?.len() == 3
+        assert s.notebooks().needs_refresh("file:///book") && s.documents().needs_refresh("untitled:title")
+        assert s.handle(notebook_full(6, 9, "guess"))?.is_empty() && s.documents().len() == 0
+    }
+}

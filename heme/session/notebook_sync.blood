@@ -60,9 +60,12 @@ priv struct NotebookEdits {
 priv fn notebook_open_text<S: std.Storable>(server: Server<S>, uri: str, added: [str],
     input: Option<std.json.Cursor>, mut edits: NotebookEdits) fails { std.json.Bad } {
     let pending = Set.new<str>()
+    let books = server.documents.notebooks
     for cell in added {
-        if cell == uri || server.documents.notebooks.open.contains(cell) ||
-            server.documents.notebooks.owners.contains(cell) || server.documents.version(cell).is_some() {
+        // Reopening a lost notebook replaces its own reserved cells.
+        let own = if books.lost.get_view(uri) is .Some(old) { old.cells.contains(cell) } else { false }
+        if cell == uri || books.open.contains(cell) || books.lost.contains(cell) ||
+            (!own && (books.owners.contains(cell) || server.documents.version(cell).is_some())) {
             fail notebook_bad("document")
         }
         let _ = pending.insert(cell.clone())
@@ -126,7 +129,12 @@ priv fn notebook_apply_text(mut store: Documents, closed: [str], move edits: Not
     for uri in edits.versions.keys_view() {
         let .Some(version) = edits.versions.lookup(uri) else { continue }
         if store.open.index_of_str_opt(uri) is .Some(i) {
-            store.open.with_value_mut(i, |mut doc| { doc.version = version })
+            store.revision += 1
+            let revision = store.revision
+            store.open.with_value_mut(i, |mut doc| {
+                doc.version = version
+                doc.revision = revision
+            })
         }
     }
     callbacks
@@ -146,8 +154,7 @@ priv fn notebook_open<S: std.Storable>(mut server: Server<S>, params: std.json.C
     cancellation: Option<view Cancellation>) fails { std.json.Bad } {
     if server.documents.notebooks.open.contains(uri) || server.documents.notebooks.owners.contains(uri) { return }
     let notebook_type = required_member(item, "notebookType")?.as_str()?
-    let types = server.handlers.notebooks.notebook_types
-    if !types.is_empty() && !types.contains("*") && !types.contains(notebook_type) { return }
+    if !notebook_accepts(server.handlers.notebooks, notebook_type) { return }
     let book = NotebookDocument {
         uri: uri.clone(), notebook_type, version: required_member(item, "version")?.decode<i32>()?
         metadata_json: notebook_metadata(item)?, cells: notebook_cells(required_member(item, "cells")?)?
@@ -155,6 +162,8 @@ priv fn notebook_open<S: std.Storable>(mut server: Server<S>, params: std.json.C
     let edits = NotebookEdits {}
     let texts = required_member(params, "cellTextDocuments")?
     notebook_open_text(server, uri, book.cells.keys_view(), .Some(texts), mut edits)?
+    // A valid open starts a fresh lifetime. End the lost one first.
+    if server.documents.notebooks.needs_refresh(uri) { notebook_release(mut server, uri, mut client, cancellation) }
     let index = server.documents.notebooks.open.len()
     for cell in book.cells.keys_view() { server.documents.notebooks.owners.insert(cell.clone(), index) }
     server.documents.notebooks.open.insert(uri.clone(), move book)
@@ -169,23 +178,12 @@ priv fn notebook_open<S: std.Storable>(mut server: Server<S>, params: std.json.C
 priv fn notebook_close<S: std.Storable>(mut server: Server<S>, params: std.json.Cursor, uri: str, mut client: Client,
     cancellation: Option<view Cancellation>)
     fails { std.json.Bad } {
-    let .Some(index) = server.documents.notebooks.open.index_of_str_opt(uri) else { return }
-    let texts = required_member(params, "cellTextDocuments")?
-    let keys = server.documents.notebooks.open.values_view()[index].cells.keys_view()
-    notebook_close_text(server.documents, keys, .Some(texts))?
-    let .Some(notebook) = server.documents.notebooks.open.remove(uri) else { return }
-    for cell in notebook.cells.keys_view() { let _ = server.documents.notebooks.owners.remove(cell) }
-    // Map.remove fills the hole with the last entry. Repair its reverse index.
-    if index < server.documents.notebooks.open.len() {
-        for cell in server.documents.notebooks.open.values_view()[index].cells.keys_view() {
-            server.documents.notebooks.owners.insert(cell.clone(), index)
-        }
+    // A lost notebook has no trusted cell list to compare with the editor's.
+    if server.documents.notebooks.open.get_view(uri) is .Some(book) {
+        let texts = required_member(params, "cellTextDocuments")?
+        notebook_close_text(server.documents, book.cells.keys_view(), .Some(texts))?
     }
-    notebook_commit_text(mut server, notebook.cells.keys_view(), move NotebookEdits {}, mut client, cancellation)
-    if server.handlers.notebooks.did_close is .Some(callback) {
-        let workspace = workspace_view(server.documents, server.settings, server.encoding, cancellation)
-        callback(mut server.service, NotebookContext { notebook, workspace }, mut client)
-    }
+    notebook_release(mut server, uri, mut client, cancellation)
 }
 
 priv fn notebook_dispatch<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
@@ -213,5 +211,11 @@ priv fn notebook_notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.No
     cancellation: Option<view Cancellation>) {
     if !notebook_enabled(server.handlers.notebooks) { return }
     // Invalid notifications have no reply. Each operation validates before commit.
-    try { notebook_dispatch(mut server, note, mut client, cancellation)? } catch { std.json.Bad { .. } => return }
+    // A newer change that fails still advanced the editor past our snapshots.
+    try { notebook_dispatch(mut server, note, mut client, cancellation)? } catch {
+        std.json.Bad { .. } => {
+            if note.method != "notebookDocument/didChange" { return }
+            notebook_recover(mut server, .Some(std.json.Cursor.new(note.params ?? "")), mut client, cancellation)
+        },
+    }
 }
