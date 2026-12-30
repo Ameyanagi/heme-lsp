@@ -1,0 +1,617 @@
+namespace heme
+
+// One callback, one place in the input queue and one message that the reader
+// holds. The editor sends a hover, two edits and a second hover in this order.
+// A cancellation of the first hover and a shutdown can come between any of them.
+// This model states when Heme gives up the callback, and what the editor gets.
+// It counts ticks spent waiting. Heme compares timestamps, so the two agree
+// only if each pause and each restart is accounted for. No thread runs here.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Parcel { Ask { n: u8 }, Edit { n: u8 }, Cancel, Stop }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum AskFate { Unsent, Owed, Answered { edits: u8 }, Cancelled, Failed }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum EditFate {
+    Unsent, Owed, Whole
+    // The callback for it was told to stop. The document has the edit anyway.
+    Partial
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum StopFate { Unsent, Owed, Answered }
+
+// What a check reports to the reader.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Look { Nothing, Again, Left { ticks: u8 } }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct Counter {
+    running: Option<Parcel> = .None
+    told: bool = false
+    queued: Option<Parcel> = .None
+    held: Option<Parcel> = .None
+    first: AskFate = .Unsent
+    second: AskFate = .Unsent
+    early: EditFate = .Unsent
+    later: EditFate = .Unsent
+    cancel_sent: bool = false
+    stop: StopFate = .Unsent
+    expired: bool = false
+    // Output that the writer has not taken, and what it is writing.
+    pending: u8 = 0
+    writing: u8 = 0
+    // Ticks that the held message waited for queue space, up to the limit.
+    waited: u8 = 0
+    // Output was full for a long time during this wait, or the queue for a long
+    // time before it. Neither may count.
+    paused: bool = false
+    idled: bool = false
+    // A message, a reply or a wake was lost, repeated, reordered or wrong.
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum StallEvent {
+    Send { what: Parcel }
+    // The reader offers the held message again.
+    Retry
+    // The reader announces it and asks relieve, as before each wait. The model
+    // names the only right answer, so a wrong one needs no states of its own.
+    Check { says: Look }
+    Take, Return
+    // The callback sends a message of its own and fills the output.
+    Flush
+    Write, Tick
+    // The grace period after a shutdown is over.
+    Expire
+}
+
+@derive(Copy)
+priv struct StallModel {}
+
+priv const STALL_TICKS: u8 = 2
+
+priv fn output_taken(s: Counter) -> bool { s.pending + s.writing > 0 }
+
+priv fn ask_fate(s: Counter, n: u8) -> AskFate { if n == 1 { s.first } else { s.second } }
+
+priv fn settle_ask(mut s: Counter, n: u8, fate: AskFate) {
+    if n == 1 { s.first = fate } else { s.second = fate }
+}
+
+priv fn edits_done(s: Counter) -> u8 {
+    let count: u8 = 0
+    for fate in [s.early, s.later] { if fate is .Whole || fate is .Partial { count += 1 } }
+    count
+}
+
+// Only a message short of queue space waits. A cancellation needs none, and
+// after a shutdown the grace period decides instead.
+priv fn stalls(s: Counter) -> bool {
+    let .Some(held) = s.held else { return false }
+    !(held is .Cancel) && s.queued.is_some() && s.stop is .Unsent
+}
+
+// A pause that is not over yet also reaches into the next wait.
+priv fn restart(mut s: Counter) {
+    s.waited = 0
+    s.idled = false
+    if !output_taken(s) { s.paused = false }
+}
+
+// False if the reader has to keep the message.
+priv fn deliver(mut s: Counter, what: Parcel) -> bool {
+    if what is .Cancel {
+        if !(s.first is .Owed) { return true }
+        if output_taken(s) { return false }
+        s.first = .Cancelled
+        s.pending += 1
+        if s.running == .Some(Parcel.Ask(1)) { s.told = true }
+        if s.queued == .Some(Parcel.Ask(1)) { s.queued = .None }
+        return true
+    }
+    if s.queued.is_some() { return false }
+    s.queued = .Some(what)
+    true
+}
+
+priv fn post_parcel(mut s: Counter, what: Parcel) {
+    match what {
+        .Ask(n) => settle_ask(mut s, n, .Owed),
+        .Edit(n) => if n == 1 { s.early = .Owed } else { s.later = .Owed },
+        .Cancel => { s.cancel_sent = true },
+        .Stop => { s.stop = .Owed },
+    }
+    if !deliver(mut s, what) { s.held = .Some(what) }
+}
+
+priv fn relief_due(s: Counter) -> bool {
+    stalls(s) && !output_taken(s) && s.waited == STALL_TICKS && s.running.is_some() && !s.told
+}
+
+priv fn report(s: Counter) -> Look {
+    if !stalls(s) { return .Nothing }
+    if output_taken(s) { return .Again }
+    if s.waited < STALL_TICKS { return .Left(STALL_TICKS - s.waited) }
+    // The next callback gets the whole limit for itself.
+    if relief_due(s) { .Left(STALL_TICKS) } else { .Again }
+}
+
+priv fn relieve_one(mut s: Counter) {
+    if s.running is .Some(.Ask(n)) {
+        settle_ask(mut s, n, .Failed)
+        s.pending += 1
+    }
+    s.told = true
+    restart(mut s)
+}
+
+priv fn owes_output(s: Counter) -> bool {
+    match s.running {
+        .Some(.Ask(n)) => ask_fate(s, n) is .Owed,
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn return_parcel(mut s: Counter) {
+    if owes_output(s) { s.pending += 1 }
+    match s.running {
+        .Some(.Ask(n)) => if ask_fate(s, n) is .Owed { settle_ask(mut s, n, .Answered(edits_done(s))) },
+        .Some(.Edit(n)) => {
+            let fate = if s.told { EditFate.Partial } else { EditFate.Whole }
+            if n == 1 { s.early = fate } else { s.later = fate }
+        },
+        .Some(.Stop) => { s.stop = .Answered },
+        _ => (),
+    }
+    s.running = .None
+    s.told = false
+    restart(mut s)
+}
+
+priv fn expire_parcels(mut s: Counter) {
+    s.expired = true
+    if s.running.is_some() { s.told = true }
+    for n in [1u8, 2] {
+        if !(ask_fate(s, n) is .Owed) { continue }
+        settle_ask(mut s, n, .Cancelled)
+        s.pending += 1
+        if s.queued == .Some(Parcel.Ask(n)) { s.queued = .None }
+    }
+}
+
+impl verify.Named<StallEvent> for StallModel {
+    fn action_name(_m: Self, event: StallEvent) -> str { "$event" }
+}
+
+impl verify.Model<Counter, StallEvent> for StallModel {
+    fn init(_m: Self, mut out: Vec<Counter>) { out.push(Counter {}) }
+
+    fn actions(_m: Self, s: Counter, mut out: Vec<StallEvent>) {
+        if s.held.is_some() {
+            out.push(.Retry)
+            out.push(.Check(report(s)))
+        } else if s.stop is .Unsent {
+            if s.first is .Unsent { out.push(.Send(.Ask(1))) } else {
+                if s.early is .Unsent { out.push(.Send(.Edit(1))) } else if s.later is .Unsent {
+                    out.push(.Send(.Edit(2)))
+                } else if s.second is .Unsent { out.push(.Send(.Ask(2))) }
+                if !s.cancel_sent { out.push(.Send(.Cancel)) }
+                out.push(.Send(.Stop))
+            }
+        }
+        if s.running.is_none() && s.queued.is_some() { out.push(.Take) }
+        // With full output the service would block inside this step.
+        if s.running.is_some() && !(owes_output(s) && output_taken(s)) { out.push(.Return) }
+        // Output can fill in the middle of a wait, or ahead of a cancellation.
+        let early = s.held.is_none() && s.queued.is_some() && s.running == .Some(Parcel.Ask(1)) && s.first is .Owed
+        if s.running.is_some() && !output_taken(s) && (s.waited > 0 || early) { out.push(.Flush) }
+        if output_taken(s) { out.push(.Write) }
+        if stalls(s) || (s.held.is_none() && s.queued.is_some() && s.stop is .Unsent) { out.push(.Tick) }
+        if s.stop is .Owed && !s.expired { out.push(.Expire) }
+    }
+
+    fn step(_m: Self, s: Counter, event: StallEvent) -> Option<Counter> {
+        let after = s
+        match event {
+            .Send(what) => post_parcel(mut after, what),
+            .Retry => {
+                let .Some(what) = s.held else { return .None }
+                if deliver(mut after, what) {
+                    after.held = .None
+                    restart(mut after)
+                }
+            },
+            .Check(says) => {
+                if says != report(s) { return .None }
+                if relief_due(s) { relieve_one(mut after) }
+            },
+            .Take => {
+                after.running = s.queued
+                after.queued = .None
+                after.told = s.expired
+                restart(mut after)
+            },
+            .Return => return_parcel(mut after),
+            .Flush => { after.pending += 1 },
+            .Write => { after.writing = s.pending; after.pending = 0 },
+            .Tick => if !stalls(s) { after.idled = true } else if output_taken(s) { after.paused = true } else {
+                after.waited = std.num.min(s.waited + 1, STALL_TICKS)
+            },
+            .Expire => expire_parcels(mut after),
+        }
+        if !stalls(after) && !output_taken(after) { after.paused = false }
+        .Some(after)
+    }
+
+    fn check(_m: Self, s: Counter, mut broken: Vec<verify.FailureId>) {
+        if (s.later is .Whole || s.later is .Partial) && s.early is .Owed {
+            broken.push(verify.FailureId.invariant("stall", .Custom("edits out of order")))
+        }
+        if s.stop is .Answered && (s.first is .Owed || s.second is .Owed || s.early is .Owed || s.later is .Owed) {
+            broken.push(verify.FailureId.invariant("stall", .Custom("a stop overtook earlier work")))
+        }
+        if s.told && s.running is .Some(.Ask(n)) && ask_fate(s, n) is .Owed {
+            broken.push(verify.FailureId.invariant("stall", .Custom("told to stop without a reply")))
+        }
+    }
+}
+
+priv const STALL_TICK: u64 = 100
+
+// Knows what the editor sent, what the writer saw and the time.
+priv struct StallHost {
+    // Execution owns linear parts and a Sut cannot, so borrow a place for it.
+    place: view std.sync.Mutex<Option<Execution>>
+    base: Server<Probe>
+    server: Server<Probe>
+    now: u64 = 0
+    running: Option<Job> = .None
+    held: Option<Incoming> = .None
+    asked: u8 = 0
+    edited: u8 = 0
+    cancel_sent: bool = false
+    stop_sent: bool = false
+    // Past pauses leave no trace in Execution, so only the model knows them.
+    // Nothing else is ever read from here.
+    history: Counter = Counter {}
+    // Output already read that the writer has not taken.
+    counted: u64 = 0
+    first: Vec<AskFate> = []
+    second: Vec<AskFate> = []
+    stops: u64 = 0
+    published: u64 = 0
+    flushed: u64 = 0
+    faulty: bool = false
+}
+
+priv fn swap_execution(place: std.sync.Mutex<Option<Execution>>, move next: Option<Execution>) -> Option<Execution> {
+    place.with { mut inside => std.mem.replace(mut inside, move next) }
+}
+
+priv fn drop_execution(move old: Option<Execution>) { if move old is .Some(x) { Execution.close(move x) } }
+
+priv fn parcel_body(what: Parcel) -> str {
+    match what {
+        .Ask(n) => hover_body("$n"),
+        .Edit(n) => change_body(n.to_u64() + 1, if n == 1 { "two" } else { "three" }),
+        .Cancel => cancel_body("1"),
+        .Stop => STOP_NAMED,
+    }
+}
+
+priv fn parcel_of(work: Work) -> Option<Parcel> {
+    match work {
+        .Message(.Request(request)) => match request.id {
+            .Int(1) => .Some(.Ask(1)),
+            .Int(2) => .Some(.Ask(2)),
+            _ => if request.method == "shutdown" { .Some(.Stop) } else { .None },
+        },
+        .Message(.Notification(note)) => {
+            let params = note.params ?? ""
+            if params.contains("\"two\"") { .Some(.Edit(1)) } else if params.contains("\"three\"") { .Some(.Edit(2)) } else { .None }
+        },
+        .Cancel(id) => if id is .Int(1) { .Some(.Cancel) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn edits_in(text: str) -> Option<u8> {
+    match text { "one" => .Some(0), "two" => .Some(1), "three" => .Some(2), _ => .None }
+}
+
+priv fn StallHost.receive(mut host: StallHost, body: str) -> bool fails { std.json.Bad } {
+    let message = std.json.Cursor.new(body)
+    if message.get_field("method")? is .Some(method) {
+        match method.as_str()? {
+            "textDocument/publishDiagnostics" => { host.published += 1 },
+            "heme/busy" => { host.flushed += 1 },
+            _ => return false,
+        }
+        return true
+    }
+    let error: Option<i64> = if message.get_field("error")? is .Some(value) { .Some(value.field("code")?.as_i64()?) } else { .None }
+    let id = std.text.from_utf8_slice(message.field("id")?.raw()?) ?? ""
+    if id == "\"stop\"" { host.stops += 1; return error.is_none() }
+    let fate: AskFate = match error {
+        .Some(-32800) => .Cancelled,
+        .Some(-32803) => .Failed,
+        .Some(_) => return false,
+        .None => {
+            let text = message.field("result")?.field("contents")?.field("value")?.as_str()?
+            let .Some(edits) = edits_in(text) else { return false }
+            .Answered(edits)
+        },
+    }
+    match id { "1" => host.first.push(fate), "2" => host.second.push(fate), _ => return false }
+    true
+}
+
+// Read new output without telling Execution that the writer took it. Someone
+// has to wake the writer for it.
+priv fn StallHost.count_output(mut host: StallHost, x: Execution) {
+    let fresh: Vec<str> = x.traffic.with { mut t =>
+        let found: Vec<str> = []
+        for i in host.counted..t.output.len() { found.push(t.output[i].to_str() ?? "") }
+        found
+    }
+    if !fresh.is_empty() && x.output.try_recv().is_err() { host.faulty = true }
+    host.counted += fresh.len()
+    for body in fresh { if !(host.receive(body) ?? false) { host.faulty = true } }
+}
+
+// perform_job and send_output read the real clock. Replace each time they
+// stored with ours, so that no result depends on how long a step took.
+priv fn pin_clock(x: Execution, since: u64, now: u64) {
+    x.traffic.with { mut t => {
+        if t.blocked is .Some(held) && held.at >= since { t.blocked = .Some(Blocked { at: now, size: held.size }) }
+        if t.full_at is .Some(at) && at >= since { t.full_at = .Some(now) }
+        if t.stopping is .Some(at) && at >= since { t.stopping = .Some(now) }
+    } }
+}
+
+// Offer a message, and report it when it does not fit, as the runner does.
+priv fn StallHost.give(mut host: StallHost, x: Execution, move message: Incoming) -> bool {
+    let left = offer_at(x, move message, host.now)
+    if left is .Some(refused) {
+        announce_at(x, refused, host.now)
+        host.held = move left
+        return true
+    }
+    x.work.try_recv().is_ok()
+}
+
+priv fn StallHost.drive(mut host: StallHost, x: Execution, event: StallEvent) -> bool {
+    match event {
+        .Send(what) => {
+            match what {
+                .Ask(_) => { host.asked += 1 },
+                .Edit(_) => { host.edited += 1 },
+                .Cancel => { host.cancel_sent = true },
+                .Stop => { host.stop_sent = true },
+            }
+            host.give(x, incoming(parcel_body(what)))
+        },
+        .Retry => {
+            let old = std.mem.replace(mut host.held, move Option<Incoming>.None)
+            if move old is .Some(message) { host.give(x, move message) } else { false }
+        },
+        .Check(says) => {
+            let .Some(message) = host.held else { return false }
+            announce_at(x, message, host.now)
+            let left = relieve_at(x, host.now, STALL_TICKS.to_u64() * STALL_TICK)
+            left == match says {
+                .Nothing => Option<u64>.None,
+                .Again => .Some(RECHECK_NS),
+                .Left(ticks) => .Some(ticks.to_u64() * STALL_TICK),
+            }
+        },
+        .Take => {
+            let .Run(job) = next_job(x, .None, host.now) else { return false }
+            host.running = .Some(move job)
+            // The reader blocks until it hears about the free place.
+            x.input_room.try_recv().is_ok()
+        },
+        .Return => {
+            let old = std.mem.replace(mut host.running, move Option<Job>.None)
+            let .Some(job) = move old else { return false }
+            // Sending would block this only thread. The model never asks for it.
+            let owed = job.id.is_none() || x.traffic.with { mut t => t.running.is_some() }
+            if owed && x.load().output_messages > 0 { return false }
+            let since = std.perf.now_ns()
+            let done = perform_job(x, mut host.server, move job) ?? false
+            pin_clock(x, since, host.now)
+            done && host.now < since
+        },
+        .Flush => {
+            let before = host.flushed
+            let since = std.perf.now_ns()
+            let body = std.bytes.Bytes.from_vec(std.bytes.of_str(r#"{"jsonrpc":"2.0","method":"heme/busy"}"#))
+            if x.load().output_messages > 0 || !send_output(x, move body) { return false }
+            pin_clock(x, since, host.now)
+            host.count_output(x)
+            host.flushed == before + 1
+        },
+        .Write => {
+            take_output(x, host.now)
+            host.counted = 0
+            true
+        },
+        // A tick that must not count is far longer than the limit.
+        .Tick => {
+            let counts = host.held.is_some() && x.load().output_messages == 0
+            host.now += if !counts { 50 * STALL_TICK } else { STALL_TICK }
+            true
+        },
+        .Expire => {
+            let _ = expire_at(x, host.now, 0)
+            true
+        },
+    }
+}
+
+// Silence is right only while the request is outstanding.
+priv fn seen_fate(replies: Vec<AskFate>, asked: bool) -> Option<AskFate> {
+    if replies.len() > 1 || (!asked && !replies.is_empty()) { return .None }
+    if replies.len() == 1 { return .Some(replies[0]) }
+    .Some(if asked { .Owed } else { .Unsent })
+}
+
+priv fn StallHost.edit_fate(host: StallHost, n: u8) -> Option<EditFate> {
+    let done = host.server.service.analyzed
+    if n.to_u64() > done.len() { return .Some(if n <= host.edited { .Owed } else { .Unsent }) }
+    let text = done[n.to_u64() - 1]
+    if text == "partial" { return .Some(.Partial) }
+    if edits_in(text) == .Some(n) { .Some(.Whole) } else { .None }
+}
+
+priv fn observe_stall(host: StallHost, x: Execution) -> Counter {
+    let s = Counter { cancel_sent: host.cancel_sent, broken: host.faulty }
+    s.paused = host.history.paused
+    s.idled = host.history.idled
+    s.running = if host.running is .Some(job) { parcel_of(job.work) } else { .None }
+    s.held = if host.held is .Some(message) { parcel_of(message.work) } else { .None }
+    s.told = s.running.is_some() && x.current.is_cancelled()
+    if host.running.is_some() != s.running.is_some() || host.held.is_some() != s.held.is_some() { s.broken = true }
+    if seen_fate(host.first, host.asked >= 1) is .Some(fate) { s.first = fate } else { s.broken = true }
+    if seen_fate(host.second, host.asked >= 2) is .Some(fate) { s.second = fate } else { s.broken = true }
+    if host.edit_fate(1) is .Some(fate) { s.early = fate } else { s.broken = true }
+    if host.edit_fate(2) is .Some(fate) { s.later = fate } else { s.broken = true }
+    s.stop = if !host.stop_sent { .Unsent } else if host.stops == 0 { .Owed } else { .Answered }
+    // Every edit reached the document and published once, even a partial one.
+    let done = host.server.service.analyzed.len()
+    let text = if host.server.documents.get("untitled:a") is .Some(doc) { doc.text().to_owned() } else { "" }
+    if host.published != done || edits_in(text) != .Some(done.to_u8()) || host.stops > 1 { s.broken = true }
+    let seen: Counter = x.traffic.with { mut t => {
+        let next = s
+        let size: u64 = 0
+        for job in t.queue { size += job.size }
+        if !t.queue.is_empty() { next.queued = parcel_of(t.queue[0].work) }
+        next.pending = t.output.len().to_u8()
+        next.writing = t.writing.to_u8()
+        next.expired = t.expired
+        // The clock stands still while output is full.
+        if stalls(next) && t.blocked is .Some(held) {
+            let clock = t.full_at ?? host.now
+            // Saturation would hide a wait that begins in the future.
+            if t.full_at.is_none() && held.at > host.now { next.broken = true }
+            next.waited = std.num.min(clock.saturating_sub(held.at) / STALL_TICK, STALL_TICKS.to_u64()).to_u8()
+        }
+        let owed = if next.running is .Some(.Ask(n)) { ask_fate(next, n) is .Owed } else { false }
+        let sound = t.queue.len() <= 1 && t.bytes == size && t.queue.is_empty() == next.queued.is_none() &&
+            t.busy == next.running.is_some() && t.running.is_some() == owed && !t.ended && !t.closed &&
+            t.stopping.is_some() == host.stop_sent && (t.blocked.is_some() || !stalls(next))
+        if !sound { next.broken = true }
+        next
+    } }
+    seen
+}
+
+impl verify.Sut<Counter, StallEvent> for StallHost {
+    fn reset(mut host: Self) {
+        let fresh = Execution.new(ExecutionLimits { messages: 1, output_messages: 1 })
+        drop_execution(move swap_execution(host.place, .Some(move fresh)))
+        host.server = host.base.clone()
+        host.now = 0
+        host.running = .None
+        host.held = .None
+        host.asked = 0
+        host.edited = 0
+        host.cancel_sent = false
+        host.stop_sent = false
+        host.history = Counter {}
+        host.counted = 0
+        host.first = []
+        host.second = []
+        host.stops = 0
+        host.published = 0
+        host.flushed = 0
+        host.faulty = false
+    }
+
+    fn apply(mut host: Self, event: StallEvent) fails { verify.Refused } {
+        let inside = swap_execution(host.place, .None)
+        if move inside is .Some(x) {
+            // Only a signal from this step counts.
+            let _ = x.work.try_recv()
+            let _ = x.output.try_recv()
+            let _ = x.input_room.try_recv()
+            if !host.drive(x, event) { host.faulty = true }
+            if verify.Model.step(StallModel {}, host.history, event) is .Some(next) { host.history = next }
+            host.count_output(x)
+            drop_execution(move swap_execution(host.place, .Some(move x)))
+        } else { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> Counter {
+        let inside = swap_execution(host.place, .None)
+        let seen = Counter { broken: true }
+        if move inside is .Some(x) {
+            seen = observe_stall(host, x)
+            drop_execution(move swap_execution(host.place, .Some(move x)))
+        }
+        seen
+    }
+}
+
+priv fn relieves(s: Counter, e: StallEvent, t: Counter) -> bool { e is .Check(_) && !s.told && t.told }
+
+/// Test-only. Replays every reachable step of the model on the real queue,
+/// clocks, callbacks and document.
+pub fn input_stall_coverage() -> ReplayCoverage needs { std.test.Asserts } fails { ProtocolError } {
+    let spec = verify.spec<StallModel, Counter, StallEvent>(StallModel {})
+    let found = spec.explore(.{ name: "input stall" })
+    assert found.is_exhausted()
+    assert found.states_len() == 3212 && found.generated_edges() == 9425
+    let place = std.sync.Mutex.new(Option<Execution>.None)
+    defer drop_execution(move std.sync.Mutex.into_inner(move place))
+    let base = probe_server()?
+    let host = StallHost { place, server: base.clone(), base: move base }
+    replay_graph("input stall", spec, found, mut host, [
+        ("a stalled request fails exactly at the limit", { s, e, t =>
+            relieves(s, e, t) && s.first is .Owed && t.first is .Failed }),
+        ("a check one tick before the limit changes nothing", { s, e, t =>
+            e == StallEvent.Check(.Left(1)) && s == t && s.running.is_some() && !s.told }),
+        ("a stalled edit is told to stop without any reply", { s, e, t =>
+            relieves(s, e, t) && s.running is .Some(.Edit(_)) && s.pending == t.pending }),
+        ("a stopped edit still reaches the document before the next one", { s, e, t =>
+            e is .Return && !s.expired && t.early is .Partial && s.early is .Owed && t.later is .Owed }),
+        ("the late result of a failed request is discarded", { s, e, t =>
+            e is .Return && s.first is .Failed && s.running == .Some(Parcel.Ask(1)) && s.pending == t.pending }),
+        ("the next callback is given up only after a limit of its own", { s, e, t =>
+            relieves(s, e, t) && s.first is .Failed && s.running is .Some(.Edit(_)) }),
+        ("a long pause leaves the time already waited unchanged", { s, e, t =>
+            e is .Write && s.paused && s.waited == 1 && t.waited == 1 && !output_taken(t) }),
+        ("full output postpones a relief that is due", { s, e, t =>
+            e == StallEvent.Check(.Again) && s == t && s.paused && s.waited == STALL_TICKS && output_taken(s) && !s.told }),
+        ("relief follows once the output has space again", { s, e, t => relieves(s, e, t) && s.paused }),
+        ("time before the message was refused does not count", { s, e, t =>
+            e is .Send(_) && s.idled && stalls(t) && t.waited == 0 }),
+        ("a cancellation short of output space is no input stall", { s, e, t =>
+            e == StallEvent.Check(.Nothing) && s == t && s.held == .Some(Parcel.Cancel) && s.queued.is_some() && output_taken(s) }),
+        ("a completion at the limit wins and restarts the wait", { s, e, t =>
+            e is .Return && relief_due(s) && stalls(t) && t.waited == 0 }),
+        ("a full wait without a callback gives nobody up", { s, e, t =>
+            e == StallEvent.Check(.Again) && s == t && s.running.is_none() && s.waited == STALL_TICKS && !output_taken(s) }),
+        ("a request cancelled earlier is not failed as well", { s, e, t =>
+            e == StallEvent.Check(.Again) && s == t && s.first is .Cancelled && s.running == .Some(Parcel.Ask(1)) &&
+            s.waited == STALL_TICKS && !output_taken(s) }),
+        ("a cancellation read after the failure is silent", { s, e, t =>
+            e == StallEvent.Send(.Cancel) && s.first is .Failed && s.pending == t.pending && t.held.is_none() }),
+        ("a held shutdown leaves the callback to the grace period", { s, e, t =>
+            e == StallEvent.Check(.Nothing) && s == t && s.held == .Some(Parcel.Stop) && s.running.is_some() && !s.told }),
+        ("the grace period answers only what relief has not", { s, e, t =>
+            e is .Expire && s.first is .Failed && t.first is .Failed && s.second is .Owed && t.second is .Cancelled }),
+        ("a shutdown is answered after a failed request and both edits", { s, e, t =>
+            e is .Return && t.stop is .Answered && s.first is .Failed && edits_done(s) == 2 }),
+        ("a request after a stopped edit sees both edits", { s, e, t =>
+            e is .Return && s.early is .Partial && s.second is .Owed && t.second == AskFate.Answered(2) }),
+    ])
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "input stall relief agrees with the model in every order" { let _ = input_stall_coverage()? }
