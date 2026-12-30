@@ -1,4 +1,4 @@
-# Work-done progress model
+# Progress models
 
 The [progress model](../verification/progress_tests.blood) checks server-initiated work-done progress through the public JSON-RPC wire. Blood's `verify` package explores the finite model, then replays every reachable edge on a fresh server.
 
@@ -42,3 +42,15 @@ The test adapter deliberately introduces two faults. Each must produce an exact 
 - Conformance and its negative controls are separate tests because together they exceed the VM's step budget for one test. A larger alphabet or a third creation may need another split.
 
 The [session tests](../heme/session/client_progress_tests.blood) cover percentage rules, malformed replies and queue limits with fixed examples.
+
+## Tokens carried by editor requests
+
+The [request token model](../verification/request_tokens_tests.blood) uses `TestClient` to run real completion requests. The server can reserve integer `7` and string `"7"` independently by sending `window/workDoneProgress/create`. The editor can cancel either creation. While an ID is reserved, a request cannot reuse that token for work or a partial result. If a request offers one available token for both purposes, work takes priority.
+
+There are 22 states and 330 transitions. Each state records both pending reservations and the last callback or rejection. Every state offers four reservation and cancellation actions, all nine combinations of absent, integer and string tokens, a malformed work token and a repeated partial token. The adapter checks the pending count, the creation request and the tokens visible inside the completion callback. A negative control drops a valid partial token and must fail on the first completion that offers one.
+
+This model stops at pending creations. The work-done model above covers acknowledgement, rejection and active streams. The [Tower fixtures](../verification/tower_conformance_tests.blood) check malformed tokens across provider families, including disabled methods and the boundaries of the signed integer range.
+
+```sh
+blood test --frozen verification/request_tokens_tests.blood
+```

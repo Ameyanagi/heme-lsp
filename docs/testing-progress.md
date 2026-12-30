@@ -80,6 +80,10 @@ A cancelled request goes through the same cleanup as `Server.handle_cancellable`
 
 Use a different token for each option. A server ignores a partial result token that equals the work-done token, and any token of a stream that is still open.
 
+Each token on a standard provider request must be a string or a signed 32-bit integer. Omit a token to opt out. A declared token set to `null`, repeated in the object or outside the integer range produces `InvalidParams` before the provider runs. The integer `7` and string `"7"` can identify different streams. Tokens are checked even if the provider never sends progress.
+
+Custom methods own their parameter schema. Heme makes well-formed tokens available to the callback and ignores malformed extensions. Initialization also tolerates a malformed work token. See the [progress models](progress-verification.md) for the checked interactions with server-created streams.
+
 ## Scope and errors
 
 - Options apply to exactly one request. It uses them up even if it is rejected, or if a typed method finds a mistake before sending, such as a completion trigger the server never offered.

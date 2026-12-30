@@ -1,0 +1,208 @@
+namespace conformance
+
+// Both server-created streams can be pending. Each completion carries two
+// independent optional tokens. The spelling "7" is distinct from integer 7.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum TokenForm { Absent, Number, Text, Unknown }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum TokenAction {
+    ReserveNumber, ReserveText, ReleaseNumber, ReleaseText
+    Complete(TokenForm, TokenForm)
+    BadWork, BadPartial
+}
+
+@derive(Copy, Eq, std.Hash)
+priv enum TokenEffect {
+    Idle, Refused, Received(TokenForm, TokenForm), Unexpected
+}
+
+@derive(Copy, Eq, std.Hash)
+priv struct TokenView {
+    number: bool = false
+    text: bool = false
+    last: TokenEffect = .Idle
+}
+
+@derive(Copy)
+priv struct TokenModel {}
+
+priv fn unreserved(s: TokenView, key: TokenForm) -> TokenForm {
+    if (key is .Number && s.number) || (key is .Text && s.text) { .Absent } else { key }
+}
+
+impl verify.Named<TokenAction> for TokenModel {
+    fn action_name(_m: Self, event: TokenAction) -> str { "$event" }
+}
+
+impl verify.Model<TokenView, TokenAction> for TokenModel {
+    fn init(_m: Self, mut out: Vec<TokenView>) { out.push(TokenView {}) }
+
+    fn actions(_m: Self, _s: TokenView, mut out: Vec<TokenAction>) {
+        out.push(.ReserveNumber)
+        out.push(.ReserveText)
+        out.push(.ReleaseNumber)
+        out.push(.ReleaseText)
+        for work in [TokenForm.Absent, .Number, .Text] {
+            for partial in [TokenForm.Absent, .Number, .Text] { out.push(.Complete(work, partial)) }
+        }
+        out.push(.BadWork)
+        out.push(.BadPartial)
+    }
+
+    fn step(_m: Self, s: TokenView, event: TokenAction) -> Option<TokenView> {
+        let t = TokenView { number: s.number, text: s.text }
+        match event {
+            .ReserveNumber => t.number = true,
+            .ReserveText => t.text = true,
+            .ReleaseNumber => t.number = false,
+            .ReleaseText => t.text = false,
+            .BadWork | .BadPartial => t.last = .Refused,
+            .Complete(work, partial) => {
+                let first = unreserved(s, work)
+                let second = if partial == work { TokenForm.Absent } else { unreserved(s, partial) }
+                t.last = .Received(first, second)
+            },
+        }
+        .Some(t)
+    }
+}
+
+@derive(Copy)
+priv struct TokenLog {
+    number: bool = false
+    text: bool = false
+    calls: u64 = 0
+    seen: TokenEffect = .Idle
+}
+
+priv fn token_form(token: Option<heme.ProgressToken>) -> TokenForm {
+    if token.is_none() { return .Absent }
+    if token == .Some(.Integer(7)) { .Number }
+    else if token == .Some(.String("7")) { .Text }
+    else { .Unknown }
+}
+
+priv fn token_value(form: TokenForm) -> Option<heme.ProgressToken> {
+    match form { .Number => .Some(.Integer(7)), .Text => .Some(.String("7")), _ => .None }
+}
+
+priv fn token_completion(mut log: TokenLog, _ctx: heme.Context, _at: heme.Position, _why: heme.CompletionTrigger,
+    mut client: heme.Client) -> heme.Answer<heme.CompletionList> {
+    log.calls += 1
+    log.seen = .Received(token_form(client.work_done_token()), token_form(client.partial_result_token()))
+    .Empty
+}
+
+priv fn token_reserve(mut log: TokenLog, _ws: heme.Workspace, p: heme.CustomParams, mut client: heme.Client) {
+    let .Ok(key) = try p.decode<heme.ProgressParams<bool>>() else { return }
+    if (try client.create_work_done_progress(key.token)).is_err() { return }
+    if key.token is .Integer(_) { log.number = true } else { log.text = true }
+}
+
+priv fn token_release(mut log: TokenLog, _ws: heme.Workspace, key: heme.ProgressToken, mut _client: heme.Client) {
+    if key is .Integer(_) { log.number = false } else { log.text = false }
+}
+
+priv fn token_editor() -> heme.TestClient<TokenLog> from {} fails { heme.TestError, heme.CustomRouteError } {
+    let handlers = heme.Handlers<TokenLog> {
+        completion: .Some(token_completion), work_done_progress_cancel: .Some(token_release)
+    }
+    handlers.custom_notification("test/reserve", token_reserve)?
+    let editor = heme.TestClient.with_options(heme.Server.new(move TokenLog {}, move handlers), profile: .Modern)?
+    editor.open("untitled:progress", "x", "abc")?
+    editor
+}
+
+priv fn token_exchange(mut editor: heme.TestClient<TokenLog>, event: TokenAction) -> TokenEffect
+    fails { heme.TestError, std.json.Bad } {
+    let calls = editor.state().calls
+    if event is .Complete(work, partial) {
+        editor.next_request(move heme.TestRequestOptions {
+            work_done_token: token_value(work), partial_result_token: token_value(partial)
+        })?
+        if editor.completion("untitled:progress", .{ line: 0, character: 0 })?.is_some() ||
+            !editor.messages().is_empty() || editor.state().calls != calls + 1 { return .Unexpected }
+        return editor.state().seen
+    }
+    if event is .BadWork | .BadPartial {
+        // The typed API cannot express a duplicate member.
+        let fields = if event is .BadWork { r#""workDoneToken":false,"partialResultToken":"7""# }
+            else { r#""workDoneToken":7,"partialResultToken":"7","partialResult\u0054oken":7"# }
+        let raw = r#"{"textDocument":{"uri":"untitled:progress"},"position":{"line":0,"character":0},FIELDS}"#.replace("FIELDS", fields)
+        let params = std.json.decode<heme.JsonValue>(raw)?
+        let reply = try editor.request("textDocument/completion", params)
+        if reply is .Err(.Rejected { code, .. }) && code == -32602 && editor.messages().is_empty() &&
+            editor.state().calls == calls { return .Refused }
+        return .Unexpected
+    }
+    let key = if event is .ReserveNumber | .ReleaseNumber { heme.ProgressToken.Integer(7) } else { heme.ProgressToken.String("7") }
+    if event is .ReleaseText | .ReleaseNumber {
+        editor.cancel_progress(key)?
+        return if editor.messages().is_empty() { .Idle } else { .Unexpected }
+    }
+    let pending = editor.pending_client_requests()
+    editor.notify("test/reserve", heme.ProgressParams<bool> { token: key.clone(), value: true })?
+    if editor.pending_client_requests() == pending {
+        return if editor.messages().is_empty() { .Idle } else { .Unexpected }
+    }
+    if editor.messages().len() != 1 || editor.messages()[0].method != "window/workDoneProgress/create" ||
+        editor.messages()[0].id.is_none() || editor.messages()[0].params<TokenCreation>()?.token != key { return .Unexpected }
+    .Idle
+}
+
+@derive(std.Json)
+priv struct TokenCreation { token: heme.ProgressToken }
+
+priv struct TokenConnection {
+    initial: heme.TestClient<TokenLog>
+    editor: heme.TestClient<TokenLog>
+    last: TokenEffect = .Idle
+    drop_partial: bool = false
+}
+
+impl verify.Sut<TokenView, TokenAction> for TokenConnection {
+    fn reset(mut c: Self) {
+        c.editor = c.initial.clone()
+        c.last = .Idle
+    }
+    fn apply(mut c: Self, event: TokenAction) fails { verify.Refused } {
+        let result: Option<TokenEffect> = try token_exchange(mut c.editor, event)
+        let .Some(effect) = result else { fail verify.Refused {} }
+        c.last = effect
+        if c.drop_partial && effect is .Received(work, _) { c.last = .Received(work, .Absent) }
+    }
+    fn observe(c: Self) -> TokenView {
+        let log = c.editor.state()
+        let count = (if log.number { 1u64 } else { 0u64 }) + (if log.text { 1u64 } else { 0u64 })
+        let last = if count == c.editor.pending_client_requests() { c.last } else { TokenEffect.Unexpected }
+        TokenView { number: log.number, text: log.text, last }
+    }
+}
+
+priv fn request_token_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { heme.TestError, heme.CustomRouteError } {
+    let editor = token_editor()?
+    let sut = TokenConnection { initial: editor.clone(), editor: move editor }
+    let spec = verify.spec<TokenModel, TokenView, TokenAction>(TokenModel {})
+    let graph = spec.explore(.{ name: "request progress tokens", deadlock: true })
+    assert graph.is_exhausted() && graph.states_len() == 22 && graph.generated_edges() == 330
+    let report = heme_verify.replay_graph("request progress tokens", spec, graph, mut sut, [
+        ("typed tokens both reach the callback", { _s, _a, t => t.last == .Received(.Number, .Text) }),
+        ("work owns a shared token", { _s, a, t => a == .Complete(.Text, .Text) && t.last == .Received(.Text, .Absent) }),
+        ("independent server streams win", { s, a, t => s.number && s.text && a == .Complete(.Text, .Number) && t.last == .Received(.Absent, .Absent) }),
+        ("a pending string leaves the integer free", { s, a, t => s.text && a == .Complete(.Text, .Number) && t.last == .Received(.Absent, .Number) }),
+        ("a bad request preserves two pending streams", { s, a, t => s.number && s.text && a is .BadPartial && t.number && t.text && t.last is .Refused }),
+        ("a valid request follows a refusal", { s, _a, t => s.last is .Refused && t.last == .Received(.Number, .Text) }),
+    ])
+    sut.drop_partial = true
+    let fault = spec.try_conform(graph, mut sut, .{ name: "missing partial token" })
+    assert fault is .Violated { witness: .Edge { steps, .. }, .. } && steps == [TokenAction.Complete(.Absent, .Number)]
+    verify.breaks("missing partial token", fault, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model")
+test "editor progress tokens coexist with pending streams across malformed and valid requests" {
+    let _ = request_token_coverage()?
+}
