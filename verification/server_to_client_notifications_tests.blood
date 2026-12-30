@@ -1,0 +1,492 @@
+namespace conformance
+
+// External-consumer wire conformance tests for all 5 server->client notifications
+// (window/showMessage, window/logMessage, telemetry/event,
+// textDocument/publishDiagnostics, $/logTrace), both directions of the 2
+// bidirectional notifications ($/progress, $/cancelRequest), and a full 22-op
+// wire census proving every operation in s2c_inventory() is exercised.
+
+priv struct S2cNoteLog {
+    events: Vec<str> = []
+}
+
+priv fn s2c_note_drain(mut log: S2cNoteLog, _w: heme.Workspace, _p: heme.CustomParams, mut _c: heme.Client)
+    -> heme.CustomReply {
+    heme.CustomReply.value(std.mem.replace(mut log.events, move []))
+}
+
+priv fn s2c_read_note_events(mut server: heme.Server<S2cNoteLog>, id: i64) -> Vec<str>
+    needs { std.test.Asserts } fails { heme.ProtocolError, std.json.Bad, std.NotFound } {
+    let out = server.handle(s2c_custom_req(id, "s2c/events"))?
+    assert out.len() == 1
+    std.json.decode<Vec<str>>(s2c_expect_response(out[0], id)?.encode())?
+}
+
+// ---------------------------------------------------------------------------
+// 1. window/showMessage, window/logMessage, telemetry/event.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_emit_basic_notes(mut _log: S2cNoteLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    client.show_message(.Error, "err-msg")
+    client.show_message(.Warning, "warn-msg")
+    client.log_message(.Info, "info-msg")
+    client.log_message(.Log, "log-msg")
+    let _ = try client.telemetry_event(S2cProbe { n: 1 })
+    let _ = try client.telemetry_event<Vec<i32>>([2i32, 3i32])
+    let _ = try client.telemetry_event("scalar")
+    let _ = try client.telemetry_event<Option<i32>>(.None)
+    heme.CustomReply.null()
+}
+
+test "window showMessage, logMessage and telemetry event emit strict id-less notifications in order" {
+    let handlers = heme.Handlers<S2cNoteLog> {}
+    handlers.custom_request("s2c/notes", s2c_emit_basic_notes)?
+    let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload("{}"))?
+    let _ = server.handle(s2c_initialized_payload())?
+
+    let out = server.handle(s2c_custom_req(10, "s2c/notes"))?
+    // 8 notifications emitted FIFO BEFORE the custom request's null response.
+    assert out.len() == 9 && server.pending_client_requests() == 0
+
+    let p0 = s2c_expect_notification(out[0], "window/showMessage", true)?
+    assert s2c_u64(p0, "type") == .Some(1) && s2c_str(p0, "message") == .Some("err-msg")
+    let p1 = s2c_expect_notification(out[1], "window/showMessage", true)?
+    assert s2c_u64(p1, "type") == .Some(2) && s2c_str(p1, "message") == .Some("warn-msg")
+    let p2 = s2c_expect_notification(out[2], "window/logMessage", true)?
+    assert s2c_u64(p2, "type") == .Some(3) && s2c_str(p2, "message") == .Some("info-msg")
+    let p3 = s2c_expect_notification(out[3], "window/logMessage", true)?
+    assert s2c_u64(p3, "type") == .Some(4) && s2c_str(p3, "message") == .Some("log-msg")
+
+    // telemetry/event: objects and arrays pass through; scalars wrap in a 1-element array.
+    let t0 = s2c_expect_notification(out[4], "telemetry/event", true)?
+    assert t0.is_object() && s2c_i64(t0, "n") == .Some(1)
+    let t1 = s2c_expect_notification(out[5], "telemetry/event", true)?
+    assert t1.is_array() && t1.len() == 2 && s2c_i64(t1, "1") == .Some(3)
+    let t2 = s2c_expect_notification(out[6], "telemetry/event", true)?
+    assert t2.is_array() && t2.len() == 1 && s2c_str(t2, "0") == .Some("scalar")
+    let t3 = s2c_expect_notification(out[7], "telemetry/event", true)?
+    assert t3.is_array() && t3.len() == 1 && s2c_is_null(t3, "0")
+
+    assert s2c_expect_response(out[8], 10)?.is_null()
+}
+
+// ---------------------------------------------------------------------------
+// 2. textDocument/publishDiagnostics (versioned, unversioned & capability adaptation).
+// ---------------------------------------------------------------------------
+
+priv fn s2c_emit_diags(mut _log: S2cNoteLog, workspace: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let span = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 4 } }
+    let rich = heme.Diagnostic {
+        range: span, message: "unused", severity: .Warning, source: .Some("heme"), code: .Some("W1")
+        code_description: .Some(heme.CodeDescription { href: "https://example.com/W1" })
+        related_information: [heme.RelatedInformation {
+            location: heme.Location { uri: S2C_DOC_URI, range: span }, message: "here"
+        }]
+        tags: [.Unnecessary, .Deprecated]
+    }
+    rich.set_data(S2cProbe { n: 5 })
+    let no_code_desc = heme.Diagnostic {
+        range: span, message: "plain", severity: .Information
+        code_description: .Some(heme.CodeDescription { href: "https://example.com/orphan" })
+    }
+    if workspace.documents.get(S2C_DOC_URI) is .Some(doc) {
+        client.publish_diagnostics(doc, move [move rich, move no_code_desc])
+    }
+    client.publish_unversioned("file:///outside.txt", move [
+        heme.Diagnostic { range: span, message: "external", severity: .Hint }
+    ])
+    let sup = client.diagnostic_support()
+    heme.CustomReply.value("${sup.related}:${sup.links}:${sup.unnecessary}:${sup.deprecated}:${sup.data}")
+}
+
+test "publishDiagnostics emits versioned and unversioned envelopes and adapts to client capabilities" {
+    for caps in [S2C_FULL_CAPS, "{}"] {
+        let is_full = caps == S2C_FULL_CAPS
+        let handlers = heme.Handlers<S2cNoteLog> {}
+        handlers.custom_request("s2c/diags", s2c_emit_diags)?
+        let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+        let _ = server.handle(s2c_init_payload(caps))?
+        let _ = server.handle(s2c_initialized_payload())?
+        let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 3, "word"))?
+
+        let out = server.handle(s2c_custom_req(12, "s2c/diags"))?
+        assert out.len() == 3
+
+        let versioned = s2c_expect_notification(out[0], "textDocument/publishDiagnostics", true)?
+        assert s2c_str(versioned, "uri") == .Some(S2C_DOC_URI)
+        assert s2c_i64(versioned, "version") == .Some(3)
+        assert s2c_at(versioned, "diagnostics").get()?.len() == 2
+        assert s2c_str(versioned, "diagnostics.0.message") == .Some("unused")
+        assert s2c_u64(versioned, "diagnostics.0.severity") == .Some(2)
+        assert s2c_has(versioned, "diagnostics.0.relatedInformation") == is_full
+        assert s2c_has(versioned, "diagnostics.0.codeDescription") == is_full
+        assert s2c_has(versioned, "diagnostics.0.tags") == is_full
+        assert s2c_has(versioned, "diagnostics.0.data") == is_full
+        // codeDescription without code is omitted even on full editors.
+        assert !s2c_has(versioned, "diagnostics.1.codeDescription")
+
+        let unversioned = s2c_expect_notification(out[1], "textDocument/publishDiagnostics", true)?
+        assert s2c_str(unversioned, "uri") == .Some("file:///outside.txt")
+        assert !s2c_has(unversioned, "version")
+        assert s2c_u64(unversioned, "diagnostics.0.severity") == .Some(4)
+
+        let expected_sup = if is_full { "true:true:true:true:true" } else { "false:false:false:false:false" }
+        assert s2c_expect_response(out[2], 12)?.as_str() == .Some(expected_sup)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. $/logTrace gated by initialize.trace and $/setTrace.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_emit_trace(mut _log: S2cNoteLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let _ = try client.log_trace("step-1", .Some("details 🔍"))
+    let _ = try client.log_trace("step-2", .None)
+    heme.CustomReply.value("${client.trace_level()}")
+}
+
+test "logTrace honors initialize trace, setTrace transitions and strips verbose at messages level" {
+    let handlers = heme.Handlers<S2cNoteLog> {}
+    handlers.custom_request("s2c/trace", s2c_emit_trace)?
+    let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload("{}", "off"))?
+    let _ = server.handle(s2c_initialized_payload())?
+
+    // Trace Off: silent.
+    let off_out = server.handle(s2c_custom_req(1, "s2c/trace"))?
+    assert off_out.len() == 1 && s2c_expect_response(off_out[0], 1)?.as_str() == .Some("TraceValue.Off")
+
+    // Transition to messages via $/setTrace: emits message only, strips verbose.
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"messages"}}"#)?.is_empty()
+    let msg_out = server.handle(s2c_custom_req(2, "s2c/trace"))?
+    assert msg_out.len() == 3
+    let m0 = s2c_expect_notification(msg_out[0], "$$/logTrace", true)?
+    assert m0.len() == 1 && s2c_str(m0, "message") == .Some("step-1") && !s2c_has(m0, "verbose")
+    let m1 = s2c_expect_notification(msg_out[1], "$$/logTrace", true)?
+    assert m1.len() == 1 && s2c_str(m1, "message") == .Some("step-2")
+    assert s2c_expect_response(msg_out[2], 2)?.as_str() == .Some("TraceValue.Messages")
+
+    // Transition to verbose: preserves verbose when Some, omits when None.
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"verbose"}}"#)?.is_empty()
+    let v_out = server.handle(s2c_custom_req(3, "s2c/trace"))?
+    assert v_out.len() == 3
+    let v0 = s2c_expect_notification(v_out[0], "$$/logTrace", true)?
+    assert s2c_str(v0, "message") == .Some("step-1")
+    assert s2c_str(v0, "verbose") == .Some("details 🔍")
+    let v1 = s2c_expect_notification(v_out[1], "$$/logTrace", true)?
+    assert v1.len() == 1 && !s2c_has(v1, "verbose")
+    assert s2c_expect_response(v_out[2], 3)?.as_str() == .Some("TraceValue.Verbose")
+
+    // Malformed $/setTrace is silent and leaves level unchanged; as a request returns -32601.
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"bad"}}"#)?.is_empty()
+    let bad_req = server.handle(r#"{"jsonrpc":"2.0","id":4,"method":"$/setTrace","params":{"value":"off"}}"#)?
+    assert s2c_error_code(bad_req[0])? == .Some(-32601)
+    assert server.handle(s2c_custom_req(5, "s2c/trace"))?.len() == 3
+}
+
+// ---------------------------------------------------------------------------
+// 4. Bidirectional $/progress:
+//    - Server -> Client request workDoneToken (auto-end before reply)
+//    - Server -> Client partialResultToken (send_partial_result before reply)
+//    - Client -> Server incoming $/progress (Handlers.progress)
+// ---------------------------------------------------------------------------
+
+priv fn s2c_on_incoming_progress(mut log: S2cNoteLog, _w: heme.Workspace,
+    progress: heme.ProgressParams<heme.JsonValue>, mut client: heme.Client) {
+    let tok = match progress.token { .Integer(n) => "int:$n", .String(s) => "str:$s" }
+    log.events.push("in:$tok:${std.json.encode(progress.value)}")
+    if progress.value.is_null() { client.log_message(.Info, "got-null-progress") }
+}
+
+priv fn s2c_stream_req(mut _log: S2cNoteLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let flags: Vec<str> = []
+    if client.work_done_token() is .Some(wt) {
+        let _ = try client.progress_begin(wt, heme.WorkDoneProgressBegin { title: "Work", percentage: .Some(10) })
+        let _ = try client.progress_report(wt, heme.WorkDoneProgressReport { message: .Some("Mid"), percentage: .Some(60) })
+        // Intentionally omit progress_end: Heme must auto-emit end before the response.
+        flags.push("work")
+    }
+    if client.partial_result_token().is_some() {
+        let c1: Vec<str> = ["a", "二"]
+        let c2: Vec<str> = ["b"]
+        let _ = try client.send_partial_result(move c1)
+        let _ = try client.send_partial_result(move c2)
+        flags.push("partial")
+    } else if (try client.send_partial_result(move "no-token")) is .Err(.InvalidProgress) {
+        flags.push("no-partial")
+    }
+    heme.CustomReply.value(flags)
+}
+
+priv fn s2c_issue_pending(mut _log: S2cNoteLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let id = client.workspace_folders() ?? 0
+    heme.CustomReply.value(id)
+}
+
+test "bidirectional progress covers request workDone, partial results and incoming editor progress" {
+    let handlers = heme.Handlers<S2cNoteLog> { progress: .Some(s2c_on_incoming_progress) }
+    handlers.custom_request("s2c/stream", s2c_stream_req)?
+    handlers.custom_request("s2c/ask", s2c_issue_pending)?
+    handlers.custom_request("s2c/events", s2c_note_drain)?
+    // Pre-Ready incoming $/progress is ignored silently before initialized.
+    let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":0,"value":"early"}}"#)?.is_empty()
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS))?
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":0,"value":"init"}}"#)?.is_empty()
+    let _ = server.handle(s2c_initialized_payload())?
+
+    // Server -> Client: request with both workDoneToken and partialResultToken.
+    let stream_out = server.handle(s2c_custom_req(60, "s2c/stream", r#"{"workDoneToken":"wd-1","partialResultToken":9}"#))?
+    // begin, report, partial #1, partial #2, auto-end, then custom response = 6.
+    assert stream_out.len() == 6
+    let m0 = s2c_expect_notification(stream_out[0], "$$/progress", true)?
+    assert s2c_str(m0, "token") == .Some("wd-1") && s2c_str(m0, "value.kind") == .Some("begin")
+    let m1 = s2c_expect_notification(stream_out[1], "$$/progress", true)?
+    assert s2c_str(m1, "value.kind") == .Some("report")
+    let m2 = s2c_expect_notification(stream_out[2], "$$/progress", true)?
+    assert s2c_i64(m2, "token") == .Some(9) && s2c_str(m2, "value.1") == .Some("二")
+    let m3 = s2c_expect_notification(stream_out[3], "$$/progress", true)?
+    assert s2c_i64(m3, "token") == .Some(9) && s2c_str(m3, "value.0") == .Some("b")
+    let m4 = s2c_expect_notification(stream_out[4], "$$/progress", true)?
+    assert s2c_str(m4, "token") == .Some("wd-1") && s2c_str(m4, "value.kind") == .Some("end")
+    let flags = std.json.decode<Vec<str>>(s2c_expect_response(stream_out[5], 60)?.encode())?
+    assert flags == ["work", "partial"]
+
+    // Without tokens, send_partial_result fails InvalidProgress and no $/progress is emitted.
+    let plain_out = server.handle(s2c_custom_req(61, "s2c/stream"))?
+    assert plain_out.len() == 1
+    assert std.json.decode<Vec<str>>(s2c_expect_response(plain_out[0], 61)?.encode())? == ["no-partial"]
+
+    // Client -> Server: incoming $/progress with integer token 1 must NOT steal pending server->client id 1.
+    let ask_out = server.handle(s2c_custom_req(62, "s2c/ask"))?
+    assert ask_out.len() == 2 && server.pending_client_requests() == 1
+    let in1 = server.handle(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":1,"value":null}}"#)?
+    assert in1.len() == 1 && server.pending_client_requests() == 1
+    assert s2c_str(s2c_expect_notification(in1[0], "window/logMessage", true)?, "message") == .Some("got-null-progress")
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":"client-tok","value":{"pct":80}}}"#)?.is_empty()
+    // Malformed incoming $/progress is silent; as a request returns -32601.
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/progress","params":{"token":true,"value":1}}"#)?.is_empty()
+    let prog_req = server.handle(r#"{"jsonrpc":"2.0","id":63,"method":"$/progress","params":{"token":1,"value":null}}"#)?
+    assert s2c_error_code(prog_req[0])? == .Some(-32601)
+
+    assert s2c_read_note_events(mut server, 64)? == [
+        "in:int:1:null",
+        r#"in:str:client-tok:{"pct":80}"#,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// 5. Bidirectional $/cancelRequest:
+//    - Server -> Client via client.cancel_request(id) (VM + native)
+//    - Client -> Server wire contract on Server.handle (VM + native)
+//    - Client -> Server live cancellation via handle_cancellable & Execution (native)
+// ---------------------------------------------------------------------------
+
+priv fn s2c_cancel_init(mut _log: S2cNoteLog, _w: heme.Workspace, mut client: heme.Client) {
+    let _ = try client.workspace_folders() // id 1
+    let _ = try client.create_work_done_progress(.String("cancel-me")) // id 2
+}
+
+priv fn s2c_cancel_action(mut _log: S2cNoteLog, _w: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let c2 = client.cancel_request(2) ?? false
+    let c2_again = client.cancel_request(2) ?? true
+    let c_missing = client.cancel_request(99) ?? true
+    // Token "cancel-me" was freed by cancelling create id 2, so reusing it must succeed (id 3).
+    let reused = client.create_work_done_progress(.String("cancel-me")) ?? 0
+    heme.CustomReply.value("$c2:$c2_again:$c_missing:$reused")
+}
+
+priv fn s2c_cancel_reply(mut log: S2cNoteLog, _w: heme.Workspace, reply: heme.ClientResponse, mut _c: heme.Client) {
+    log.events.push("reply:${reply.id}:${reply.method}")
+}
+
+test "server-to-client cancelRequest emits strict notification, frees workDone token and ignores late reply" {
+    let handlers = heme.Handlers<S2cNoteLog> {
+        initialized: .Some(s2c_cancel_init)
+        response: .Some(s2c_cancel_reply)
+    }
+    handlers.custom_request("s2c/cancel", s2c_cancel_action)?
+    handlers.custom_request("s2c/events", s2c_note_drain)?
+    let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS))?
+    let init_out = server.handle(s2c_initialized_payload())?
+    assert init_out.len() == 2 && server.pending_client_requests() == 2
+
+    let out = server.handle(s2c_custom_req(70, "s2c/cancel"))?
+    // $/cancelRequest for id 2, new workDoneProgress/create id 3, then custom reply = 3.
+    assert out.len() == 3 && server.pending_client_requests() == 2
+    let cancel_params = s2c_expect_notification(out[0], "$$/cancelRequest", true)?
+    assert cancel_params.len() == 1 && s2c_i64(cancel_params, "id") == .Some(2)
+    let _ = s2c_expect_request(out[1], 3, "window/workDoneProgress/create", true)?
+    assert s2c_expect_response(out[2], 70)?.as_str() == .Some("true:false:false:3")
+
+    // Late reply to cancelled id 2 is silently dropped; id 1 and id 3 still correlate.
+    assert server.handle(s2c_reply_ok(2, "null"))?.is_empty()
+    assert server.handle(s2c_reply_ok(1, "[]"))?.is_empty()
+    assert server.handle(s2c_reply_ok(3, "null"))?.is_empty()
+    assert server.pending_client_requests() == 0
+    assert s2c_read_note_events(mut server, 71)? == [
+        "reply:1:workspace/workspaceFolders",
+        "reply:3:window/workDoneProgress/create",
+    ]
+
+    // Client -> Server $/cancelRequest on synchronous Server.handle: silent as notification, -32601 as request.
+    assert server.handle(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":70}}"#)?.is_empty()
+    let bad_cancel_req = server.handle(r#"{"jsonrpc":"2.0","id":72,"method":"$/cancelRequest","params":{"id":70}}"#)?
+    assert s2c_error_code(bad_cancel_req[0])? == .Some(-32601)
+}
+
+priv fn s2c_cancellable_req(mut log: S2cNoteLog, workspace: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    if workspace.is_cancelled() { log.events.push("saw-cancel") }
+    if client.work_done_token() is .Some(wt) {
+        let _ = try client.progress(wt, "Transient")
+    }
+    if client.partial_result_token().is_some() {
+        let _ = try client.send_partial_result(move "dropped-partial")
+    }
+    client.log_message(.Info, "survives-cancel")
+    let _ = try client.workspace_folders()
+    heme.CustomReply.value("completed")
+}
+
+priv fn s2c_feed(exec: heme.Execution, body: str) needs { std.test.Asserts } {
+    assert exec.offer(heme.Incoming.new(std.bytes.Bytes.from_vec(std.bytes.of_str(body)))).is_none()
+}
+
+@tag("native")
+test "client-to-server cancelRequest cancels queued and direct requests while keeping independent traffic" {
+    // 1. Direct handle_cancellable strips request-scoped $/progress, preserves independent messages and emits -32800.
+    let handlers = heme.Handlers<S2cNoteLog> {}
+    handlers.custom_request("s2c/work", s2c_cancellable_req)?
+    handlers.custom_request("s2c/events", s2c_note_drain)?
+    let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS))?
+    let _ = server.handle(s2c_initialized_payload())?
+
+    let flag = heme.Cancellation.new()
+    flag.cancel()
+    let req = s2c_custom_req(1, "s2c/work", r#"{"workDoneToken":"wd","partialResultToken":"pr"}"#)
+    let direct = server.handle_cancellable(req, flag)?
+    // Only log_message, workspace_folders request, and -32800 error survive; all $/progress stripped.
+    assert direct.len() == 3
+    assert s2c_str(s2c_expect_notification(direct[0], "window/logMessage", true)?, "message") == .Some("survives-cancel")
+    let _ = s2c_expect_request(direct[1], 1, "workspace/workspaceFolders", false)?
+    assert s2c_error_code(direct[2])? == .Some(-32800)
+    assert s2c_read_note_events(mut server, 2)? == ["saw-cancel"]
+
+    // 2. Wire $/cancelRequest through Execution + Incoming distinguishes int 1 vs string "1",
+    //    and never interferes with pending server->client request id 1.
+    let h2 = heme.Handlers<S2cNoteLog> {
+        initialized: .Some(s2c_cancel_init)
+        response: .Some(s2c_cancel_reply)
+    }
+    h2.custom_request("s2c/echo", { mut _log, _w, _p, mut _c => heme.CustomReply.value("ok") })?
+    let s2 = heme.Server.new(move S2cNoteLog {}, move h2)
+    let _ = s2.handle(s2c_init_payload(S2C_FULL_CAPS))?
+    let _ = s2.handle(s2c_initialized_payload())?
+    assert s2.pending_client_requests() == 2
+
+    let exec = heme.Execution.new(heme.ExecutionLimits {})
+    defer heme.Execution.close(move exec)
+    s2c_feed(exec, r#"{"jsonrpc":"2.0","id":1,"method":"s2c/echo"}"#)
+    s2c_feed(exec, r#"{"jsonrpc":"2.0","id":"1","method":"s2c/echo"}"#)
+    s2c_feed(exec, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":1}}"#)
+    // Editor reply to pending server->client request id 1 still arrives intact;
+    // $/cancelRequest targeting shutdown (id 9) must never cancel shutdown.
+    s2c_feed(exec, s2c_reply_ok(1, "[]"))
+    s2c_feed(exec, r#"{"jsonrpc":"2.0","id":9,"method":"shutdown"}"#)
+    s2c_feed(exec, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":9}}"#)
+    s2c_feed(exec, r#"{"jsonrpc":"2.0","method":"exit"}"#)
+    exec.end_input()
+    assert exec.run(mut s2)? == 0
+
+    let replies: Vec<std.bytes.Bytes> = []
+    while exec.next_output() is .Some(chunk) {
+        for msg in move chunk { replies.push(move msg) }
+    }
+    assert replies.len() == 3
+    // First emitted: cancelled integer id 1 (-32800); then string "1" ok; then shutdown null.
+    let r0 = s2c_parse(replies[0])?
+    assert s2c_i64(r0, "id") == .Some(1) && s2c_error_code(replies[0])? == .Some(-32800)
+    let r1 = s2c_parse(replies[1])?
+    assert s2c_str(r1, "id") == .Some("1") && s2c_str(r1, "result") == .Some("ok")
+    let r2 = s2c_parse(replies[2])?
+    assert s2c_i64(r2, "id") == .Some(9) && s2c_is_null(r2, "result")
+}
+
+// ---------------------------------------------------------------------------
+// 6. Full 22-operation wire census: prove all 22 methods from s2c_inventory()
+//    are actually observed on the wire via public Client helpers.
+// ---------------------------------------------------------------------------
+
+priv fn s2c_census_emit_all(mut _log: S2cNoteLog, workspace: heme.Workspace, _p: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    // 15 Server -> Client Requests
+    let cancel_target = client.workspace_folders() ?? 0
+    let _ = try client.configuration(move [heme.ConfigurationItem { section: .Some("x") }])
+    if workspace.documents.get(S2C_DOC_URI) is .Some(doc) {
+        let span = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 1 } }
+        let _ = try client.apply_edit(workspace, move doc.edit(span, move "W"))
+        client.publish_diagnostics(doc, move [])
+    }
+    let _ = try client.code_lens_refresh()
+    let _ = try client.semantic_tokens_refresh()
+    let _ = try client.inline_value_refresh()
+    let _ = try client.inlay_hint_refresh()
+    let _ = try client.workspace_diagnostic_refresh()
+    let _ = try client.folding_range_refresh()
+    let _ = try client.text_document_content_refresh("virtual:census")
+    let _ = try client.show_document(heme.ShowDocumentParams { uri: "file:///a" })
+    let _ = try client.show_message_request(.Info, "ask", move [])
+    let _ = try client.create_work_done_progress(.String("census"))
+    let reg = heme.Registration.new("c1", "textDocument/hover")
+    let unreg = reg.unregistration()
+    let _ = try client.register_capability(move [move reg])
+    let _ = try client.unregister_capability(move [move unreg])
+    // 5 Server -> Client Notifications (publishDiagnostics already emitted above)
+    client.show_message(.Info, "show")
+    client.log_message(.Info, "log")
+    let _ = try client.telemetry_event(S2cProbe { n: 0 })
+    let _ = try client.log_trace("trace")
+    // 2 Bidirectional Notifications (server -> client emission)
+    let _ = try client.cancel_request(cancel_target)
+    let _ = try client.send_partial_result(move "chunk")
+    heme.CustomReply.null()
+}
+
+test "wire census exercises every single one of the 22 LSP 3.18 server-to-client operations" {
+    let handlers = heme.Handlers<S2cNoteLog> {}
+    handlers.custom_request("s2c/census", s2c_census_emit_all)?
+    let server = heme.Server.new(move S2cNoteLog {}, move handlers)
+    let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS, "messages"))?
+    let _ = server.handle(s2c_initialized_payload())?
+    let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
+
+    let out = server.handle(s2c_custom_req(100, "s2c/census", r#"{"partialResultToken":"c-part"}"#))?
+    // 22 distinct operations + 1 final custom response = 23 wire messages.
+    assert out.len() == 23
+    let observed = Set.new<str>()
+    for i in 0..22u64 {
+        let .Some(method) = s2c_method_of(out[i])? else {
+            std.test.fail_msg("message $i had no method")
+            return
+        }
+        assert observed.insert(method)
+    }
+    assert s2c_expect_response(out[22], 100)?.is_null()
+
+    let expected = Set.new<str>()
+    for op in s2c_inventory() { let _ = expected.insert(op.method.clone()) }
+    assert observed.len() == 22 && expected.len() == 22
+    for op in s2c_inventory() {
+        if !observed.contains(op.method) { std.test.fail_msg("missing wire coverage for ${op.method}") }
+    }
+}
