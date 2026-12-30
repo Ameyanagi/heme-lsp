@@ -1,0 +1,519 @@
+namespace heme
+
+// A parked read, two client deadlines and a reused progress token share one
+// service thread and an input queue of two messages. This model states when
+// that thread owes work, and so when it may sleep. Time is a counter that the
+// model advances. No thread runs and no result depends on a real clock.
+//
+// Call 1 creates the progress stream "7" and is due at tick 1. If it times out,
+// its handler creates "7" again. Call 2 is an ordinary request due at tick 2.
+// The read pool starts full, with one hover running and another waiting.
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Mail { Read, Stop, Reply, Emptied }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv struct Letter { what: Mail, at: u8 }
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Guest {
+    Absent, Queued
+    // The service holds the read because the pool has no room.
+    Parked
+    // Cancelled and answered while parked. The service has yet to drop it.
+    Dropped
+    Cancelled, Admitted
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Stream {
+    // Call 1 waits for its reply.
+    Original
+    // The editor cancelled call 1, so nothing was created again.
+    Stopped
+    // Call 1 timed out. The writer has not taken the second creation.
+    Hidden
+    Renewed
+    // The editor cancelled the second creation.
+    Ended
+}
+
+@derive(Copy, Eq, std.Hash, Show)
+priv enum Second { Waiting, Answered, TimedOut }
+
+@derive(Eq, std.Hash, Show)
+priv struct Desk {
+    now: u8 = 0
+    asleep: bool = true
+    mail: Vec<Letter> = []
+    read: Guest = .Absent
+    room: bool = false
+    stream: Stream = .Original
+    second: Second = .Waiting
+    // The implementation lost a message, a wake or a reply, or sent an extra one.
+    broken: bool = false
+}
+
+@derive(Copy, Eq, Show)
+priv enum DeskEvent {
+    Tick, AskRead, CancelRead, StopStream, Reply
+    // A running read returns and the waiting one takes its worker.
+    Return
+    // The writer takes all output, so the editor learns of a new creation.
+    Write
+    // One turn. For a sleeping service this is a leftover wake.
+    Serve
+}
+
+// The two mistakes this model has to notice.
+@derive(Copy, Eq)
+priv enum Slip { Nothing, SleepAfterParking, KeepEmptied }
+
+@derive(Copy)
+priv struct DeskModel { slip: Slip = .Nothing }
+
+priv const FIRST_DUE: u8 = 1
+priv const SECOND_DUE: u8 = 2
+priv const DESK_END: u8 = 2
+priv const DESK_MAIL: u64 = 2
+
+// The earliest deadline that still has a call.
+priv fn next_due(s: Desk) -> Option<u8> {
+    if s.stream is .Original { return .Some(FIRST_DUE) }
+    if s.second is .Waiting { .Some(SECOND_DUE) } else { .None }
+}
+
+// Input and deadlines form one timeline. A deadline runs once it is reached and
+// nothing from before it is still queued. A tie goes to the deadline.
+priv fn deadline_runs(s: Desk) -> bool {
+    let .Some(due) = next_due(s) else { return false }
+    if s.now < due { return false }
+    for letter in s.mail { if letter.at < due { return false } }
+    true
+}
+
+priv fn run_deadline(m: DeskModel, mut s: Desk) {
+    if !(s.stream is .Original) { s.second = .TimedOut; return }
+    s.stream = .Hidden
+    // Every queued cancellation meant the stream that just ended.
+    if m.slip is .KeepEmptied {
+        s.mail = [if letter.what is .Stop { Letter { what: .Emptied, at: letter.at } } else { letter } for letter in s.mail]
+    } else {
+        s.mail = [letter for letter in s.mail if !(letter.what is .Stop)]
+    }
+}
+
+// A parked read has had its place in the timeline and only waits for room. It
+// holds back later input, but no deadline. A cancelled one is dropped first.
+priv fn take_turn(m: DeskModel, mut s: Desk) {
+    s.asleep = false
+    if s.read is .Dropped { s.read = .Cancelled; return }
+    if deadline_runs(s) { run_deadline(m, mut s); return }
+    if s.read is .Parked {
+        if s.room { s.read = .Admitted } else { s.asleep = true }
+        return
+    }
+    if s.mail.is_empty() { s.asleep = true; return }
+    let first = s.mail[0]
+    s.mail = [s.mail[i] for i in 1..s.mail.len()]
+    match first.what {
+        .Read => {
+            if s.room { s.read = .Admitted; return }
+            s.read = .Parked
+            // This read may have been the only input ahead of a deadline.
+            s.asleep = m.slip is .SleepAfterParking || !deadline_runs(s)
+        },
+        .Stop => match s.stream {
+            .Original => { s.stream = .Stopped },
+            .Renewed => { s.stream = .Ended },
+            _ => (),
+        },
+        .Reply => if s.second is .Waiting { s.second = .Answered },
+        .Emptied => (),
+    }
+}
+
+// Full input refuses a message without any effect. Accepted input is always
+// looked at, so it wakes the service.
+priv fn post(mut s: Desk, what: Mail) -> bool {
+    if s.mail.len() >= DESK_MAIL { return false }
+    s.mail.push(Letter { what, at: s.now })
+    s.asleep = false
+    true
+}
+
+priv fn has_mail(s: Desk, what: Mail) -> bool {
+    for letter in s.mail { if letter.what == what { return true } }
+    false
+}
+
+impl verify.Named<DeskEvent> for DeskModel {
+    fn action_name(_m: Self, event: DeskEvent) -> str { "$event" }
+}
+
+impl verify.Model<Desk, DeskEvent> for DeskModel {
+    fn init(_m: Self, mut out: Vec<Desk>) { out.push(Desk {}) }
+
+    fn actions(_m: Self, s: Desk, mut out: Vec<DeskEvent>) {
+        out.push(.Serve)
+        if s.now < DESK_END { out.push(.Tick) }
+        if s.read is .Absent { out.push(.AskRead) }
+        if s.read is .Parked { out.push(.CancelRead) }
+        if !(s.stream is .Stopped || s.stream is .Ended) { out.push(.StopStream) }
+        if s.second is .Waiting && !has_mail(s, .Reply) { out.push(.Reply) }
+        if !s.room { out.push(.Return) }
+        if s.stream is .Hidden { out.push(.Write) }
+    }
+
+    fn step(m: Self, s: Desk, event: DeskEvent) -> Option<Desk> {
+        let after = s.clone()
+        match event {
+            .Tick => {
+                after.now += 1
+                // The service sets its alarm for the next deadline only.
+                if next_due(s) == .Some(after.now) { after.asleep = false }
+            },
+            .AskRead => if post(mut after, .Read) { after.read = .Queued },
+            .CancelRead => { after.read = .Dropped; after.asleep = false },
+            .StopStream => {
+                // The editor cannot mean a creation it has not seen. Such a
+                // message is accepted and dropped, even if the queue is full.
+                if s.stream is .Hidden { after.asleep = false } else { let _ = post(mut after, .Stop) }
+            },
+            .Reply => { let _ = post(mut after, .Reply) },
+            .Return => { after.room = true; after.asleep = false },
+            .Write => { after.stream = .Renewed },
+            .Serve => take_turn(m, mut after),
+        }
+        .Some(after)
+    }
+
+    // Duties stated from what the editor sent, apart from the order of a turn.
+    // Emptied input stands for nothing, so it excuses nothing.
+    fn check(_m: Self, s: Desk, mut broken: Vec<verify.FailureId>) {
+        if s.asleep {
+            let parked = s.read is .Parked
+            let idle_input = s.mail.is_empty() || (parked && !s.room)
+            if !idle_input || s.read is .Dropped || (parked && s.room) {
+                broken.push(verify.FailureId.invariant("desk", .Custom("asleep beside input it could take")))
+            }
+            for (due, owed) in [(FIRST_DUE, s.stream is .Original), (SECOND_DUE, s.second is .Waiting)] {
+                let excused = false
+                for letter in s.mail { if letter.at < due && !(letter.what is .Emptied) { excused = true } }
+                if owed && s.now >= due && !excused {
+                    broken.push(verify.FailureId.invariant("desk", .Custom("asleep past a deadline")))
+                }
+            }
+        }
+        if s.stream is .Hidden && (has_mail(s, .Stop) || has_mail(s, .Emptied)) {
+            broken.push(verify.FailureId.invariant("desk", .Custom("an old cancellation uses input space")))
+        }
+        let replaced = s.stream is .Hidden || s.stream is .Renewed || s.stream is .Ended
+        if (replaced && s.now < FIRST_DUE) || (s.second is .TimedOut && s.now < SECOND_DUE) {
+            broken.push(verify.FailureId.invariant("desk", .Custom("a deadline ran early")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Closed { id: i64, code: i32, late: bool }
+
+priv struct Clerk { closed: Vec<Closed> = [], hooks: u64 = 0 }
+
+priv fn clerk_start(mut _s: Clerk, _w: Workspace, mut client: Client) {
+    let first = client.create_work_done_progress(reuse_token()) ?? 0
+    let _ = client.set_timeout(first, FIRST_DUE.to_u64())
+    let second = client.send_request_no_params("test/second") ?? 0
+    let _ = client.set_timeout(second, SECOND_DUE.to_u64())
+}
+
+priv fn clerk_reply(mut s: Clerk, _w: Workspace, reply: ClientResponse, mut client: Client) {
+    let code: i32 = if reply.error is .Some(error) { error.code } else { 0 }
+    s.closed.push(Closed { id: reply.id, code, late: reply.timed_out() })
+    if reply.id == 1 && reply.timed_out() { let _ = try client.create_work_done_progress(reuse_token()) }
+}
+
+priv fn clerk_server() -> Server<Clerk> fails { ProtocolError, ReadsError } {
+    let server = Server.new(move Clerk {}, move Handlers<Clerk> {
+        initialized: .Some(clerk_start), response: .Some(clerk_reply)
+        work_done_progress_cancel: .Some({ mut s, _w, _token, mut _client => s.hooks += 1 })
+    })
+    server.register_reads(text_reads)?
+    let _ = server.handle(INIT.replace("{}", CLIENT_CAPS))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("file:///a", "untitled:a"))?
+    server
+}
+
+// Plays the loop of Execution.run around the production turn. It keeps only
+// what an editor, the writer or a sleeping thread would know.
+priv struct DeskHost {
+    place: view std.sync.Mutex<Option<Rig>>
+    base: Server<Clerk>
+    server: Server<Clerk>
+    now: u8 = 0
+    asleep: bool = true
+    // When a sleeping service wakes by itself, as wait_for_work decides.
+    alarm: Option<u64> = .None
+    asked: bool = false
+    returned: bool = false
+    written: bool = false
+    // Output already counted that the writer has not taken.
+    counted: u64 = 0
+    withdrawn: u64 = 0
+    refusals: u64 = 0
+    faulty: bool = false
+}
+
+priv fn DeskHost.clock(host: DeskHost) -> u64 { host.now.to_u64() * TICK }
+
+// Only a sleeping thread is sure to receive a signal. One that arrives earlier
+// may be spent on a message the service has already taken, so forget it.
+priv fn DeskHost.hear(mut host: DeskHost, x: Execution) {
+    if x.work.try_recv().is_ok() { host.asleep = false }
+}
+
+priv fn DeskHost.sleep(mut host: DeskHost, x: Execution) {
+    let _ = x.work.try_recv()
+    host.asleep = true
+    host.alarm = if next_limit(host.server.client) is .Some(next) && next.at > host.clock() { .Some(next.at) } else { .None }
+}
+
+// Look at new output without telling Execution that the writer took it.
+priv fn DeskHost.count_output(mut host: DeskHost, x: Execution) {
+    let fresh: Vec<str> = x.traffic.with { mut t =>
+        let found: Vec<str> = []
+        for i in host.counted..t.output.len() { found.push(t.output[i].to_str() ?? "") }
+        found
+    }
+    host.counted += fresh.len()
+    for body in fresh {
+        if body.contains("\"$$/cancelRequest\"") { host.withdrawn += 1 }
+        if body.contains("\"id\":9") && body.contains("-32800") { host.refusals += 1 }
+    }
+}
+
+priv fn DeskHost.serve(mut host: DeskHost, mut rig: Rig) -> bool {
+    let now = host.clock()
+    let before = rig.x.load().queued
+    let _ = rig.x.input_room.try_recv()
+    start_limits(mut host.server.client, now)
+    let limit = next_limit(host.server.client)
+    let .Ok(progress) = try advance(rig.x, mut host.server, mut rig.held, limit, now) else { return false }
+    match progress {
+        .Ran => { host.asleep = false },
+        .Idle => host.sleep(rig.x),
+        .Done => return false,
+    }
+    // An input thread blocked on a full queue has to hear about free space.
+    rig.x.load().queued >= before || rig.x.input_room.try_recv().is_ok()
+}
+
+priv fn DeskHost.drive(mut host: DeskHost, mut rig: Rig, event: DeskEvent) -> bool {
+    if !(event is .Serve) { let _ = rig.x.work.try_recv() }
+    match event {
+        .Serve => return host.serve(mut rig),
+        .Tick => {
+            host.now += 1
+            if host.asleep && host.alarm is .Some(at) && host.clock() >= at { host.asleep = false }
+        },
+        .AskRead => if arrive(rig.x, hover_body("9"), host.clock()) { host.asked = true },
+        .CancelRead => if !arrive(rig.x, cancel_body("9"), host.clock()) { return false },
+        .StopStream => { let _ = arrive(rig.x, CANCEL_STREAM, host.clock()) },
+        .Reply => { let _ = arrive(rig.x, client_result(2, "null"), host.clock()) },
+        .Return => {
+            finish(mut rig, 0, host.clock())
+            if host.returned || !begin(mut rig) { return false }
+            host.returned = true
+        },
+        .Write => {
+            for body in bodies(rig.x) {
+                if body.contains("\"window/workDoneProgress/create\"") && body.contains("\"id\":3") { host.written = true }
+            }
+            host.counted = 0
+            if !host.written { return false }
+        },
+    }
+    host.hear(rig.x)
+    true
+}
+
+priv fn DeskHost.stream(host: DeskHost) -> Option<Stream> {
+    let service = host.server.service
+    let client = host.server.client
+    let ends: Vec<Closed> = [item for item in service.closed if item.id != 2]
+    let renewed = client.is_pending(3)
+    if ends.is_empty() { return if client.is_pending(1) && !renewed && service.hooks == 0 { .Some(.Original) } else { .None } }
+    if client.is_pending(1) || ends[0].id != 1 { return .None }
+    let cancelled = Closed { id: 1, code: REQUEST_CANCELLED, late: false }
+    if ends[0] == cancelled { return if ends.len() == 1 && !renewed && service.hooks == 1 { .Some(.Stopped) } else { .None } }
+    if ends[0] != (Closed { id: 1, code: REQUEST_FAILED, late: true }) { return .None }
+    if ends.len() == 1 {
+        if !renewed || service.hooks != 0 { return .None }
+        return .Some(if host.written { .Renewed } else { .Hidden })
+    }
+    let last = Closed { id: 3, code: REQUEST_CANCELLED, late: false }
+    if ends.len() == 2 && ends[1] == last && !renewed && service.hooks == 1 && host.written { .Some(.Ended) } else { .None }
+}
+
+priv fn DeskHost.second(host: DeskHost) -> Option<Second> {
+    let ends: Vec<Closed> = [item for item in host.server.service.closed if item.id == 2]
+    if host.server.client.is_pending(2) { return if ends.is_empty() { .Some(.Waiting) } else { .None } }
+    if ends.len() != 1 { return .None }
+    if ends[0] == (Closed { id: 2, code: 0, late: false }) { return .Some(.Answered) }
+    if ends[0] == (Closed { id: 2, code: REQUEST_FAILED, late: true }) { .Some(.TimedOut) } else { .None }
+}
+
+priv fn letter_of(work: Work) -> Mail {
+    match work {
+        .Message(.Request(request)) => if request.id is .Int(9) { .Read } else { .Emptied },
+        .Message(.Response(reply)) => if reply.id is .Int(2) { .Reply } else { .Emptied },
+        .CancelProgress(token) => if token == reuse_token() { .Stop } else { .Emptied },
+        _ => .Emptied,
+    }
+}
+
+// Every place the third read can be. More than one is a fault.
+priv fn DeskHost.guest(host: DeskHost, rig: Rig, t: Traffic) -> Option<Guest> {
+    let places: Vec<Guest> = []
+    for job in t.queue { if letter_of(job.work) is .Read { places.push(.Queued) } }
+    for job in t.reads.waiting { if job.id is .Int(9) { places.push(.Admitted) } }
+    if rig.held.is_some() { places.push(if same_id(t.running, jsonrpc.Id.Int(9)) { .Parked } else { .Dropped }) }
+    if places.len() > 1 || host.refusals > 1 { return .None }
+    if places.is_empty() {
+        if host.refusals == 1 { return .Some(.Cancelled) }
+        return if host.asked { .None } else { .Some(.Absent) }
+    }
+    if (host.refusals == 1) == (places[0] is .Dropped) { .Some(places[0]) } else { .None }
+}
+
+priv fn observe_desk(host: DeskHost, rig: Rig) -> Desk {
+    let s = Desk { now: host.now, asleep: host.asleep, room: host.returned, broken: host.faulty }
+    let late: u64 = 0
+    for item in host.server.service.closed { if item.late { late += 1 } }
+    if host.withdrawn != late { s.broken = true }
+    if host.stream() is .Some(stream) { s.stream = stream } else { s.broken = true }
+    if host.second() is .Some(second) { s.second = second } else { s.broken = true }
+    let (mail, sound, guest): (Vec<Letter>, bool, Option<Guest>) = rig.x.traffic.with { mut t => {
+        let size: u64 = 0
+        let found: Vec<Letter> = []
+        for job in t.queue {
+            size += job.size
+            found.push(Letter { what: letter_of(job.work), at: (job.at / TICK).to_u8() })
+        }
+        (move found, t.bytes == size, host.guest(rig, t))
+    } }
+    s.mail = move mail
+    if !sound { s.broken = true }
+    if guest is .Some(read) { s.read = read } else { s.broken = true }
+    s
+}
+
+// The pool is full, both limits run from tick 0 and the service is asleep.
+priv fn open_desk(mut host: DeskHost) -> Rig {
+    let rig = new_rig(ReadLimits { workers: 1, waiting: 1 }, ExecutionLimits { messages: DESK_MAIL })
+    host.server = host.base.clone()
+    host.faulty = !(fill_pool(mut rig, mut host.server, 0) ?? false)
+    start_limits(mut host.server.client, 0)
+    host.now = 0
+    host.asked = false
+    host.returned = false
+    host.written = false
+    host.counted = 0
+    host.withdrawn = 0
+    host.refusals = 0
+    host.sleep(rig.x)
+    rig
+}
+
+impl verify.Sut<Desk, DeskEvent> for DeskHost {
+    fn reset(mut host: Self) {
+        drop_rig(move swap_rig(host.place, .None))
+        let rig = open_desk(mut host)
+        drop_rig(move swap_rig(host.place, .Some(move rig)))
+    }
+
+    fn apply(mut host: Self, event: DeskEvent) fails { verify.Refused } {
+        let inside = swap_rig(host.place, .None)
+        if move inside is .Some(rig) {
+            if !host.drive(mut rig, event) { host.faulty = true }
+            host.count_output(rig.x)
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        } else { fail verify.Refused {} }
+    }
+
+    fn observe(host: Self) -> Desk {
+        let inside = swap_rig(host.place, .None)
+        let seen = Desk { broken: true }
+        if move inside is .Some(rig) {
+            seen = observe_desk(host, rig)
+            drop_rig(move swap_rig(host.place, .Some(move rig)))
+        }
+        seen
+    }
+}
+
+priv fn first_ran(s: Desk, t: Desk) -> bool { s.stream is .Original && t.stream is .Hidden }
+
+priv fn parks(s: Desk, e: DeskEvent, t: Desk) -> bool { e is .Serve && s.read is .Queued && t.read is .Parked }
+
+/// Test-only. Replays every reachable step of the model on the real queue,
+/// service turn, read pool and progress state.
+pub fn timer_reuse_coverage() -> ReplayCoverage needs { std.test.Asserts } fails { ProtocolError, ReadsError } {
+    let spec = verify.spec<DeskModel, Desk, DeskEvent>(DeskModel {})
+    let found = spec.explore(.{ name: "timers beside a parked read" })
+    assert found.is_exhausted()
+    assert found.states_len() == 1950 && found.generated_edges() == 6354
+    let place = std.sync.Mutex.new(Option<Rig>.None)
+    defer drop_rig(move std.sync.Mutex.into_inner(move place))
+    let base = clerk_server()?
+    let host = DeskHost { place, server: base.clone(), base: move base }
+    replay_graph("timers beside a parked read", spec, found, mut host, [
+        ("parking the last earlier input leaves an overdue deadline to run", { s, e, t =>
+            parks(s, e, t) && !t.asleep && next_due(t) is .Some(due) && t.now > due }),
+        ("parking exactly at a deadline leaves it to run", { s, e, t =>
+            parks(s, e, t) && !t.asleep && next_due(t) == .Some(t.now) }),
+        ("the service sleeps past a deadline behind earlier input", { s, e, t =>
+            parks(s, e, t) && t.asleep && !t.mail.is_empty() && next_due(t) is .Some(due) && t.now >= due }),
+        ("a deadline wakes a service that already parked a read", { s, e, t =>
+            e is .Tick && s.asleep && s.read is .Parked && !t.asleep }),
+        ("a deadline runs beside an already parked read", { s, e, t =>
+            e is .Serve && s.read is .Parked && first_ran(s, t) }),
+        ("a deadline runs before input that arrived exactly on it", { s, e, t =>
+            e is .Serve && first_ran(s, t) && s.mail.len() > 0 && s.mail[0].at == FIRST_DUE }),
+        ("reusing the token frees a full queue and exposes the second deadline", { s, e, t =>
+            e is .Serve && s.read is .Parked && first_ran(s, t) && s.mail.len() == DESK_MAIL && t.mail.is_empty() &&
+            s.mail[0].at < SECOND_DUE && deadline_runs(t) }),
+        ("the second deadline runs beside a parked read after the token is reused", { s, e, t =>
+            e is .Serve && s.read is .Parked && s.stream is .Hidden && t.second is .TimedOut && s.second is .Waiting }),
+        ("reusing the token keeps an earlier reply ahead of the second deadline", { s, e, t =>
+            e is .Serve && s.read is .Parked && first_ran(s, t) && s.now == SECOND_DUE && has_mail(s, .Stop) &&
+            t.mail.len() == 1 && t.mail[0] == (Letter { what: .Reply, at: FIRST_DUE }) }),
+        ("a timely reply wins after the parked read leaves", { s, e, t =>
+            e is .Serve && s.read is .Admitted && s.now == SECOND_DUE && s.second is .Waiting && t.second is .Answered }),
+        ("a cancellation before the new creation is written has no effect", { s, e, t =>
+            e is .StopStream && s.stream is .Hidden && s.mail == t.mail }),
+        ("a cancellation after the new creation is written ends it", { s, e, t =>
+            e is .Serve && s.stream is .Renewed && t.stream is .Ended }),
+        ("a cancelled parked read is dropped before a runnable deadline", { s, e, t =>
+            e is .Serve && s.read is .Dropped && deadline_runs(s) && t.read is .Cancelled && s.stream == t.stream }),
+        ("a leftover wake changes nothing past a deadline", { s, e, t =>
+            e is .Serve && s.asleep && s == t && next_due(s) is .Some(due) && s.now >= due }),
+    ])
+}
+
+@tag("model", "native")
+@timeout(ms: 60000)
+test "deadlines beside a parked read agree with the model while a token is reused" {
+    let _ = timer_reuse_coverage()?
+}
+
+// Both slips were real. The invariants have to reject each of them without
+// comparing it with the correct rule.
+@tag("model")
+test "sleeping after parking and keeping emptied input both break the model" {
+    for (slip, name) in [(Slip.SleepAfterParking, "sleep after parking"), (Slip.KeepEmptied, "emptied input stays")] {
+        let wrong = verify.spec<DeskModel, Desk, DeskEvent>(DeskModel { slip })
+        let found = wrong.try_explore(.{ name: name.clone() })
+        verify.breaks(name, found.verdict, .{}).assert_caught()
+    }
+}
