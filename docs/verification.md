@@ -324,6 +324,8 @@ The consumer script also builds the [socket entry point](transports.md#serve-a-s
 
 ## Benchmarks
 
+Run `blood bench --frozen --json --samples 7 --warmup-ms 50 --min-ms 50` to collect all of the in-process measurements in one build. CI partitions the results by name into `snapshots.json`, `provider-edits.json`, `closed-files.json`, `columns.json` and `providers.json`. The commands below select one group at a time. The stdio and downstream workloads run separately.
+
 The [diagnostic benchmarks](../heme/features/diagnostic_performance_tests.blood) measure direct publication and a retained `DiagnosticSet`. The large cases publish 2,048 findings from 16 analyzers to editors with and without rich fields. Publication includes draining the client buffer. The other cases measure replacing a single source, constructing new findings or pruning 256 current documents. [Wire comparisons](../heme/features/diagnostic_publication_tests.blood) use a derived encoder for the expected bytes. [State comparisons](../heme/features/diagnostic_traces_tests.blood) replay edits, reopenings, limits and cleanup against an independent store. Both use Blood's `verify.check_compare` with 512 trials and six deliberately incorrect alternatives each.
 
 The [index benchmarks](../heme/execution/snapshot_execution_tests.blood) run a cross-file hover on an unchanged index with 1,024 definitions. `bench_snapshot_index_rebuild` allows one oversized read at a time and discards its index on return. `bench_snapshot_index_cached` retains the index. Both step the input, service, worker and output queues in sequence to measure allocation and encoding costs without transport I/O or thread scheduling. The [completion benchmarks](../heme/execution/completion_read_tests.blood) use the same queue boundaries with 1,000 deferred items. A regression test compares the complete response with the inline host and checks the allocation count on a warm index. The [completion model](../heme/execution/completion_model_tests.blood) checks selection, cancellation and edits for three resolution policies with and without an index. A separate [threaded test](../runner/snapshot_reads_tests.blood) races edits, reads and cancellation on two connections.
@@ -362,6 +364,8 @@ The [completion benchmarks](../heme/features/completion_performance_tests.blood)
 
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
+The [host event benchmarks](../heme/execution/event_value_tests.blood) use a 192 KiB message. Delivery includes encoding, queuing, taking the wakeup and decoding. The full-queue case measures a refused retry. The tests bound the allocations of both a retry and a value that grew past the size limit during JSON escaping.
+
 The [initialization benchmarks](../heme/session/startup_performance_tests.blood) send complete, prebuilt requests from three editor profiles. The extension case adds 64 KiB of unrelated data under `textDocument`. The `flags` cases isolate client configuration. A [separate check](../heme/session/text_registration_tests.blood) compares the registration set with a list of expected methods across 512 combinations, including escaped and repeated keys. A step budget checks that unrelated options are skipped once during registration.
 
 The [workspace edit benchmarks](../heme/features/edit_support_cost_tests.blood) measure reading the negotiated permissions and preparing a small annotated snippet edit for the Modern profile. Both start after initialization. The combined permissions and individual helpers must pass a step budget without allocating, including when the editor lists file operations.
@@ -373,6 +377,7 @@ The [transport latency test](../runner/net/performance_tests.blood) times a 1 Mi
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_host_event_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_initialize_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_outline_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_dispatch_ --samples 7 --warmup-ms 50 --min-ms 50
