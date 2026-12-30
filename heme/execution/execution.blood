@@ -52,8 +52,13 @@ priv struct Traffic {
     aborted: bool = false
     // Set once a stop is expected. Progress pushes the deadline back.
     stopping: Option<u64> = .None
+    // Shutdown requests queued or running. Nothing can cancel them.
+    shutdowns: u64 = 0
     expired: bool = false
 }
+
+// How soon to look again when only the executor can restore a deadline.
+priv const RECHECK_NS: u64 = 50000000
 
 priv enum Step { Run { job: Job }, Idle, Done }
 
@@ -219,7 +224,9 @@ priv fn admit(mut t: Traffic, current: Cancellation, move incoming: Incoming, no
         t.ended = true
         t.departed = true
     }
-    if exits || starts_shutdown(incoming.work) { begin_stop(mut t, now) }
+    let shutdown = starts_shutdown(incoming.work)
+    if shutdown { t.shutdowns += 1 }
+    if exits || shutdown { begin_stop(mut t, now) }
     let Incoming { work, id, size } = move incoming
     t.bytes += size
     t.queue.push(Job { work: move work, id: move id, size })
@@ -250,10 +257,17 @@ pub fn Execution.peer_departed(execution: Execution) {
     } }
 }
 
+// If the server refuses one shutdown while another waits, complete restores a
+// deadline that the input thread cannot see while it blocks on its transport.
+// Only that case needs another look. A lone shutdown leaves none behind.
+priv fn recheck(t: Traffic) -> Option<u64> {
+    if t.shutdowns > 1 && !t.departed { .Some(RECHECK_NS) } else { .None }
+}
+
 /// After shutdown, exit or a disconnect, work may continue while messages
 /// keep completing. Once nothing has completed for grace_ns, cancel every
-/// outstanding request and set the flag for all later callbacks. Returns the
-/// time left, or None when there is nothing to wait for.
+/// outstanding request and set the flag for all later callbacks. Returns how
+/// long to wait before calling again, or None when only new input matters.
 pub fn Execution.expire(execution: Execution, grace_ns: u64) -> Option<u64> {
     expire_at(execution, std.perf.now_ns(), grace_ns)
 }
@@ -261,14 +275,15 @@ pub fn Execution.expire(execution: Execution, grace_ns: u64) -> Option<u64> {
 priv fn expire_at(execution: Execution, now: u64, grace_ns: u64) -> Option<u64> {
     let (left, expired): (Option<u64>, bool) = execution.traffic.with { mut t => {
         let since = if t.stopping is .Some(at) { at } else { return (.None, false) }
-        if t.expired || t.closed { return (.None, false) }
+        if t.closed { return (.None, false) }
+        if t.expired { return (recheck(t), false) }
         let waited = if now > since { now - since } else { 0u64 }
         if waited < grace_ns { return (.Some(grace_ns - waited), false) }
         t.expired = true
         // Every reply here replaces one a client is already waiting for.
         settle(mut t, execution.current, .None)
         execution.current.cancel()
-        (.None, true)
+        (recheck(t), true)
     } }
     // A normal check must not refill the signal the blocked reader is waiting on.
     if expired { execution.wake_all() }
@@ -285,6 +300,7 @@ pub fn Execution.abort(execution: Execution) {
         t.running = .None
         t.live_work = .None
         t.queue.clear()
+        t.shutdowns = 0
         t.bytes = 0
         t.output.clear()
         t.output_bytes = 0
@@ -317,21 +333,20 @@ priv fn next_job(execution: Execution) -> Step {
 // Claim the reply. False means a cancellation already answered the request.
 // A shutdown the server refused leaves the connection open, so cancel the
 // time limit it started unless the peer has left as well.
-priv fn Execution.complete(execution: Execution, request: bool, refused_shutdown: bool, now: u64) -> bool {
+priv fn Execution.complete(execution: Execution, request: bool, shutdown: bool, refused: bool, now: u64) -> bool {
     execution.traffic.with { mut t => {
         let owned = !request || t.running.is_some()
         t.busy = false
         t.running = .None
         t.live_work = .None
         if t.stopping.is_some() && !t.expired { t.stopping = .Some(now) }
-        if refused_shutdown && !t.departed {
+        if shutdown && t.shutdowns > 0 { t.shutdowns -= 1 }
+        if shutdown && refused && !t.departed {
             t.stopping = .None
             t.expired = false
             // The reader may already have accepted a later shutdown. Restore
             // its deadline even if the earlier one had already expired.
-            for job in t.queue {
-                if starts_shutdown(job.work) { begin_stop(mut t, now); break }
-            }
+            if t.shutdowns > 0 { begin_stop(mut t, now) }
         }
         owned && !t.aborted
     } }
@@ -394,8 +409,8 @@ priv fn perform_job<S: std.Storable>(execution: Execution, mut server: Server<S>
     let Job { work, id, .. } = move job
     let shutdown = starts_shutdown(work)
     let replies = perform(mut server, move work, execution.current, .Some(execution))?
-    let refused = shutdown && !(server.phase is .Shutdown)
-    if !execution.complete(id.is_some(), refused, std.perf.now_ns()) && id.is_some() {
+    let refused = !(server.phase is .Shutdown)
+    if !execution.complete(id.is_some(), shutdown, refused, std.perf.now_ns()) && id.is_some() {
         cancel_batch(mut replies)
     }
     for reply in move replies.messages { if !send_output(execution, move reply) { return false } }
