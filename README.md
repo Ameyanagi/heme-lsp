@@ -183,7 +183,9 @@ pub fn main() -> u8 {
 
 After a cancellation the editor gets its error at once and Heme discards whatever the callback returns.
 
-**Callbacks never run in parallel.** Both runners call one at a time, in arrival order. Heme cannot interrupt a callback that never polls. It delays later messages and shutdown until it returns. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
+**Both `serve_stdio` entry points run one service callback at a time.** If a slow hover or outline would hold up typing, move it to [`serve_parallel`](docs/parallel.md). Those workers read immutable snapshots while the service thread continues to apply edits in order.
+
+Long callbacks should check `ctx.is_cancelled()` or `workspace.is_cancelled()` regularly. A callback that ignores its flag can still delay shutdown. If a full input queue makes no progress for 30 seconds, the concurrent runner signals one blocking callback to stop. Tune `input_stall_ms` for slower workloads. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
 
 The same handler works in `TestClient` on both the native engine and the VM. There `is_cancelled()` is always false and flushed messages stay buffered until the callback returns. A test that sets a `heme.Cancellation` itself needs the native engine.
 
