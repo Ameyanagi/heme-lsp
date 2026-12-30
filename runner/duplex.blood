@@ -1,0 +1,219 @@
+namespace heme_concurrent
+
+// Bounded in-process byte pipe for capability-free duplex transports.
+priv struct ByteQueue {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    capacity: u64
+    closed: bool = false
+}
+
+priv struct BytePipe {
+    state: std.sync.Mutex<ByteQueue>
+    read_wake: std.sync.Channel<()>
+    write_wake: std.sync.Channel<()>
+}
+
+priv fn new_pipe(capacity: u64) -> std.sync.Shared<BytePipe> {
+    let bounded = std.num.max(capacity, 1)
+    let pipe = BytePipe {
+        state: std.sync.Mutex.new(ByteQueue { capacity: bounded })
+        read_wake: std.sync.Channel.new(1)
+        write_wake: std.sync.Channel.new(1)
+    }
+    std.sync.Shared.new(move pipe)
+}
+
+priv fn close_pipe(move pipe: BytePipe) {
+    let BytePipe { state, read_wake, write_wake } = move pipe
+    let _ = std.sync.Mutex.into_inner(move state)
+    std.sync.Channel.release(move read_wake)
+    std.sync.Channel.release(move write_wake)
+}
+
+priv fn read_ready(pipe: BytePipe) -> ReadReady {
+    pipe.state.with { mut q =>
+        if q.closed { ReadReady.Hangup }
+        else if q.buf.is_empty() { ReadReady.Timeout }
+        else { ReadReady.Ready }
+    }
+}
+
+priv fn pipe_wait_read(pipe: BytePipe, timeout_ns: Option<u64>) -> ReadReady {
+    let start = std.perf.now_ns()
+    loop {
+        let ready = read_ready(pipe)
+        if !(ready is .Timeout) || std.tasks.scope_cancelled() { return ready }
+        if timeout_ns is .Some(limit) {
+            let waited = std.perf.now_ns() - start
+            if waited >= limit { return .Timeout }
+            if pipe.read_wake.recv_timeout(limit - waited).is_err() { return read_ready(pipe) }
+        } else if (try pipe.read_wake.recv()).is_err() { return read_ready(pipe) }
+    }
+}
+
+priv fn pipe_read(pipe: BytePipe, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    let got: Option<u64> = pipe.state.with { mut q =>
+        let avail = q.buf.len()
+        if avail == 0 {
+            if q.closed { Option<u64>.Some(0) } else { Option<u64>.None }
+        } else {
+            into.push_bytes(q.buf)
+            q.buf.clear()
+            Option<u64>.Some(avail)
+        }
+    }
+    let .Some(count) = got else { fail std.sys.io(.WouldBlock, "<duplex>") }
+    if count > 0 { let _ = pipe.write_wake.try_send(()) }
+    count
+}
+
+priv fn write_ready(pipe: BytePipe) -> bool {
+    pipe.state.with { mut q => q.closed || q.buf.len() < q.capacity }
+}
+
+priv fn pipe_wait_write(pipe: BytePipe, timeout_ns: u64) -> bool {
+    let start = std.perf.now_ns()
+    loop {
+        if write_ready(pipe) { return true }
+        if timeout_ns == 0 || std.tasks.scope_cancelled() { return false }
+        let waited = std.perf.now_ns() - start
+        if waited >= timeout_ns { return false }
+        if pipe.write_wake.recv_timeout(timeout_ns - waited).is_err() { return write_ready(pipe) }
+    }
+}
+
+priv fn pipe_write(pipe: BytePipe, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+    if bytes.is_empty() { return 0 }
+    let wrote: std.Result<u64, std.sys.IoKind> = pipe.state.with { mut q =>
+        if q.closed {
+            std.Result<u64, std.sys.IoKind>.Err(.BrokenPipe)
+        } else {
+            let used = q.buf.len()
+            if used >= q.capacity {
+                std.Result<u64, std.sys.IoKind>.Err(.WouldBlock)
+            } else {
+                let count = std.num.min(q.capacity - used, bytes.len())
+                q.buf.push_bytes(bytes[..count])
+                std.Result<u64, std.sys.IoKind>.Ok(count)
+            }
+        }
+    }
+    match wrote {
+        .Ok(count) => {
+            let _ = pipe.read_wake.try_send(())
+            count
+        },
+        .Err(kind) => fail std.sys.io(kind, "<duplex>"),
+    }
+}
+
+// A closed pipe cannot accept any further bytes. When the reader gives
+// up, discard pending bytes. When the writer leaves, the reader drains them.
+priv fn pipe_close(pipe: BytePipe, discard: bool) {
+    pipe.state.with { mut q =>
+        q.closed = true
+        if discard { q.buf = std.bytes.Bytes.new() }
+    }
+    std.sync.Channel.close(pipe.read_wake)
+    std.sync.Channel.close(pipe.write_wake)
+}
+
+/// One end of a bounded, thread-safe, in-process bidirectional byte stream.
+/// Needs no OS capabilities and supports partial writes, backpressure,
+/// half-close hangup detection, broken-pipe reporting, and scope cancellation.
+pub struct Duplex {
+    priv incoming: std.sync.Shared<BytePipe>
+    priv outgoing: std.sync.Shared<BytePipe>
+}
+
+/// Create two connected ends with `capacity` bytes buffered in each direction
+/// (clamped to at least 1). Close both ends with `Duplex.close`.
+pub fn Duplex.pair(capacity: u64) -> (Duplex, Duplex) {
+    let a_to_b = new_pipe(capacity)
+    let b_to_a = new_pipe(capacity)
+    let a = Duplex { incoming: b_to_a.share(), outgoing: a_to_b.share() }
+    let b = Duplex { incoming: move a_to_b, outgoing: move b_to_a }
+    (move a, move b)
+}
+
+/// Wait until bytes arrive, the peer closes its write end, `timeout_ns`
+/// passes, or the task scope is cancelled.
+pub fn Duplex.wait_read(end: Duplex, timeout_ns: Option<u64>) -> ReadReady {
+    end.incoming.with { pipe => pipe_wait_read(pipe, timeout_ns) }
+}
+
+/// Append available bytes to `into` and return the count (`0` on clean EOF).
+/// Fails `IoKind.WouldBlock` when empty and the peer is still open.
+pub fn Duplex.read(end: Duplex, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    end.incoming.with { pipe => try pipe_read(pipe, mut into) }?
+}
+
+/// Wait up to `timeout_ns` nanoseconds until outgoing buffer space is
+/// available or the peer closed its read end.
+pub fn Duplex.wait_write(end: Duplex, timeout_ns: u64) -> bool {
+    end.outgoing.with { pipe => pipe_wait_write(pipe, timeout_ns) }
+}
+
+/// Write a non-empty prefix up to the currently free buffer space. Fails
+/// `IoKind.WouldBlock` when full or `IoKind.BrokenPipe` when the peer closed.
+pub fn Duplex.write(end: Duplex, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+    end.outgoing.with { pipe => try pipe_write(pipe, bytes) }?
+}
+
+/// Write all of `bytes`, waiting for buffer space as needed. Fails
+/// `IoKind.BrokenPipe` if the peer closed its read end, or `ECANCELED` if the
+/// task scope is cancelled while waiting.
+pub fn Duplex.write_all(end: Duplex, bytes: [u8]) fails { std.sys.IoError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let wrote = try {
+            end.write(bytes[at..])?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.ECANCELED, "<duplex>") }
+                let _ = end.wait_write(wait_interval(std.u64.MAX))
+                continue
+            },
+            _ => ?,
+        }
+        at += wrote
+    }
+}
+
+/// Half-close the outgoing direction so the peer observes hangup and then EOF
+/// after draining any buffered bytes.
+pub fn Duplex.close_write(end: Duplex) {
+    end.outgoing.with { pipe => pipe_close(pipe, false) }
+}
+
+/// Discard any unread input and wake blocked readers with EOF. Subsequent
+/// peer writes fail with BrokenPipe.
+pub fn Duplex.close_read(end: Duplex) {
+    end.incoming.with { pipe => pipe_close(pipe, true) }
+}
+
+/// Close both directions and release this endpoint.
+pub fn Duplex.close(move end: Duplex) {
+    end.close_write()
+    end.close_read()
+    let Duplex { incoming, outgoing } = move end
+    std.sync.Shared.release_with(move incoming) { move pipe => close_pipe(move pipe) }
+    std.sync.Shared.release_with(move outgoing) { move pipe => close_pipe(move pipe) }
+}
+
+/// Serve a concurrent LSP session over one end of an in-process `Duplex`
+/// stream with no OS I/O capabilities.
+pub layer Transport.Duplex(end: Duplex): Transport {
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError } {
+        end.wait_read(timeout_ns)
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        end.read(mut into)?
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        end.wait_write(timeout_ns)
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        end.write(bytes)?
+    }
+}

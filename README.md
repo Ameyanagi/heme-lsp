@@ -197,6 +197,8 @@ After a cancellation the editor gets its error at once and Heme discards whateve
 
 **Both `serve_stdio` entry points run one service callback at a time.** If a slow hover or outline would hold up typing, use [parallel reads](docs/parallel.md). Build one server with `Server.checked_with_reads` for both `TestClient` and `heme_concurrent.serve_registered`. Workers read immutable snapshots while the service thread applies edits in order.
 
+To embed a server in another process or use a connected socket, [supply a byte stream](docs/transports.md) to `heme_concurrent.serve_transport`. The same queue limits, cancellation and shutdown rules apply.
+
 Long callbacks should check `ctx.is_cancelled()` or `workspace.is_cancelled()` regularly. A callback that ignores its flag can still delay shutdown. If a full input queue makes no progress for 30 seconds, the concurrent runner signals one blocking callback to stop. Tune `input_stall_ms` for slower workloads. See [limits, shutdown and slow clients](docs/architecture.md#scheduling-boundary).
 
 The same handler works in `TestClient` on both the native engine and the VM. There `is_cancelled()` is always false and flushed messages stay buffered until the callback returns. A test that sets a `heme.Cancellation` itself needs the native engine.
@@ -245,7 +247,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 - In `removed`, drop cached analysis for both `.Closed` and `.Invalidated`.
 - [Diagnostics](heme/features/diagnostics.blood) can carry tags, related locations, documentation links and typed data. Heme omits those the editor does not support. Check `client.diagnostic_support()` before computing costly ones. Use `client.publish_unversioned(uri, move diagnostics)` for files that are not open.
 
-A JSON body may take up to 16 MiB including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages). To host Heme without stdio, call `server.handle(body)?`, send its outputs in order and watch `server.exit_code()`.
+A JSON body may take up to 16 MiB including escaped text. See [oversized frame handling](docs/architecture.md#connection-and-messages). If your host supplies complete JSON bodies, call `server.handle(body)?`, send its outputs in order and watch `server.exit_code()`.
 
 ## Protocol coverage
 

@@ -9,52 +9,62 @@ priv fn write_size() -> u64 { if std.os.target() is .MacOs { 512 } else { 4096 }
 priv const FLUSH: u64 = 65536
 
 priv fn write_output(execution: heme.Execution, options: Options) -> std.Result<(), std.sys.IoError>
-    needs { std.sys.Stdio, std.sys.Poll } {
+    needs { Transport } {
     let result = try drain(execution, timeout_ns(options.stall_ms))
     if result.is_err() { execution.abort() }
     result
 }
 
-priv fn drain(execution: heme.Execution, stall_ns: u64) needs { std.sys.Stdio, std.sys.Poll }
+priv fn drain(execution: heme.Execution, stall_ns: u64) needs { Transport }
     fails { std.sys.IoError } {
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    let watched = watch(mut poller, 1, .Writable)?
     let wire = std.bytes.Bytes.new()
     while execution.next_output() is .Some(batch) {
         for message in batch {
             heme.frame_into(message, mut wire)
-            if wire.len() >= FLUSH { flush(mut poller, watched, mut wire, stall_ns)? }
+            if wire.len() >= FLUSH { flush(mut wire, stall_ns)? }
         }
-        flush(mut poller, watched, mut wire, stall_ns)?
+        flush(mut wire, stall_ns)?
     }
 }
 
-priv fn flush(mut poller: std.sys.Poller, watched: bool, mut wire: std.bytes.Bytes, stall_ns: u64)
-    needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+priv fn flush(mut wire: std.bytes.Bytes, stall_ns: u64)
+    needs { Transport } fails { std.sys.IoError } {
     let at: u64 = 0
     while at < wire.len() {
-        let size = wire.len() - at
-        if watched {
-            wait_writable(mut poller, stall_ns)?
-            size = std.num.min(size, write_size())
-        }
-        std.sys.Stdio.write_out_no_sigpipe(wire.view_range(at, at + size))?
-        at += size
+        let wrote = write_progress(wire.view_range(at, wire.len()), stall_ns)?
+        at += wrote
     }
     // Do not keep the memory of one unusually large reply.
     if wire.cap() > 4 * FLUSH { wire = std.bytes.Bytes.new() } else { wire.clear() }
 }
 
-priv fn wait_writable(mut poller: std.sys.Poller, stall_ns: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let events: Vec<std.sys.PollEvent> = []
+priv fn write_progress(bytes: [u8], stall_ns: u64) -> u64 needs { Transport } fails { std.sys.IoError } {
+    let wrote: u64 = 0
+    wait_within(stall_ns, "<transport>") { remaining =>
+        if !Transport.wait_write(remaining)? { return false }
+        let n = try {
+            Transport.write(bytes)?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => return false,
+            _ => ?,
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "<transport>") }
+        if n > bytes.len() { fail std.sys.io(.Invalid, "<transport>") }
+        wrote = n
+        true
+    }?
+    wrote
+}
+
+priv fn wait_within(stall_ns: u64, label: str, ready: |u64| -> bool fails E) fails { std.sys.IoError, E } {
     let start = std.perf.now_ns()
     loop {
         let waited = std.perf.now_ns() - start
         // Zero permits one nonblocking probe. A signal can also end a wait
         // early, so measure elapsed time before reporting a stall.
         let remaining = wait_interval(stall_ns.saturating_sub(waited))
-        if std.sys.Poll.wait(mut poller, mut events, .Some(remaining))? > 0 { return }
-        if std.perf.now_ns() - start >= stall_ns { fail std.sys.io(.TimedOut, "<stdout>") }
+        if ready(remaining)? { return }
+        if std.tasks.scope_cancelled() { fail std.sys.io_of(std.os.ECANCELED, label) }
+        if std.perf.now_ns() - start >= stall_ns { fail std.sys.io(.TimedOut, label) }
     }
 }

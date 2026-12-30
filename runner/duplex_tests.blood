@@ -1,0 +1,346 @@
+namespace heme_concurrent
+
+@tag("native")
+test "Duplex enforces bounded capacity, partial writes, hangup, and broken pipe" {
+    let (a, b) = Duplex.pair(0)
+    defer Duplex.close(move a)
+    defer Duplex.close(move b)
+    // Capacity 0 clamps to 1, forcing single-byte writes and WouldBlock when full.
+    assert a.write(b"abc")? == 1
+    assert (try a.write(b"bc")) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+    assert !a.wait_write(0)
+    assert b.wait_read(.Some(0)) is .Ready
+
+    // Half-closing write reports Hangup while the buffered byte still drains first.
+    a.close_write()
+    assert b.wait_read(.Some(0)) is .Hangup
+    let got = std.bytes.Bytes.new()
+    assert b.read(mut got)? == 1 && got.to_str()? == "a"
+    assert b.read(mut got)? == 0
+
+    // Empty write succeeds; closing read makes non-empty peer write fail BrokenPipe.
+    assert b.write(b"")? == 0
+    a.close_read()
+    assert b.wait_write(0)
+    assert (try b.write(b"x")) is .Err(std.sys.IoError { kind: .BrokenPipe, .. })
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "in-process duplex serves ordered edits, cancellation, and clean exit while open" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let options = Options { grace_ms: 150, stall_ms: 2000 }
+        let (code, replies) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                let out: Vec<str> = []
+                client_end.write_all(heme.frame(INIT_ONE))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                let .Some(init_reply) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "init") }
+                out.push(move init_reply)
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"wait"}}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#))?
+                // Mismatched string id does not cancel numeric id 2.
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":"2"}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":2}}"#))?
+                let .Some(cancelled) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "cancel") }
+                out.push(move cancelled)
+                // Sequential edits stay in arrival order.
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":2},"contentChanges":[{"text":"first"}]}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":3,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":3},"contentChanges":[{"text":"second"}]}}"#))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:a"},"position":{"line":0,"character":0}}}"#))?
+                let .Some(r3) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "r3") }
+                let .Some(r4) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "r4") }
+                out.push(move r3)
+                out.push(move r4)
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":5,"method":"shutdown"}"#))?
+                let .Some(shut) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "shutdown") }
+                out.push(move shut)
+                // Leave client_end open after exit; server must still return cleanly.
+                client_end.write_all(heme.frame(EXIT))?
+                out
+            }
+            let status = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, options)
+            }
+            let replies = peer.join()
+            (status, replies)
+        }
+        assert code is .Ok(0)
+        let out = replies?
+        assert out.len() == 5
+        assert std.json.Cursor.new(out[1]).field("error")?.field("code")?.as_i64()? == -32800
+        assert std.json.Cursor.new(out[2]).field("result")?.field("contents")?.field("value")?.as_str()?.starts_with("first ")
+        assert std.json.Cursor.new(out[3]).field("result")?.field("contents")?.field("value")?.as_str()?.starts_with("second ")
+        assert std.json.Cursor.new(out[4]).field("id")?.as_i64()? == 5
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "duplex backpressure blocks peer writes and notices hangup behind full queue" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(512)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let options = Options {
+            limits: heme.ExecutionLimits { messages: 2 }
+            grace_ms: 80
+            input_stall_ms: .None
+            stall_ms: 2000
+        }
+        let (code, result) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(INIT_ZERO))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(OPEN_WAIT))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                client_end.write_all(heme.frame(WAIT_HOVER))?
+                let pad = heme.frame(r#"{"jsonrpc":"2.0","method":"x/pad","params":["PAD"]}"#.replace("PAD", "p".repeat(300)))
+                let blocked = false
+                for _ in 0..64 {
+                    if !client_end.wait_write(30 * MS) { blocked = true; break }
+                    let wrote = try { client_end.write(pad)? } catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => { blocked = true; break },
+                        _ => ?,
+                    }
+                    if wrote < pad.len() { blocked = true; break }
+                }
+                // Half-close while queue is full; server must notice hangup and cancel hover 1.
+                client_end.close_write()
+                let .Some(reply) = duplex_recv_frame(client_end, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "hangup") }
+                (blocked, reply)
+            }
+            let status = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, options)
+            }
+            let got = peer.join()
+            (status, got)
+        }
+        // Clean EOF or Truncated (if the last pad frame was cut off on WouldBlock).
+        assert (code is .Ok(1)) || (code is .Err(.Frame(.Truncated)))
+        let (blocked, reply) = result?
+        assert blocked
+        assert std.json.Cursor.new(reply).field("id")?.as_i64()? == 1
+        assert std.json.Cursor.new(reply).field("error")?.field("code")?.as_i64()? == -32800
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "duplex relieves blocked input behind full queue and enforces grace period" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let options = Options {
+            limits: heme.ExecutionLimits { messages: 2 }
+            grace_ms: 80
+            input_stall_ms: .Some(120)
+            stall_ms: 2000
+        }
+        let (code, replies) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(INIT_ZERO))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(OPEN_WAIT))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                // 1 running + 2 queued + 1 held by reader; shutdown stays unread until relief fires.
+                for id in 1..5 {
+                    client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:w"},"position":{"line":0,"character":0}}}"#.replace("ID", "$id")))?
+                }
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":99,"method":"shutdown"}"#))?
+                let out: Vec<str> = []
+                for _ in 0..5 {
+                    let .Some(msg) = duplex_recv_frame(client_end, mut buf, 4000 * MS)? else { fail std.sys.io(.TimedOut, "relief") }
+                    out.push(move msg)
+                }
+                client_end.write_all(heme.frame(EXIT))?
+                out
+            }
+            let status = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, options)
+            }
+            let got = peer.join()
+            (status, got)
+        }
+        assert code is .Ok(0)
+        let out = replies?
+        assert out.len() == 5
+        assert std.json.Cursor.new(out[0]).field("id")?.as_i64()? == 1
+        assert std.json.Cursor.new(out[0]).field("error")?.field("code")?.as_i64()? == -32803
+        for i in 1..4 {
+            assert std.json.Cursor.new(out[i]).field("error")?.field("code")?.as_i64()? == -32800
+        }
+        assert std.json.Cursor.new(out[4]).field("id")?.as_i64()? == 99
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a slow reader drains a large reply through hundreds of partial writes" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(256)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let (code, large_len) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(INIT_ZERO))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(OPEN_LARGE))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                client_end.write_all(heme.frame(LARGE_HOVER))?
+                let .Some(big) = duplex_recv_frame(client_end, mut buf, 5000 * MS)? else { fail std.sys.io(.TimedOut, "big") }
+                client_end.write_all(heme.frame(SHUTDOWN_TWO))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                client_end.write_all(heme.frame(EXIT))?
+                big.len()
+            }
+            let status = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, Options { grace_ms: 150, stall_ms: 2000 })
+            }
+            let got = peer.join()
+            (status, got)
+        }
+        assert code is .Ok(0)
+        assert large_len? > 131072
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a stalled duplex reader exhausts the write timeout" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(256)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server2 = echo_server()
+        let stalled = scope {
+            let peer = fork {
+                client_end.write_all(heme.frame(INIT_ZERO))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(OPEN_LARGE))?
+                client_end.write_all(heme.frame(LARGE_HOVER))?
+            }
+            let status = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server2, Options { grace_ms: 100, stall_ms: 80 })
+            }
+            let _ = peer.join()
+            status
+        }
+        assert stalled is .Err(.Io(std.sys.IoError { kind: .TimedOut, .. }))
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "duplex reports broken pipe when peer closes read end" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let status = scope {
+            let peer = fork {
+                client_end.close_read()
+                client_end.write_all(heme.frame(INIT_ZERO))?
+            }
+            let res = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, Options { grace_ms: 100, stall_ms: 1000 })
+            }
+            let _ = peer.join()
+            res
+        }
+        assert status is .Err(.Io(std.sys.IoError { kind: .BrokenPipe, .. }))
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "duplex refuses an unprepared server before reading" {
+    provide { std.tasks.PoolTasks } {
+        let (refuse_s, refuse_c) = Duplex.pair(256)
+        defer Duplex.close(move refuse_s)
+        defer Duplex.close(move refuse_c)
+        let plain = heme.Server.new(move Counter {}, move heme.Handlers<Counter> {})
+        let r1 = provide { Transport.Duplex(refuse_s) } {
+            try_serve_reads(mut plain, version_reads, ParallelOptions {}, false)
+        }
+        assert r1 is .Err(.Reads(.Empty))
+        let checked = heme.Server.checked_with_reads(move Counter {}, version_reads, move heme.Handlers<Counter> {})?
+        let r2 = provide { Transport.Duplex(refuse_s) } {
+            try_serve_reads(mut checked, version_reads, ParallelOptions {}, true)
+        }
+        assert r2 is .Err(.Reads(.AlreadyRegistered))
+        let _ = checked.handle(payload(INIT_ONE))?
+        let r3 = provide { Transport.Duplex(refuse_s) } {
+            try_serve_reads(mut checked, version_reads, ParallelOptions {}, false)
+        }
+        assert r3 is .Err(.Reads(.Started))
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "duplex parallel reads see each preceding edit and finish before shutdown" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = heme.Server.new(move Counter {}, move heme.Handlers<Counter> {})
+        let options = ParallelOptions {
+            base: Options { limits: heme.ExecutionLimits { messages: 4, output_messages: 4 }, grace_ms: 150, stall_ms: 2000 }
+            reads: heme.ReadLimits { workers: 2, waiting: 4 }
+        }
+        let (code, replies) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":0,"text":"v0"}}}"#))?
+                for i in 1..25 {
+                    if i % 2 == 1 {
+                        client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":V},"contentChanges":[{"text":"vV"}]}}"#.replace("V", "$i")))?
+                    }
+                    client_end.write_all(heme.frame(hover_request("$i")))?
+                }
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#))?
+                client_end.write_all(heme.frame(EXIT))?
+                let out: Vec<str> = []
+                while duplex_recv_frame(client_end, mut buf, 4000 * MS)? is .Some(msg) {
+                    out.push(move msg)
+                    if out.len() == 26 { break }
+                }
+                out
+            }
+            let status = provide { Transport.Duplex(server_end) } {
+                try_serve_reads(mut server, version_reads, options, true)
+            }
+            let got = peer.join()
+            (status, got)
+        }
+        assert code is .Ok(0)
+        let out = replies?
+        assert out.len() == 26
+        assert std.json.Cursor.new(out[25]).field("id")?.as_i64()? == -2
+        for text in out {
+            let msg = std.json.Cursor.new(text)
+            let id = msg.field("id")?.as_i64()?
+            if id < 0 { continue }
+            let n = id.to_u64()
+            let latest = if n % 2 == 1 { n } else { n - 1 }
+            assert msg.field("result")?.field("contents")?.field("value")?.as_str()? == "v$latest"
+        }
+    }
+}

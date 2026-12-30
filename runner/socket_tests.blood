@@ -1,0 +1,377 @@
+namespace heme_concurrent
+
+priv fn sock_write_all(fd: std.os.Fd, w: FdWatch, bytes: [u8], timeout_ns: u64)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let at: u64 = 0
+    let start = std.perf.now_ns()
+    while at < bytes.len() {
+        let waited = std.perf.now_ns() - start
+        if waited >= timeout_ns { fail std.sys.io(.TimedOut, "socket") }
+        if !w.wait_write(timeout_ns - waited)? { continue }
+        let n = try { std.sys.Net.send_vectored2(fd, bytes[at..], b"")? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            _ => ?,
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "socket") }
+        at += n
+    }
+}
+
+priv fn sock_recv_frame(fd: std.os.Fd, w: FdWatch, mut buf: std.bytes.Bytes, timeout_ns: u64)
+    -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    read_one_frame(mut buf) { mut into =>
+        loop {
+            let waited = std.perf.now_ns() - start
+            if waited >= timeout_ns { return false }
+            if w.wait_read(.Some(timeout_ns - waited))? is .Timeout { return false }
+            let got = try { std.sys.Net.recv(fd, mut into)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                _ => ?,
+            }
+            return got > 0
+        }
+    }?
+}
+
+priv layer SocketTransport(fd: std.os.Fd): Transport
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let watch: FdWatch = FdWatch.open_duplex(fd)?
+    defer FdWatch.close_quiet(move watch)
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError } {
+        watch.wait_read(timeout_ns)?
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(fd, mut into, FLUSH)?
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        watch.wait_write(timeout_ns)?
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(fd, bytes, b"")?
+    }
+}
+
+priv layer SplitSocketTransport(input: std.os.Fd, output: std.os.Fd): Transport
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let watch: FdWatch = FdWatch.open(input, output)?
+    defer FdWatch.close_quiet(move watch)
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError } {
+        watch.wait_read(timeout_ns)?
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.recv_upto(input, mut into, FLUSH)?
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        watch.wait_write(timeout_ns)?
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Net.send_vectored2(output, bytes, b"")?
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a Unix socket pair serves an LSP session via FdWatch and Net" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server_fd, client_fd) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move server_fd)
+        defer std.sys.Net.close_quiet(move client_fd)
+        let server = echo_server()
+        let (code, reply) = scope {
+            let peer = fork {
+                let peer_watch = FdWatch.open_duplex(client_fd)?
+                defer FdWatch.close_quiet(move peer_watch)
+                let wire = std.bytes.Bytes.new()
+                wire.push_bytes(heme.frame(INIT_ONE))
+                wire.push_bytes(heme.frame(INITIALIZED))
+                wire.push_bytes(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:u","languageId":"x","version":1,"text":"unix"}}}"#))
+                wire.push_bytes(heme.frame(UNICODE_HOVER))
+                wire.push_bytes(heme.frame(SHUTDOWN_THREE))
+                wire.push_bytes(heme.frame(EXIT))
+                sock_write_all(client_fd, peer_watch, wire, 3000 * MS)?
+                let buf = std.bytes.Bytes.new()
+                let got: Vec<str> = []
+                for _ in 0..3 {
+                    let .Some(msg) = sock_recv_frame(client_fd, peer_watch, mut buf, 3000 * MS)? else {
+                        fail std.sys.io(.UnexpectedEof, "unix")
+                    }
+                    got.push(move msg)
+                }
+                got
+            }
+            let status = try {
+                provide { SocketTransport(server_fd) } {
+                    try_serve(mut server, Options { grace_ms: 150, stall_ms: 2000 })
+                }
+            }
+            let replies = peer.join()
+            (status, replies)
+        }
+        assert code is .Ok(.Ok(0))
+        let out = reply?
+        assert out.len() == 3
+        assert std.json.Cursor.new(out[1]).field("result")?.field("contents")?.field("value")?.as_str()? == "unix 0"
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "a Unix socket half-close behind a full queue cancels the waiting hover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server_end, client_end) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move server_end)
+        defer std.sys.Net.close_quiet(move client_end)
+        let server = echo_server()
+        let (status, reply) = scope {
+            let peer = fork {
+                let w = FdWatch.open_duplex(client_end)?
+                defer FdWatch.close_quiet(move w)
+                let buf = std.bytes.Bytes.new()
+                let init = std.bytes.Bytes.new()
+                init.push_bytes(heme.frame(INIT_ZERO))
+                init.push_bytes(heme.frame(INITIALIZED))
+                init.push_bytes(heme.frame(OPEN_WAIT))
+                sock_write_all(client_end, w, init, 3000 * MS)?
+                let _ = sock_recv_frame(client_end, w, mut buf, 3000 * MS)?
+                sock_write_all(client_end, w, heme.frame(WAIT_HOVER), 3000 * MS)?
+                // Fill the 2-slot queue plus one held message, then half-close write end.
+                let extra = std.bytes.Bytes.new()
+                for _ in 0..5 {
+                    extra.push_bytes(heme.frame(r#"{"jsonrpc":"2.0","method":"x/pad","params":["p"]}"#))
+                }
+                sock_write_all(client_end, w, extra, 3000 * MS)?
+                std.sys.Net.shutdown_write(client_end)?
+                sock_recv_frame(client_end, w, mut buf, 3000 * MS)?
+            }
+            let res = try {
+                provide { SocketTransport(server_end) } {
+                    try_serve(mut server, Options {
+                        limits: heme.ExecutionLimits { messages: 2 }
+                        grace_ms: 80
+                        input_stall_ms: .None
+                        stall_ms: 2000
+                    })
+                }
+            }
+            let got = peer.join()
+            (res, got)
+        }
+        assert status is .Ok(.Ok(1))
+        let .Some(cancel_msg) = reply? else { assert false; return }
+        assert std.json.Cursor.new(cancel_msg).field("error")?.field("code")?.as_i64()? == -32800
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "large replies on a disconnected Unix socket report an I/O error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server_end, client_end) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move server_end)
+        let peer_handoff = std.sync.Channel.new<std.os.Fd>(1)
+        defer std.sync.Channel.close_drain(move peer_handoff) { move fd => std.sys.Net.close_quiet(move fd) }
+        match peer_handoff.try_send(move client_end) {
+            .Ok(()) => (),
+            .Err(.Full { item: fd }) | .Err(.Closed { item: fd }) => { std.sys.Net.close_quiet(move fd); assert false },
+        }
+        let server = echo_server()
+        let (status, big_ok) = scope {
+            let peer = fork {
+                let fd = try { peer_handoff.recv()? } catch {
+                    std.sync.ChannelClosed {} => fail std.sys.io(.BrokenPipe, "handoff"),
+                }
+                defer std.sys.Net.close_quiet(move fd)
+                let w = FdWatch.open_duplex(fd)?
+                defer FdWatch.close_quiet(move w)
+                let buf = std.bytes.Bytes.new()
+                let wire = std.bytes.Bytes.new()
+                wire.push_bytes(heme.frame(INIT_ZERO))
+                wire.push_bytes(heme.frame(INITIALIZED))
+                wire.push_bytes(heme.frame(OPEN_LARGE))
+                wire.push_bytes(heme.frame(LARGE_HOVER))
+                sock_write_all(fd, w, wire, 3000 * MS)?
+                let _ = sock_recv_frame(fd, w, mut buf, 3000 * MS)?
+                let .Some(big) = sock_recv_frame(fd, w, mut buf, 4000 * MS)? else { fail std.sys.io(.TimedOut, "big") }
+                // Ask for several large replies then return so defer closes peer socket -> broken pipe.
+                let flood = std.bytes.Bytes.new()
+                for id in 2..12 {
+                    flood.push_bytes(heme.frame(LARGE_HOVER_TEMPLATE.replace("ID", "$id")))
+                }
+                sock_write_all(fd, w, flood, 3000 * MS)?
+                big.len() > 131072
+            }
+            let res = try {
+                provide { SocketTransport(server_end) } {
+                    try_serve(mut server, Options { grace_ms: 80, stall_ms: 2000 })
+                }
+            }
+            let got = peer.join()
+            (res, got)
+        }
+        assert big_ok?
+        assert status is .Ok(.Err(.Io(_)))
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a stalled reader on a Unix socket triggers the write timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server_end, client_end) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move server_end)
+        defer std.sys.Net.close_quiet(move client_end)
+        let server = echo_server()
+        let status = scope {
+            let peer = fork {
+                let w = FdWatch.open_duplex(client_end)?
+                defer FdWatch.close_quiet(move w)
+                let wire = std.bytes.Bytes.new()
+                wire.push_bytes(heme.frame(INIT_ZERO))
+                wire.push_bytes(heme.frame(INITIALIZED))
+                wire.push_bytes(heme.frame(OPEN_LARGE))
+                // Queue enough 131 KiB replies to overflow OS socket send+recv buffers.
+                for id in 1..25 {
+                    wire.push_bytes(heme.frame(LARGE_HOVER_TEMPLATE.replace("ID", "$id")))
+                }
+                sock_write_all(client_end, w, wire, 3000 * MS)?
+            }
+            let res = try {
+                provide { SocketTransport(server_end) } {
+                    try_serve(mut server, Options { grace_ms: 80, stall_ms: 80 })
+                }
+            }
+            let _ = peer.join()
+            res
+        }
+        assert status is .Ok(.Err(.Io(std.sys.IoError { kind: .TimedOut, .. })))
+    }
+}
+
+priv fn run_tcp_session(port: u16, tag: str) -> str
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.set_nonblocking(client, true)?
+    let w = FdWatch.open_duplex(client)?
+    defer FdWatch.close_quiet(move w)
+    let buf = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(heme.frame(INIT_ONE))
+    wire.push_bytes(heme.frame(INITIALIZED))
+    wire.push_bytes(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:t","languageId":"x","version":1,"text":"TAG"}}}"#.replace("TAG", tag)))
+    wire.push_bytes(heme.frame(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:t"},"position":{"line":0,"character":0}}}"#))
+    sock_write_all(client, w, wire, 3000 * MS)?
+    let _ = sock_recv_frame(client, w, mut buf, 3000 * MS)?
+    let .Some(hover) = sock_recv_frame(client, w, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "tcp-hover") }
+    sock_write_all(client, w, heme.frame(SHUTDOWN_THREE), 3000 * MS)?
+    let _ = sock_recv_frame(client, w, mut buf, 3000 * MS)?
+    // Keep TCP connection open after exit; server must exit cleanly.
+    sock_write_all(client, w, heme.frame(EXIT), 3000 * MS)?
+    try {
+        std.json.Cursor.new(hover).field("result")?.field("contents")?.field("value")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail std.sys.io(.Invalid, "tcp-json"),
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "TCP loopback serves two concurrent isolated sessions with parallel reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = ParallelOptions {
+            base: Options { grace_ms: 150, stall_ms: 2000 }
+            reads: heme.ReadLimits { workers: 1, waiting: 4 }
+        }
+        let (a_res, b_res, c_a, c_b) = scope {
+            let client_a = fork { try run_tcp_session(port, "alpha") }
+            let client_b = fork { try run_tcp_session(port, "beta") }
+            let accepted = try {
+                let conn_a = std.sys.Net.accept_nonblocking(listener)?
+                defer std.sys.Net.close_quiet(move conn_a)
+                let conn_b = std.sys.Net.accept_nonblocking(listener)?
+                defer std.sys.Net.close_quiet(move conn_b)
+                scope {
+                    let task_a = fork {
+                        try {
+                            provide { SocketTransport(conn_a) } {
+                                let srv_a = try heme.Server.checked_with_reads(move Counter {}, version_reads, move heme.Handlers<Counter> {})
+                                match move srv_a {
+                                    .Ok(s) => try_serve_reads(mut s, version_reads, opts, false),
+                                    .Err(_) => std.Result<u8, TestServeError>.Err(TestServeError.Protocol(.InvalidOutput)),
+                                }
+                            }
+                        }
+                    }
+                    let task_b = fork {
+                        try {
+                            provide { SocketTransport(conn_b) } {
+                                let srv_b = try heme.Server.checked_with_reads(move Counter {}, version_reads, move heme.Handlers<Counter> {})
+                                match move srv_b {
+                                    .Ok(s) => try_serve_reads(mut s, version_reads, opts, false),
+                                    .Err(_) => std.Result<u8, TestServeError>.Err(TestServeError.Protocol(.InvalidOutput)),
+                                }
+                            }
+                        }
+                    }
+                    (task_a.join_ok(), task_b.join_ok())
+                }
+            }
+            let (s_a, s_b) = match move accepted {
+                .Ok(pair) => move pair,
+                .Err(err) => (std.Result<std.Result<u8, TestServeError>, std.sys.IoError>.Err(err.clone()),
+                    std.Result<std.Result<u8, TestServeError>, std.sys.IoError>.Err(err)),
+            }
+            (s_a, s_b, client_a.join_ok(), client_b.join_ok())
+        }
+        assert a_res is .Ok(.Ok(0))
+        assert b_res is .Ok(.Ok(0))
+        assert c_a? == "alpha"
+        assert c_b? == "beta"
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "split read and write descriptors work via FdWatch.open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (srv_in, cli_out) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move srv_in)
+        defer std.sys.Net.close_quiet(move cli_out)
+        let (cli_in, srv_out) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move cli_in)
+        defer std.sys.Net.close_quiet(move srv_out)
+        let server = echo_server()
+        let (code, reply) = scope {
+            let peer = fork {
+                let w = FdWatch.open(cli_in, cli_out)?
+                defer FdWatch.close_quiet(move w)
+                let wire = std.bytes.Bytes.new()
+                wire.push_bytes(heme.frame(INIT_ONE))
+                wire.push_bytes(heme.frame(INITIALIZED))
+                wire.push_bytes(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:s","languageId":"x","version":1,"text":"split"}}}"#))
+                wire.push_bytes(heme.frame(r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:s"},"position":{"line":0,"character":0}}}"#))
+                wire.push_bytes(heme.frame(SHUTDOWN_THREE))
+                wire.push_bytes(heme.frame(EXIT))
+                sock_write_all(cli_out, w, wire, 3000 * MS)?
+                let buf = std.bytes.Bytes.new()
+                let _ = sock_recv_frame(cli_in, w, mut buf, 3000 * MS)?
+                let .Some(hover) = sock_recv_frame(cli_in, w, mut buf, 3000 * MS)? else { fail std.sys.io(.TimedOut, "split") }
+                let _ = sock_recv_frame(cli_in, w, mut buf, 3000 * MS)?
+                hover
+            }
+            let status = try {
+                provide { SplitSocketTransport(srv_in, srv_out) } {
+                    try_serve(mut server, Options { grace_ms: 150, stall_ms: 2000 })
+                }
+            }
+            let got = peer.join()
+            (status, got)
+        }
+        assert code is .Ok(.Ok(0))
+        assert std.json.Cursor.new(reply?).field("result")?.field("contents")?.field("value")?.as_str()? == "split 0"
+    }
+}

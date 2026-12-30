@@ -70,6 +70,7 @@ Package {
     toolchain: "$version"
     entry: "threaded.main"
     caps: [.Stdio, .Scheduler, .Tty]
+    test_caps: [.Net]
     deps: [
         Dep {
             name: "heme"
@@ -85,9 +86,13 @@ Package {
 }
 BLOOD
 export BLOOD_PKG_ALLOW_LOCAL=1
+transport="$(dirname "$readme")/docs/transports.md"
+extract_example "$transport" 1 transport_tests.blood
+extract_example "$transport" 2 socket_tests.blood
 blood pkg lock
 blood pkg fetch --frozen
 blood check --frozen
+blood test --frozen
 blood build --release --frozen threaded.main -o mirror
 "$work/checks" mirror ./mirror
 # Compile the same checked read provider in a portable test and a threaded host.

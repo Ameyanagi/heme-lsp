@@ -1,0 +1,113 @@
+namespace heme_concurrent
+
+@tag("native")
+test "closing a Duplex writer makes EOF permanent even if the buffer was full" {
+    let (a, b) = Duplex.pair(1)
+    defer Duplex.close(move a)
+    defer Duplex.close(move b)
+    assert a.write(b"1")? == 1
+    a.close_write()
+    assert a.wait_write(0)
+    assert (try a.write(b"2")) is .Err(std.sys.IoError { kind: .BrokenPipe, .. })
+    let buf = std.bytes.Bytes.new()
+    assert b.read(mut buf)? == 1 && b.read(mut buf)? == 0
+    assert (try a.write_all(b"more")) is .Err(std.sys.IoError { kind: .BrokenPipe, .. })
+    assert b.read(mut buf)? == 0 && buf.to_str()? == "1"
+    assert b.write(b"r")? == 1 && a.read(mut buf)? == 1
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "closing either local Duplex direction wakes its own blocked waiter" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = Duplex.pair(1)
+        defer Duplex.close(move a)
+        defer Duplex.close(move b)
+        assert a.write(b"x")? == 1
+        let (input, output) = scope {
+            let reader = fork { a.wait_read(.Some(500 * MS)) }
+            let writer = fork { a.wait_write(500 * MS) }
+            a.close_read()
+            a.close_write()
+            (reader.join_ok(), writer.join_ok())
+        }
+        assert input is .Hangup && output
+        let buf = std.bytes.Bytes.new()
+        assert a.read(mut buf)? == 0 && b.read(mut buf)? == 1
+        assert (try b.write(b"x")) is .Err(std.sys.IoError { kind: .BrokenPipe, .. })
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "a cancelled transport writer stops waiting even when its peer never drains" {
+    provide { std.tasks.PoolTasks } {
+        let (a, b) = Duplex.pair(1)
+        defer Duplex.close(move a)
+        defer Duplex.close(move b)
+        let (ready, result) = scope {
+            let writer = fork {
+                let payload = std.bytes.Bytes.new()
+                payload.push_str("too long")
+                provide { Transport.Duplex(a) } { try flush(mut payload, 2000 * MS) }
+            }
+            let ready = b.wait_read(.Some(2000 * MS))
+            std.tasks.scope_token().cancel()
+            (ready, writer.join_ok())
+        }
+        assert ready is .Ready
+        assert result is .Err(std.sys.IoError { kind: .Other { code }, .. }) && code == std.os.ECANCELED
+    }
+}
+
+priv fn signal_hover(mut _s: EchoState, ctx: heme.Context, _at: heme.Position, mut c: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    c.log_message(.Info, "polling")
+    ctx.flush(mut c)
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    while !ctx.is_cancelled() { let _ = pause.wait_timeout(MS) }
+    .Empty
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "cancelling the host scope reaches a running provider on an open connection" {
+    provide { std.tasks.PoolTasks } {
+        cancel_host(false)?
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 8000)
+test "host cancellation interrupts the disconnect grace period" {
+    provide { std.tasks.PoolTasks } {
+        cancel_host(true)?
+    }
+}
+
+priv fn cancel_host(close_input: bool)
+    needs { std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad, std.NotFound } {
+    let (a, b) = Duplex.pair(4096)
+    defer Duplex.close(move a)
+    defer Duplex.close(move b)
+    b.write_all(heme.frame(INIT_ONE))?
+    b.write_all(heme.frame(INITIALIZED))?
+    b.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":1,"text":"a"}}}"#))?
+    b.write_all(heme.frame(hover_request("2")))?
+    if close_input { b.close_write() }
+    let (entered, status) = scope {
+        let session = fork {
+            let server = heme.Server.new(move EchoState {}, hover: .Some(signal_hover))
+            provide { Transport.Duplex(a) } { try_serve(mut server, Options { grace_ms: 30000 }) }
+        }
+        let buf = std.bytes.Bytes.new()
+        let _ = try duplex_recv_frame(b, mut buf, 3000 * MS)
+        let message = duplex_recv_frame(b, mut buf, 3000 * MS) ?? .None
+        std.tasks.scope_token().cancel()
+        (message, session.join_ok())
+    }
+    let note = entered.get()?
+    assert std.json.Cursor.new(note).field("params")?.field("message")?.as_str()? == "polling"
+    assert status is .Ok(1)
+}

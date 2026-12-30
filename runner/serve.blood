@@ -36,6 +36,18 @@ priv fn idle_interval(ns: Option<u64>) -> Option<u64> {
     if ns is .Some(delay) { .Some(wait_interval(delay)) } else { .None }
 }
 
+/// Serve one editor connection on the provided `Transport` while watching for
+/// cancellations. Callbacks run on the calling thread in arrival order. One
+/// task reads and another writes.
+///
+/// Cancellation is cooperative. A callback has to poll Context.is_cancelled.
+/// One that never returns also keeps this function from returning.
+pub fn serve_transport<S: std.Storable>(mut server: heme.Server<S>, options: Options) -> u8
+    needs { Transport, std.tasks.Tasks }
+    fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    serve(heme.Execution.new(options.limits), mut server, 0, no_reads, options)?
+}
+
 /// Serve one editor connection on standard I/O while watching for
 /// cancellations. Callbacks run on the calling thread in arrival order, as
 /// they do under Server.serve_stdio. One task reads and another writes.
@@ -45,12 +57,40 @@ priv fn idle_interval(ns: Option<u64>) -> Option<u64> {
 pub fn serve_stdio<S: std.Storable>(mut server: heme.Server<S>, options: Options) -> u8
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
     fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
-    serve(heme.Execution.new(options.limits), mut server, 0, no_reads, options)?
+    provide { Transport.Stdio() } {
+        serve_transport(mut server, options)?
+    }
 }
 
 pub struct ParallelOptions {
     pub base: Options = Options {}
     pub reads: heme.ReadLimits = heme.ReadLimits {}
+}
+
+/// Like serve_transport, but compute the server's reads on worker threads.
+/// Every other callback still runs on the calling thread, one at a time. Create
+/// the server with Server.checked_with_reads, or call Server.register_reads
+/// first, and pass the same named function here. Fails before touching the
+/// transport if the server has no reads or has already been initialized.
+pub fn serve_transport_registered<S: std.Storable>(mut server: heme.Server<S>, reads: fn() -> heme.Reads,
+    options: ParallelOptions) -> u8
+    needs { Transport, std.tasks.Tasks }
+    fails { heme.ReadsError, std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    server.require_reads()?
+    let execution = heme.Execution.with_reads(options.base.limits, options.reads)
+    let workers = execution.read_workers()
+    serve(move execution, mut server, workers, reads, options.base)?
+}
+
+/// Register reads and serve them on the provided `Transport` with
+/// serve_transport_registered. Use this for a server created without reads.
+/// Pass a named function.
+pub fn serve_transport_parallel<S: std.Storable>(mut server: heme.Server<S>, reads: fn() -> heme.Reads,
+    options: ParallelOptions) -> u8
+    needs { Transport, std.tasks.Tasks }
+    fails { heme.ReadsError, std.sys.IoError, heme.FrameError, heme.ProtocolError } {
+    server.register_reads(reads)?
+    serve_transport_registered(mut server, reads, options)?
 }
 
 /// Like serve_stdio, but compute the server's reads on worker threads. Every
@@ -68,9 +108,9 @@ pub fn serve_registered<S: std.Storable>(mut server: heme.Server<S>, reads: fn()
     needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
     fails { heme.ReadsError, std.sys.IoError, heme.FrameError, heme.ProtocolError } {
     server.require_reads()?
-    let execution = heme.Execution.with_reads(options.base.limits, options.reads)
-    let workers = execution.read_workers()
-    serve(move execution, mut server, workers, reads, options.base)?
+    provide { Transport.Stdio() } {
+        serve_transport_registered(mut server, reads, options)?
+    }
 }
 
 /// Register reads and serve them with serve_registered. Use this for a server
@@ -87,7 +127,7 @@ priv fn no_reads() -> heme.Reads { heme.Reads {} }
 
 priv fn serve<S: std.Storable>(move execution: heme.Execution, mut server: heme.Server<S>, workers: u64,
     reads: fn() -> heme.Reads, options: Options) -> u8
-    needs { std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    needs { Transport, std.tasks.Tasks }
     fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
     defer heme.Execution.close(move execution)
     let (ran, input, output) = scope {

@@ -1,0 +1,168 @@
+namespace heme_concurrent
+
+/// Readiness of a transport's input stream.
+@derive(Copy, Eq, Show)
+pub enum ReadReady {
+    /// No bytes or hangup arrived before the timeout or scope cancellation.
+    Timeout,
+    /// Input may be read without blocking indefinitely, including clean EOF.
+    Ready,
+    /// The peer closed its write end; buffered bytes may still remain to read.
+    Hangup,
+}
+
+/// A bidirectional byte transport for the concurrent runner.
+///
+/// Provide a layer implementing this service around `serve_transport`,
+/// `serve_transport_registered`, or `serve_transport_parallel`. The runner
+/// calls `wait_read` and `read` only from its reader task and `wait_write` and
+/// `write` only from its writer task. Both tasks run concurrently, so reading
+/// and writing must not block each other.
+pub shareable service Transport {
+    /// Wait until input can be read, the peer hangs up, `timeout_ns` passes,
+    /// or the task scope is cancelled. `.Some(0)` probes without blocking and
+    /// is used while the input queue is full to notice a hangup without reading.
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError };
+
+    /// Append inbound bytes to `into` and return how many bytes were appended,
+    /// or return `0` at clean EOF. Fail with `IoKind.WouldBlock` if nothing is
+    /// ready right now without blocking.
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError };
+
+    /// Wait up to `timeout_ns` nanoseconds until output can accept bytes or
+    /// report a broken pipe. Return `true` when ready to try `write`, or
+    /// `false` on timeout or interruption. `timeout_ns == 0` probes once
+    /// without sleeping.
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError };
+
+    /// Write a non-empty prefix of `bytes` without blocking past the caller's
+    /// stall budget and return how many bytes were accepted (`1..=bytes.len()`).
+    /// Fail with `IoKind.WouldBlock` when full or `IoKind.BrokenPipe` (without
+    /// raising `SIGPIPE`) when the peer closed its read end.
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError };
+}
+
+priv struct PollEnd {
+    poller: std.sys.Poller
+    watched: bool
+    events: Vec<std.sys.PollEvent> = []
+}
+
+/// Type-safe readiness watcher for OS descriptors (such as TCP or Unix-domain
+/// sockets), keeping separate pollers for reading and writing so neither
+/// direction blocks the other. Regular files and `/dev/null` cannot be watched
+/// and never block, so they report immediately ready.
+pub struct FdWatch {
+    priv input: std.sync.Mutex<PollEnd>
+    priv output: std.sync.Mutex<PollEnd>
+    priv out_watched: bool
+}
+
+priv fn open_poll_end(fd: i32, interest: std.sys.InterestFlag) -> PollEnd
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    let watched = watch(mut poller, fd, interest)?
+    PollEnd { poller: move poller, watched }
+}
+
+priv fn open_raw_watch(in_fd: i32, out_fd: i32) -> FdWatch
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let read_end = open_poll_end(in_fd, .Readable)?
+    errdefer { let _ = try std.sys.Poll.close(mut read_end.poller) }
+    let write_end = open_poll_end(out_fd, .Writable)?
+    let out_watched = write_end.watched
+    FdWatch {
+        input: std.sync.Mutex.new(move read_end)
+        output: std.sync.Mutex.new(move write_end)
+        out_watched
+    }
+}
+
+/// Watch separate input and output descriptors for readiness.
+pub fn FdWatch.open(input: std.os.Fd, output: std.os.Fd) -> FdWatch
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    open_raw_watch(input.borrow().raw_fd(), output.borrow().raw_fd())?
+}
+
+/// Watch one bidirectional descriptor (such as a connected stream socket) for
+/// independent read and write readiness.
+pub fn FdWatch.open_duplex(fd: std.os.Fd) -> FdWatch
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    open_raw_watch(raw, raw)?
+}
+
+/// Wait for read readiness or peer hangup on the watched input descriptor.
+pub fn FdWatch.wait_read(w: FdWatch, timeout_ns: Option<u64>) -> ReadReady
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    w.input.with { mut end =>
+        if !end.watched {
+            ReadReady.Ready
+        } else if std.sys.Poll.wait(mut end.poller, mut end.events, timeout_ns)? == 0 {
+            ReadReady.Timeout
+        } else {
+            let hung = false
+            for ev in end.events { if ev.hangup { hung = true } }
+            if hung { ReadReady.Hangup } else { ReadReady.Ready }
+        }
+    }
+}
+
+/// Wait up to `timeout_ns` nanoseconds for write readiness on the watched
+/// output descriptor.
+pub fn FdWatch.wait_write(w: FdWatch, timeout_ns: u64) -> bool
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    w.output.with { mut end =>
+        if !end.watched {
+            true
+        } else {
+            std.sys.Poll.wait(mut end.poller, mut end.events, .Some(timeout_ns))? > 0
+        }
+    }
+}
+
+/// Close both underlying pollers. The caller still owns the watched descriptors.
+pub fn FdWatch.close(move w: FdWatch) needs { std.sys.Poll } fails { std.sys.IoError } {
+    let FdWatch { input, output, .. } = move w
+    let read_end = std.sync.Mutex.into_inner(move input)
+    let write_end = std.sync.Mutex.into_inner(move output)
+    let closed = try std.sys.Poll.close(mut read_end.poller)
+    std.sys.Poll.close(mut write_end.poller)?
+    closed?
+}
+
+/// Close both pollers during cleanup, preserving any earlier session error.
+pub fn FdWatch.close_quiet(move w: FdWatch) needs { std.sys.Poll } {
+    FdWatch.close(move w) ?? ()
+}
+
+/// Standard I/O transport backed by descriptors 0 and 1, readiness polling,
+/// atomic pipe-sized writes, and `SIGPIPE` suppression.
+pub layer Transport.Stdio(): Transport needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let w: FdWatch = open_raw_watch(0, 1)?
+    defer FdWatch.close_quiet(move w)
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError } {
+        w.wait_read(timeout_ns)?
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Stdio.read_in(mut into)?
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        w.wait_write(timeout_ns)?
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if bytes.is_empty() { return 0 }
+        let size = if w.out_watched { std.num.min(bytes.len(), write_size()) } else { bytes.len() }
+        // A nonblocking terminal can report EAGAIN after accepting a
+        // prefix. Stdio has no partial count, so a retry could duplicate it.
+        try {
+            std.sys.Stdio.write_out_no_sigpipe(bytes[..size])?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, path } =>
+                fail std.sys.IoError { kind: .Other { code: std.os.EAGAIN }, path },
+            _ => ?,
+        }
+        size
+    }
+}

@@ -12,7 +12,7 @@ Heme is a Blood library for building Language Server Protocol servers. A single 
 | `heme/execution/` | Bounded queues, request identity, inbound cancellation and stop deadlines | Thread-safe and transport-independent. Starts no threads and needs no host capability. |
 | `heme/features/` | Typed callback slots, wire parameters, results and capability advertisement | A service implements a subset. Unsupported requests get `MethodNotFound`. |
 | `heme/testing/` | A typed in-process editor with its own versions and last-action notifications | Exchanges real protocol messages. The independent native peer stays in `checks/`. |
-| `runner/` | The `heme_concurrent` package: one reader task, one writer task and the calling thread over stdio | A separate package, because it needs `.Scheduler` and `.Tty`. |
+| `runner/` | `heme_concurrent` runs one reader, one writer and the service thread over [stdio or a supplied stream](transports.md) | A separate package, because it needs `.Scheduler` and `.Tty`. |
 | `heme/lib.blood` | Public protocol error | Hosts can handle encoding failures without importing the JSON codec. |
 | `example/` | A small executable using only the public package | Keep any domain rules here or in a separate project. |
 | `verification/` | Protocol models and conformance checks | Separate workspace member with test-only dependencies. |
@@ -104,7 +104,7 @@ The [code action handler](actions.md) returns edit literals. An edit can be [res
 
 `Server.handle` and `Server.serve_stdio` are synchronous. A long handler blocks later messages, and a cancellation has no effect because it is read after the answer. This remains the default.
 
-`heme_concurrent.serve_stdio` adds inbound cancellation. It lives in a separate package because Blood checks every function of a dependency against the capabilities granted to it, even functions the application never calls. Adding a function that needs `Tasks` to `heme` would stop every existing application from compiling.
+`heme_concurrent.serve_stdio` provides the standard I/O layer for `serve_transport`, which adds inbound cancellation. It lives in a separate package because Blood checks every function of a dependency against the capabilities granted to it, even functions the application never calls. Adding a function that needs `Tasks` to `heme` would stop every existing application from compiling.
 
 ```text
 stdin → reader task: frame, parse → offer ─┬─ queue → run: Server, callbacks (calling thread)

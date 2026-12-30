@@ -1,0 +1,156 @@
+namespace conformance
+
+// A two-byte stream can distinguish an empty read, a partial write and a
+// full buffer. Probe the independent return direction even after a close.
+@derive(Copy, Eq, std.Hash)
+priv enum PendingBytes { Empty, A, AA, AB, BC, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv enum Transfer { Start, Sent(u64), Got(PendingBytes), Blocked, Broken, Eof, Closed, Replied, Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct PipeView {
+    pending: PendingBytes = .Empty
+    closed: bool = false
+    last: Transfer = .Start
+}
+
+@derive(Copy, Eq, Show)
+priv enum StreamOp { WriteOne, WriteTwo, Read, CloseWriter, CloseReader, Reply }
+
+@derive(Copy)
+priv struct StreamModel {}
+
+impl verify.Named<StreamOp> for StreamModel {
+    fn action_name(_m: Self, action: StreamOp) -> str { "$action" }
+}
+
+impl verify.Model<PipeView, StreamOp> for StreamModel {
+    fn init(_m: Self, mut out: Vec<PipeView>) { out.push(PipeView {}) }
+
+    fn actions(_m: Self, _s: PipeView, mut out: Vec<StreamOp>) {
+        for op in [StreamOp.WriteOne, .WriteTwo, .Read, .CloseWriter, .CloseReader, .Reply] { out.push(op) }
+    }
+
+    fn step(_m: Self, state: PipeView, op: StreamOp) -> Option<PipeView> {
+        let next = state
+        match op {
+            .CloseWriter | .CloseReader => {
+                if op is .CloseReader { next.pending = .Empty }
+                next.closed = true
+                next.last = .Closed
+            },
+            .Read => {
+                next.pending = .Empty
+                next.last = if !(state.pending is .Empty) { Transfer.Got(state.pending) }
+                    else if state.closed { Transfer.Eof } else { Transfer.Blocked }
+            },
+            .WriteOne | .WriteTwo => {
+                if state.closed { next.last = .Broken }
+                else if state.pending is .Empty {
+                    next.pending = if op is .WriteOne { PendingBytes.A } else { PendingBytes.BC }
+                    next.last = if op is .WriteOne { Transfer.Sent(1) } else { Transfer.Sent(2) }
+                } else if state.pending is .A {
+                    next.pending = if op is .WriteOne { PendingBytes.AA } else { PendingBytes.AB }
+                    next.last = .Sent(1)
+                } else { next.last = .Blocked }
+            },
+            .Reply => next.last = .Replied,
+        }
+        .Some(next)
+    }
+}
+
+priv fn read_bytes(reader: heme_concurrent.Duplex) -> Transfer {
+    let into = std.bytes.Bytes.new()
+    match try reader.read(mut into) {
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Blocked,
+        .Ok(count) if count == into.len() => {
+            if count == 0 { return .Eof }
+            let value: PendingBytes = match into.to_str() ?? "" {
+                "a" => .A, "aa" => .AA, "ab" => .AB, "bc" => .BC, _ => .Unexpected,
+            }
+            .Got(value)
+        },
+        _ => .Unexpected,
+    }
+}
+
+priv fn transfer(writer: heme_concurrent.Duplex, reader: heme_concurrent.Duplex, op: StreamOp) -> Transfer {
+    match op {
+        .WriteOne | .WriteTwo => {
+            let bytes: [u8] = if op is .WriteOne { b"a" } else { b"bc" }
+            match try writer.write(bytes) {
+                .Ok(count) => .Sent(count),
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => .Blocked,
+                .Err(std.sys.IoError { kind: .BrokenPipe, .. }) => .Broken,
+                _ => .Unexpected,
+            }
+        },
+        .Read => read_bytes(reader),
+        .CloseWriter => { writer.close_write(); .Closed },
+        .CloseReader => { reader.close_read(); .Closed },
+        .Reply => {
+            let message = std.bytes.Bytes.new()
+            if (reader.write(b"r") ?? 0) == 1 && (writer.read(mut message) ?? 0) == 1 &&
+                (message.to_str() ?? "") == "r" { .Replied } else { .Unexpected }
+        },
+    }
+}
+
+// Rebuild on a fresh pair so observing every pending byte is non-destructive.
+priv struct StreamTrace {
+    actions: Vec<StreamOp> = []
+    discard_on_close: bool = false
+}
+
+impl verify.Sut<PipeView, StreamOp> for StreamTrace {
+    fn reset(mut s: Self) { s.actions.clear() }
+    fn apply(mut s: Self, op: StreamOp) fails { verify.Refused } {
+        if s.discard_on_close && op is .CloseWriter { s.actions.push(.CloseReader) }
+        else { s.actions.push(op) }
+    }
+    fn observe(s: Self) -> PipeView {
+        let (writer, reader) = heme_concurrent.Duplex.pair(2)
+        defer heme_concurrent.Duplex.close(move writer)
+        defer heme_concurrent.Duplex.close(move reader)
+        let last = Transfer.Start
+        for op in s.actions { last = transfer(writer, reader, op) }
+        let input = reader.wait_read(.Some(0))
+        let output = writer.wait_write(0)
+        let closed = input is .Hangup
+        let pending = match read_bytes(reader) {
+            .Got(bytes) if !(input is .Timeout) => bytes,
+            .Blocked if input is .Timeout => PendingBytes.Empty,
+            .Eof if closed => PendingBytes.Empty,
+            _ => PendingBytes.Unexpected,
+        }
+        if output != (closed || pending is .Empty | .A) { return PipeView { last: .Unexpected } }
+        PipeView { pending, closed, last }
+    }
+}
+
+priv fn duplex_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+    let spec = verify.spec<StreamModel, PipeView, StreamOp>(StreamModel {})
+    let space = spec.explore(.{ name: "two-byte duplex", deadlock: true })
+    assert space.is_exhausted() && space.states_len() == 38 && space.generated_edges() == 228
+    let sut = StreamTrace {}
+    let report = heme_verify.replay_graph("two-byte duplex", spec, space, mut sut, [
+        ("partial write preserves the prefix", { _s, a, t => a is .WriteTwo && t.pending is .AB && t.last == .Sent(1) }),
+        ("full buffer backpressure", { _s, a, t => a is .WriteTwo && t.last is .Blocked }),
+        ("drain after writer close", { s, a, t => s.closed && a is .Read && t.last == .Got(.AB) }),
+        ("reader discards pending data", { s, a, t => s.pending is .BC && a is .CloseReader && t.pending is .Empty }),
+        ("reverse channel survives", { s, a, t => s.closed && a is .Reply && t.last is .Replied }),
+        ("no writes after EOF", { s, _a, t => s.last is .Eof && t.last is .Broken }),
+    ])
+    sut.discard_on_close = true
+    let fault = spec.try_conform(space, mut sut, .{ name: "lost buffered bytes at EOF" })
+    assert fault is .Violated { witness: .Edge { steps, .. }, .. } && steps == [StreamOp.WriteOne, .CloseWriter]
+    verify.breaks("lost buffered bytes at EOF", fault, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    report
+}
+
+@tag("model", "native")
+test "a bounded duplex stream agrees with the model after every transfer and half close" {
+    let _ = duplex_coverage()
+}

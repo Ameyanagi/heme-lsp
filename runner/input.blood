@@ -19,7 +19,7 @@ priv fn watch(mut poller: std.sys.Poller, fd: i32, interest: std.sys.InterestFla
 }
 
 priv fn read_input(execution: heme.Execution, options: Options) -> std.Result<(), InputError>
-    needs { std.sys.Stdio, std.sys.Poll } {
+    needs { Transport } {
     let grace_ns = timeout_ns(options.grace_ms)
     let result: std.Result<(), InputError> = try {
         pump(execution, grace_ns, input_stall_ns(options))?
@@ -32,9 +32,14 @@ priv fn read_input(execution: heme.Execution, options: Options) -> std.Result<()
         heme.FrameError.UnsupportedCharset => .Err(.Frame(.UnsupportedCharset)),
     }
     execution.end_input()
-    // Stay to enforce the time limit on whatever is still running.
-    while execution.expire(grace_ns) is .Some(left) {
-        if std.tasks.scope_cancelled() { break }
+    // The peer may leave without the host giving up on its replies. If
+    // the host cancels the session, signal all providers immediately.
+    loop {
+        if std.tasks.scope_cancelled() {
+            let _ = execution.expire(0)
+            break
+        }
+        let .Some(left) = execution.expire(grace_ns) else { break }
         execution.wait_room(wait_interval(left))
     }
     result
@@ -54,16 +59,29 @@ priv fn await_room(execution: heme.Execution, waiting: heme.Incoming, grace_ns: 
     execution.wait_room(std.num.min(left, FULL_CHECK_NS))
 }
 
-priv fn pump(execution: heme.Execution, grace_ns: u64, stall_ns: Option<u64>) needs { std.sys.Stdio, std.sys.Poll }
+priv fn scope_cancelled_error(kind: std.sys.IoKind) -> bool {
+    kind is .Other { code } && code == std.os.ECANCELED && std.tasks.scope_cancelled()
+}
+
+priv fn pump(execution: heme.Execution, grace_ns: u64, stall_ns: Option<u64>) needs { Transport }
     fails { std.sys.IoError, heme.FrameError } {
-    let poller = std.sys.Poll.open()?
-    defer { let _ = try std.sys.Poll.close(mut poller) }
-    let watched = watch(mut poller, 0, .Readable)?
     let intake = heme.Intake.new()
-    let events: Vec<std.sys.PollEvent> = []
     while execution.accepts_input() && !std.tasks.scope_cancelled() {
-        if watched && std.sys.Poll.wait(mut poller, mut events, idle_interval(execution.expire(grace_ns)))? == 0 { continue }
-        if !intake.read_stdin()? {
+        let ready = try {
+            Transport.wait_read(idle_interval(execution.expire(grace_ns)))?
+        } catch {
+            std.sys.IoError { kind, .. } if scope_cancelled_error(kind) => return,
+            _ => ?,
+        }
+        if ready is .Timeout { continue }
+        let received = try {
+            intake.read_with { mut into => try Transport.read(mut into) }?
+        } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => continue,
+            std.sys.IoError { kind, .. } if scope_cancelled_error(kind) => return,
+            _ => ?,
+        }
+        if !received {
             intake.finish()?
             return
         }
@@ -73,9 +91,13 @@ priv fn pump(execution: heme.Execution, grace_ns: u64, stall_ns: Option<u64>) ne
                 // The queue is full. Stop reading, but notice a peer that
                 // left and keep enforcing the time limit.
                 if std.tasks.scope_cancelled() { return }
-                if watched && std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0 && events[0].hangup {
-                    execution.peer_departed()
+                let probe = try {
+                    Transport.wait_read(.Some(0))?
+                } catch {
+                    std.sys.IoError { kind, .. } if scope_cancelled_error(kind) => return,
+                    _ => ?,
                 }
+                if probe is .Hangup { execution.peer_departed() }
                 await_room(execution, waiting, grace_ns, stall_ns)
                 pending = execution.offer(move waiting)
             }

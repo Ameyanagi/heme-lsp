@@ -106,6 +106,8 @@ The [pull diagnostics model](pull-verification.md) checks document and workspace
 
 The [input stall model](input-stall-verification.md) checks a full input queue while a reader holds one message. Its clock pauses during output backpressure. The replay checks which callback is signalled and what happens to earlier edits and late replies when a cancellation or shutdown arrives.
 
+The [duplex stream model](../verification/duplex_tests.blood) replays both directions of an in-process [transport](transports.md) with a two-byte limit. Its 38 states and 228 transitions cover partial writes, backpressure, closure, draining and reverse traffic. The negative control discards an unread byte on writer close. Blood finds the two-event witness `WriteOne` then `CloseWriter`. Separate threaded tests exercise blocked waiters, socket readiness and cancellation.
+
 The [timer and progress model](timer-reuse-verification.md) checks what the service does when a full pool holds a read and a progress token is reused. Its negative controls reproduce a missed wake and the stale cancellation that blocked a second timeout.
 
 The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks the actual queue with a controlled clock. Two requests share a queue of two replies. The first expires at tick two and the second can wait indefinitely. A reply that enters before the deadline wins even if the service runs late. The graph has 608 states and 1,792 transitions. A separate liveness proof requires both the clock and service to keep advancing. Removing either assumption produces a counterexample.

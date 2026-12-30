@@ -1,0 +1,467 @@
+namespace heme_concurrent
+
+priv const INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+priv const INIT_ZERO: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{}}}"#
+priv const EXIT: str = r#"{"jsonrpc":"2.0","method":"exit"}"#
+priv const INIT_ONE: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{}}}"#
+priv const OPEN_WAIT: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:w","languageId":"x","version":1,"text":"wait"}}}"#
+priv const WAIT_HOVER: str = r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:w"},"position":{"line":0,"character":0}}}"#
+priv const OPEN_LARGE: str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:big","languageId":"x","version":1,"text":"large"}}}"#
+priv const SHUTDOWN_THREE: str = r#"{"jsonrpc":"2.0","id":3,"method":"shutdown"}"#
+priv const LARGE_HOVER: str = r#"{"jsonrpc":"2.0","id":1,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:big"},"position":{"line":0,"character":0}}}"#
+priv const SHUTDOWN_TWO: str = r#"{"jsonrpc":"2.0","id":2,"method":"shutdown"}"#
+priv const UNICODE_HOVER: str = r#"{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:u"},"position":{"line":0,"character":0}}}"#
+priv const LARGE_HOVER_TEMPLATE: str = r#"{"jsonrpc":"2.0","id":ID,"method":"textDocument/hover","params":{"textDocument":{"uri":"untitled:big"},"position":{"line":0,"character":0}}}"#
+
+@derive(Copy)
+priv struct EchoState { cancelled: u64 = 0 }
+
+priv fn echo_hover(mut state: EchoState, ctx: heme.Context, _at: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    let text = ctx.document.text()
+    if text == "wait" {
+        let pause = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move pause)
+        while !ctx.is_cancelled() { let _ = pause.wait_timeout(MS) }
+        state.cancelled += 1
+    } else if text == "large" {
+        return .Value(heme.Hover { text: "z".repeat(131072) })
+    }
+    .Value(heme.Hover { text: "$text ${state.cancelled}" })
+}
+
+priv fn echo_server() -> heme.Server<EchoState> {
+    heme.Server.new(move EchoState {}, move heme.Handlers<EchoState> { hover: .Some(echo_hover) })
+}
+
+priv enum TestServeError {
+    Io { error: std.sys.IoError }
+    Frame { error: heme.FrameError }
+    Protocol { error: heme.ProtocolError }
+    Reads { error: heme.ReadsError }
+}
+
+priv fn try_serve<S: std.Storable>(mut server: heme.Server<S>, options: Options) -> std.Result<u8, TestServeError>
+    needs { Transport, std.tasks.Tasks } {
+    try {
+        .Ok(serve_transport(mut server, options)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path })),
+        heme.FrameError.BadHeader => .Err(.Frame(.BadHeader)),
+        heme.FrameError.TooLarge => .Err(.Frame(.TooLarge)),
+        heme.FrameError.Truncated => .Err(.Frame(.Truncated)),
+        heme.FrameError.UnsupportedCharset => .Err(.Frame(.UnsupportedCharset)),
+        heme.ProtocolError.InvalidOutput => .Err(.Protocol(.InvalidOutput)),
+    }
+}
+
+priv fn try_serve_reads<S: std.Storable>(mut server: heme.Server<S>, reads: fn() -> heme.Reads,
+    options: ParallelOptions, register: bool) -> std.Result<u8, TestServeError>
+    needs { Transport, std.tasks.Tasks } {
+    try {
+        let code = if register {
+            serve_transport_parallel(mut server, reads, options)?
+        } else {
+            serve_transport_registered(mut server, reads, options)?
+        }
+        .Ok(code)
+    } catch {
+        heme.ReadsError.Empty => .Err(.Reads(.Empty)),
+        heme.ReadsError.Duplicate { method } => .Err(.Reads(.Duplicate(method))),
+        heme.ReadsError.AlreadyRegistered => .Err(.Reads(.AlreadyRegistered)),
+        heme.ReadsError.Started => .Err(.Reads(.Started)),
+        std.sys.IoError { kind, path } => .Err(.Io(std.sys.IoError { kind, path })),
+        heme.FrameError.BadHeader => .Err(.Frame(.BadHeader)),
+        heme.FrameError.TooLarge => .Err(.Frame(.TooLarge)),
+        heme.FrameError.Truncated => .Err(.Frame(.Truncated)),
+        heme.FrameError.UnsupportedCharset => .Err(.Frame(.UnsupportedCharset)),
+        heme.ProtocolError.InvalidOutput => .Err(.Protocol(.InvalidOutput)),
+    }
+}
+
+priv fn read_one_frame(mut buf: std.bytes.Bytes, read_more: |mut std.bytes.Bytes| -> bool fails E)
+    -> Option<str> fails E {
+    loop {
+        let size = buf.len()
+        let end = std.bytes.find(buf, 0, size, "\r\n\r\n")
+        if end < size {
+            let header = buf.to_str_range(0, end) ?? ""
+            let prefix = "Content-Length: "
+            if header.starts_with(prefix) {
+                let len = std.num.parse_u64(header[prefix.len()..].trim()) ?? 0u64
+                if size - end - 4 >= len {
+                    let body = buf.to_str_range(end + 4, end + 4 + len) ?? ""
+                    buf.consume(end + 4 + len)
+                    return .Some(body)
+                }
+            }
+        }
+        if !read_more(mut buf)? { return .None }
+    }
+}
+
+priv fn duplex_recv_frame(end: Duplex, mut buf: std.bytes.Bytes, timeout_ns: u64)
+    -> Option<str> fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    read_one_frame(mut buf) { mut into =>
+        loop {
+            let waited = std.perf.now_ns() - start
+            if waited >= timeout_ns { return false }
+            if end.wait_read(.Some(timeout_ns - waited)) is .Timeout { return false }
+            let got = try { end.read(mut into)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => continue,
+                _ => ?,
+            }
+            return got > 0
+        }
+    }?
+}
+
+test "Intake.read_with appends to a partial frame and verifies the reader count" {
+    let intake = heme.Intake.new()
+    let full = heme.frame(SHUTDOWN_TWO)
+    let cut = 12u64
+    intake.push(full.view_range(0, cut))
+    assert intake.next()?.is_none()
+    assert intake.read_with { mut into =>
+        let pending = into.len()
+        into.push_bytes(full.view_range(cut, full.len()))
+        .Ok(full.len() - pending)
+    }?
+    assert intake.next()?.is_some()
+    assert intake.next()?.is_none()
+    assert !intake.read_with { mut _into => .Ok(0) }?
+    intake.finish()?
+    assert (try intake.read_with { mut _into => .Ok(1) }) is .Err(std.sys.IoError { kind: .Invalid, .. })
+    let failed = try intake.read_with { mut into =>
+        into.push_byte('x')
+        .Err(std.sys.io(.WouldBlock, "partial"))
+    }
+    assert failed is .Err(std.sys.IoError { kind: .Invalid, .. })
+    let other = heme.Intake.new()
+    other.push(b"Content")
+    let lost = try other.read_with { mut into =>
+        into.clear()
+        .Ok(0)
+    }
+    assert lost is .Err(std.sys.IoError { kind: .Invalid, .. })
+}
+
+priv struct ChoppedState {
+    read_calls: u64 = 0
+    write_calls: u64 = 0
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+}
+
+priv layer ChoppedDuplex(end: Duplex, max_read: u64, max_write: u64): Transport {
+    let st: std.sync.Mutex<ChoppedState> = std.sync.Mutex.new(ChoppedState {})
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError } {
+        let has_buffered = st.with { mut s => s.at < s.pending.len() }
+        if has_buffered { return .Ready }
+        end.wait_read(timeout_ns)
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let inject_wb = st.with { mut s =>
+            s.read_calls += 1
+            s.read_calls % 5 == 0
+        }
+        if inject_wb { fail std.sys.io(.WouldBlock, "chopped") }
+        let need_more = st.with { mut s => s.at >= s.pending.len() }
+        if need_more {
+            let fresh = std.bytes.Bytes.new()
+            let got = end.read(mut fresh)?
+            if got == 0 { return 0 }
+            st.with { mut s =>
+                s.pending = move fresh
+                s.at = 0
+            }
+        }
+        st.with { mut s =>
+            let take = std.num.min(max_read, s.pending.len() - s.at)
+            into.push_bytes(s.pending.view_range(s.at, s.at + take))
+            s.at += take
+            take
+        }
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        end.wait_write(timeout_ns)
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let inject_wb = st.with { mut s =>
+            s.write_calls += 1
+            s.write_calls % 7 == 0
+        }
+        if inject_wb { fail std.sys.io(.WouldBlock, "chopped") }
+        let size = std.num.min(max_write, bytes.len())
+        end.write(bytes[..size])?
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "custom transport handles fragmented utf-8 reads, tiny partial writes, and WouldBlock" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let (code, replies) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(INIT_ONE))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:u","languageId":"x","version":1,"text":"水🔬ok"}}}"#))?
+                client_end.write_all(heme.frame(UNICODE_HOVER))?
+                client_end.write_all(heme.frame(SHUTDOWN_THREE))?
+                // Trailing invalid bytes after exit in the same stream must be ignored.
+                let tail = std.bytes.Bytes.new()
+                tail.push_bytes(heme.frame(EXIT))
+                tail.push_str("Content-Length: bad\r\n\r\n")
+                client_end.write_all(tail)?
+                let out: Vec<str> = []
+                for _ in 0..3 {
+                    let .Some(msg) = duplex_recv_frame(client_end, mut buf, 4000 * MS)? else { fail std.sys.io(.TimedOut, "chopped") }
+                    out.push(move msg)
+                }
+                out
+            }
+            let status = provide { ChoppedDuplex(server_end, 2, 3) } {
+                try_serve(mut server, Options { grace_ms: 150, stall_ms: 2000 })
+            }
+            let got = peer.join()
+            (status, got)
+        }
+        assert code is .Ok(0)
+        let out = replies?
+        assert out.len() == 3
+        assert std.json.Cursor.new(out[1]).field("result")?.field("contents")?.field("value")?.as_str()? == "水🔬ok 0"
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a malformed frame cancels a waiting callback after the grace period" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let (status, reply) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(INIT_ZERO))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                client_end.write_all(heme.frame(OPEN_WAIT))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                client_end.write_all(heme.frame(WAIT_HOVER))?
+                client_end.write_all(b"Content-Length: nope\r\n\r\n")?
+                duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+            }
+            let res = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, Options { grace_ms: 80, stall_ms: 2000 })
+            }
+            let got = peer.join()
+            (res, got)
+        }
+        assert status is .Err(.Frame(.BadHeader))
+        let .Some(cancel_msg) = reply? else { assert false; return }
+        assert std.json.Cursor.new(cancel_msg).field("error")?.field("code")?.as_i64()? == -32800
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a partial frame at duplex EOF reports Truncated" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let status = scope {
+            let peer = fork {
+                client_end.write_all(b"Content-Length: 50\r\n\r\n{\"jsonrpc\":")?
+                client_end.close_write()
+            }
+            let res = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, Options { grace_ms: 80, stall_ms: 2000 })
+            }
+            let _ = peer.join()
+            res
+        }
+        assert status is .Err(.Frame(.Truncated))
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "the runner sends a parse error before rejecting an unsupported charset" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let (status, reply) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                let body = INIT_ONE
+                let raw = std.bytes.Bytes.new()
+                raw.push_str("Content-Length: ")
+                raw.push_u64(body.len())
+                raw.push_str("\r\nContent-Type: application/vscode-jsonrpc; charset=latin1\r\n\r\n")
+                raw.push_str(body)
+                client_end.write_all(raw)?
+                duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+            }
+            let res = provide { Transport.Duplex(server_end) } {
+                try_serve(mut server, Options { grace_ms: 80, stall_ms: 2000 })
+            }
+            let got = peer.join()
+            (res, got)
+        }
+        assert status is .Err(.Frame(.UnsupportedCharset))
+        let .Some(parse_err) = reply? else { assert false; return }
+        assert std.json.Cursor.new(parse_err).field("error")?.field("code")?.as_i64()? == -32700
+    }
+}
+
+@derive(Copy)
+priv enum FaultMode {
+    ReadIoError,
+    WriteZero,
+    WriteOverflow,
+    ReadMismatch,
+    WriteNeverReady,
+    CancelErrorOnStop,
+}
+
+@derive(Copy)
+priv struct FaultState {
+    read_step: u64 = 0
+}
+
+priv layer FaultTransport(end: Duplex, mode: FaultMode): Transport {
+    let st: std.sync.Mutex<FaultState> = std.sync.Mutex.new(FaultState {})
+    fn wait_read(timeout_ns: Option<u64>) -> ReadReady fails { std.sys.IoError } {
+        if mode is .CancelErrorOnStop {
+            let ready = end.wait_read(timeout_ns)
+            if ready is .Timeout && std.tasks.scope_cancelled() {
+                fail std.sys.io_of(std.os.ECANCELED, "cancelled")
+            }
+            return ready
+        }
+        end.wait_read(timeout_ns)
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        match mode {
+            .ReadIoError => {
+                let fail_now = st.with { mut s => { s.read_step += 1; s.read_step >= 2 } }
+                if fail_now { fail std.sys.io(.Invalid, "injected-read") }
+                end.read(mut into)?
+            },
+            .ReadMismatch => {
+                let got = end.read(mut into)?
+                if got > 0 { got + 1 } else { 0 }
+            },
+            _ => end.read(mut into)?,
+        }
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        if mode is .WriteNeverReady {
+            return false
+        }
+        end.wait_write(timeout_ns)
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        match mode {
+            .WriteZero => 0,
+            .WriteOverflow => bytes.len() + 1,
+            _ => end.write(bytes)?,
+        }
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "an input error cancels a waiting callback and reaches the host" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let (status, reply) = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                let first = std.bytes.Bytes.new()
+                first.push_bytes(heme.frame(INIT_ZERO))
+                first.push_bytes(heme.frame(INITIALIZED))
+                first.push_bytes(heme.frame(OPEN_WAIT))
+                first.push_bytes(heme.frame(WAIT_HOVER))
+                client_end.write_all(first)?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                // Trigger second read, which injects IoError.Invalid.
+                client_end.write_all(b"x")?
+                duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+            }
+            let res = provide { FaultTransport(server_end, .ReadIoError) } {
+                try_serve(mut server, Options { grace_ms: 80, stall_ms: 2000 })
+            }
+            let got = peer.join()
+            (res, got)
+        }
+        assert status is .Err(.Io(std.sys.IoError { kind: .Invalid, .. }))
+        let .Some(cancelled) = reply? else { assert false; return }
+        assert std.json.Cursor.new(cancelled).field("error")?.field("code")?.as_i64()? == -32800
+    }
+}
+
+priv fn serve_fault(mode: FaultMode) -> std.Result<u8, TestServeError>
+    needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    let (stream, peer) = Duplex.pair(4096)
+    defer Duplex.close(move stream)
+    defer Duplex.close(move peer)
+    peer.write_all(heme.frame(INIT_ZERO))?
+    let server = echo_server()
+    provide { FaultTransport(stream, mode) } {
+        try_serve(mut server, Options { stall_ms: 0 })
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "transport rejects inconsistent byte counts and respects zero stall" {
+    provide { std.tasks.PoolTasks } {
+        assert serve_fault(.WriteZero)? is .Err(.Io(std.sys.IoError { kind: .BrokenPipe, .. }))
+        assert serve_fault(.WriteOverflow)? is .Err(.Io(std.sys.IoError { kind: .Invalid, .. }))
+        assert serve_fault(.ReadMismatch)? is .Err(.Io(std.sys.IoError { kind: .Invalid, .. }))
+        assert serve_fault(.WriteNeverReady)? is .Err(.Io(std.sys.IoError { kind: .TimedOut, .. }))
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 15000)
+test "a cancelled read wait after exit preserves the clean status" {
+    provide { std.tasks.PoolTasks } {
+        let (server_end, client_end) = Duplex.pair(4096)
+        defer Duplex.close(move server_end)
+        defer Duplex.close(move client_end)
+        let server = echo_server()
+        let status = scope {
+            let peer = fork {
+                let buf = std.bytes.Bytes.new()
+                client_end.write_all(heme.frame(INIT_ZERO))?
+                client_end.write_all(heme.frame(INITIALIZED))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                client_end.write_all(heme.frame(r#"{"jsonrpc":"2.0","id":1,"method":"shutdown"}"#))?
+                let _ = duplex_recv_frame(client_end, mut buf, 3000 * MS)?
+                client_end.write_all(heme.frame(EXIT))?
+            }
+            let res = provide { FaultTransport(server_end, .CancelErrorOnStop) } {
+                try_serve(mut server, Options { grace_ms: 80, stall_ms: 2000 })
+            }
+            let _ = peer.join()
+            res
+        }
+        assert status is .Ok(0)
+    }
+}
