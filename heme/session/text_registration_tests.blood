@@ -1,0 +1,150 @@
+namespace heme
+
+// Check the advertised method set independently of the parser's lookup
+// table. Include flags which govern several methods or use a different name.
+priv const GRANT_KEYS: [str; 32] = [
+    "hover", "completion", "signatureHelp", "declaration", "definition", "references", "documentHighlight",
+    "documentSymbol", "codeAction", "codeLens", "documentLink", "formatting", "rangeFormatting",
+    "onTypeFormatting", "rename", "foldingRange", "selectionRange", "linkedEditingRange", "moniker",
+    "typeDefinition", "implementation", "semanticTokens", "inlineValue", "inlayHint", "diagnostic",
+    "inlineCompletion", "synchronization", "callHierarchy", "typeHierarchy", "colorProvider",
+    "rangesFormatting", "unknownEditorExtension",
+]
+
+@derive(Copy, Eq, Show)
+priv enum GrantForm { All, Basic, Decline, Null, Number, Duplicate }
+
+@derive(Copy, Show)
+priv struct Grant { key: u64, form: GrantForm, escaped: bool }
+
+@derive(Show)
+priv struct GrantTrial { fields: Vec<Grant>, duplicate_group: bool = false }
+
+priv fn draw_grants(mut t: std.Tape) -> GrantTrial from {} {
+    let trial = GrantTrial { fields: [], duplicate_group: t.pick(12) == 0 }
+    for _ in 0..(1 + t.pick(12)) {
+        let form = [GrantForm.All, .All, .All, .Basic, .Basic, .Decline, .Null, .Number, .Duplicate][t.pick(9)]
+        trial.fields.push(Grant { key: t.pick(GRANT_KEYS.len()), form, escaped: t.pick(2) == 0 })
+    }
+    trial
+}
+
+priv fn grant_caps(trial: GrantTrial) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    out.push_str(r#"{"textDocument":{"#)
+    for i in 0..trial.fields.len() {
+        if i != 0 { out.push_byte(',') }
+        let field = trial.fields[i]
+        let name = GRANT_KEYS[field.key].clone()
+        out.push_byte('"')
+        if field.escaped {
+            out.push_str(name.replace("e", "\\u0065").replace("i", "\\u0069"))
+        } else { out.push_str(name) }
+        out.push_str(r#"": "#)
+        let object = match field.form {
+            .All => r#"{"dynamicRegistration":true,"didSave":true,"willSave":true,"willSaveWaitUntil":true,"rangesSupport":true}"#,
+            .Basic => r#"{"dynamicRegistration":true,"rangesSupport":null,"willSave":1,"didSave":true,"didSave":true}"#,
+            .Decline => r#"{"dynamicRegistration":false}"#,
+            .Null => "null",
+            .Number => r#"{"dynamicRegistration":1}"#,
+            .Duplicate => r#"{"dynamicRegistration":true,"dynamic\u0052egistration":true}"#,
+        }
+        if field.escaped { out.push_str(object.replace("Registration", "\\u0052egistration")) }
+        else { out.push_str(object) }
+    }
+    if trial.duplicate_group { out.push_str(r#"},"text\u0044ocument":null}"#) }
+    else { out.push_str("}}") }
+    out.into_str_lossy()
+}
+
+priv fn negotiated_grants(trial: GrantTrial) -> Vec<str> from {} {
+    let client = Client {}
+    configure_client(mut client, Settings { capabilities: grant_caps(trial) })
+    let methods = client.dynamic.items()
+    methods.sort()
+    methods
+}
+
+@derive(Copy, Show)
+priv enum GrantFault { None, FirstWins, IgnoreGroup, LoseColor, AlwaysSave, ExtraRange, AcceptNumber }
+
+priv fn expected_grants(trial: GrantTrial, fault: GrantFault) -> Vec<str> from {} {
+    let methods: Vec<str> = []
+    if trial.duplicate_group && !(fault is .IgnoreGroup) { return methods }
+    for i in 0..trial.fields.len() {
+        let field = trial.fields[i]
+        let unique = true
+        for j in 0..trial.fields.len() {
+            if j != i && trial.fields[j].key == field.key && (j < i || !(fault is .FirstWins)) { unique = false }
+        }
+        if !unique { continue }
+        let all = field.form is .All
+        if !all && !(field.form is .Basic) && !(fault is .AcceptNumber && field.form is .Number) { continue }
+        let key: view str = GRANT_KEYS[field.key]
+        match key {
+            "unknownEditorExtension" | "rangesFormatting" => (),
+            "callHierarchy" => methods.push("textDocument/prepareCallHierarchy"),
+            "typeHierarchy" => methods.push("textDocument/prepareTypeHierarchy"),
+            "colorProvider" => {
+                methods.push("textDocument/documentColor")
+                if !(fault is .LoseColor) { methods.push("textDocument/colorPresentation") }
+            },
+            "synchronization" => {
+                for suffix in ["didOpen", "didClose", "didChange"] { methods.push("textDocument/$suffix") }
+                if all || fault is .AlwaysSave {
+                    for suffix in ["didSave", "willSave", "willSaveWaitUntil"] { methods.push("textDocument/$suffix") }
+                }
+            },
+            "rangeFormatting" => {
+                methods.push("textDocument/rangeFormatting")
+                if all || fault is .ExtraRange { methods.push("textDocument/rangesFormatting") }
+            },
+            _ => methods.push("textDocument/$key"),
+        }
+    }
+    methods.sort()
+    methods
+}
+
+test "text registrations recognize escaped names and reject repeated options independently" {
+    let trial = GrantTrial { fields: [] }
+    for key in 0..GRANT_KEYS.len() { trial.fields.push(Grant { key, escaped: true, form: .All }) }
+    let s = editor_server(grant_caps(trial))?
+    let wanted = expected_grants(trial, .None)
+    assert s.client.dynamic.len() == wanted.len() && wanted.len() == 37
+    for method in wanted { assert s.client.supports_registration(method) }
+    for key in [1u64, 12, 26, 29] {
+        trial.fields.push(Grant { key, escaped: false, form: .Null })
+        trial.fields.push(Grant { key, escaped: true, form: .All })
+    }
+    assert negotiated_grants(trial) == expected_grants(trial, .None)
+}
+
+@tag("native")
+test "text registration permissions agree with a method list across independent capability combinations" {
+    let opts = verify.TrialOptions { name: "text-registration-permissions", trials: 512, seed: 574 }
+    let result = verify.check_compare<GrantTrial, Vec<str>>(opts, draw_grants, negotiated_grants,
+        { trial: GrantTrial => expected_grants(trial, .None) })
+    result.assert_ok()
+    assert result is .Sampled { accepted: 512, rejected: 0, masked: 0 }
+    let controls: Vec<verify.BreakVerdict> = []
+    for fault in [GrantFault.FirstWins, .IgnoreGroup, .LoseColor, .AlwaysSave, .ExtraRange, .AcceptNumber] {
+        let broken = verify.check_compare<GrantTrial, Vec<str>>(opts, draw_grants, negotiated_grants,
+            { trial: GrantTrial => expected_grants(trial, fault) })
+        controls.push(verify.breaks("$fault", broken, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(controls)
+}
+
+@budget(max_steps: 2000000, max_heap_allocs: 0)
+priv fn check_registration_cost(options: str) -> bool {
+    let methods = Set.new<str>()
+    text_registrations(std.json.Cursor.new(options), mut methods)
+    methods.is_empty()
+}
+
+test "dynamic registration skips an unrelated editor payload once" {
+    let rows = r#"{"configuration":[true, false, null]},"#.repeat(256)
+    let feature = r#"{"other":[ROWS{}],"hover":{"dynamicRegistration":false}}"#.replace("ROWS", rows)
+    assert check_registration_cost(feature)
+}

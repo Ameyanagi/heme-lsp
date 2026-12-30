@@ -358,11 +358,14 @@ The [completion benchmarks](../heme/features/completion_performance_tests.blood)
 
 Use [Blood benchmarks](../verification/edits_tests.blood) for single-line workspace edits. The loop includes cloning the input edit list, validation, sorting and rendering. Each result includes allocation totals and latency statistics. CI stores the results next to the stdio latency samples. The native allocation test checks a generous bound for a fixed 4,096-edit workload, independent of runner speed.
 
+The [initialization benchmarks](../heme/session/startup_performance_tests.blood) send complete, prebuilt requests from three editor profiles. The extension case adds 64 KiB of unrelated data under `textDocument`. The `flags` cases isolate client configuration. A [separate check](../heme/session/text_registration_tests.blood) compares the registration set with a list of expected methods across 512 combinations, including escaped and repeated keys. A step budget checks that unrelated options are skipped once during registration.
+
 The [transport latency test](../runner/net/performance_tests.blood) times a 1 MiB hover on socketpairs, a Unix-domain socket and TCP loopback. It is a test because `blood bench` does not time functions that need host services.
 
 ```sh
 blood bench --frozen --json -k bench_columns_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_snapshot_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_initialize_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_dispatch_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_semantic_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_list_ --samples 7 --warmup-ms 50 --min-ms 50
