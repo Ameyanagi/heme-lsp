@@ -1,0 +1,493 @@
+namespace heme_concurrent
+
+// Real threads and the real clock. Threads that belong to the host post while
+// the editor is silent, busy or leaving, and only what the editor received
+// counts. Assertions use order, counts and lower bounds, never an upper bound
+// that a busy machine could miss.
+@derive(Copy, std.Json, Eq, Show)
+priv struct Nth {
+    from: u64
+    n: u64
+    // The version of the document when the event ran.
+    version: i32 = -1
+}
+
+@derive(Copy, std.Json, Eq, Show)
+priv struct Checked { version: i32, waited: bool }
+
+@derive(Copy)
+priv struct Board { heard: u64 = 0, edited_at: u64 = 0, refused: bool = false }
+
+priv const CHECK_MS: u64 = 30
+priv const LOUD_LINES: u64 = 40
+
+priv fn board_version(workspace: heme.Workspace) -> i32 {
+    if workspace.context("untitled:a") is .Some(ctx) { ctx.document.version() } else { -1 }
+}
+
+// "loud" sends more than any output limit below in one callback.
+priv fn hear(mut s: Board, workspace: heme.Workspace, event: heme.HostEvent, mut client: heme.Client) {
+    s.heard += 1
+    let nth = event.decode<Nth>() ?? Nth { from: 99, n: 99 }
+    nth.version = board_version(workspace)
+    let lines = if event.name == "loud" { LOUD_LINES } else { 1u64 }
+    for _ in 0..lines { let _ = try client.send_notification("test/heard", nth) }
+}
+
+// Now and then an analysis takes long enough for posts and reads to arrive.
+// Workers may answer such a read before the analysis returns. Complain about a
+// refused alarm only once, since nobody reads while the editor types.
+priv fn note_edit(mut s: Board, ctx: heme.Context, mut client: heme.Client) {
+    s.edited_at = std.perf.now_ns()
+    if !client.set_alarm("check", CHECK_MS) && !s.refused {
+        s.refused = true
+        client.log_message(.Error, "no alarm")
+    }
+    let _ = ctx.offer_reads()
+    if ctx.document.version() % 21 == 3 { pause_for(MS) }
+}
+
+priv fn check_board(mut s: Board, workspace: heme.Workspace, _key: str, mut client: heme.Client) {
+    let waited = std.perf.now_ns() - s.edited_at >= CHECK_MS * MS
+    let _ = try client.send_notification("test/checked", Checked { version: board_version(workspace), waited })
+}
+
+priv fn board() -> heme.Server<Board> {
+    heme.Server.new(move Board {}, move heme.Handlers<Board> {
+        host_event: .Some(hear), analyze: .Some(note_edit), alarm: .Some(check_board)
+    })
+}
+
+@derive(Copy)
+priv struct BoardIndex { heard: u64 }
+
+impl heme.ReadSnapshot<BoardIndex> for Board {
+    fn snapshot_key(s: Self, _doc: heme.Document, _w: heme.Workspace) -> Option<heme.SnapshotKey> {
+        .Some(heme.SnapshotKey { scope: 0, revision: s.heard, bytes: 8 })
+    }
+
+    fn build_snapshot(s: Self, _doc: heme.Document, _w: heme.Workspace) -> Option<BoardIndex> {
+        .Some(BoardIndex { heard: s.heard })
+    }
+
+    fn reads() -> heme.SnapshotReads<BoardIndex> {
+        heme.SnapshotReads { hover: .Some({ index, _ctx, _at => .Value(heme.Hover { text: "${index.heard}" }) }) }
+    }
+}
+
+priv const EDIT: str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:a","version":VER},"contentChanges":[{"text":"vVER"}]}}"#
+priv const STOP: str = r#"{"jsonrpc":"2.0","id":-2,"method":"shutdown"}"#
+priv const LEAVE: str = r#"{"jsonrpc":"2.0","method":"exit"}"#
+
+// What the editor received, in order.
+priv fn received<T: std.Json>(messages: Vec<str>, method: str) -> Vec<T> {
+    let out: Vec<T> = []
+    for text in messages {
+        let message = std.json.Cursor.new(text)
+        let .Ok(.Some(found)) = try message.get_field("method") else { continue }
+        if (found.as_str() ?? "") != method { continue }
+        let value: Option<T> = try { message.field("params")?.decode<T>()? }
+        if move value is .Some(item) { out.push(move item) }
+    }
+    out
+}
+
+priv fn pause_for(ns: u64) {
+    let pause = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move pause)
+    let _ = pause.wait_timeout(ns)
+}
+
+// Post until there is room. False once the session is over.
+priv fn post_waiting(execution: heme.Execution, name: str, nth: Nth) -> bool {
+    loop {
+        match try execution.post(name, nth) {
+            .Ok(_) => return true,
+            .Err(.Full) => pause_for(MS / 20),
+            .Err(_) => return false,
+        }
+    }
+}
+
+// Post only after the service has had nothing to do for a while.
+priv fn post_when_idle(execution: heme.Execution, n: u64) -> bool {
+    let quiet: u64 = 0
+    while quiet < 20 {
+        let load = execution.load()
+        quiet = if load.running || load.queued > 0 { 0 } else { quiet + 1 }
+        pause_for(MS)
+    }
+    (try execution.post("wake", Nth { from: 0, n })).is_ok()
+}
+
+// The editor says nothing after the start until it hears from the host twice.
+priv fn silent_visit(editor: Duplex) -> Vec<str> fails { std.sys.IoError } {
+    for body in [
+        r#"{"jsonrpc":"2.0","id":-1,"method":"initialize","params":{"capabilities":{}}}"#
+        r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#
+        r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:a","languageId":"x","version":5,"text":"v5"}}}"#
+    ] { editor.write_all(heme.frame(body))? }
+    let buffer = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    while received<Nth>(seen, "test/heard").len() < 2 {
+        let .Some(message) = duplex_recv_frame(editor, mut buffer, 8000 * MS)? else { return seen }
+        seen.push(move message)
+    }
+    editor.write_all(heme.frame(STOP))?
+    editor.write_all(heme.frame(LEAVE))?
+    seen
+}
+
+@derive(Copy, Eq, Show)
+priv enum Runner { Serial, Registered, Snapshot }
+
+priv fn serve_board(kind: Runner, own: heme.Execution, shared: heme.SnapshotExecution<BoardIndex>, stream: Duplex) -> Option<u8>
+    needs { std.tasks.Tasks } {
+    let server = board()
+    let ready: Option<()> = match kind {
+        .Serial => .Some(()),
+        .Registered => try server.register_reads(version_reads),
+        .Snapshot => try server.register_snapshot_reads(),
+    }
+    if ready.is_none() { return .None }
+    provide { Transport.Duplex(stream) } {
+        match kind {
+            .Serial => try serve_execution(own, mut server, .{}),
+            .Registered => try serve_execution_registered(own, mut server, version_reads, .{}),
+            .Snapshot => try serve_execution_snapshot(shared, mut server, .{}),
+        }
+    }
+}
+
+priv fn wake_twice(kind: Runner) needs { std.test.Asserts, std.tasks.Tasks } {
+    let (stream, editor) = Duplex.pair(4096)
+    defer Duplex.close(move stream)
+    defer Duplex.close(move editor)
+    let reads = heme.ReadLimits { workers: 2 }
+    let shared = heme.SnapshotExecution.new<BoardIndex>(heme.ExecutionLimits {}, reads)
+    defer heme.SnapshotExecution.close(move shared)
+    let own = if kind is .Registered { heme.Execution.with_reads(heme.ExecutionLimits {}, reads) } else { heme.Execution.new(heme.ExecutionLimits {}) }
+    defer heme.Execution.close(move own)
+    let execution: view heme.Execution = if kind is .Snapshot { shared.execution() } else { own }
+    let (code, seen, posted) = scope {
+        let peer = fork { silent_visit(editor) ?? [] }
+        let host = fork { post_when_idle(execution, 0) && post_when_idle(execution, 1) }
+        let code = serve_board(kind, own, shared, stream)
+        (code, peer.join_ok(), host.join_ok())
+    }
+    assert code == .Some(0) && posted
+    assert received<Nth>(seen, "test/heard") == [Nth { from: 0, n: 0, version: 5 }, Nth { from: 0, n: 1, version: 5 }]
+    // Whoever still holds the execution learns that the session is over.
+    assert (try execution.post("wake", Nth { from: 0, n: 2 })) is .Err(.Closed)
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "a post wakes an idle service on every runner without other input" {
+    provide { std.tasks.PoolTasks } {
+        for kind in [Runner.Serial, .Registered, .Snapshot] { wake_twice(kind) }
+    }
+}
+
+priv fn refuses_posts(execution: heme.Execution) -> bool {
+    (try execution.post("late", true)) is .Err(.Closed) && execution.load().events == 0
+}
+
+// Nobody would serve this session, so a thread of the host has to hear of it.
+@tag("native")
+test "a session that cannot start refuses every post" {
+    let (stream, editor) = Duplex.pair(16)
+    defer Duplex.close(move stream)
+    defer Duplex.close(move editor)
+    let execution = heme.Execution.with_reads(heme.ExecutionLimits {}, heme.ReadLimits { workers: 1 })
+    defer heme.Execution.close(move execution)
+    let shared = heme.SnapshotExecution.new<BoardIndex>(heme.ExecutionLimits {}, heme.ReadLimits { workers: 1 })
+    defer heme.SnapshotExecution.close(move shared)
+    let other = heme.Execution.with_reads(heme.ExecutionLimits {}, heme.ReadLimits { workers: 1 })
+    defer heme.Execution.close(move other)
+    let mixed = heme.Execution.with_reads(heme.ExecutionLimits {}, heme.ReadLimits { workers: 1 })
+    defer heme.Execution.close(move mixed)
+    // A session that starts by mistake ends at once instead of hanging.
+    editor.close_write()
+    execution.post("early", true)?
+    provide { std.tasks.PoolTasks, Transport.Duplex(stream) } {
+        let server = board()
+        let missing: Option<u8> = try serve_execution_registered(execution, mut server, version_reads, .{})
+        let unindexed: Option<u8> = try serve_execution_snapshot(shared, mut server, .{})
+        // This server is fine, but nobody would compute its reads, or only
+        // workers with other methods.
+        server.register_reads(version_reads)?
+        let idle: Option<u8> = try serve_execution(other, mut server, .{})
+        let unlike: Option<u8> = try serve_execution_registered(mixed, mut server, version_and_completion, .{})
+        assert missing.is_none() && unindexed.is_none() && idle.is_none() && unlike.is_none()
+    }
+    assert refuses_posts(execution) && refuses_posts(shared.execution())
+    assert refuses_posts(other) && refuses_posts(mixed)
+}
+
+// This thread is the editor and the host at once, so it knows the exact place
+// of every event: after its edit and before the next message.
+priv fn alternate(execution: heme.Execution, count: u64) -> bool {
+    deliver_start(execution)
+    let taken = true
+    for n in 1..count + 1 {
+        deliver(execution, EDIT.replace("VER", "$n"))
+        if !post_waiting(execution, "nth", Nth { from: 0, n }) { taken = false }
+        if n % 7 == 3 { deliver(execution, hover_request("$n")) }
+        if n % 7 == 0 {
+            deliver(execution, hover_request("$n"))
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$n"))
+        }
+    }
+    deliver(execution, STOP)
+    deliver(execution, LEAVE)
+    taken
+}
+
+// No answer to a hover may come before the event that was posted ahead of it.
+priv fn hovers_behind_events(messages: Vec<str>) -> u64 needs { std.test.Asserts } fails { std.json.Bad } {
+    let heard: u64 = 0
+    let answers: u64 = 0
+    for text in messages {
+        let message = std.json.Cursor.new(text)
+        if message.get_field("method")? is .Some(method) {
+            if method.as_str()? == "test/heard" { heard = message.field("params")?.decode<Nth>()?.n }
+            continue
+        }
+        let id = message.field("id")?.as_i64()?
+        if id % 7 != 3 { continue }
+        assert heard >= id.to_u64()
+        assert message.field("result")?.field("contents")?.field("value")?.as_str()? == "v$id"
+        answers += 1
+    }
+    answers
+}
+
+priv fn exact_places(workers: u64) needs { std.test.Asserts, std.tasks.Tasks } fails { std.json.Bad } {
+    let count: u64 = 1500
+    let limits = heme.ExecutionLimits { messages: 3, output_messages: 2 }
+    let execution = if workers == 0 { heme.Execution.new(limits) } else {
+        heme.Execution.with_reads(limits, heme.ReadLimits { workers, waiting: 1 })
+    }
+    defer heme.Execution.close(move execution)
+    let server = board()
+    if workers > 0 { assert (try server.register_reads(version_reads)).is_ok() }
+    let (code, taken, messages) = scope {
+        let output = fork { collect(execution) }
+        let input = fork { alternate(execution, count) }
+        let code = run_with_readers(execution, mut server, workers, version_reads) ?? 9u8
+        (code, input.join_ok(), output.join_ok())
+    }
+    assert code == 0 && taken
+    let heard = received<Nth>(messages, "test/heard")
+    assert heard.len() == count
+    for i in 0..count { assert heard[i] == (Nth { from: 0, n: i + 1, version: (i + 1).to_i32() }) }
+    if workers > 0 { assert hovers_behind_events(messages)? == 214 }
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "every event keeps its exact place among edits and hovers" {
+    provide { std.tasks.PoolTasks } {
+        exact_places(0)?
+        exact_places(2)?
+    }
+}
+
+// Returns how many posts were accepted before the session was over.
+priv fn post_many(execution: heme.Execution, from: u64, count: u64, done: std.sync.Atomic<u64>) -> u64 {
+    let taken: u64 = 0
+    while taken < count && post_waiting(execution, "nth", Nth { from, n: taken }) { taken += 1 }
+    let _ = done.fetch_add(1, .AcqRel)
+    taken
+}
+
+// Each poster's events that the editor heard about, checked against its order.
+priv fn heard_from(heard: Vec<Nth>, from: u64) -> u64 needs { std.test.Asserts } {
+    let next: u64 = 0
+    for nth in heard {
+        if nth.from != from { continue }
+        assert nth.n == next
+        next += 1
+    }
+    next
+}
+
+// Edit, ask and cancel, then leave once this many posters are done.
+priv fn edit_beside(execution: heme.Execution, count: u64, posters: u64, done: std.sync.Atomic<u64>) {
+    deliver_start(execution)
+    for n in 1..count + 1 {
+        deliver(execution, EDIT.replace("VER", "$n"))
+        deliver(execution, hover_request("$n"))
+        if n % 2 == 0 {
+            deliver(execution, r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":ID}}"#.replace("ID", "$n"))
+        }
+    }
+    while done.load(.Acquire) < posters { pause_for(MS) }
+    deliver(execution, STOP)
+    deliver(execution, LEAVE)
+}
+
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "three posters race with edits and cancellations and lose nothing" {
+    let count: u64 = 800
+    provide { std.tasks.PoolTasks } {
+        let limits = heme.ExecutionLimits { messages: 4, output_messages: 3 }
+        let execution = heme.Execution.with_reads(limits, heme.ReadLimits { workers: 2, waiting: 1 })
+        defer heme.Execution.close(move execution)
+        let server = board()
+        server.register_reads(version_reads)?
+        let done = std.sync.Atomic.new(0u64)
+        let (code, taken, messages) = scope {
+            let output = fork { collect(execution) }
+            let input = fork { edit_beside(execution, count, 3, done) }
+            let first = fork { post_many(execution, 0, count, done) }
+            let second = fork { post_many(execution, 1, count, done) }
+            let third = fork { post_many(execution, 2, count, done) }
+            let code = run_with_readers(execution, mut server, 2, version_reads) ?? 9u8
+            input.join_ok()
+            (code, first.join_ok() + second.join_ok() + third.join_ok(), output.join_ok())
+        }
+        assert code == 0 && taken == 3 * count
+        let heard = received<Nth>(messages, "test/heard")
+        assert heard.len() == 3 * count
+        for from in 0..3 { assert heard_from(heard, from) == count }
+        let version = -1i32
+        for nth in heard { assert nth.version >= version; version = nth.version }
+        assert execution.load().events == 0
+    }
+}
+
+// The editor stops while everybody posts as fast as possible. Each poster has
+// to find out, and what the service heard is what was accepted first.
+@tag("native", "threads")
+@timeout(ms: 60000)
+test "a shutdown in the middle of posting ends every poster and drops only the last events" {
+    provide { std.tasks.PoolTasks } {
+        for round in 0..40u64 {
+            let limits = heme.ExecutionLimits { messages: 4, output_messages: 3 }
+            let execution = heme.Execution.new(limits)
+            defer heme.Execution.close(move execution)
+            let server = board()
+            let done = std.sync.Atomic.new(0u64)
+            let (code, first, second, messages) = scope {
+                let output = fork { collect(execution) }
+                // Zero posters are awaited, so the shutdown comes at any moment.
+                let input = fork { edit_beside(execution, round, 0, done) }
+                let one = fork { post_many(execution, 0, std.u64.MAX, done) }
+                let two = fork { post_many(execution, 1, std.u64.MAX, done) }
+                let code = execution.run(mut server) ?? 9u8
+                input.join_ok()
+                (code, one.join_ok(), two.join_ok(), output.join_ok())
+            }
+            assert code == 0 && execution.load().events == 0
+            let heard = received<Nth>(messages, "test/heard")
+            // At most a full list was waiting when shutdown was answered.
+            let ran = heard_from(heard, 0) + heard_from(heard, 1)
+            assert ran == heard.len() && ran <= first + second && first + second - ran <= heme.MAX_HOST_EVENTS
+        }
+    }
+}
+
+// Type quickly, then only wait. Hovers go on, each after the previous reply, so
+// there is always other work and never an edit. If the check never comes, give
+// up before the test runs out of time.
+priv fn type_and_wait(execution: heme.Execution, edits: u64) -> Vec<str> {
+    deliver_start(execution)
+    for n in 1..edits + 1 {
+        deliver(execution, EDIT.replace("VER", "$n"))
+        pause_for(MS)
+    }
+    let seen: Vec<str> = []
+    let asked: u64 = 0
+    let typed = std.perf.now_ns()
+    while std.perf.now_ns() - typed < 8000 * MS {
+        let checks = received<Checked>(seen, "test/checked")
+        if !checks.is_empty() && checks[checks.len() - 1].version.to_u64() == edits { break }
+        asked += 1
+        deliver(execution, hover_request("$asked"))
+        let .Some(batch) = execution.next_output() else { break }
+        for bytes in batch { seen.push(bytes.to_str() ?? "") }
+    }
+    deliver(execution, STOP)
+    deliver(execution, LEAVE)
+    for text in collect(execution) { seen.push(text.clone()) }
+    seen
+}
+
+priv fn debounce(workers: u64) needs { std.test.Asserts, std.tasks.Tasks } {
+    let limits = heme.ExecutionLimits { messages: 4, output_messages: 4 }
+    let execution = if workers == 0 { heme.Execution.new(limits) } else {
+        heme.Execution.with_reads(limits, heme.ReadLimits { workers, waiting: 1 })
+    }
+    defer heme.Execution.close(move execution)
+    let server = board()
+    if workers > 0 { assert (try server.register_reads(version_reads)).is_ok() }
+    let (code, seen) = scope {
+        let editor = fork { type_and_wait(execution, 25) }
+        let code = run_with_readers(execution, mut server, workers, version_reads) ?? 9u8
+        (code, editor.join_ok())
+    }
+    assert code == 0 && received<heme.JsonValue>(seen, "window/logMessage").is_empty()
+    let checks = received<Checked>(seen, "test/checked")
+    // A slow machine can pause between two edits for long enough to check one.
+    assert !checks.is_empty() && checks.len() <= 26 && checks[checks.len() - 1].version == 25
+    let latest = -1i32
+    for check in checks { assert check.waited && check.version > latest; latest = check.version }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "a check waits for a pause in typing but not for a pause in requests" {
+    provide { std.tasks.PoolTasks } {
+        debounce(0)
+        debounce(2)
+    }
+}
+
+// Nobody reads the output at first, so the loud event is stuck in its callback.
+// The host still gets an answer at once.
+priv fn post_beside_stuck(execution: heme.Execution, abort: bool) -> (u64, Vec<str>) {
+    deliver_start(execution)
+    let _ = post_waiting(execution, "loud", Nth { from: 1, n: 0 })
+    while execution.load().events > 0 { pause_for(MS / 20) }
+    let taken: u64 = 0
+    while (try execution.post("nth", Nth { from: 0, n: taken })).is_ok() { taken += 1 }
+    if abort { execution.abort() } else {
+        deliver(execution, EDIT.replace("VER", "1"))
+        deliver(execution, STOP)
+        deliver(execution, LEAVE)
+    }
+    (taken, collect(execution))
+}
+
+priv fn stuck_writer(abort: bool) needs { std.test.Asserts, std.tasks.Tasks } {
+    let execution = heme.Execution.new(heme.ExecutionLimits { output_messages: 2 })
+    defer heme.Execution.close(move execution)
+    let server = board()
+    let (code, taken, seen) = scope {
+        let host = fork { post_beside_stuck(execution, abort) }
+        let code = execution.run(mut server) ?? 9u8
+        let (taken, seen) = host.join_ok()
+        (code, taken, seen)
+    }
+    assert refuses_posts(execution) && taken == heme.MAX_HOST_EVENTS
+    if abort { assert code == 1 && seen.is_empty(); return }
+    let heard = received<Nth>(seen, "test/heard")
+    assert code == 0 && heard.len() == LOUD_LINES + taken
+    // Posted before the edit, so they all still see the first version.
+    for i in 0..heard.len() {
+        let nth = if i < LOUD_LINES { Nth { from: 1, n: 0, version: 0 } } else { Nth { from: 0, n: i - LOUD_LINES, version: 0 } }
+        assert heard[i] == nth
+    }
+}
+
+@tag("native", "threads")
+@timeout(ms: 20000)
+test "posts never wait for a writer that is stuck" {
+    provide { std.tasks.PoolTasks } {
+        stuck_writer(false)
+        stuck_writer(true)
+    }
+}
