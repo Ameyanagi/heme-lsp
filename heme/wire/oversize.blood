@@ -7,7 +7,18 @@ namespace heme
 priv const MAX_DRAIN: u64 = 268435456
 priv const SUMMARY_LIMIT: u64 = 65536
 priv const SUMMARY_STRING: u64 = 4096
+// Leave the rest of the summary for routing fields that follow the cells.
+priv const SUMMARY_CELLS: u64 = 32768
 priv const SIZE_WARNING: str = "Heme skipped a message larger than 16 MiB. Reduce the document size and reopen it."
+
+// The place of an open container, for the few that can name a document. The
+// members of Root and of an item keep their scalars. Other members of the
+// remaining objects matter only as containers.
+@derive(Copy, Eq)
+priv enum Place {
+    Other, Root, Params, Text, Book, Descriptors, Descriptor, Documents, Item
+    Change, Cells, Structure, Splice
+}
 
 @derive(Copy)
 priv enum SummaryStep { Value, FirstItem, FirstKey, Key, Colon, Scalar, Separator }
@@ -26,23 +37,36 @@ priv struct EnvelopeSummary {
     hex: u8 = 0
     omitted: bool = false
     method_key: bool = false
-    params_key: bool = false
+    // The place of each container in stack, and of the next value.
+    places: Vec<Place> = []
+    next: Place = .Root
+    // Some notebook cells did not fit.
+    cells_lost: bool = false
     omitted_method: bool = false
     utf8: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 // Compare the unquoted key without allocating, including escaped keys such
 // as "text\u0044ocument". Only a completed key can start a discarded member.
-priv fn routing_key(key: [u8], depth: u64, in_params: bool) -> bool {
-    match depth {
-        1 => std.json.key_eq(key, "jsonrpc") || std.json.key_eq(key, "id") ||
-            std.json.key_eq(key, "method") || std.json.key_eq(key, "params") ||
-            std.json.key_eq(key, "result") || std.json.key_eq(key, "error"),
-        2 => in_params && (std.json.key_eq(key, "textDocument") || std.json.key_eq(key, "notebookDocument")),
-        3 => std.json.key_eq(key, "uri") || std.json.key_eq(key, "version") ||
-            std.json.key_eq(key, "languageId") || std.json.key_eq(key, "notebookType"),
-        _ => false,
+// Returns the place of the member's value, or None to discard the member.
+priv fn routing_key(key: [u8], place: Place) -> Option<Place> {
+    let named: [(str, Place)] = match place {
+        .Root => [("params", .Params), ("jsonrpc", .Other), ("id", .Other), ("method", .Other), ("result", .Other),
+            ("error", .Other)],
+        .Params => [("textDocument", .Text), ("notebookDocument", .Book), ("cellTextDocuments", .Documents),
+            ("change", .Change)],
+        .Text => [("uri", .Other), ("version", .Other), ("languageId", .Other)],
+        .Book => [("uri", .Other), ("version", .Other), ("notebookType", .Other), ("cells", .Descriptors)],
+        .Descriptor => [("document", .Other)],
+        .Item => [("uri", .Other)],
+        .Change => [("cells", .Cells)],
+        .Cells => [("structure", .Structure)],
+        .Structure => [("array", .Splice), ("didOpen", .Documents), ("didClose", .Documents)],
+        .Splice => [("cells", .Descriptors)],
+        _ => [],
     }
+    for (name, value) in named { if std.json.key_eq(key, name) { return .Some(value) } }
+    .None
 }
 
 // An incomplete UTF-8 scalar may straddle any two reads. Keep at most its
@@ -68,17 +92,12 @@ priv fn EnvelopeSummary.end_string(mut s: EnvelopeSummary) {
         s.expect = .Colon
         if s.discard != 0 { return }
         let depth = s.stack.len()
-        if depth == 1 {
-            s.method_key = false
-            s.params_key = false
-        }
+        if depth == 1 { s.method_key = false }
         if !s.omitted {
             let key = s.bytes.view_range(s.start + 1, s.bytes.len() - 1)
-            if routing_key(key, depth, s.params_key) {
-                if depth == 1 {
-                    s.method_key = std.json.key_eq(key, "method")
-                    s.params_key = std.json.key_eq(key, "params")
-                }
+            if routing_key(key, s.places[depth - 1]) is .Some(place) {
+                if depth == 1 { s.method_key = std.json.key_eq(key, "method") }
+                s.next = place
                 return
             }
         }
@@ -142,6 +161,17 @@ priv fn summary_last(bytes: [u8]) -> u8 {
     bytes[bytes.len() - 1]
 }
 
+// Only a list of cells keeps its entries, and only an object can be one.
+priv fn EnvelopeSummary.container_place(s: EnvelopeSummary, array: bool) -> Place {
+    if s.discard != 0 { return .Other }
+    let depth = s.stack.len()
+    let parent: Place = if depth == 0 { .Other } else { s.places[depth - 1] }
+    if parent == .Descriptors { return if array { .Other } else { .Descriptor } }
+    if parent == .Documents { return if array { .Other } else { .Item } }
+    let list = s.next == .Descriptors || s.next == .Documents
+    if list == array { s.next } else { .Other }
+}
+
 // Check punctuation even inside omitted data. Otherwise erasing a bad
 // member could erase a request id or make an invalid close look actionable.
 // The JSON-RPC decoder still owns envelope validation and classification.
@@ -182,10 +212,15 @@ priv fn scan_summary(mut s: EnvelopeSummary, chunk: [u8]) -> bool {
             }
             if s.discard == 0 { s.bytes.push_byte(b) }
             s.stack.truncate(depth - 1)
+            s.places.truncate(depth - 1)
             s.expect = .Separator
         } else if s.expect is .Separator {
             if b != ',' || depth == 0 { return false }
             let object = summary_last(s.stack) == '}'
+            if s.discard == 0 && !object && s.bytes.len() >= SUMMARY_CELLS {
+                s.discard = depth
+                s.cells_lost = true
+            }
             if s.discard == 0 { s.bytes.push_byte(b) }
             else if object && s.discard == depth { s.discard = 0 }
             s.expect = if object { .Key } else { .Value }
@@ -202,11 +237,13 @@ priv fn scan_summary(mut s: EnvelopeSummary, chunk: [u8]) -> bool {
         } else if s.expect is .FirstKey | .Key { return false }
         else if b == '{' || b == '[' {
             if depth >= std.json.MAX_DEPTH { return false }
+            let place = s.container_place(b == '[')
             s.stack.push_byte(if b == '{' { '}' } else { ']' })
+            s.places.push(place)
             s.expect = if b == '{' { .FirstKey } else { .FirstItem }
             if s.discard == 0 {
                 s.bytes.push_byte(b)
-                if b == '[' { s.discard = depth + 1 }
+                if b == '[' && place == .Other { s.discard = depth + 1 }
             }
         } else {
             if !(std.text.is_ascii_digit(b) || b == '-' || b == 't' || b == 'f' || b == 'n') { return false }
@@ -267,8 +304,10 @@ priv fn skipped_message<S: std.Storable>(mut server: Server<S>, summary: Envelop
     let packet = try {
         parse_input(summary.bytes, false)?
     } catch {
-        jsonrpc.Error { kind, .. } =>
-            return reject_unreadable(mut server, summary.bytes, kind, summary.omitted_method, runtime, true)?,
+        jsonrpc.Error { kind, .. } => {
+            if summary.cells_lost { miss_open(mut server.documents) }
+            return reject_unreadable(mut server, summary.bytes, kind, summary.omitted_method, runtime, true)?
+        },
     }
     let client = take_client(mut server)
     match packet {
@@ -282,10 +321,17 @@ priv fn skipped_message<S: std.Storable>(mut server: Server<S>, summary: Envelop
             if is_open_method(note.method) {
                 observe_open(mut server.documents, std.json.Cursor.new(note.params ?? ""))
             }
-            if server.phase is .Ready && note.method.starts_with("notebookDocument/") {
+            // The names of the remaining cells are gone.
+            if summary.cells_lost && (note.method == "notebookDocument/didOpen" || note.method == "notebookDocument/didChange") {
+                miss_open(mut server.documents)
+            }
+            let notebook = note.method.starts_with("notebookDocument/")
+            if !(server.phase is .Ready) || (notebook && !notebook_enabled(server.handlers.notebooks)) {
+                observe_ignored(mut server.documents, note.method, .Some(std.json.Cursor.new(note.params ?? "")))
+            } else if notebook {
                 notebook_skipped(mut server, note.method, summary.bytes, mut client, runtime)
-            } else if server.phase is .Ready && (note.method == "textDocument/didOpen" ||
-                note.method == "textDocument/didChange" || note.method == "textDocument/didClose") {
+            } else if note.method == "textDocument/didOpen" || note.method == "textDocument/didChange" ||
+                note.method == "textDocument/didClose" {
                 if (try oversized_update(mut server, note.method, summary.bytes, mut client, runtime)).is_err() {
                     if note.method == "textDocument/didChange" { invalidate_all(mut server, mut client, false, runtime) }
                 }

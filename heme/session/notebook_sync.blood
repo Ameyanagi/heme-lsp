@@ -153,9 +153,15 @@ priv fn notebook_commit_text<S: std.Storable>(mut server: Server<S>, closed: [st
 priv fn notebook_open<S: std.Storable>(mut server: Server<S>, params: std.json.Cursor, item: std.json.Cursor,
     uri: str, mut client: Client,
     runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
-    if server.documents.notebooks.open.contains(uri) || server.documents.notebooks.owners.contains(uri) { return }
+    if server.documents.notebooks.open.contains(uri) || server.documents.notebooks.owners.contains(uri) {
+        observe_open(mut server.documents, params)
+        return
+    }
     let notebook_type = required_member(item, "notebookType")?.as_str()?
-    if notebook_scope(server, notebook_type, uri).is_empty() { return }
+    if notebook_scope(server, notebook_type, uri).is_empty() {
+        observe_open(mut server.documents, params)
+        return
+    }
     let book = NotebookDocument {
         uri: uri.clone(), notebook_type, version: required_member(item, "version")?.decode<i32>()?
         metadata_json: notebook_metadata(item)?, cells: notebook_cells(required_member(item, "cells")?)?
@@ -164,10 +170,17 @@ priv fn notebook_open<S: std.Storable>(mut server: Server<S>, params: std.json.C
     let texts = required_member(params, "cellTextDocuments")?
     notebook_open_text(server, uri, book.notebook_type, book.cells.keys_view(), .Some(texts), mut edits)?
     // A valid open starts a fresh lifetime. End the lost one first.
-    if server.documents.notebooks.needs_refresh(uri) { notebook_release(mut server, uri, mut client, runtime) }
+    // Its callbacks must already see the new cells as open.
+    if server.documents.notebooks.needs_refresh(uri) {
+        observe_open(mut server.documents, params)
+        notebook_finish(mut server, uri, mut client, runtime)
+    }
     let index = server.documents.notebooks.open.len()
     for cell in book.cells.keys_view() { server.documents.notebooks.owners.insert(cell.clone(), index) }
     server.documents.notebooks.open.insert(uri.clone(), move book)
+    // The committed notebook replaces every earlier note about its cells.
+    let _ = release_book(mut server.documents, uri)
+    server.documents.revision += 1
     notebook_commit_text(mut server, [], move edits, mut client, runtime)
     if server.handlers.notebooks.did_open is .Some(callback) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
@@ -210,13 +223,19 @@ priv fn notebook_dispatch<S: std.Storable>(mut server: Server<S>, note: jsonrpc.
 
 priv fn notebook_notify<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
     runtime: Option<view CallbackRuntime>) {
-    if !notebook_enabled(server.handlers.notebooks) { return }
+    let params = std.json.Cursor.new(note.params ?? "")
+    if !notebook_enabled(server.handlers.notebooks) {
+        observe_ignored(mut server.documents, note.method, .Some(params))
+        return
+    }
     // Invalid notifications have no reply. Each operation validates before commit.
     // A newer change that fails still advanced the editor past our snapshots.
     try { notebook_dispatch(mut server, note, mut client, runtime)? } catch {
         std.json.Bad { .. } => {
+            if note.method == "notebookDocument/didOpen" { observe_open(mut server.documents, params) }
             if note.method != "notebookDocument/didChange" { return }
-            notebook_recover(mut server, .Some(std.json.Cursor.new(note.params ?? "")), mut client, runtime)
+            observe_book_change(mut server.documents, .Some(params))
+            notebook_recover(mut server, .Some(params), mut client, runtime)
         },
     }
 }

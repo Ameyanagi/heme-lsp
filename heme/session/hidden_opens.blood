@@ -1,0 +1,173 @@
+namespace heme
+
+// Why the editor holds each URI in Documents.unread. Text documents and
+// notebooks have separate lifetimes: closing one must not release a URI that
+// another still holds. Closing a notebook releases every cell it brought in,
+// whatever cells the close lists.
+priv struct HiddenOpens {
+    texts: Set<str> = Set.new<str>()
+    books: Map<str, HiddenBook> = Map.new<str, HiddenBook>()
+    // How many of books hold a URI, as the notebook itself or as a cell.
+    holds: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv struct HiddenBook {
+    // The newest version seen. Only a newer change may release a cell.
+    version: Option<i32> = .None
+    cells: Set<str> = Set.new<str>()
+}
+
+priv fn release_text(mut store: Documents, uri: str) -> bool {
+    if !store.hidden.texts.remove(uri) { return false }
+    if !store.hidden.holds.contains(uri) { let _ = store.unread.remove(uri) }
+    true
+}
+
+priv fn hold_uri(mut store: Documents, uri: str) {
+    store.hidden.holds.insert(uri.clone(), (store.hidden.holds.lookup(uri) ?? 0) + 1)
+    let _ = store.unread.insert(uri.clone())
+}
+
+priv fn release_uri(mut store: Documents, uri: str) {
+    let count = store.hidden.holds.lookup(uri) ?? 0
+    if count > 1 {
+        store.hidden.holds.insert(uri.clone(), count - 1)
+        return
+    }
+    let _ = store.hidden.holds.remove(uri)
+    if !store.hidden.texts.contains(uri) { let _ = store.unread.remove(uri) }
+}
+
+// Add an open or a change to what the notebook holds. A repeated or late
+// message can add a cell, but never releases one.
+priv fn hold_book(mut store: Documents, uri: str, version: Option<i32>, cells: BookCells) {
+    let book = HiddenBook {}
+    if store.hidden.books.remove(uri) is .Some(known) { book = move known } else { hold_uri(mut store, uri) }
+    if version is .Some(next) {
+        if book.version is .Some(seen) && next > seen {
+            for cell in cells.closed { if book.cells.remove(cell) { release_uri(mut store, cell) } }
+        }
+        if (book.version ?? next) <= next { book.version = .Some(next) }
+    }
+    for cell in cells.opened { if book.cells.insert(cell.clone()) { hold_uri(mut store, cell) } }
+    store.hidden.books.insert(uri.clone(), move book)
+}
+
+priv fn release_book(mut store: Documents, uri: str) -> bool {
+    let .Some(book) = store.hidden.books.remove(uri) else { return false }
+    for cell in book.cells.items_view() { release_uri(mut store, cell) }
+    release_uri(mut store, uri)
+    true
+}
+
+priv struct BookCells {
+    opened: Vec<str> = []
+    closed: Vec<str> = []
+}
+
+// Name the documents in a list. A repeated member adds every candidate, as
+// holding one URI too many is safe. An entry without a name is not.
+priv fn read_names(list: std.json.Cursor, key: str, mut names: Vec<str>) fails { std.json.Bad } {
+    let items = list
+    while items.next_elem()? is .Some(item) {
+        let fields = item
+        let found = false
+        while fields.next_field()? is .Some(member) {
+            if !member.key_eq(key) { continue }
+            names.push(strict_string(member.value)?)
+            found = true
+        }
+        if !found { fail notebook_bad(key) }
+    }
+}
+
+// Every open names its cells here, even those without text. A damaged open
+// may still name others in cellTextDocuments, so the caller holds both.
+priv fn read_descriptors(book: std.json.Cursor, mut names: Vec<str>) fails { std.json.Bad } {
+    let fields = book
+    let found = false
+    while fields.next_field()? is .Some(member) {
+        if !member.key_eq("cells") { continue }
+        read_names(member.value, "document", mut names)?
+        found = true
+    }
+    if !found { fail notebook_bad("cells") }
+}
+
+// Only a structure can open or close cells. A scalar in its place names no
+// buffer, but an incomplete object may have lost one.
+priv fn read_changed_cells(params: std.json.Cursor, mut cells: BookCells) fails { std.json.Bad } {
+    let fields = params
+    let found = false
+    while fields.next_field()? is .Some(member) {
+        if !member.key_eq("change") { continue }
+        found = true
+        if names_nothing(member.value)? { continue }
+        let change = member.value
+        while change.next_field()? is .Some(part) {
+            if !part.key_eq("cells") || names_nothing(part.value)? { continue }
+            let groups = part.value
+            while groups.next_field()? is .Some(group) {
+                if !group.key_eq("structure") || names_nothing(group.value)? { continue }
+                read_structure(group.value, mut cells)?
+            }
+        }
+    }
+    if !found { fail notebook_bad("change") }
+}
+
+priv fn names_nothing(value: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let kind = value.kind()?
+    !(kind is .Object || kind is .Array)
+}
+
+priv fn read_structure(structure: std.json.Cursor, mut cells: BookCells) fails { std.json.Bad } {
+    let fields = structure
+    let found = false
+    while fields.next_field()? is .Some(member) {
+        if member.key_eq("didOpen") { read_names(member.value, "uri", mut cells.opened)? }
+        else if member.key_eq("didClose") { read_names(member.value, "uri", mut cells.closed)? }
+        else if member.key_eq("array") {
+            found = true
+            let splice = member.value
+            while splice.next_field()? is .Some(part) {
+                if part.key_eq("cells") { read_names(part.value, "document", mut cells.opened)? }
+            }
+        }
+    }
+    if !found { fail notebook_bad("array") }
+}
+
+priv fn readable_version(item: std.json.Cursor) -> Option<i32> {
+    let .Some(field) = unique_member(item, "version") ?? .None else { return .None }
+    if (try field.decode<i32>()) is .Ok(version) { .Some(version) } else { .None }
+}
+
+// Hold the cells added by a change that no synchronized notebook accepted.
+// Call this before any callback can ask for a closed file.
+priv fn observe_book_change(mut store: Documents, params: Option<std.json.Cursor>) {
+    let .Some(value) = params else {
+        miss_open(mut store)
+        return
+    }
+    let target = try notebook_target(value)
+    if target is .Ok(known) && known.version is .Some(version) {
+        let books = store.notebooks
+        let book: Option<i32> = if books.open.get_view(known.uri) is .Some(live) { .Some(live.version) } else {
+            if books.lost.get_view(known.uri) is .Some(lost) { .Some(lost.version) } else { .None }
+        }
+        if book is .Some(seen) && version <= seen { return }
+    }
+    store.revision += 1
+    let cells = BookCells {}
+    if (try read_changed_cells(value, mut cells)).is_err() {
+        store.missed_open = true
+        // The rest of the change is unknown, so it may have reopened these.
+        cells.closed.clear()
+    }
+    if target is .Ok(known) {
+        if store.hidden.books.contains(known.uri) || !cells.opened.is_empty() {
+            hold_book(mut store, known.uri, known.version, cells)
+        }
+    } else if !cells.opened.is_empty() { store.missed_open = true }
+}

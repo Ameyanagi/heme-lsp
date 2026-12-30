@@ -1,0 +1,313 @@
+namespace heme
+
+priv const BAD_CHANGE: str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[{}]}}"#
+
+// A server whose editor may edit closed files. It takes cells in one language.
+priv fn book_ready() -> Server<Echo> fails { ProtocolError } {
+    let handlers = Handlers<Echo> {
+        language_ids: ["test"], notebooks: NotebookHandlers { notebook_types: ["lab"] }
+    }
+    let s = Server.new(move Echo {}, move handlers)
+    let _ = s.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#.replace("CAPS", CLOSED_CAPS)))?
+    let _ = s.handle(READY)?
+    s
+}
+
+priv fn held<S: std.Storable>(s: Server<S>, uri: str) -> bool { closed_error(s.workspace(), uri) == .Some(.DocumentOpen) }
+
+priv fn unheld<S: std.Storable>(s: Server<S>, uri: str) -> bool { closed_error(s.workspace(), uri).is_none() }
+
+// Whether one message retires contents that were read just before it.
+priv fn retires<S: std.Storable>(mut s: Server<S>, body: str) -> bool fails { ProtocolError, EditError } {
+    let saved = also_closed(s.workspace(), WorkspaceEdit.new(), "file:///saved")?
+    assert prepare_error(s.workspace(), saved).is_none()
+    let _ = s.handle(body)?
+    prepare_error(s.workspace(), saved) == .Some(.Stale)
+}
+
+priv fn insert_cell(uri: str, language: str = "test", extra: str = "") -> str {
+    r#"{EXTRA"cells":{"structure":{"array":{"start":0,"deleteCount":0,"cells":[{"kind":2,"document":"URI"}]},
+        "didOpen":[{"uri":"URI","languageId":"LANG","version":1,"text":"unsaved"}]}}}"#
+        .replace("EXTRA", extra).replace("URI", uri).replace("LANG", language)
+}
+
+priv fn hides_nothing<S: std.Storable>(s: Server<S>) -> bool {
+    let docs = s.documents()
+    docs.unread.len() == 0 && docs.hidden.texts.len() == 0 && docs.hidden.books.len() == 0 && docs.hidden.holds.len() == 0
+}
+
+test "every accepted notebook change retires closed contents even without cell text" {
+    let s = book_ready()?
+    assert retires(mut s, NOTEBOOK_OPEN)? && hides_nothing(s)
+    // The cell joins only as a descriptor, so no snapshot records it.
+    let filtered = notebook_edit(5, insert_cell("file:///extra.md", "markdown"))
+    assert unheld(s, "file:///extra.md")
+    assert retires(mut s, filtered)?
+    assert held(s, "file:///extra.md") && s.documents().version("file:///extra.md").is_none() && hides_nothing(s)
+    // Repeated and old changes are not edits.
+    assert !retires(mut s, filtered)? && !retires(mut s, notebook_edit(4, "{\"cells\":7}"))?
+    for patch in ["{}", r#"{"metadata":{"name":"x"}}"#, r#"{"cells":{"structure":{"array":{"start":0,"deleteCount":1}}}}"#] {
+        assert retires(mut s, notebook_edit(s.notebooks().get("file:///book").get()?.version().to_i64() + 1, patch))?
+    }
+    assert unheld(s, "file:///extra.md")
+    assert retires(mut s, NOTEBOOK_CLOSE)? && unheld(s, "file:///book")
+    assert !retires(mut s, NOTEBOOK_CLOSE)?
+}
+
+test "lost and hidden changes and every effective close retire closed contents" {
+    let s = resource_ready(CLOSED_CAPS)?
+    assert retires(mut s, BAD_CHANGE)? && s.documents().needs_refresh("file:///a")
+    // Another loss is another change. The same version again is not.
+    assert retires(mut s, BAD_CHANGE.replace(":2}", ":3}"))?
+    assert !retires(mut s, BAD_CHANGE.replace(":2}", ":3}"))?
+    assert retires(mut s, CLOSE)? && !retires(mut s, CLOSE)?
+    let _ = s.handle(OPEN)?
+    assert retires(mut s, change(2, "[]"))? && !retires(mut s, change(2, "[]"))?
+    assert retires(mut s, change(3, "[]").replace(r#""version":3"#, r#""version":"x""#))?
+    assert retires(mut s, change(4, "[]").replace(r#""uri""#, r#""url""#))?
+    assert !retires(mut s, HOVER)?
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(OPEN)?
+    assert retires(mut s, CLOSE)?
+    let hidden = Server.new(move Echo {}, move Handlers<Echo> { language_ids: ["other"] })
+    let _ = hidden.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#.replace("CAPS", CLOSED_CAPS)))?
+    let _ = hidden.handle(READY)?
+    assert retires(mut hidden, OPEN)? && held(hidden, "file:///a")
+    for note in [change(2, r#"[{"text":"new"}]"#), BAD_CHANGE.replace(r#""jsonrpc":"2.0","#, "")] {
+        assert retires(mut hidden, note)?
+    }
+    assert retires(mut hidden, CLOSE)? && unheld(hidden, "file:///a") && hides_nothing(hidden)
+}
+
+test "a close releases exactly its own document in every phase" {
+    let peer = OPEN.replace("file:///a", "file:///peer")
+    for damage in ["", r#""jsonrpc":"2.0","#] {
+        for steps in 0..3 {
+            // New, initializing, ready without notebooks.
+            let s = echo_server()
+            if steps > 0 { let _ = s.handle(INIT)? }
+            if steps > 1 { let _ = s.handle(READY)? }
+            for i in 0..3 {
+                for open in [OPEN, peer.clone(), NOTEBOOK_OPEN] { let _ = s.handle(open)? }
+                for uri in ["file:///a", "file:///peer", "file:///book"] { assert held(s, uri) }
+                let _ = s.handle(CLOSE.replace(damage, ""))?
+                assert unheld(s, "file:///a") && held(s, "file:///peer") && held(s, "file:///book")
+                // A text close cannot release a notebook, and the reverse.
+                let _ = s.handle(CLOSE.replace("file:///a", "file:///book"))?
+                let _ = s.handle(NOTEBOOK_CLOSE.replace("file:///book", "file:///peer"))?
+                assert held(s, "file:///peer") && held(s, "file:///book")
+                let _ = s.handle(NOTEBOOK_CLOSE.replace(damage, ""))?
+                let _ = s.handle(CLOSE.replace("file:///a", "file:///peer"))?
+                assert unheld(s, "file:///book") && unheld(s, "file:///peer") && hides_nothing(s) && s.documents().len() == 0
+                assert i < 3 && !s.documents().missed_open
+            }
+        }
+    }
+}
+
+test "an ambiguous close releases nothing" {
+    let s = echo_server()
+    let _ = s.handle(OPEN)?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    for close in [CLOSE, NOTEBOOK_CLOSE] {
+        for bad in [
+            close.replace(r#""uri":"file:///"#, r#""uri":"x:","uri":"file:///"#),
+            close.replace(r#""method":"#, r#""method":"$/x","method":"#),
+            close.replace(r#""params":"#, r#""params":{},"params":"#),
+            close.replace(r#""params":{"#, r#""params":{"textDocument":{},"notebookDocument":{},"#),
+            close.replace(r#""uri""#, r#""url""#)
+        ] {
+            let _ = s.handle(bad)?
+            assert held(s, "file:///a") && held(s, "file:///book")
+        }
+    }
+    let _ = s.handle(CLOSE)?
+    let _ = s.handle(NOTEBOOK_CLOSE)?
+    assert hides_nothing(s)
+}
+
+test "cells of notebooks that Heme cannot synchronize stay open until the notebook closes" {
+    // Descriptors and text documents name different cells.
+    let open = NOTEBOOK_OPEN.replace("untitled:title\",\"version", "file:///text\",\"version").replace("cell:code", "file:///code")
+        .replace("untitled:title", "file:///title")
+    let cells = ["file:///title", "file:///code", "file:///text"]
+    let idle = Server.new(move Echo {}, move Handlers<Echo> {})
+    let _ = idle.handle(INIT.replace(r#""capabilities":{}"#, r#""capabilities":CAPS"#.replace("CAPS", CLOSED_CAPS)))?
+    let _ = idle.handle(READY)?
+    let bodies = [open.clone(), open.replace("\"lab\"", "\"else\""), open.replace(r#""jsonrpc":"2.0","#, "")]
+    for i in 0..3 {
+        let s = if i == 0 { idle.clone() } else { book_ready()? }
+        assert retires(mut s, bodies[i])? && s.notebooks().len() == 0
+        for uri in cells { assert held(s, uri) }
+        assert held(s, "file:///book") && unheld(s, "file:///other")
+        // A cell close lists too few documents, but the notebook is gone.
+        assert retires(mut s, NOTEBOOK_CLOSE)?
+        for uri in cells { assert unheld(s, uri) }
+        assert hides_nothing(s)
+    }
+}
+
+test "a rejected notebook change still holds the cells it opened" {
+    let bad = insert_cell("file:///new", "test", r#""metadata":7,"#)
+    for damage in ["", r#""jsonrpc":"2.0","#] {
+        let s = book_ready()?
+        let _ = s.handle(NOTEBOOK_OPEN)?
+        assert retires(mut s, notebook_edit(5, bad).replace(damage, ""))? && s.notebooks().needs_refresh("file:///book")
+        assert held(s, "file:///new") && unheld(s, "file:///other")
+        // The lost notebook accepts no edits, yet its editor can add cells.
+        assert retires(mut s, notebook_edit(6, insert_cell("file:///later")))? && held(s, "file:///later")
+        // An old message was already applied.
+        assert !retires(mut s, notebook_edit(3, insert_cell("file:///old")))? && unheld(s, "file:///old")
+        let close = r#"{"cells":{"structure":{"array":{"start":0,"deleteCount":1},"didClose":[{"uri":"file:///new"}]}}}"#
+        let _ = s.handle(notebook_edit(5, close))?
+        assert held(s, "file:///new")
+        let _ = s.handle(notebook_edit(7, close))?
+        assert unheld(s, "file:///new") && held(s, "file:///later")
+        let _ = s.handle(NOTEBOOK_CLOSE)?
+        assert unheld(s, "file:///later") && unheld(s, "file:///book") && hides_nothing(s)
+    }
+    // A complete open replaces what the earlier lifetime held.
+    let s = book_ready()?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let _ = s.handle(notebook_edit(5, bad))?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    assert s.notebooks().len() == 1 && unheld(s, "file:///new") && hides_nothing(s)
+}
+
+test "a cell and a text document can hold one file independently" {
+    let open = NOTEBOOK_OPEN.replace("cell:code", "file:///a")
+    let s = book_ready()?
+    let other = OPEN.replace(r#""test""#, r#""other""#)
+    let _ = s.handle(other)?
+    let _ = s.handle(open)?
+    assert s.documents().get("file:///a").is_some()
+    let _ = s.handle(NOTEBOOK_CLOSE.replace("cell:code", "file:///a"))?
+    assert s.documents().version("file:///a").is_none() && held(s, "file:///a")
+    let _ = s.handle(CLOSE)?
+    assert unheld(s, "file:///a") && hides_nothing(s)
+    // Two notebooks and a document, none synchronized, share one buffer. The
+    // language decides whether the document has a snapshot.
+    let peer = open.replace("file:///book", "file:///peer")
+    let closes = [CLOSE, NOTEBOOK_CLOSE, NOTEBOOK_CLOSE.replace("file:///book", "file:///peer")]
+    for text in [OPEN, other] {
+        for first in 0..3 {
+            let idle = Server.new(move Echo {}, move Handlers<Echo> { language_ids: ["test"] })
+            let _ = idle.handle(INIT)?
+            let _ = idle.handle(READY)?
+            for body in [open.clone(), text.clone(), peer.clone()] { let _ = idle.handle(body)? }
+            for i in 0..3 {
+                assert held(idle, "file:///a")
+                let _ = idle.handle(closes[(first + i) % 3])?
+            }
+            assert unheld(idle, "file:///a") && hides_nothing(idle)
+        }
+    }
+}
+
+test "a cell without a readable name rules out every closed file" {
+    let insert = notebook_edit(5, insert_cell("file:///new"))
+    let nameless = [
+        NOTEBOOK_OPEN.replace(r#""document":"cell:code""#, r#""document":7"#),
+        NOTEBOOK_OPEN.replace(r#""document":"cell:code","#, ""),
+        NOTEBOOK_OPEN.replace(r#""cells":"#, r#""sells":"#),
+        NOTEBOOK_OPEN.replace(r#"{"uri":"untitled:title""#, r#"{"uri":"\ud800""#),
+        insert.replace(r#""document":"file:///new""#, r#""document":null"#),
+        insert.replace(r#"{"uri":"file:///new""#, r#"{"url":"file:///new""#),
+        insert.replace(r#""array":"#, r#""list":"#),
+        insert.replace(r#""change":"#, r#""changes":"#),
+        insert.replace("file:///book", r#"\ud800"#),
+        insert.replace(r#""params":"#, r#""params":{},"params":"#)
+    ]
+    for body in nameless {
+        for ready in [true, false] {
+            let s = if ready { book_ready()? } else { echo_server() }
+            assert unheld(s, "file:///z")
+            let _ = s.handle(body)?
+            assert held(s, "file:///z")
+        }
+    }
+    // None of these can have opened a cell.
+    for body in [notebook_edit(5, "{\"cells\":7}"), notebook_edit(5, "null"), notebook_full(5, 8, "x"),
+        notebook_full(5, 8, "x").replace("file:///book", r#"\ud800"#), NOTEBOOK_SAVE] {
+        let s = book_ready()?
+        let _ = s.handle(NOTEBOOK_OPEN)?
+        let _ = s.handle(body)?
+        assert unheld(s, "file:///z") && held(s, "file:///book")
+    }
+}
+
+test "callbacks of a lost notebook already see the cells its last change opened" {
+    let handlers = Handlers<Index> {
+        notebooks: NotebookHandlers {
+            did_invalidate: .Some({ mut index, ctx, mut _client =>
+                if closed_error(ctx.workspace, "file:///new") == .Some(.DocumentOpen) { index.visited.push("lost") }
+            })
+            did_close: .Some({ mut index, ctx, mut _client =>
+                if closed_error(ctx.workspace, "file:///next") == .Some(.DocumentOpen) { index.visited.push("close") }
+            })
+            did_open: .Some({ mut index, ctx, mut _client =>
+                if closed_error(ctx.workspace, "file:///new").is_none() { index.visited.push("open") }
+            })
+        }
+    }
+    let s = Server.new(move Index {}, move handlers)
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(NOTEBOOK_OPEN)?
+    let _ = s.handle(notebook_edit(5, insert_cell("file:///new", "test", r#""metadata":7,"#)))?
+    let _ = s.handle(NOTEBOOK_OPEN.replace("cell:code", "file:///next"))?
+    assert s.service.visited == ["open", "lost", "close", "open"]
+}
+
+@tag("property")
+test "hidden holds match an independent list of open buffers" (seed: u64, mut t: std.Tape) {
+    // No notebook support, and only some documents have a snapshot.
+    let s = Server.new(move Echo {}, move Handlers<Echo> { language_ids: ["test"] })
+    if t.pick(2) == 0 {
+        let _ = s.handle(INIT)?
+        let _ = s.handle(READY)?
+    }
+    let uris = ["file:///a", "file:///b", "file:///c"]
+    let texts = [false, false, false]
+    // Whether book i holds cell j, as a flat table.
+    let cells = [false, false, false, false, false, false, false, false, false]
+    let version: i64 = 1
+    for _ in 0..40 {
+        let i = t.pick(3)
+        let j = t.pick(3)
+        let name = "book:${i}"
+        version += 1
+        match t.pick(5) {
+            0 => {
+                let _ = s.handle(OPEN.replace("file:///a", uris[i]).replace("\"test\"", if j == 0 { "\"test\"" } else { "\"other\"" }))?
+                texts[i] = true
+            },
+            1 => {
+                let _ = s.handle(CLOSE.replace("file:///a", uris[i]))?
+                texts[i] = false
+            },
+            2 => {
+                let open = NOTEBOOK_OPEN.replace("file:///book", name).replace("cell:code", uris[j])
+                let _ = s.handle(open.replace("\"version\":4", "\"version\":$version"))?
+                cells[i * 3 + j] = true
+            },
+            3 => {
+                let _ = s.handle(NOTEBOOK_CLOSE.replace("file:///book", name))?
+                for k in 0..3 { cells[i * 3 + k] = false }
+            },
+            _ => {
+                let _ = s.handle(notebook_edit(version, insert_cell(uris[j])).replace("file:///book", name))?
+                cells[i * 3 + j] = true
+            },
+        }
+        for k in 0..3 {
+            let open = texts[k] || cells[k] || cells[3 + k] || cells[6 + k]
+            assert held(s, uris[k]) == open
+        }
+    }
+    for i in 0..3 {
+        let _ = s.handle(CLOSE.replace("file:///a", uris[i]))?
+        let _ = s.handle(NOTEBOOK_CLOSE.replace("file:///book", "book:${i}"))?
+    }
+    assert hides_nothing(s) && !s.documents().missed_open
+}

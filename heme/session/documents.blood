@@ -13,10 +13,12 @@ pub struct Documents {
     priv notebooks: Notebooks = Notebooks {}
     priv open: Map<str, Document> = Map.new<str, Document>()
     priv invalid: Map<str, Missing> = Map.new<str, Missing>()
-    // Advances with every open and change, including opens without a snapshot.
+    // Advances with every open, change and close, including those of documents
+    // without a snapshot. An outdated or repeated message leaves it alone.
     priv revision: u64 = 0
-    // Documents the editor opened whose text Heme never held, and notebooks.
+    // Every buffer the editor holds although neither map above names it.
     priv unread: Set<str> = Set.new<str>()
+    priv hidden: HiddenOpens = HiddenOpens {}
     // An open without a readable URI. The set of open files is now unknown.
     priv missed_open: bool = false
 }
@@ -57,8 +59,13 @@ priv fn is_open_method(method: str) -> bool {
 // Record an open before any filter or validation can drop it. Contents given
 // for a closed file must never reach a buffer Heme happens to ignore.
 priv fn observe_open(mut store: Documents, params: std.json.Cursor) {
-    let uri = observed_uri(params) ?? .None
-    if move uri is .Some(name) {
+    let target = read_target(params, true) ?? SyncTarget {}
+    if move target.book is .Some(name) {
+        store.revision += 1
+        if target.damaged { store.missed_open = true }
+        hold_book(mut store, name, target.version, target.cells)
+    } else if move target.text is .Some(name) {
+        let _ = store.hidden.texts.insert(name.clone())
         store.revision += 1
         let _ = store.unread.insert(move name)
     } else { miss_open(mut store) }
@@ -69,30 +76,92 @@ priv fn miss_open(mut store: Documents) {
     store.missed_open = true
 }
 
-priv fn observed_uri(params: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
-    let text = unique_member(params, "textDocument")?
-    let book = unique_member(params, "notebookDocument")?
-    if text.is_some() == book.is_some() { return .None }
-    let .Some(item) = (if text.is_some() { text } else { book }) else { return .None }
-    let strict = std.json.Pull.with_surrogates(required_member(item, "uri")?.raw()?, .Reject)
-    .Some(strict.read_str()?)
+// The one document that an open or a close names. At most one of text and
+// book is set, and neither if the message has no unique readable target.
+priv struct SyncTarget {
+    text: Option<str> = .None
+    book: Option<str> = .None
+    version: Option<i32> = .None
+    cells: BookCells = BookCells {}
+    // Some cell of the notebook has no readable name.
+    damaged: bool = false
+}
+
+// Find the target in one pass, because the text of an open can be large.
+priv fn read_target(params: std.json.Cursor, opened: bool) -> SyncTarget fails { std.json.Bad } {
+    let fields = params
+    let target = SyncTarget {}
+    let count: u64 = 0
+    while fields.next_field()? is .Some(member) {
+        if member.key_eq("textDocument") {
+            count += 1
+            target.text = strict_member(member.value, "uri")?
+        } else if member.key_eq("notebookDocument") {
+            count += 1
+            target.book = strict_member(member.value, "uri")?
+            if !opened { continue }
+            target.version = readable_version(member.value)
+            if (try read_descriptors(member.value, mut target.cells.opened)).is_err() { target.damaged = true }
+        } else if opened && member.key_eq("cellTextDocuments") {
+            if (try read_names(member.value, "uri", mut target.cells.opened)).is_err() { target.damaged = true }
+        }
+    }
+    if count == 1 { target } else { SyncTarget {} }
+}
+
+// Read one unique string in a single pass. Unlike as_str, refuse an unpaired
+// UTF-16 unit, which would silently name a different document.
+priv fn strict_member(object: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
+    let fields = object
+    let found: Option<str> = .None
+    while fields.next_field()? is .Some(member) {
+        if !member.key_eq(name) { continue }
+        if found.is_some() { return .None }
+        found = .Some(strict_string(member.value)?)
+    }
+    found
+}
+
+priv fn strict_string(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    let strict = std.json.Pull.with_surrogates(value.raw()?, .Reject)
+    strict.read_str()?
 }
 
 // The envelope of a complete notification was unusable. A repeated method
-// can hide an open, so look at each one.
+// can hide an open, so look at each one. A close needs one readable method.
 priv fn observe_rejected(mut store: Documents, body: [u8]) {
     let fields = std.json.Cursor.new(body)
+    let params = unique_member(std.json.Cursor.new(body), "params") ?? .None
     while (fields.next_field() ?? .None) is .Some(member) {
         if !member.key_eq("method") { continue }
-        if (try member.value.as_str()) is .Ok(name) && !is_open_method(name) { continue }
-        let params = unique_member(std.json.Cursor.new(body), "params") ?? .None
+        if (try member.value.as_str()) is .Ok(name) && !is_open_method(name) {
+            if name == "notebookDocument/didChange" { observe_book_change(mut store, params) }
+            continue
+        }
         if params is .Some(value) { observe_open(mut store, value) } else { miss_open(mut store) }
+    }
+}
+
+// Follow a message that cannot reach a snapshot, because the server is not
+// ready or does not synchronize notebooks. Only hidden opens can change.
+priv fn observe_ignored(mut store: Documents, method: str, params: Option<std.json.Cursor>) {
+    match method {
+        "textDocument/didChange" => { store.revision += 1 },
+        "notebookDocument/didChange" => observe_book_change(mut store, params),
+        "textDocument/didClose" | "notebookDocument/didClose" => {
+            let .Some(value) = params else { return }
+            let target = read_target(value, false) ?? SyncTarget {}
+            let released = if method == "textDocument/didClose" {
+                if target.text is .Some(uri) { release_text(mut store, uri) } else { false }
+            } else if target.book is .Some(uri) { release_book(mut store, uri) } else { false }
+            if released { store.revision += 1 }
+        },
+        _ => (),
     }
 }
 
 priv fn overlay_commit(mut store: Documents, move doc: Document) -> Option<Document> {
     let _ = store.invalid.remove(doc.uri)
-    let _ = store.unread.remove(doc.uri)
     store.revision += 1
     doc.revision = store.revision
     store.open.replace(doc.uri.clone(), move doc)
@@ -101,7 +170,11 @@ priv fn overlay_commit(mut store: Documents, move doc: Document) -> Option<Docum
 priv enum Update { Applied { previous: Option<Document> }, Unchanged, Invalid, Ignored }
 
 priv fn Documents.change(mut store: Documents, uri: str, version: i32, batch: Option<[u8]>) -> Update {
-    if !store.accepts(uri, version) { return .Ignored }
+    if !store.accepts(uri, version) {
+        // The document is open without a snapshot, and it still changed.
+        if store.version(uri).is_none() { store.revision += 1 }
+        return .Ignored
+    }
     let .Some(raw) = batch else { return .Invalid }
     let edits = try std.json.decode_bytes<Vec<Change>>(raw)
     if edits is .Ok(changes) {
@@ -135,6 +208,7 @@ priv fn Documents.change(mut store: Documents, uri: str, version: i32, batch: Op
 // A lost change makes future relative edits ambiguous. Preserve the highest
 // version seen, but notify the service and editor only on a state transition.
 priv fn Documents.discard(mut store: Documents, uri: str, version: Option<i32>) -> bool {
+    store.revision += 1
     if store.invalid.index_of_str_opt(uri) is .Some(i) {
         store.invalid.with_value_mut(i, |mut lost| {
             if version is .Some(next) && next > lost.version { lost.version = next }
@@ -182,6 +256,7 @@ priv fn warn_refresh(mut client: Client, uri: str) {
 
 priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Client, include_cells: bool = false,
     runtime: Option<view CallbackRuntime> = .None) {
+    server.documents.revision += 1
     if !(server.phase is .Ready) { return }
     // A recognized textDocument change cannot target a notebook-owned cell.
     // An unreadable body, on the other hand, could have changed either kind,
@@ -205,15 +280,18 @@ priv fn invalidate_all<S: std.Storable>(mut server: Server<S>, mut client: Clien
 // Notebook operations detach every removed cell before invoking any callback.
 priv fn overlay_detach(mut store: Documents, uri: str, clear: bool, mut client: Client) -> bool {
     if store.open.remove(uri) is .Some(doc) {
+        store.revision += 1
         if clear { client.publish_diagnostics(doc, move []) }
         return true
     }
-    store.invalid.remove(uri).is_some()
+    if store.invalid.remove(uri).is_none() { return false }
+    store.revision += 1
+    true
 }
 
 priv fn close_document<S: std.Storable>(mut server: Server<S>, uri: str, mut client: Client,
     runtime: Option<view CallbackRuntime> = .None) {
-    let _ = server.documents.unread.remove(uri)
+    if release_text(mut server.documents, uri) { server.documents.revision += 1 }
     if server.documents.notebooks.owners.contains(uri) { return }
     if !overlay_detach(mut server.documents, uri, server.handlers.analyze.is_some(), mut client) { return }
     removed(mut server, uri, .Closed, mut client, runtime)
@@ -252,9 +330,71 @@ priv fn sync_fields(raw: [u8]) -> (std.json.Cursor, Option<[u8]>) from { raw } f
     (document, changes)
 }
 
+priv fn repeated_field(at: u64) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: "a unique field", found: .Str }
+}
+
+priv struct OpenFields {
+    uri: str
+    language_id: str
+    version: i32
+}
+
+// Read every field in one pass, as the text can be large and may come first.
+// Return the text still encoded.
+priv fn open_fields(item: std.json.Cursor, raw: [u8]) -> (OpenFields, [u8]) from { raw } fails { std.json.Bad } {
+    let fields = item
+    let uri: Option<str> = .None
+    let version: Option<i32> = .None
+    let language: Option<str> = .None
+    let text: Option<[u8]> = .None
+    while fields.next_field()? is .Some(member) {
+        let end = fields.offset()
+        if member.key_eq("text") {
+            if text.is_some() { fail repeated_field(end) }
+            text = .Some(raw[end - member.value.raw()?.len()..end])
+        } else if member.key_eq("uri") {
+            if uri.is_some() { fail repeated_field(end) }
+            uri = .Some(member.value.as_str()?)
+        } else if member.key_eq("version") {
+            if version.is_some() { fail repeated_field(end) }
+            version = .Some(member.value.decode<i32>()?)
+        } else if member.key_eq("languageId") {
+            if language.is_some() { fail repeated_field(end) }
+            language = .Some(member.value.as_str()?)
+        }
+    }
+    if move uri is .Some(name) && version is .Some(number) && move language is .Some(id) && text is .Some(content) {
+        return (OpenFields { uri: move name, language_id: move id, version: number }, content)
+    }
+    fail std.json.Bad { at: fields.offset(), field: .None, expected: "uri, languageId, version and text", found: .Missing }
+}
+
+// Decode the text only for a document that this server accepts.
+priv fn sync_open<S: std.Storable>(mut server: Server<S>, raw: [u8], mut client: Client,
+    runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
+    let (item, _) = sync_fields(raw)?
+    let (fields, content) = open_fields(item, item.raw()?)?
+    let uri = fields.uri
+    // In notebook sync mode only notebookDocument/did* can write cell text.
+    if server.documents.notebooks.owners.contains(uri) || server.documents.version(uri).is_some() { return }
+    let language_id = fields.language_id
+    if !accepts_language(server.handlers, language_id) { return }
+    let text = std.json.Cursor.new(content).as_str()?
+    // The snapshot replaces the note that observe_open left for this open.
+    let _ = release_text(mut server.documents, uri)
+    let doc = Document.new(uri.clone(), language_id.clone(), fields.version, move text, server.encoding)
+    let _ = overlay_commit(mut server.documents, move doc)
+    overlay_analyze(mut server, uri, .None, mut client, runtime)
+}
+
 priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Notification, mut client: Client,
     runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
     let raw = note.params ?? ""
+    if note.method == "textDocument/didOpen" {
+        sync_open(mut server, raw, mut client, runtime)?
+        return
+    }
     let (item, changes) = sync_fields(raw)?
     let uri = required_member(item, "uri")?.as_str()?
     if note.method == "textDocument/didClose" {
@@ -264,31 +404,22 @@ priv fn sync_document<S: std.Storable>(mut server: Server<S>, note: jsonrpc.Noti
     // In notebook sync mode only notebookDocument/did* can write cell text.
     if server.documents.notebooks.owners.contains(uri) { return }
     let .Ok(version) = try { required_member(item, "version")?.decode<i32>()? } else {
-        if note.method == "textDocument/didChange" && invalidate(mut server, uri, .None, mut client, runtime) {
+        if invalidate(mut server, uri, .None, mut client, runtime) {
             warn_refresh(mut client, uri)
         }
         return
     }
     let previous: Option<Document> = .None
-    if note.method == "textDocument/didOpen" {
-        if server.documents.open.contains(uri) || server.documents.needs_refresh(uri) { return }
-        let language_id = required_member(item, "languageId")?.as_str()?
-        if !accepts_language(server.handlers, language_id) { return }
-        let text = required_member(item, "text")?.as_str()?
-        let doc = Document.new(uri.clone(), move language_id, version, move text, server.encoding)
-        let _ = overlay_commit(mut server.documents, move doc)
-    } else {
-        let update = server.documents.change(uri, version, changes)
-        match move update {
-            .Applied(old) => { previous = move old },
-            .Invalid => {
-                if invalidate(mut server, uri, .Some(version), mut client, runtime) {
-                    warn_refresh(mut client, uri)
-                }
-                return
-            },
-            .Unchanged | .Ignored => return,
-        }
+    let update = server.documents.change(uri, version, changes)
+    match move update {
+        .Applied(old) => { previous = move old },
+        .Invalid => {
+            if invalidate(mut server, uri, .Some(version), mut client, runtime) {
+                warn_refresh(mut client, uri)
+            }
+            return
+        },
+        .Unchanged | .Ignored => return,
     }
     overlay_analyze(mut server, uri, previous, mut client, runtime)
 }
@@ -310,12 +441,17 @@ priv fn overlay_analyze<S: std.Storable>(mut server: Server<S>, uri: str, previo
 priv fn rejected_notification<S: std.Storable>(mut server: Server<S>, body: [u8], change: bool, mut client: Client,
     runtime: Option<view CallbackRuntime>) {
     observe_rejected(mut server.documents, body)
-    if !(server.phase is .Ready) { return }
+    let method = (unique_member(std.json.Cursor.new(body), "method") ?? .None)
+    let name = if method is .Some(field) { field.as_str() ?? "" } else { "" }
+    let ready = server.phase is .Ready
+    if name.ends_with("/didClose") && (!ready || !notebook_enabled(server.handlers.notebooks)) {
+        observe_ignored(mut server.documents, name, unique_member(std.json.Cursor.new(body), "params") ?? .None)
+    }
+    if !ready { return }
     notebook_unreadable(mut server, body, mut client, runtime)
     if !change {
         // A damaged open cannot replace a buffer. A close can release one
         // only if both method and URI are unique, readable strings.
-        let method = unique_member(std.json.Cursor.new(body), "method") ?? .None
         if method is .Some(field) && (field.as_str() ?? "") == "textDocument/didClose" &&
             (change_target(body) ?? .None) is .Some(target) {
             close_document(mut server, target.uri, mut client, runtime)
@@ -323,7 +459,7 @@ priv fn rejected_notification<S: std.Storable>(mut server: Server<S>, body: [u8]
         return
     }
     if (try change_target(body)) is .Ok(result) && result is .Some(target) {
-        if target.version is .Some(n) && !server.documents.accepts(target.uri, n) { return }
+        if target.version is .Some(n) && server.documents.version(target.uri) is .Some(seen) && n <= seen { return }
         if invalidate(mut server, target.uri, target.version, mut client, runtime) { warn_refresh(mut client, target.uri) }
         return
     }
