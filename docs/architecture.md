@@ -114,6 +114,8 @@ Heme keeps mutable state in one service per connection. You can change where wor
 | Ordered access to service state | [`Handlers<S>`](provider-design.md) and `Server.serve_stdio` | The next message waits for the callback to return. |
 | A cancellation flag, progress or a different stream | [`heme_concurrent.serve_transport`](transports.md) | The driver can read cancellation and drain flushed output. Service callbacks stay ordered. |
 | An editor answer in the middle of a command | [`RoundTrip<S>`](roundtrips.md) | The service handles edits and other requests before resuming the command. Recheck any saved document identity. |
+| Wait for typing to pause | [`client.set_alarm`](background-work.md#check-after-a-pause-in-typing) | A new edit can restart the wait. The alarm callback runs on the service thread, so keep it short. |
+| Receive a result from another thread | [`execution.post`](background-work.md) | Earlier edits run first. A host event can carry an old result, so check its revision before publishing. |
 | A slow read over a single document | [`Reads`](parallel.md) | A worker borrows an immutable revision. Later edits can commit before the answer arrives. |
 | A read over a shared project index | [`SnapshotReads<I>`](indexed-reads.md) | Workers share a pinned index revision. The provider decides when its key changes. |
 | Fast reads while diagnostics run | [`ctx.offer_reads()`](parallel.md#serve-reads-during-a-slow-analysis) | Eligible same-document reads can use the just-committed text during analysis. An intervening edit closes the offer. |

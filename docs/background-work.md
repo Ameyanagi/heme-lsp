@@ -145,7 +145,10 @@ With a shared index, post through `execution.execution()`. An execution serves o
 | `Closed` | The session is over or has answered `shutdown` | Stop. No later post can succeed. |
 | `Full` | Too many events wait | Try again later. Send the newest value instead of a series. |
 | `InvalidName` | The name is empty or longer than 4096 bytes | Fix the call |
+| `InvalidValue` | A serializer produced inconsistent lengths, invalid UTF-8 or invalid JSON | Check the custom `std.Json` writer |
 | `TooLarge` | The encoded value is larger than 16 MiB | Send less, or post where to find it |
+
+Heme checks the encoded size before allocating a large payload. It calls your serializer outside the queue lock, so another producer can take the last slot during encoding. Only a successful return means that the queue accepted your event.
 
 At most 64 events wait, with up to `ExecutionLimits.bytes` in total. One larger event can still wait alone. Both are counted apart from messages, so a busy application never takes queue space from the editor.
 

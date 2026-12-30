@@ -1,0 +1,146 @@
+namespace heme
+
+@tag("native")
+test "host events count escaping before allocating the encoded value" {
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    let text = "\"".repeat(MAX_MESSAGE_BYTES / 2)
+    let before = std.perf.heap_bytes()
+    let answer = try x.post("index", text)
+    let used = std.perf.heap_bytes() - before
+    assert answer is .Err(.TooLarge)
+    assert x.load().events == 0 && x.work.try_recv().is_err()
+    assert used < 4096
+}
+
+@tag("native")
+test "full or closed host queues do not allocate a second large payload" {
+    let x = Execution.new(ExecutionLimits { bytes: 1024 })
+    defer Execution.close(move x)
+    let text = "水λ".repeat(32768)
+    let before = std.perf.heap_bytes()
+    x.post("index", text)?
+    let sent = std.perf.heap_bytes()
+    let full = try x.post("next", text)
+    let used = std.perf.heap_bytes() - sent
+    assert full is .Err(.Full) && x.load().events == 1
+    assert sent - before < text.len() + 4096
+    assert used < 4096
+    x.end_input()
+    let after = std.perf.heap_bytes()
+    let closed = try x.post("late", text)
+    let late = std.perf.heap_bytes() - after
+    assert closed is .Err(.Closed) && late < 4096
+}
+
+test "host payloads round trip across the stack buffer boundary" {
+    for n in [0u64, 1, 247, 248, 249, 253, 254, 255, 256, 257, 65536] {
+        for suffix in ["", "\"\n", "λ😀", "\u{0}"] {
+            let value = "${"x".repeat(n)}$suffix"
+            let event = new_host_event("words", value)?
+            assert event.data == std.json.encode(value)
+            assert event.decode<str>()? == value
+        }
+    }
+}
+
+test "a broken host serializer cannot deliver an invalid event" {
+    assert (try new_host_event("invalid", Broken {})).is_err()
+}
+
+// A custom encoder can return a fragment or change the length between
+// passes. Neither may change what the callback sees as a successful post.
+@derive(Copy)
+priv struct HostWriter { mistake: u64 }
+
+impl std.Json for HostWriter {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x.mistake {
+            0 => std.json.put(mut out, mut at, "true false"),
+            1 => std.json.put(mut out, mut at, r#""\ud800""#),
+            2 => {
+                if out.len() > 0 { out[0] = 0xff }
+                at += 1
+            },
+            3 => if out.len() == 256 { at += 257 } else { std.json.put(mut out, mut at, "true") },
+            _ => std.json.put(mut out, mut at, " \n false \t "),
+        }
+    }
+    fn from_json(_bytes: [u8], mut _at: u64) -> HostWriter fails { std.json.Bad } { HostWriter { mistake: 4 } }
+    fn from_json_at(_bytes: [u8], mut _at: u64, _depth: u64) -> HostWriter fails { std.json.Bad } { HostWriter { mistake: 4 } }
+    fn absent() -> HostWriter fails { std.json.Bad } { HostWriter { mistake: 4 } }
+}
+
+test "a host payload must have stable length and be exactly one JSON value" {
+    for i in 0..4u64 {
+        assert (try new_host_event("queue", HostWriter { mistake: i })) is .Err(.InvalidValue)
+    }
+    let event = new_host_event("queue", HostWriter { mistake: 4 })?
+    assert !event.decode<bool>()?
+}
+
+@tag("native")
+test "a rejected value leaves the host queue and wakeup alone" {
+    let x = Execution.new(ExecutionLimits { bytes: 512 })
+    defer Execution.close(move x)
+    for i in 0..4u64 {
+        assert (try x.post("queue", HostWriter { mistake: i })) is .Err(.InvalidValue)
+        assert x.load().events == 0 && x.work.try_recv().is_err()
+    }
+    x.post("queue", true)?
+    assert x.load().events == 1 && x.work.try_recv().is_ok()
+}
+
+@tag("native")
+test "another producer can close or fill the queue after a large value is measured" {
+    for close in [false, true] {
+        let x = Execution.new(ExecutionLimits { bytes: 512 })
+        defer Execution.close(move x)
+        let measured: u64 = 0
+        let payload = "\"".repeat(253)
+        let event = encode_host_event("host", payload, { size => {
+            measured = size
+            let decision = x.traffic.with { mut t => post_refusal(t, size) }
+            if close { x.end_input() }
+            else { assert (try x.post("other", true)).is_ok() }
+            decision
+        } })?
+        assert measured == 512
+        let answer = try post_at(x, move event, 1)
+        if close {
+            assert answer is .Err(.Closed) && x.load().events == 0
+        } else {
+            assert answer is .Err(.Full) && x.load().events == 1
+        }
+    }
+}
+
+// Posting a parsed result from a worker, including the queue, wakeup,
+// and the service's typed decode. The callback's own work is excluded.
+pub fn bench_host_event_delivery(mut b: std.perf.Bencher) -> u64 {
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    x.traffic.with { mut t => { t.takes_events = true } }
+    let text = "abc".repeat(65536)
+    let total: u64 = 0
+    while b.step() {
+        if (try x.post("index", text)).is_err() || x.work.try_recv().is_err() { return 0 }
+        let event = x.traffic.with { mut t => take_event(mut t) }
+        let .Some(item) = event else { return 0 }
+        let .Ok(value) = try item.decode<str>() else { return 0 }
+        total += value.len()
+    }
+    total
+}
+
+pub fn bench_host_event_full(mut b: std.perf.Bencher) -> u64 {
+    let x = Execution.new(ExecutionLimits { bytes: 512 })
+    defer Execution.close(move x)
+    if (try x.post("busy", true)).is_err() { return 0 }
+    let text = "abc".repeat(65536)
+    let total: u64 = 0
+    while b.step() {
+        if (try x.post("index", text)) is .Err(.Full) { total += 1 }
+    }
+    total
+}

@@ -6,6 +6,7 @@
 | --- | --- |
 | Who goes next, and when may the service sleep? | [Alarm model](../heme/execution/alarms_model_tests.blood) |
 | Which events run, and which does the end of a session discard? | [Session model](../heme/execution/host_events_model_tests.blood) |
+| Can a refused retry allocate another large payload or wake the service? | [Encoding and queue tests](../heme/execution/event_value_tests.blood) for escaping, a full queue, a racing post and faulty serializers |
 | Does an event keep its place when many messages leave the queue? | [Random queue test](../heme/execution/host_events_tests.blood) against an independent list |
 | Do reads during a slow analysis wait for an event ahead of them? | [Model for reads during analysis](../heme/execution/offer_reads_model_tests.blood) |
 | Does a provider that waits for a pause always catch up? | [Debounce model](../verification/debounce_tests.blood), only through the public API |

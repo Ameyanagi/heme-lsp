@@ -18,7 +18,9 @@ pub struct HostEvent {
 
 /// Decode the complete value. Fails if T differs from the type that was posted.
 pub fn HostEvent.decode<T: std.Json>(event: HostEvent) -> T fails { std.json.Bad } {
-    std.json.Cursor.new(event.data).decode<T>()?
+    // The producer already established a single complete value. Decode it
+    // directly so the service thread does not scan the whole payload twice.
+    std.json.decode<T>(event.data)?
 }
 
 /// Why a host event was refused. Nothing was queued.
@@ -30,6 +32,8 @@ pub enum PostError {
     Full
     /// The name is empty or longer than 4096 bytes.
     InvalidName
+    /// A custom serializer did not write one complete, consistent JSON value.
+    InvalidValue
     /// The encoded value is larger than 16 MiB.
     TooLarge
 }
@@ -39,9 +43,20 @@ pub enum PostError {
 priv struct PostedEvent { event: HostEvent, after: u64, at: u64 }
 
 priv fn new_host_event<T: std.Json>(name: str, value: T) -> HostEvent fails { PostError } {
+    encode_host_event(name, value, { _ => .None })?
+}
+
+priv fn encode_host_event<T: std.Json>(name: str, value: T, check: |u64| -> Option<PostError>)
+    -> HostEvent from {} fails { PostError } {
     if name.is_empty() || name.len() > MAX_CLIENT_NAME_BYTES { fail .InvalidName }
-    let data = std.json.encode(value)
-    if data.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
+    let scratch: [u8; 256] = [0u8; 256]
+    let len: u64 = 0
+    std.Json.to_json(value, mut scratch, mut len)
+    if len > MAX_MESSAGE_BYTES { fail .TooLarge }
+    if len > scratch.len() && check(name.len() + len) is .Some(error) { fail error }
+    let .Some(data) = finish_json_value(value, scratch, len) else { fail .InvalidValue }
+    let input = std.json.Pull.with_surrogates(data, .Reject)
+    if (try input.skip_value()).is_err() || !input.at_end() { fail .InvalidValue }
     // Format the copy. Blood ties a clone to the text that the caller lends.
     HostEvent { name: "$name", data }
 }
@@ -62,18 +77,27 @@ priv fn event_size(event: HostEvent) -> u64 { event.name.len() + event.data.len(
 /// before its turn, when the grace period after a disconnect ends, or when the
 /// connection fails.
 pub fn Execution.post<T: std.Json>(execution: Execution, name: str, value: T) fails { PostError } {
-    let event = new_host_event(name, value)?
+    // Avoid allocating a large value for a full or closed queue. Do not hold
+    // the lock while calling a serializer. Another producer may still win
+    // the slot, so post_at repeats the check when it appends the event.
+    let event = encode_host_event(name, value, { size =>
+        execution.traffic.with { mut t => post_refusal(t, size) }
+    })?
     post_at(execution, move event, std.perf.now_ns())?
+}
+
+priv fn post_refusal(t: Traffic, size: u64) -> Option<PostError> {
+    if t.ended || t.departed || t.closed || t.events_closed { return .Some(PostError.Closed) }
+    // As for messages, one large event may wait alone.
+    let crowded = t.events.len() >= t.max_events ||
+        (!t.events.is_empty() && t.event_bytes + size > t.limits.bytes)
+    if crowded { .Some(PostError.Full) } else { .None }
 }
 
 priv fn post_at(execution: Execution, move event: HostEvent, now: u64) fails { PostError } {
     let size = event_size(event)
     let refused: Option<PostError> = execution.traffic.with { mut t => {
-        if t.ended || t.departed || t.closed || t.events_closed { return .Some(PostError.Closed) }
-        // The same rule as for messages. One large event may wait alone.
-        let crowded = t.events.len() >= t.max_events ||
-            (!t.events.is_empty() && t.event_bytes + size > t.limits.bytes)
-        if crowded { return .Some(PostError.Full) }
+        if post_refusal(t, size) is .Some(error) { return .Some(error) }
         t.event_bytes += size
         t.events.push(PostedEvent { event: move event, after: t.next_seq, at: now })
         .None
