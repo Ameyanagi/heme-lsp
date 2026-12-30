@@ -184,12 +184,38 @@ priv fn request_flood(editor: std.os.Fd, text: str) needs { std.sys.Net } fails 
     send(editor, messages)?
 }
 
-// Wait until the socket has had no room for 40 ms. The writer is then stuck.
-priv fn wait_full(stream: std.os.Fd) needs { std.sys.Poll } fails { std.sys.IoError } {
-    let watch = heme_concurrent.FdWatch.open_duplex(stream)?
-    defer heme_concurrent.FdWatch.close_quiet(move watch)
-    let full: u64 = 0
-    while full < 20 { full = if watch.wait_write(2 * MS)? { 0 } else { full + 1 } }
+// TCP can stay full between replies while the writer is idle. Signal from
+// the writer itself when it has bytes pending and the socket has no room.
+priv layer WatchWriter(blocked: std.sync.Channel<()>): heme_concurrent.Transport
+    needs { heme_concurrent.Transport } {
+    fn wait_read(timeout_ns: Option<u64>) -> heme_concurrent.ReadReady fails { std.sys.IoError } {
+        heme_concurrent.Transport.wait_read(timeout_ns)?
+    }
+    fn read(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        heme_concurrent.Transport.read(mut into)?
+    }
+    fn wait_write(timeout_ns: u64) -> bool fails { std.sys.IoError } {
+        if heme_concurrent.Transport.wait_write(0)? { return true }
+        let _ = blocked.try_send(())
+        heme_concurrent.Transport.wait_write(timeout_ns)?
+    }
+    fn write(bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        heme_concurrent.Transport.write(bytes)?
+    }
+}
+
+priv fn watch_socket_writer(stream: std.os.Fd, blocked: std.sync.Channel<()>, options: heme_concurrent.Options) -> Ended
+    needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    defer std.sync.Channel.close(blocked)
+    try {
+        provide { Socket(stream), WatchWriter(blocked) } { serve(options) }
+    } catch {
+        std.sys.IoError { kind, .. } => .Io(kind),
+    }
+}
+
+priv fn wait_for_writer(blocked: std.sync.Channel<()>) fails { std.sys.IoError } {
+    if (try blocked.recv()).is_err() { fail std.sys.io(.UnexpectedEof, "writer") }
 }
 
 @tag("native", "threads")
@@ -221,19 +247,21 @@ test "an editor that disappears in the middle of a reply ends the session with a
         for family in [Family.Unix, .Tcp] {
             let (stream, editor) = connection(family)?
             defer std.sys.Net.close_quiet(move stream)
+            let blocked = std.sync.Channel.new<()>(1)
+            defer std.sync.Channel.release(move blocked)
             let (first, ended) = scope {
-                let session = fork { serve_socket(stream, heme_concurrent.Options { grace_ms: 50 }) }
+                let session = fork { watch_socket_writer(stream, blocked, heme_concurrent.Options { grace_ms: 50 }) }
                 let decoder = heme.Decoder.new()
                 let first = try {
                     request_flood(editor, text)?
                     let reply = receive(editor, mut decoder)?
-                    wait_full(stream)?
+                    wait_for_writer(blocked)?
                     reply
                 }
                 std.sys.Net.close_quiet(move editor)
                 (first, session.join_ok())
             }
-            assert first is .Ok(_)
+            assert reply_id(first?)? == 1
             assert ended is .Io(.BrokenPipe)
         }
     }
@@ -249,19 +277,21 @@ test "a cancelled host stops both an idle session and an unread reply" {
                 let (stream, editor) = connection(family)?
                 defer std.sys.Net.close_quiet(move stream)
                 defer std.sys.Net.close_quiet(move editor)
+                let blocked = std.sync.Channel.new<()>(1)
+                defer std.sync.Channel.release(move blocked)
                 let (first, ended) = scope {
-                    let session = fork { serve_socket(stream, .{}) }
+                    let session = fork { watch_socket_writer(stream, blocked, .{}) }
                     let decoder = heme.Decoder.new()
                     let first = try {
                         if flood { request_flood(editor, text)? } else { send(editor, [INITIALIZE])? }
                         let reply = receive(editor, mut decoder)?
-                        if flood { wait_full(stream)? }
+                        if flood { wait_for_writer(blocked)? }
                         reply
                     }
                     std.tasks.scope_token().cancel()
                     (first, session.join_ok())
                 }
-                assert first is .Ok(_)
+                assert reply_id(first?)? == 1
                 if flood {
                     assert ended is .Io(.Other { code }) && code == std.os.ECANCELED
                 } else {
