@@ -50,6 +50,8 @@ The model keeps the queue, the request whose reply is still owed, the cancellati
 - Each of the 480 histories with a request is checked again with its last reply repeated. Every one must be rejected.
 - Each of the 512 histories is checked again with the load after `run` reporting a running callback. Every one must be rejected. The test also requires that this load began after the recorded end of `run`.
 - Eight altered copies of the second history must be rejected. They admit a request to a full queue, refuse a cancellation that has room, miss a queued request in a load, clear the flag during a callback, swap two answers, lose a cancelled reply, answer a cancelled request, and report a running callback after `run` returned.
+- Each of those copies changes a call whose place is fixed by the other calls of its own thread. The watcher's loads have no such place. One that found two queued requests may overlap the offer of the second, so a copy in which it found one can be just as valid.
+- The same eight changes are made to fixed histories that keep only the order within each thread, one for each way `next_output` can split the replies. A race can only rule out more orders, so a change rejected there is rejected under any schedule. These histories accept the lower count from the watcher.
 - A stale load is accepted while it overlaps the offer and rejected once the offer has returned. This shows that the search uses real-time order.
 - A fixed history has a load that reports a running callback after `run` returned, while output is still draining. It is rejected. It is accepted if the load overlaps the return, or if the end of `run` is stamped late. The same history rejects a load that sees the first batch freed before the next `next_output` call.
 

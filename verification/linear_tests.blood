@@ -380,14 +380,15 @@ priv fn race_rejects(calls: Vec<verify.Call<RaceOp>>, limits: heme.ExecutionLimi
     verify.breaks(fault, race_proof(calls, limits, fault), .{ kind: .Some(.Linearizability) })
 }
 
-// Change what one call reported and leave its interval alone.
-priv fn race_with(calls: Vec<verify.Call<RaceOp>>, from: RaceOp, to: RaceOp) -> Vec<verify.Call<RaceOp>>
+// Change what one thread reported in its last such call and leave the interval
+// alone. Another thread may have reported the same value at another time.
+priv fn race_with(calls: Vec<verify.Call<RaceOp>>, client: u16, from: RaceOp, to: RaceOp) -> Vec<verify.Call<RaceOp>>
     needs { std.test.Asserts } {
     let changed = calls.clone()
     let i = changed.len()
     while i > 0 {
         i -= 1
-        if changed[i].op == from {
+        if changed[i].client == client && changed[i].op == from {
             changed[i].op = to.clone()
             return changed
         }
@@ -521,47 +522,111 @@ test "concurrent offers, cancellations, loads and replies linearize with 2 input
     }
 }
 
+// The reused id script. Two requests fill the queue behind the first, so only
+// the extra one is refused. The output has room for every reply.
+priv const RACE_REUSE_LIMITS: heme.ExecutionLimits = heme.ExecutionLimits { messages: 2, output_messages: 4 }
+priv const RACE_FIRST: RaceJob = RaceJob { serial: 1, id: 1 }
+priv const RACE_OTHER: RaceJob = RaceJob { serial: 2, id: 2 }
+priv const RACE_TWIN: RaceJob = RaceJob { serial: 3, id: 1 }
+priv const RACE_EXTRA: RaceJob = RaceJob { serial: 4, id: 2 }
+priv const RACE_AGAIN: RaceJob = RaceJob { serial: 5, id: 1 }
+
+// A load during a callback, while no reply is waiting.
+priv fn race_running(queued: u64) -> RaceOp {
+    let queued_bytes = queued * race_request(RACE_FIRST).len()
+    .Load(heme.ExecutionLoad { queued, queued_bytes, running: true, output_messages: 0, output_bytes: 0 })
+}
+
+// Wrong copies of a history of that script. Each alters a call whose place is
+// fixed by the other calls of its own thread, so no schedule can make it right.
+// The watcher's loads have no such place. One that found two requests may
+// overlap the offer of the second, and then one would be right as well.
+priv fn race_reuse_faults(calls: Vec<verify.Call<RaceOp>>) -> Vec<verify.BreakVerdict> needs { std.test.Asserts } {
+    let limits = RACE_REUSE_LIMITS
+    let replies = race_replies(calls)
+    [
+        race_rejects(race_with(calls, RACE_INPUT, .Offer { job: RACE_EXTRA, admitted: false },
+            .Offer { job: RACE_EXTRA, admitted: true }), limits, "full queue admits"),
+        race_rejects(race_with(calls, RACE_INPUT, .Cancel { id: 1, admitted: true }, .Cancel { id: 1, admitted: false }),
+            limits, "cancellation refused with room"),
+        race_rejects(race_with(calls, RACE_INPUT, race_running(2), race_running(1)), limits, "load misses a request"),
+        // The callback saw its flag set, then a later poll lost it. Only
+        // the last true poll in the history belongs to the held callback.
+        race_rejects(race_with(calls, RACE_SERVICE, .Poll(true), .Poll(false)), limits, "flag cleared during callback"),
+        race_rejects(race_with_replies(calls, [replies[0], replies[1], replies[3], replies[2]]), limits, "answers swapped"),
+        race_rejects(race_with_replies(calls, [replies[0], replies[2], replies[3]]), limits, "cancelled twin unanswered"),
+        race_rejects(race_with_replies(calls, [replies[0], .Answered(RACE_TWIN), replies[2], replies[3]]), limits,
+            "queued twin answered"),
+        race_rejects(race_with_stale_end(calls), limits, "running after run returned"),
+    ]
+}
+
 @tag("model", "native", "threads")
 @timeout(ms: 20000)
 test "a running cancellation with a reused id linearizes and altered returns do not" {
     provide { std.tasks.PoolTasks } {
-        let limits = heme.ExecutionLimits { messages: 2, output_messages: 4 }
-        let first = RaceJob { serial: 1, id: 1 }
-        let other = RaceJob { serial: 2, id: 2 }
-        let twin = RaceJob { serial: 3, id: 1 }
-        let extra = RaceJob { serial: 4, id: 2 }
-        let again = RaceJob { serial: 5, id: 1 }
         // The first callback returns only after its cancellation. That fixes
         // each result below without fixing how the threads interleave.
         let calls = race_history(race_server()?, [
-            .Request { job: first, hold: true }, .AwaitRunning,
-            .Request { job: other, hold: false }, .Request { job: twin, hold: false },
-            .Request { job: extra, hold: false }, .Load, .Cancel(1), .Request { job: again, hold: false }
-        ], limits, 4)?
-        race_assert_proved(calls, limits, "running cancellation")
-        let replies = race_replies(calls)
-        assert replies == [.Cancelled(1), .Cancelled(1), .Answered(other), .Answered(again)]
-        let full = heme.ExecutionLoad {
-            queued: 2, queued_bytes: 2 * race_request(first).len(), running: true, output_messages: 0, output_bytes: 0
-        }
+            .Request { job: RACE_FIRST, hold: true }, .AwaitRunning,
+            .Request { job: RACE_OTHER, hold: false }, .Request { job: RACE_TWIN, hold: false },
+            .Request { job: RACE_EXTRA, hold: false }, .Load, .Cancel(1), .Request { job: RACE_AGAIN, hold: false }
+        ], RACE_REUSE_LIMITS, 4)?
+        race_assert_proved(calls, RACE_REUSE_LIMITS, "running cancellation")
+        assert race_replies(calls) == [.Cancelled(1), .Cancelled(1), .Answered(RACE_OTHER), .Answered(RACE_AGAIN)]
+        verify.assert_all_break(race_reuse_faults(calls))
+    }
+}
 
-        verify.assert_all_break([
-            race_rejects(race_with(calls, .Offer { job: extra, admitted: false }, .Offer { job: extra, admitted: true }),
-                limits, "full queue admits"),
-            race_rejects(race_with(calls, .Cancel { id: 1, admitted: true }, .Cancel { id: 1, admitted: false }),
-                limits, "cancellation refused with room"),
-            race_rejects(race_with(calls, .Load(full), .Load(heme.ExecutionLoad {
-                queued: 1, queued_bytes: race_request(first).len(), running: true, output_messages: 0, output_bytes: 0
-            })), limits, "load misses a request"),
-            // The callback saw its flag set, then a later poll lost it. Only
-            // the last true poll in the history belongs to the held callback.
-            race_rejects(race_with(calls, .Poll(true), .Poll(false)), limits, "flag cleared during callback"),
-            race_rejects(race_with_replies(calls, [replies[0], replies[1], replies[3], replies[2]]), limits, "answers swapped"),
-            race_rejects(race_with_replies(calls, [replies[0], replies[2], replies[3]]), limits, "cancelled twin unanswered"),
-            race_rejects(race_with_replies(calls, [replies[0], .Answered(twin), replies[2], replies[3]]), limits,
-                "queued twin answered"),
-            race_rejects(race_with_stale_end(calls), limits, "running after run returned"),
-        ])
+// The same calls without real time. The intervals overlap as far as the order
+// within each thread allows, so the stamps of a race can only rule out some of
+// the orders left here. Each load of the watcher finds two requests.
+priv fn race_loose_history(batches: Vec<Vec<RaceReply>>, loads: u64) -> Vec<verify.Call<RaceOp>> {
+    let input: Vec<RaceOp> = [
+        .Offer { job: RACE_FIRST, admitted: true }, .Offer { job: RACE_OTHER, admitted: true },
+        .Offer { job: RACE_TWIN, admitted: true }, .Offer { job: RACE_EXTRA, admitted: false }, race_running(2),
+        .Cancel { id: 1, admitted: true }, .Offer { job: RACE_AGAIN, admitted: true }, .End
+    ]
+    let calls = [race_call(RACE_INPUT, 0, 2, move op) for op in move input]
+    for _ in 0..loads { calls.push(race_call(RACE_WATCHER, 0, 2, race_running(2))) }
+    let marks: Vec<RaceMark> = [
+        RaceMark { serial: 1, entered: 0, first: 0, saw: true, second: 0, still: true }
+        RaceMark { serial: 2, entered: 0, first: 0, saw: false, second: 0, still: false }
+        RaceMark { serial: 5, entered: 0, first: 0, saw: false, second: 0, still: false }
+    ]
+    calls.append_move(race_service_calls(0, marks, 0))
+    for batch in batches {
+        calls.push(race_call(RACE_OUTPUT, 0, 2, .Take(batch.clone())))
+        calls.push(race_call(RACE_OUTPUT, 0, 2, .Release))
+    }
+    calls.push(race_call(RACE_OUTPUT, 0, 2, .Drained))
+    let idle = heme.ExecutionLoad { queued: 0, queued_bytes: 0, running: false, output_messages: 0, output_bytes: 0 }
+    // Only this load is later than run, as it is within its own thread.
+    calls.push(race_call(RACE_SERVICE, 1, 2, .Load(idle)))
+    calls
+}
+
+@tag("model", "native")
+test "altered returns never linearize in any order the threads allow" {
+    // The cancellations are queued in one step. Each answer then joins the
+    // batch of the replies before it or starts another.
+    for split in 0..4u64 {
+        let batches: Vec<Vec<RaceReply>> = [[.Cancelled(1), .Cancelled(1)]]
+        if split % 2 == 1 { batches.push([]) }
+        batches[batches.len() - 1].push(.Answered(RACE_OTHER))
+        if split / 2 == 1 { batches.push([]) }
+        batches[batches.len() - 1].push(.Answered(RACE_AGAIN))
+        // Loads only rule out orders. Without any, this covers every race.
+        for loads in 0..2u64 {
+            let calls = race_loose_history(batches, loads)
+            race_assert_proved(calls, RACE_REUSE_LIMITS, "split $split, $loads loads")
+            verify.assert_all_break(race_reuse_faults(calls))
+        }
+        // One request is wrong for the input thread but right for the watcher,
+        // which may have looked before the second one arrived.
+        let watched = race_loose_history(batches, 1)
+        race_assert_proved(race_with(watched, RACE_WATCHER, race_running(2), race_running(1)), RACE_REUSE_LIMITS,
+            "split $split, an earlier look")
     }
 }
 
