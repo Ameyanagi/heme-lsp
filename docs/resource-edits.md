@@ -79,7 +79,7 @@ assert edit.resources[0].operation is .Rename { new_uri, .. } && new_uri == "fil
 - LSP has no version on a delete or rename. A document can change after Heme replies and before the editor acts.
 - `TargetMissing`, `LateTextEdit` and a repeated create treat different letter case as separate files. The check of a before callback against the pending files and `InvalidRename` compare URIs as text, apart from trailing slashes.
 - Heme never knows whether the disk ignores letter case. It refuses a step that would lose text on either kind, so with `Notes` open it does not create `notes` on Linux either.
-- A chain of `.Ignore` renames can protect a place the file never reached. An edit that multiplies the possible places without end fails with `TooLarge`.
+- A skipped or declined rename can leave a buffer under either name, so Heme protects both. An edit that would copy more than 100,000 possible buffer locations across the two disk policies fails with `TooLarge`. Heme checks the number of buffers under the source before copying a directory. Definite moves and known skips use none of this budget.
 - An open path containing `..` may name another directory through a link. Heme protects its lexical path, and any exact target with the same ending. It does not refuse to replace a folder that might contain it.
 - Heme accounts for a skipped operation with `needs_confirmation`. An editor can also let a user exclude arbitrary operations in a preview. Heme cannot predict those choices.
 - An editor may leave the inserted `contents` unsaved.

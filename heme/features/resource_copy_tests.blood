@@ -1,0 +1,99 @@
+namespace heme
+
+priv fn copy_plan(n: u64, left: u64) -> ResourcePlan from {} fails { ProtocolError } {
+    let server = resource_ready(RESOURCE_CAPS)?
+    let plan = new_resource_plan(server.workspace())
+    for i in 0..n { protect_buffer(mut plan, "file:///source/directory/$i.txt") }
+    plan.copied = MAX_COPIED_PATHS - left
+    plan
+}
+
+priv fn try_copy(mut plan: ResourcePlan, policy: IfExists, confirm: bool) -> Option<EditError> {
+    let rename = ResourceOperation.Rename { old_uri: "file:///source", new_uri: "file:///target", if_exists: policy }
+    match try plan_resource(mut plan, rename, confirm) {
+        .Ok(_) => .None,
+        .Err(error) => .Some(error),
+    }
+}
+
+test "conditional moves check remaining capacity before duplicating protected buffers" {
+    for (policy, confirm) in [(IfExists.Ignore, false), (IfExists.Overwrite, true)] {
+        let plan = copy_plan(12, 11)?
+        assert try_copy(mut plan, policy, confirm) == .Some(.TooLarge)
+        assert !plan.exact.live.below.contains(disk_key(plan.exact, "file:///target"))
+        assert plan.copied == MAX_COPIED_PATHS - 11
+    }
+}
+
+test "both disk policies share the copy limit but certain moves and skips are free" {
+    for left in [5u64, 6u64] {
+        let plan = copy_plan(3, left)?
+        let error = try_copy(mut plan, .Ignore, false)
+        if left == 5 { assert error == .Some(.TooLarge) }
+        else {
+            assert error.is_none() && plan.copied == MAX_COPIED_PATHS
+            assert plan.exact.live.below.contains(disk_key(plan.exact, "file:///source"))
+            assert plan.exact.live.below.contains(disk_key(plan.exact, "file:///target"))
+            assert plan.folded.live.below.contains(disk_key(plan.folded, "file:///source"))
+            assert plan.folded.live.below.contains(disk_key(plan.folded, "file:///target"))
+        }
+    }
+    let certain = copy_plan(4, 0)?
+    assert try_copy(mut certain, .Overwrite, false).is_none()
+    assert certain.copied == MAX_COPIED_PATHS
+    assert !certain.exact.live.below.contains(disk_key(certain.exact, "file:///source"))
+    let skipped = copy_plan(4, 0)?
+    let key = disk_key(skipped.exact, "file:///target")
+    mark_resource(mut skipped.exact, key, .Present)
+    mark_resource(mut skipped.folded, key, .Present)
+    assert try_copy(mut skipped, .Ignore, false).is_none()
+    assert skipped.copied == MAX_COPIED_PATHS
+    assert !skipped.folded.live.below.contains(disk_key(skipped.folded, "file:///target/directory"))
+}
+
+@tag("native")
+test "over budget conditional renames do not allocate a copy of the source tree" {
+    let plan = copy_plan(256, 1)?
+    let before = std.perf.heap_allocs()
+    let error = try_copy(mut plan, .Ignore, false)
+    let allocated = std.perf.heap_allocs() - before
+    assert error == .Some(.TooLarge)
+    assert allocated < 100
+}
+
+// Run the same protected subtree against every possible target state.
+// Charging follows the number of buffers that need both locations, even
+// when an indexed folder holds a buffer as well as two children.
+test "conditional copy charges match the surviving source and target names" {
+    let targets: Vec<Option<ResourceState>> = [.None, .Some(.Unknown), .Some(.Absent), .Some(.Present)]
+    for indexed in [false, true] {
+        for target in targets {
+            for policy in [IfExists.Ignore, .Overwrite] {
+                for confirm in [false, true] {
+                    for room in [2u64, 3u64] {
+                        let disk = ResourceDisk { folds: indexed }
+                        for child in ["", "/a", "/b"] { protect_path(mut disk, "file:///src$child") }
+                        if indexed { index_children(mut disk.live) }
+                        let dest = disk_key(disk, "file:///dest")
+                        if target is .Some(mark) { mark_resource(mut disk, dest, mark) }
+                        let start = MAX_COPIED_PATHS - room
+                        let used = start
+                        let result = try move_path(mut disk, "file:///src", "file:///dest", policy, false, confirm, mut used)
+                        let skipped = policy is .Ignore && target is .Some(.Present)
+                        let can_stay = confirm || (policy is .Ignore && !(target is .Some(.Absent)))
+                        let cost = if !skipped && can_stay { 3u64 } else { 0u64 }
+                        if cost > room {
+                            assert result is .Err(.TooLarge) && used == start && !disk.live.below.contains(dest)
+                        } else {
+                            assert result.is_ok() && used == start + cost
+                            for child in ["", "/a", "/b"] {
+                                assert disk.live.paths.contains(disk_key(disk, "file:///src$child")) == can_stay
+                                assert disk.live.paths.contains(disk_key(disk, "file:///dest$child")) == !skipped
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
