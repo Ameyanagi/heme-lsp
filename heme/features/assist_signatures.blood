@@ -1,0 +1,198 @@
+namespace heme
+
+pub enum SignatureTrigger { Invoked, Character { value: str }, ContentChange }
+
+pub struct SignatureHelpContext {
+    pub trigger: SignatureTrigger = .Invoked
+    pub is_retrigger: bool = false
+    pub active_signature_help: Option<SignatureHelp> = .None
+}
+
+/// Default omits activeParameter. Inactive explicitly selects no parameter
+/// for clients with the LSP 3.18 noActiveParameterSupport capability.
+@derive(Copy, Eq, Show)
+pub enum ActiveParameter { Default, Index { value: u64 }, Inactive }
+
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureInformation>
+    pub active_signature: Option<u64> = .None
+    pub active_parameter: ActiveParameter = .Default
+}
+
+pub struct SignatureInformation {
+    pub label: str
+    pub documentation: Option<SignatureDocumentation> = .None
+    pub parameters: Vec<ParameterInformation> = []
+    pub active_parameter: ActiveParameter = .Default
+}
+
+@derive(Eq, Show)
+pub enum SignatureDocumentation { Text { value: str }, Markdown { value: str } }
+
+@derive(std.Json)
+pub struct ParameterInformation {
+    pub label: ParameterLabel
+    @std.Json(omit_empty: true) pub documentation: Option<SignatureDocumentation> = .None
+}
+
+/// Label offsets always count UTF-16 code units within the signature label.
+@derive(Eq, Show)
+pub enum ParameterLabel { Text { value: str }, Offsets { start: u64, end: u64 } }
+
+pub fn ParameterInformation.named(move name: str) -> ParameterInformation {
+    ParameterInformation { label: .Text(move name) }
+}
+
+/// Convert an end-exclusive span in the UTF-8 label, independently of the
+/// position encoding used to find the call site in the document.
+pub fn ParameterInformation.from_bytes(label: str, start: u64, end: u64) -> Option<ParameterInformation> {
+    if start > end || end > label.len() || !label.is_char_boundary(start) || !label.is_char_boundary(end) {
+        return .None
+    }
+    let a = utf16_len(label[..start])
+    let b = a + utf16_len(label[start..end])
+    .Some(ParameterInformation { label: .Offsets { start: a, end: b } })
+}
+
+priv fn parameter_text(label: str, offsets: ParameterLabel) -> Option<view str> from { label } {
+    let .Offsets { start, end } = offsets else { return .None }
+    if start > end || end > 2147483647 { return .None }
+    let (a, first) = resolve_column(label, start, .Utf16)?
+    let (b, last) = resolve_column(label[a..], end - start, .Utf16)?
+    if start != first || last != end - start { return .None }
+    .Some(label[a..a + b])
+}
+
+priv fn signature_context(params: std.json.Cursor) -> Option<SignatureHelpContext> fails { std.json.Bad } {
+    let .Some(context) = optional_member(params, "context")? else { return .Some(SignatureHelpContext {}) }
+    let kind = required_member(context, "triggerKind")?.as_u64()?
+    let is_retrigger = required_member(context, "isRetrigger")?.as_bool()?
+    let character = optional_member(context, "triggerCharacter")?
+    let trigger: SignatureTrigger = if kind == 2 {
+        let .Some(field) = character else { return .None }
+        let value = field.as_str()?
+        if value.char_count() != 1 { return .None }
+        .Character(move value)
+    } else {
+        if character.is_some() { return .None }
+        match kind {
+            1 => .Invoked,
+            3 => .ContentChange,
+            _ => return .None,
+        }
+    }
+    let result = SignatureHelpContext { trigger, is_retrigger }
+    if optional_member(context, "activeSignatureHelp")? is .Some(field) {
+        let help = field.decode<SignatureHelp>()?
+        if !prepare_signatures(mut help) { return .None }
+        result.active_signature_help = .Some(move help)
+    }
+    .Some(move result)
+}
+
+@derive(Copy)
+priv struct SignatureSupport {
+    markdown: bool = false
+    offsets: bool = false
+    per_signature: bool = false
+    inactive: bool = false
+}
+
+priv fn signature_support(settings: Settings) -> SignatureSupport fails { std.json.Bad } {
+    let text = std.json.Cursor.new(settings.capabilities).field("textDocument")?
+    let options = text.field("signatureHelp")?.field("signatureInformation")?
+    let support = SignatureSupport {
+        per_signature: options.bool_or("activeParameterSupport", false) ?? false
+        inactive: options.bool_or("noActiveParameterSupport", false) ?? false
+    }
+    if (options.opt_field("parameterInformation") ?? .None) is .Some(info) {
+        support.offsets = info.bool_or("labelOffsetSupport", false) ?? false
+    }
+    if (options.opt_field("documentationFormat") ?? .None) is .Some(formats) {
+        let offered = formats.decode<Vec<str>>() ?? []
+        for kind in offered {
+            if kind == "markdown" { support.markdown = true; break }
+            if kind == "plaintext" { break }
+        }
+    }
+    support
+}
+
+priv fn valid_parameter_index(parameter: ActiveParameter) -> bool {
+    if parameter is .Index(i) { return i <= 2147483647 }
+    true
+}
+
+priv fn effective_parameter(parameter: ActiveParameter, count: u64) -> ActiveParameter {
+    if parameter is .Index(i) {
+        if count == 0 { return .Default }
+        if i >= count { return .Index(0) }
+    }
+    parameter
+}
+
+// Apply the LSP index defaults before exposing a client's previous selection
+// to a callback, and before publishing the provider's current selection.
+priv fn prepare_signatures(mut help: SignatureHelp) -> bool {
+    let active = help.active_signature ?? 0
+    if help.signatures.is_empty() || active > 2147483647 || !valid_parameter_index(help.active_parameter) { return false }
+    if active >= help.signatures.len() {
+        active = 0
+        help.active_signature = .Some(0)
+    }
+    help.active_parameter = effective_parameter(help.active_parameter, help.signatures[active].parameters.len())
+    for sig in mut help.signatures {
+        if sig.label.trim().is_empty() || !valid_parameter_index(sig.active_parameter) { return false }
+        sig.active_parameter = effective_parameter(sig.active_parameter, sig.parameters.len())
+        for i in 0..sig.parameters.len() {
+            match sig.parameters[i].label {
+                .Text(value) => if !sig.label.contains(value) { return false },
+                .Offsets { .. } => if parameter_text(sig.label, sig.parameters[i].label).is_none() { return false },
+            }
+        }
+    }
+    true
+}
+
+priv fn adapt_signature_docs(mut docs: Option<SignatureDocumentation>, support: SignatureSupport) {
+    if !support.markdown && docs is .Some(.Markdown(value)) { docs = .Some(.Text(value.clone())) }
+}
+
+priv fn adapt_signatures(mut help: SignatureHelp, support: SignatureSupport) {
+    let active = help.active_signature ?? 0
+    let selected = help.signatures[active].active_parameter
+    if !support.per_signature && !(selected is .Default) { help.active_parameter = selected }
+    if !support.inactive && help.active_parameter is .Inactive { help.active_parameter = .Default }
+    for sig in mut help.signatures {
+        if !support.per_signature || (!support.inactive && sig.active_parameter is .Inactive) {
+            sig.active_parameter = .Default
+        }
+        adapt_signature_docs(mut sig.documentation, support)
+        for i in 0..sig.parameters.len() {
+            adapt_signature_docs(mut sig.parameters[i].documentation, support)
+            if !support.offsets && parameter_text(sig.label, sig.parameters[i].label) is .Some(text) {
+                sig.parameters[i].label = .Text(text.to_owned())
+            }
+        }
+    }
+}
+
+priv fn encode_signatures(id: jsonrpc.Id, mut answer: Answer<SignatureHelp>, settings: Settings,
+    mut out: std.bytes.Bytes) {
+    let result = move answer
+    answer = .Empty
+    match move result {
+        .Value(help) => {
+            if help.signatures.is_empty() {
+                jsonrpc.encode_result_null_into(id, mut out)
+            } else if !prepare_signatures(mut help) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid signature help", mut out)
+            } else {
+                adapt_signatures(mut help, signature_support(settings) ?? SignatureSupport {})
+                jsonrpc.encode_result_into(id, help, mut out)
+            }
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message } => reject(id, code, message, mut out),
+    }
+}

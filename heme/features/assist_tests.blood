@@ -1,0 +1,235 @@
+namespace heme
+
+priv const ASSIST_METHODS: [str; 7] = [
+    "textDocument/documentLink", "documentLink/resolve", "textDocument/codeLens", "codeLens/resolve",
+    "textDocument/signatureHelp", "textDocument/documentColor", "textDocument/colorPresentation"
+]
+
+priv const ASSIST_DOC: str = r#"{"textDocument":{"uri":"file:///a"}}"#
+priv const ASSIST_ITEM: str = r#"{"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}}}"#
+priv const ASSIST_POINT: str = r#"{"textDocument":{"uri":"file:///a"},"position":{"line":0,"character":3}}"#
+priv const ASSIST_COLOR: str = r#"{"textDocument":{"uri":"file:///a"},"color":{"red":0.25,"green":0,"blue":1,"alpha":0.75},"range":{"start":{"line":0,"character":3},"end":{"line":0,"character":4}}}"#
+
+priv fn assist_open() -> str {
+    OPEN.replace("hello", r#"a🔬水x\r\nb"#)
+}
+
+priv fn assist_fixture(move handlers: AssistHandlers<Index>, init: str) -> Server<Index> from {} fails { ProtocolError } {
+    let s = Server.new(move Index {}, move Handlers<Index> { assists: move handlers })
+    let _ = s.handle(init)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(assist_open())?
+    s
+}
+
+priv fn assist_span(encoding: Encoding) -> Range {
+    let (start, end) = match encoding {
+        .Utf8 => (5u64, 8u64),
+        .Utf16 => (3u64, 4u64),
+        .Utf32 => (2u64, 3u64),
+    }
+    Range { start: Position { line: 0, character: start }, end: Position { line: 0, character: end } }
+}
+
+priv fn assist_wire(method: str, params: str) -> str {
+    r#"{"jsonrpc":"2.0","id":"assist/🔬","method":"METHOD","params":PARAMS}"#
+        .replace("METHOD", method).replace("PARAMS", params)
+}
+
+priv fn assist_reply(replies: Vec<std.bytes.Bytes>) -> std.json.Cursor from { replies }
+    needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert replies.len() == 1
+    let reply = std.json.Cursor.new(replies[0])
+    assert reply.field("jsonrpc")?.as_str()? == "2.0"
+    assert reply.field("id")?.as_str()? == "assist/🔬"
+    reply
+}
+
+priv fn assist_error(mut s: Server<Index>, method: str, params: str) -> i64
+    needs { std.r#test.Asserts } fails { ProtocolError, std.json.Bad } {
+    let rejected = s.handle(assist_wire(method, params))?
+    assist_reply(rejected)?.field("error")?.field("code")?.as_i64()?
+}
+
+priv fn all_assists() -> AssistHandlers<Index> {
+    let handlers = assist_items()
+    handlers.signature_help = .Some(assist_signatures)
+    handlers.signature_triggers = ["("]
+    handlers.signature_retriggers = [","]
+    handlers.document_colors = .Some(assist_colors)
+    handlers.color_presentations = .Some(assist_presentations)
+    handlers
+}
+
+priv fn assist_params(method: str) -> str {
+    match method {
+        "textDocument/signatureHelp" => ASSIST_POINT,
+        "textDocument/colorPresentation" => ASSIST_COLOR,
+        "codeLens/resolve" => ASSIST_ITEM.replace(r#""range":"#, r#""data":"file:///a","range":"#),
+        "documentLink/resolve" => ASSIST_ITEM.replace(r#""range":"#, r#""data":{"uri":"file:///a","version":1},"range":"#),
+        _ => ASSIST_DOC,
+    }
+}
+
+test "assist wire capabilities, exact signed IDs, malformed parameters and notification silence for all seven methods" {
+    let s = Server.new(move Index {}, move Handlers<Index> { assists: all_assists() })
+    let init = s.handle(INIT)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert caps.field("documentLinkProvider")?.field("resolveProvider")?.as_bool()?
+    assert caps.field("codeLensProvider")?.field("resolveProvider")?.as_bool()?
+    assert caps.field("colorProvider")?.as_bool()?
+    assert caps.get_field("colorPresentationProvider")?.is_none()
+    let sig = caps.field("signatureHelpProvider")?
+    assert sig.field("triggerCharacters")?.index(0)?.as_str()? == "("
+    assert sig.field("retriggerCharacters")?.index(0)?.as_str()? == ","
+    let _ = s.handle(READY)?
+    let _ = s.handle(assist_open())?
+    for method in ASSIST_METHODS {
+        let before = s.service.visited.len()
+        let request = assist_wire(method, assist_params(method))
+        let id = r#""id":"assist/🔬","#
+        for params in ["{}", "[]"] {
+            let malformed = assist_wire(method, params)
+            assert assist_error(mut s, method, params)? == -32602
+            assert s.handle(malformed.replace(id, ""))?.is_empty()
+        }
+        let absent = assist_wire(method, "{}").replace(r#","params":{}"#, "")
+        let missing = s.handle(absent)?
+        assert assist_reply(missing)?.field("error")?.field("code")?.as_i64()? == -32602
+        assert s.handle(request.replace(id, ""))?.is_empty()
+        assert s.service.visited.len() == before
+        let replies = s.handle(request.replace(id, r#""id":-2147483648,"#))?
+        assert replies.len() == 1
+        let result = std.json.Cursor.new(replies[0])
+        assert result.field("id")?.as_i64()? == -2147483648i64
+        assert result.get_field("result")?.is_some() && result.get_field("error")?.is_none()
+        assert s.service.visited.len() == before + 1
+    }
+}
+
+test "assist document requests reject ambiguous URIs and stale snapshots and skip unopened targets" {
+    let s = assist_fixture(move all_assists(), INIT)?
+    let lost = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":false}}"#
+    let _ = s.handle(lost)?
+    for method in ASSIST_METHODS {
+        if method.ends_with("/resolve") { continue }
+        let params = assist_params(method)
+        for ambiguous in [
+            params.replace(r#""uri":"#, r#""u\u0072i":"file:///b","uri":"#),
+            params.replace(r#""textDocument":"#, r#""text\u0044ocument":{},"textDocument":"#)
+        ] {
+            assert assist_error(mut s, method, ambiguous)? == -32602
+        }
+        assert assist_error(mut s, method, params)? == -32801
+        let missing = s.handle(assist_wire(method, params.replace("file:///a", "untitled:closed")))?
+        let result = assist_reply(missing)?.field("result")?
+        if method == "textDocument/documentColor" || method == "textDocument/colorPresentation" {
+            assert result.next_elem()?.is_none()
+        } else { result.as_null()? }
+    }
+    assert s.service.visited.is_empty()
+}
+
+test "assist empty answers follow the result type and application errors retain the exact code and message" {
+    let handlers = AssistHandlers<Index> {
+        document_links: .Some({ mut _s, _ctx => Answer.Empty })
+        resolve_document_link: .Some({ mut _s, _w, _link => Answer.Empty })
+        code_lenses: .Some({ mut _s, _ctx => Answer.Empty })
+        resolve_code_lens: .Some({ mut _s, _w, _lens => Answer.Error { code: REQUEST_FAILED, message: "No command" } })
+        signature_help: .Some({ mut _s, _ctx, _at, _context => Answer.Value(SignatureHelp { signatures: [] }) })
+        document_colors: .Some({ mut _s, _ctx => Answer.Empty })
+        color_presentations: .Some({ mut _s, _ctx, _range, _color => Answer.Empty })
+    }
+    let s = assist_fixture(move handlers, INIT)?
+    for method in ASSIST_METHODS {
+        let replies = s.handle(assist_wire(method, assist_params(method)))?
+        let response = assist_reply(replies)?
+        match method {
+            "codeLens/resolve" => {
+                let error = response.field("error")?
+                assert error.field("code")?.as_i64()? == -32803
+                assert error.field("message")?.as_str()? == "No command"
+            },
+            "documentLink/resolve" => {
+                let link = response.field("result")?
+                assert link.get_field("target")?.is_none()
+                assert link.field("data")?.field("version")?.as_u64()? == 1
+            },
+            "textDocument/documentColor" | "textDocument/colorPresentation" => {
+                let result = response.field("result")?
+                assert result.next_elem()?.is_none()
+            },
+            _ => response.field("result")?.as_null()?,
+        }
+    }
+}
+
+test "assist malformed provider results are internal errors in every method" {
+    let handlers = AssistHandlers<Index> {
+        document_links: .Some({ mut _s, ctx =>
+            let span = assist_span(ctx.workspace.encoding)
+            span.end.character = 100
+            Answer.Value([DocumentLink { range: span }])
+        })
+        resolve_document_link: .Some({ mut _s, _w, _link => Answer.Value(" ") })
+        code_lenses: .Some({ mut _s, ctx =>
+            let span = assist_span(ctx.workspace.encoding)
+            span.end = Position { line: 1, character: 1 }
+            Answer.Value([CodeLens { range: span }])
+        })
+        resolve_code_lens: .Some({ mut _s, _w, _lens => Answer.Value(Command { title: "", command: "run" }) })
+        signature_help: .Some({ mut _s, _ctx, _at, _context =>
+            let param = ParameterInformation { label: .Offsets { start: 0, end: 1 } }
+            Answer.Value(SignatureHelp { signatures: [SignatureInformation { label: "🔬", parameters: [move param] }] })
+        })
+        document_colors: .Some({ mut _s, ctx =>
+            let range = assist_span(ctx.workspace.encoding)
+            Answer.Value([ColorInformation { range, color: Color.rgb(0.0, 2.0, 0.0) }])
+        })
+        color_presentations: .Some(broken_presentations)
+    }
+    let s = assist_fixture(move handlers, INIT)?
+    for method in ASSIST_METHODS {
+        assert assist_error(mut s, method, assist_params(method))? == -32603
+    }
+}
+
+test "assist methods stay absent and silent without handlers" {
+    let s = Server.new(move Index {}, move Handlers<Index> {})
+    let init = s.handle(INIT)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    for name in ["documentLinkProvider", "codeLensProvider", "signatureHelpProvider", "colorProvider"] {
+        assert caps.get_field(name)?.is_none()
+    }
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    for method in ASSIST_METHODS {
+        let request = assist_wire(method, "{}")
+        let rejected = s.handle(request)?
+        assert assist_reply(rejected)?.field("error")?.field("code")?.as_i64()? == -32601
+        assert s.handle(request.replace(r#""id":"assist/🔬","#, ""))?.is_empty()
+    }
+}
+
+test "assist document links register and reach a typed provider" {
+    let handlers = Handlers<Index> {
+        assists: AssistHandlers {
+            document_links: .Some({ mut _state, ctx =>
+                let .Some(range) = ctx.document.range(0, 5) else { return Answer.Empty }
+                Answer.Value([DocumentLink { range, target: .Some("file:///b") }])
+            })
+        }
+    }
+    let s = Server.new(move Index {}, move handlers)
+    let init = s.handle(INIT)?
+    let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+    assert !caps.field("documentLinkProvider")?.field("resolveProvider")?.as_bool()?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    let request = assist_wire("textDocument/documentLink", r#"{"textDocument":{"uri":"file:///a"}}"#)
+    let result = s.handle(request)?
+    let link = assist_reply(result)?.field("result")?.index(0)?
+    assert link.field("target")?.as_str()? == "file:///b"
+    assert link.field("range")?.field("end")?.field("character")?.as_u64()? == 5
+    assert error_code(s.handle(assist_wire("documentLink/resolve", "{}"))?)? == -32601
+}

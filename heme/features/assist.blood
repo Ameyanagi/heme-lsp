@@ -1,0 +1,176 @@
+namespace heme
+
+/// Resolvers receive the item the editor sent back. Return just the target
+/// or command. Heme retains the item's range and opaque application data.
+pub struct AssistHandlers<S> {
+    pub document_links: Option<fn(mut S, Context) -> Answer<Vec<DocumentLink>>> = .None
+    pub resolve_document_link: Option<fn(mut S, Workspace, DocumentLink) -> Answer<str>> = .None
+    pub code_lenses: Option<fn(mut S, Context) -> Answer<Vec<CodeLens>>> = .None
+    pub resolve_code_lens: Option<fn(mut S, Workspace, CodeLens) -> Answer<Command>> = .None
+    pub signature_help: Option<fn(mut S, Context, Position, SignatureHelpContext) -> Answer<SignatureHelp>> = .None
+    pub signature_triggers: Vec<str> = []
+    pub signature_retriggers: Vec<str> = []
+    /// Discovery and presentation share one capability. Register both.
+    pub document_colors: Option<fn(mut S, Context) -> Answer<Vec<ColorInformation>>> = .None
+    pub color_presentations: Option<fn(mut S, Context, Range, Color) -> Answer<Vec<ColorPresentation>>> = .None
+}
+
+// Blood 0.0.26 needs a closed constructor call for a generic field default.
+pub fn AssistHandlers.new<S: ?Discard>() -> AssistHandlers<S> { AssistHandlers {} }
+
+@derive(Copy, std.Json)
+pub struct AssistResolveOptions {
+    @std.Json(rename: "resolveProvider") pub resolve: bool
+}
+
+@derive(std.Json)
+pub struct SignatureHelpOptions {
+    @std.Json(rename: "triggerCharacters", omit_empty: true) pub triggers: Vec<str> = []
+    @std.Json(rename: "retriggerCharacters", omit_empty: true) pub retriggers: Vec<str> = []
+}
+
+priv fn signature_characters(chars: Vec<str>) -> Vec<str> {
+    let result: Vec<str> = []
+    for c in chars {
+        if c.char_count() == 1 && !result.contains(c) { result.push(c.clone()) }
+    }
+    result
+}
+
+priv fn assist_capabilities<S>(handlers: AssistHandlers<S>, mut caps: ServerCapabilities) {
+    if handlers.document_links.is_some() {
+        caps.document_links = .Some(AssistResolveOptions { resolve: handlers.resolve_document_link.is_some() })
+    }
+    if handlers.code_lenses.is_some() {
+        caps.code_lenses = .Some(AssistResolveOptions { resolve: handlers.resolve_code_lens.is_some() })
+    }
+    if handlers.signature_help.is_some() {
+        caps.signature_help = .Some(SignatureHelpOptions {
+            triggers: signature_characters(handlers.signature_triggers)
+            retriggers: signature_characters(handlers.signature_retriggers)
+        })
+    }
+    if handlers.document_colors.is_some() && handlers.color_presentations.is_some() {
+        caps.document_colors = .Some(true)
+    }
+}
+
+// Lists are usually ordered. Reuse the last exact endpoint on long lines,
+// but accept overlapping or unsorted matches without rearranging the result.
+priv fn assist_range(mut cursor: EditCursor, doc: Document, span: Range) -> bool {
+    if !span.valid() { return false }
+    if !cursor.point.at_or_before(span.start) { cursor = EditCursor {} }
+    advance_endpoint(mut cursor, doc, span.start).is_some() && advance_endpoint(mut cursor, doc, span.end).is_some()
+}
+
+priv fn assist_document(documents: Documents, params: std.json.Cursor, id: jsonrpc.Id,
+    mut out: std.bytes.Bytes, array_only: bool) -> Option<view Document> from { documents } fails { std.json.Bad } {
+    let target = required_member(params, "textDocument")?
+    let uri = required_member(target, "uri")?.as_str()?
+    // Color requests have a non-nullable array result, including for a URI
+    // outside the overlay. A lost snapshot still gets ContentModified.
+    if array_only && documents.get(uri).is_none() && !documents.needs_refresh(uri) {
+        let empty: Vec<ColorInformation> = []
+        jsonrpc.encode_result_into(id, empty, mut out)
+        return .None
+    }
+    query_target(documents, uri, id, mut out)
+}
+
+// Return false without parsing unavailable methods. A true return always
+// means one result or error has been written, even for a closed document.
+priv fn assist_request<S: std.Storable>(mut service: S, handlers: AssistHandlers<S>, workspace: Workspace,
+    req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let raw: view str = if req.params is .Some(body) { body } else { "" }
+    let params = std.json.Cursor.new(raw)
+    match req.method {
+        "textDocument/documentLink" => {
+            let .Some(run) = handlers.document_links else { return false }
+            let .Some(doc) = assist_document(workspace.documents, params, req.id, mut out, false)? else { return true }
+            let answer = run(mut service, Context { workspace, document: doc })
+            encode_links(req.id, mut answer, doc, workspace.settings, handlers.resolve_document_link.is_some(), mut out)
+        },
+        "documentLink/resolve" => {
+            if handlers.document_links.is_none() { return false }
+            let .Some(run) = handlers.resolve_document_link else { return false }
+            let link = params.decode<DocumentLink>()?
+            if !link.range.valid() || !valid_link(link, true) {
+                reject(req.id, INVALID_PARAMS, "Invalid document link", mut out)
+                return true
+            }
+            let result = run(mut service, workspace, link)
+            let answer = std.mem.replace(mut result, move Answer.Empty)
+            resolve_link(req.id, move link, move answer, workspace.settings, mut out)
+        },
+        "textDocument/codeLens" => {
+            let .Some(run) = handlers.code_lenses else { return false }
+            let .Some(doc) = assist_document(workspace.documents, params, req.id, mut out, false)? else { return true }
+            let answer = run(mut service, Context { workspace, document: doc })
+            encode_lenses(req.id, answer, doc, handlers.resolve_code_lens.is_some(), mut out)
+        },
+        "codeLens/resolve" => {
+            if handlers.code_lenses.is_none() { return false }
+            let .Some(run) = handlers.resolve_code_lens else { return false }
+            let lens = params.decode<CodeLens>()?
+            if !lens.range.valid() || !valid_lens(lens, true) {
+                reject(req.id, INVALID_PARAMS, "Invalid code lens", mut out)
+                return true
+            }
+            let result = run(mut service, workspace, lens)
+            let answer = std.mem.replace(mut result, move Answer.Empty)
+            resolve_lens(req.id, move lens, move answer, mut out)
+        },
+        "textDocument/signatureHelp" => {
+            let .Some(run) = handlers.signature_help else { return false }
+            let position = required_member(params, "position")?.decode<Position>()?
+            let .Some(trigger) = signature_context(params)? else {
+                reject(req.id, INVALID_PARAMS, "Invalid signature help context", mut out)
+                return true
+            }
+            if !position.valid() {
+                reject(req.id, INVALID_PARAMS, "Invalid signature help position", mut out)
+                return true
+            }
+            let .Some(doc) = assist_document(workspace.documents, params, req.id, mut out, false)? else { return true }
+            let .Some(point) = resolve_point(doc, position) else {
+                reject(req.id, INVALID_PARAMS, "Invalid signature help position", mut out)
+                return true
+            }
+            let ctx = Context { workspace, document: doc, resolved: .Some(point) }
+            let answer = run(mut service, ctx, point.position, trigger)
+            encode_signatures(req.id, mut answer, workspace.settings, mut out)
+        },
+        "textDocument/documentColor" => {
+            if handlers.color_presentations.is_none() { return false }
+            let .Some(run) = handlers.document_colors else { return false }
+            let .Some(doc) = assist_document(workspace.documents, params, req.id, mut out, true)? else { return true }
+            let answer = run(mut service, Context { workspace, document: doc })
+            encode_colors(req.id, answer, doc, mut out)
+        },
+        "textDocument/colorPresentation" => {
+            if handlers.document_colors.is_none() { return false }
+            let .Some(run) = handlers.color_presentations else { return false }
+            let span = required_member(params, "range")?.decode<Range>()?
+            let color = required_member(params, "color")?.decode<Color>()?
+            if !span.valid() || !color.valid() {
+                reject(req.id, INVALID_PARAMS, "Invalid color or range", mut out)
+                return true
+            }
+            let .Some(doc) = assist_document(workspace.documents, params, req.id, mut out, true)? else { return true }
+            let .Some(start) = resolve_point(doc, span.start) else {
+                reject(req.id, INVALID_PARAMS, "Invalid color range start", mut out)
+                return true
+            }
+            let .Some(end) = resolve_point(doc, span.end) else {
+                reject(req.id, INVALID_PARAMS, "Invalid color range end", mut out)
+                return true
+            }
+            let ctx = Context { workspace, document: doc, resolved: .Some(start) }
+            let range = Range { start: start.position, end: end.position }
+            let answer = run(mut service, ctx, range, color)
+            encode_presentations(req.id, answer, doc, range, mut out)
+        },
+        _ => return false,
+    }
+    true
+}
