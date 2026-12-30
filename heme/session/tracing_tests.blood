@@ -1,0 +1,64 @@
+namespace heme
+
+priv struct TraceRecorder { levels: Vec<TraceValue> = [], errors: u64 = 0 }
+
+priv fn trace_analysis(mut recorder: TraceRecorder, ctx: Context, mut client: Client) {
+    recorder.levels.push(ctx.workspace.settings.trace)
+    if client.trace_level() != ctx.workspace.settings.trace { recorder.errors += 1 }
+    if (try client.log_trace("Checked", .Some("More details 🔍"))).is_err() { recorder.errors += 1 }
+}
+
+test "trace levels are per connection and gate all verbose details" {
+    for level in [TraceValue.Off, TraceValue.Messages, TraceValue.Verbose] {
+        let server = Server.new(move TraceRecorder {}, analyze: .Some(trace_analysis))
+        let c = TestClient.with_options(move server, trace: level)?
+        let uri = "virtual:notes"
+        c.open(uri, "test", "hello")?
+        if level == .Off {
+            assert c.messages().is_empty()
+        } else {
+            assert c.messages().len() == 1 && c.messages()[0].method == "$$/logTrace"
+            let message = c.messages()[0].params<TraceMessage>()?
+            assert message.message == "Checked"
+            if level == .Messages { assert message.verbose.is_none() }
+            if level == .Verbose { assert message.verbose == .Some("More details 🔍") }
+        }
+        c.set_trace(.Verbose)?
+        assert c.messages().is_empty()
+        c.replace(uri, "new")?
+        assert c.messages()[0].params<TraceMessage>()?.verbose == .Some("More details 🔍")
+        c.set_trace(.Off)?
+        c.replace(uri, "end")?
+        assert c.messages().is_empty() && c.state().errors == 0
+        assert c.state().levels == [level, TraceValue.Verbose, TraceValue.Off]
+        c.shutdown()?
+    }
+}
+
+test "only well formed trace notifications in a ready session enable logging" {
+    let server = Server.new(move TraceRecorder {}, analyze: .Some(trace_analysis))
+    let note = r#"{"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"verbose"}}"#
+    assert server.handle(note)?.is_empty()
+    let bad_init = INIT.replace(r#""capabilities":"#, r#""trace":"everything","capabilities":"#)
+    assert error_code(server.handle(bad_init)?)? == -32602
+    let _ = server.handle(INIT)?
+    assert server.handle(note)?.is_empty()
+    let _ = server.handle(READY)?
+    for bad in [
+        note.replace("verbose", "VERBOSE"), note.replace("\"verbose\"", "null"),
+        note.replace("\"verbose\"", "0"), note.replace("value", "level"),
+        note.replace(r#""value":"#, r#""v\u0061lue":"off","value":"#)
+    ] {
+        assert server.handle(bad)?.is_empty()
+    }
+    assert server.handle(OPEN)?.is_empty()
+    assert server.workspace().settings.trace == .Off
+    let request = note.replace(r#""method":"#, r#""id":"x","method":"#)
+    let reply = server.handle(request)?
+    assert error_code(reply)? == -32601 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "x"
+    assert server.handle(note)?.is_empty()
+    assert server.workspace().settings.trace == .Verbose
+    let _ = server.handle(r#"{"jsonrpc":"2.0","id":4,"method":"shutdown"}"#)?
+    assert server.handle(note.replace("verbose", "off"))?.is_empty()
+    assert server.workspace().settings.trace == .Verbose
+}

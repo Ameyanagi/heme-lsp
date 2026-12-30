@@ -79,6 +79,12 @@ Use `reply.decode<T>()?` for an extension result, including `Option<T>` for a nu
 
 Call `client.cancel_request(id)` to send `$/cancelRequest` and retire a pending call. It returns false for an unknown or finished ID. A failed send leaves the call pending. Clear your own saved state on successful cancellation. Late replies are ignored. Applications can use `client.is_pending(id)`, `client.pending_count()` and `server.pending_client_requests()` to inspect outstanding work. Calls have no implicit timeout. Shutdown, exit and termination of the stdio connection discard pending calls and progress without invoking response handlers.
 
+## Editor-controlled tracing
+
+The [trace setting](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_includes/messages/3.17/logTrace.md) starts off unless the editor requests otherwise. A `$/setTrace` notification changes it for the current connection. Check `workspace.settings.trace` or `client.trace_level()` before computing expensive details.
+
+`client.log_trace(message, .Some(details))` uses the negotiated level. At `.Messages` only the message is sent. At `.Verbose` both fields are sent. Heme does not include source text or filenames automatically. Keep secrets out of both fields. Use `TestClient.set_trace(level)` and `TestMessage.params<TraceMessage>()` to check changes mid-session.
+
 ## Work done progress
 
 1. Choose a fresh `heme.ProgressToken.String("index-1")` or `.Integer(1)`. A string and a number are distinct tokens. Queue `client.create_work_done_progress(token)`.
