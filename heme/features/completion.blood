@@ -1,0 +1,189 @@
+namespace heme
+
+/// A suggestion. Only the label is required, and by default it is also the
+/// text to insert. Use text_edit to specify the exact prefix or word to
+/// replace, including in scripts where editor word boundaries are ambiguous.
+/// Heme leaves out or converts every property the editor does not support.
+pub struct CompletionItem {
+    pub label: str
+    pub kind: CompletionKind = .Text
+    pub detail: Option<str> = .None
+    /// Plain text. An editor that prefers Markdown gets markdown if it is set.
+    pub documentation: Option<str> = .None
+    pub markdown: Option<str> = .None
+    pub filter_text: Option<str> = .None
+    pub sort_text: Option<str> = .None
+    pub insert_text: Option<str> = .None
+    pub text_edit: Option<TextEdit> = .None
+    /// The span to replace instead if the user chooses to overwrite the text
+    /// after the cursor. It starts where text_edit starts and contains it.
+    pub replace_range: Option<Range> = .None
+    /// Text in LSP snippet syntax, used in place of the text in text_edit,
+    /// insert_text or label. Without snippet support the editor gets that text.
+    pub snippet: Option<str> = .None
+    /// Changes elsewhere in this document, such as an import. They must not
+    /// overlap the primary edit. Set text_edit so Heme can check this.
+    pub additional_edits: Vec<TextEdit> = []
+    /// Run by the editor after it inserts the item.
+    pub command: Option<Command> = .None
+    pub label_details: Option<CompletionLabelDetails> = .None
+    /// Shown with a strikethrough. The same as the tag, in whichever form the
+    /// editor supports. Received items have both.
+    pub deprecated: bool = false
+    pub tags: Vec<CompletionTag> = []
+    /// Select this item when the list opens.
+    pub preselect: bool = false
+    /// Single characters that accept this item and are then typed.
+    pub commit_characters: Vec<str> = []
+    pub data_json: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum CompletionTag { Deprecated }
+
+/// Text after the label. The detail follows it directly, for example with
+/// parameters. The description is less prominent, for example a module path.
+@derive(Eq, Show, std.Json)
+pub struct CompletionLabelDetails {
+    @std.Json(omit_empty: true) pub detail: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct CompletionList {
+    pub items: Vec<CompletionItem>
+    @std.Json(rename: "isIncomplete") pub is_incomplete: bool = false
+}
+
+@derive(Copy)
+priv struct CompletionSupport {
+    snippets: bool = false
+    markdown: bool = false
+    insert_replace: bool = false
+    label_details: bool = false
+    commit_characters: bool = false
+    preselect: bool = false
+    deprecated_tag: bool = false
+    deprecated_flag: bool = false
+}
+
+priv fn prefers_markdown(item: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(formats) = item.opt_field("documentationFormat")? else { return false }
+    for kind in formats.decode<Vec<str>>()? {
+        if kind == "markdown" { return true }
+        if kind == "plaintext" { return false }
+    }
+    false
+}
+
+// Each malformed declaration turns off just the property it describes.
+priv fn completion_support(options: std.json.Cursor) -> CompletionSupport {
+    let .Some(item) = options.opt_field("completionItem") ?? .None else { return CompletionSupport {} }
+    let support = CompletionSupport {
+        snippets: item.bool_or("snippetSupport", false) ?? false
+        markdown: prefers_markdown(item) ?? false
+        insert_replace: item.bool_or("insertReplaceSupport", false) ?? false
+        label_details: item.bool_or("labelDetailsSupport", false) ?? false
+        commit_characters: item.bool_or("commitCharactersSupport", false) ?? false
+        preselect: item.bool_or("preselectSupport", false) ?? false
+        deprecated_flag: item.bool_or("deprecatedSupport", false) ?? false
+    }
+    if (item.opt_field("tagSupport") ?? .None) is .Some(tags) {
+        support.deprecated_tag = has_kind(value_set(tags) ?? ValueSet {}, 1)
+    }
+    support
+}
+
+// Without Markdown support, its source is still more useful than nothing.
+priv fn adapt_documentation(mut text: Option<str>, mut markdown: Option<str>, supported: bool) {
+    if markdown.is_none() { return }
+    if supported {
+        text = .None
+    } else {
+        let source = markdown.take()
+        if text.is_none() { text = move source }
+    }
+}
+
+priv fn label_detail_text(details: CompletionLabelDetails) -> Option<str> {
+    let left = (details.detail ?? "").trim()
+    let right = (details.description ?? "").trim()
+    if left.is_empty() && right.is_empty() { return .None }
+    if left.is_empty() { return .Some(right) }
+    if right.is_empty() { return .Some(left) }
+    .Some("$left $right")
+}
+
+// Reduce an item to what this editor understands. Do this after validation,
+// so a provider's mistake does not depend on the editor, and before sealing,
+// so the checksum covers the fields the editor receives.
+priv fn adapt_item(mut item: CompletionItem, support: CompletionSupport) {
+    if !support.snippets { item.snippet = .None }
+    if item.snippet.is_some() && item.text_edit.is_some() { item.insert_text = .None }
+    adapt_documentation(mut item.documentation, mut item.markdown, support.markdown)
+    if item.replace_range is .Some(wide) {
+        let same = item.text_edit is .Some(edit) && edit.range == wide
+        if same || !support.insert_replace { item.replace_range = .None }
+    }
+    if !support.label_details && item.label_details is .Some(details) {
+        if item.detail.is_none() { item.detail = label_detail_text(details) }
+        item.label_details = .None
+    }
+    if !support.commit_characters {
+        item.commit_characters.clear()
+    } else if !item.commit_characters.is_empty() {
+        item.commit_characters.retain(|c| { c.char_count() == 1 })
+    }
+    if !support.preselect { item.preselect = false }
+    // Editors before LSP 3.15 only know the boolean.
+    if item.deprecated || !item.tags.is_empty() {
+        item.deprecated = support.deprecated_flag || support.deprecated_tag
+        item.tags.clear()
+        if support.deprecated_tag { item.tags.push(.Deprecated) }
+    }
+}
+
+// Items in one list nearly always share their ranges. Check a pair once
+// instead of converting its columns for thousands of items.
+priv struct CheckedSpans {
+    edit: Option<Range> = .None
+    wide: Option<Range> = .None
+}
+
+priv fn exact_span(doc: Document, span: Range, point: Position) -> bool {
+    if span.start.line != span.end.line || !span.contains_range(Range { start: point, end: point }) { return false }
+    let cursor = EditCursor {}
+    assist_range(mut cursor, doc, span)
+}
+
+priv fn valid_primary(doc: Document, item: CompletionItem, point: Position, mut last: CheckedSpans) -> bool {
+    let .Some(edit) = item.text_edit else { return item.replace_range.is_none() }
+    let spans = CheckedSpans { edit: .Some(edit.range), wide: item.replace_range }
+    if spans.edit == last.edit && spans.wide == last.wide { return true }
+    if !exact_span(doc, edit.range, point) { return false }
+    if item.replace_range is .Some(wide) {
+        if wide.start != edit.range.start || !wide.contains_range(edit.range) { return false }
+        if !exact_span(doc, wide, point) { return false }
+    }
+    last = move spans
+    true
+}
+
+// The largest span the editor may change. Other edits must stay outside it.
+priv fn primary_span(item: CompletionItem) -> Option<Range> {
+    if item.replace_range.is_some() { return item.replace_range }
+    if item.text_edit is .Some(edit) { return .Some(edit.range) }
+    .None
+}
+
+priv fn item_problem(doc: Document, item: CompletionItem, point: Position, mut last: CheckedSpans) -> Option<str> {
+    if !valid_primary(doc, item, point, mut last) { return .Some("Invalid completion edit") }
+    if item.command is .Some(command) && command.command.trim().is_empty() {
+        return .Some("Invalid completion command")
+    }
+    if !item.additional_edits.is_empty() &&
+        (try check_additional_edits(doc, primary_span(item), item.additional_edits)) is .Err(error) {
+        return .Some("Invalid additional edits ($error)")
+    }
+    .None
+}

@@ -2,14 +2,17 @@ namespace heme
 
 /// Properties a provider can leave out of its first answer.
 @derive(Copy, Eq, Show)
-pub enum DeferredField { Detail, Documentation, AdditionalEdits, ActionEdit }
+pub enum DeferredField { Detail, Documentation, AdditionalEdits, ActionEdit, Command }
 
 /// Lazy completion properties. Omitted values keep what the editor has.
 /// Label, filter, order and primary edit cannot change during resolution.
 pub struct CompletionResolution {
     pub detail: Option<str> = .None
+    /// Plain text. An editor that prefers Markdown gets markdown if it is set.
     pub documentation: Option<str> = .None
+    pub markdown: Option<str> = .None
     pub additional_edits: Vec<TextEdit> = []
+    pub command: Option<Command> = .None
 }
 
 /// A choice whose edit is now needed. The data went through the editor, so
@@ -53,6 +56,7 @@ pub fn Context.can_defer(ctx: Context, field: DeferredField) -> bool {
         .Documentation => ctx.resolution.documentation,
         .AdditionalEdits => ctx.resolution.additional_edits,
         .ActionEdit => ctx.resolution.action_edit,
+        .Command => ctx.resolution.command,
     }
 }
 
@@ -67,10 +71,12 @@ priv struct ResolutionSupport {
     documentation: bool = false
     additional_edits: bool = false
     action_edit: bool = false
+    command: bool = false
+    markdown: bool = false
 }
 
 priv fn resolves_items(support: ResolutionSupport) -> bool {
-    support.detail || support.documentation || support.additional_edits
+    support.detail || support.documentation || support.additional_edits || support.command
 }
 
 priv fn resolve_properties(options: std.json.Cursor) -> Option<Vec<str>> fails { std.json.Bad } {
@@ -81,13 +87,14 @@ priv fn resolve_properties(options: std.json.Cursor) -> Option<Vec<str>> fails {
 priv fn item_support(text: std.json.Cursor) -> ResolutionSupport fails { std.json.Bad } {
     let item = text.field("completion")?.field("completionItem")?
     if !(item.kind()? is .Object) { return ResolutionSupport {} }
+    let markdown = prefers_markdown(item) ?? false
     let .Some(names) = resolve_properties(item)? else {
         // Before LSP 3.16 only these two properties could be lazy.
-        return ResolutionSupport { detail: true, documentation: true }
+        return ResolutionSupport { detail: true, documentation: true, markdown }
     }
     ResolutionSupport {
         detail: names.contains("detail"), documentation: names.contains("documentation")
-        additional_edits: names.contains("additionalTextEdits")
+        additional_edits: names.contains("additionalTextEdits"), command: names.contains("command"), markdown
     }
 }
 
@@ -113,6 +120,7 @@ priv fn enabled_resolution<S>(handlers: Handlers<S>, client: ResolutionSupport) 
     ResolutionSupport {
         detail: items && client.detail, documentation: items && client.documentation
         additional_edits: items && client.additional_edits, action_edit: actions && client.action_edit
+        command: items && client.command, markdown: client.markdown
     }
 }
 
@@ -153,6 +161,13 @@ priv fn finish_check(buffer: std.bytes.Bytes) -> str from {} {
     std.text.fmt_hex_u64(std.hash.xxh64(buffer, 0), 16)
 }
 
+priv fn seal_range(mut buffer: std.bytes.Bytes, range: Range) {
+    for point in [range.start, range.end] {
+        buffer.push_u64_be(point.line)
+        buffer.push_u64_be(point.character)
+    }
+}
+
 priv fn item_check(doc: Document, item: CompletionItem, value: str) -> str from {} {
     let buffer = begin_check("completion", doc, value)
     seal_text(mut buffer, item.label)
@@ -160,16 +175,19 @@ priv fn item_check(doc: Document, item: CompletionItem, value: str) -> str from 
     seal_optional(mut buffer, item.filter_text)
     seal_optional(mut buffer, item.sort_text)
     // A text edit takes precedence, and some editors then drop insertText.
+    // The tag separates plain and snippet text, and one range from two.
+    let form: u8 = if item.snippet.is_some() { 2 } else { 0 }
     if item.text_edit is .Some(edit) {
-        buffer.push_byte(1)
-        for point in [edit.range.start, edit.range.end] {
-            buffer.push_u64_be(point.line)
-            buffer.push_u64_be(point.character)
-        }
-        seal_text(mut buffer, edit.new_text)
+        buffer.push_byte(form + 1)
+        seal_range(mut buffer, edit.range)
+        if item.replace_range is .Some(wide) {
+            buffer.push_byte(1)
+            seal_range(mut buffer, wide)
+        } else { buffer.push_byte(0) }
+        seal_text(mut buffer, if item.snippet is .Some(source) { source } else { edit.new_text })
     } else {
-        buffer.push_byte(0)
-        seal_optional(mut buffer, item.insert_text)
+        buffer.push_byte(form)
+        seal_optional(mut buffer, if item.snippet.is_some() { item.snippet } else { item.insert_text })
     }
     finish_check(buffer)
 }
@@ -199,9 +217,9 @@ priv fn sealed_document(documents: Documents, sealed: SealedData, id: jsonrpc.Id
 }
 
 // Additional edits cannot share a start or overlap with the primary edit.
-priv fn check_additional_edits(doc: Document, primary: Option<TextEdit>, edits: Vec<TextEdit>) fails { EditError } {
+priv fn check_additional_edits(doc: Document, primary: Option<Range>, edits: Vec<TextEdit>) fails { EditError } {
     let all = edits.clone()
-    if primary is .Some(edit) { all.push(edit.clone()) }
+    if primary is .Some(range) { all.push(TextEdit { range, new_text: "" }) }
     let _ = process_edits(doc, mut all, false)?
     for i in 1..all.len() {
         if all[i - 1].range.start == all[i].range.start { fail EditError.Overlap }
@@ -249,6 +267,11 @@ priv fn optional_text(object: std.json.Cursor, name: str) -> Option<str> fails {
     .Some(value.as_str()?)
 }
 
+priv fn optional_value<T: std.Json>(object: std.json.Cursor, name: str) -> Option<T> fails { std.json.Bad } {
+    let .Some(value) = optional_member(object, name)? else { return .None }
+    .Some(value.decode<T>()?)
+}
+
 // Editors can convert presentation fields to markup. Those are hints here
 // and a different representation must not prevent resolution.
 priv fn returned_item(params: std.json.Cursor) -> CompletionItem fails { std.json.Bad } {
@@ -257,17 +280,27 @@ priv fn returned_item(params: std.json.Cursor) -> CompletionItem fails { std.jso
     item.filter_text = optional_text(params, "filterText")?
     item.sort_text = optional_text(params, "sortText")?
     item.insert_text = optional_text(params, "insertText")?
-    if optional_member(params, "textEdit")? is .Some(edit) { item.text_edit = .Some(edit.decode<TextEdit>()?) }
+    let edit: Option<IncomingEdit> = if optional_member(params, "textEdit")? is .Some(value) {
+        .Some(value.decode<IncomingEdit>()?)
+    } else { .None }
+    let format: Option<u64> = if optional_member(params, "insertTextFormat")? is .Some(value) {
+        .Some(value.as_u64()?)
+    } else { .None }
+    receive_primary(mut item, move edit, format)?
     item.detail = optional_text(params, "detail") ?? .None
-    item.documentation = optional_text(params, "documentation") ?? .None
+    receive_documentation(mut item, optional_value<SignatureDocumentation>(params, "documentation") ?? .None)
+    item.command = optional_value<Command>(params, "command") ?? .None
+    item.label_details = optional_value<CompletionLabelDetails>(params, "labelDetails") ?? .None
+    item.additional_edits = (optional_value<Vec<TextEdit>>(params, "additionalTextEdits") ?? .None) ?? []
     item
 }
 
 @derive(std.Json)
 priv struct CompletionPatch {
     @std.Json(omit_empty: true) detail: Option<str> = .None
-    @std.Json(omit_empty: true) documentation: Option<str> = .None
+    @std.Json(omit_empty: true) documentation: Option<SignatureDocumentation> = .None
     @std.Json(rename: "additionalTextEdits", omit_empty: true) additional_edits: Vec<TextEdit> = []
+    @std.Json(omit_empty: true) command: Option<Command> = .None
 }
 
 priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, support: ResolutionSupport,
@@ -295,12 +328,24 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
         .Value(resolved) => {
             let patch = CompletionPatch {}
             if support.detail { patch.detail = move resolved.detail }
-            if support.documentation { patch.documentation = move resolved.documentation }
+            if support.documentation {
+                adapt_documentation(mut resolved.documentation, mut resolved.markdown, support.markdown)
+                if move resolved.markdown is .Some(source) { patch.documentation = .Some(.Markdown(move source)) }
+                else if move resolved.documentation is .Some(text) { patch.documentation = .Some(.Text(move text)) }
+            }
+            if move resolved.command is .Some(command) {
+                if command.command.trim().is_empty() {
+                    reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid completion command", mut out)
+                    return true
+                }
+                if support.command { patch.command = .Some(move command) }
+                else { client.log_message(.Warning, "Skipped a completion command the editor cannot resolve.") }
+            }
             if !resolved.additional_edits.is_empty() {
                 if !support.additional_edits {
                     client.log_message(.Warning, "Skipped additional completion edits the editor cannot resolve.")
                 } else {
-                    if (try check_additional_edits(doc, item.text_edit, resolved.additional_edits)) is .Err(error) {
+                    if (try check_additional_edits(doc, primary_span(item), resolved.additional_edits)) is .Err(error) {
                         reject(req.id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid additional edits ($error)", mut out)
                         return true
                     }
