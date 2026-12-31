@@ -87,16 +87,24 @@ For an eager lens, set `command: .Some(command)` when constructing the item. An 
 
 `resolve_document_link` returns `heme.DocumentLinkResolution`, where omitted fields keep what the editor sent. Use `heme.DocumentLinkResolution.target(uri)` for only a target URI, `heme.DocumentLinkResolution.with_tooltip(uri, tooltip)` for both, or `heme.DocumentLinkResolution.tooltip(tooltip)` to supply or update only the tooltip on an existing link. Check `client.support().document_link_tooltips` before computing an expensive tooltip. This flag is cached at initialization. A helper with only `Settings` can use `settings.document_link_tooltip_support()`. Link tooltips may span multiple lines (including `\n`, `\r`, and `\t`) and contain Unicode. Heme rejects blank tooltips, non-formatting control characters (`0x00`–`0x1F` other than `\t`/`\n`/`\r`, `0x7F`, and `0x80`–`0x9F`), and non-string/structured JSON values on both provider output and inbound `documentLink/resolve`. Valid tooltips travel only to editors offering `textDocument.documentLink.tooltipSupport` and are omitted on downlevel while preserving the links.
 
-Here the link provider attaches the text under the link as its key.
+## Discover links and lenses on workers
+
+Put `document_links` or `code_lenses` in [`Reads`](parallel.md#choosing-a-provider) for a single-document calculation. Use [`SnapshotReads<I>`](indexed-reads.md) when the calculation also needs an immutable index. Both callbacks take `ReadContext` and return the same lists as the service handlers. Keep `resolve_document_link` and `resolve_code_lens` in `Handlers.assists`. A worker can omit a target or command only when the matching resolver exists.
+
+Here the worker attaches the text under the link as its key. The resolver runs later on the service thread. It can compare the key with the current document even if the editor kept typing while the worker ran.
 
 ```blood
-priv fn water_links(mut _state: Lookup, ctx: heme.Context, mut _client: heme.Client)
-    -> heme.Answer<Vec<heme.DocumentLink>> {
+priv fn water_links(ctx: heme.ReadContext) -> heme.Answer<Vec<heme.DocumentLink>> {
     let .Some(range) = ctx.document.full_line_range(0) else { return .Empty }
     if ctx.document.slice(range) != .Some("水") { return .Value([]) }
     let link = heme.DocumentLink { range }
+    if ctx.support.document_link_tooltips { link.tooltip = .Some("Look up 水") }
     if !link.set_snapshot_data(ctx.document, "水") { return .Empty }
     .Value([move link])
+}
+
+priv fn water_reads() -> heme.Reads {
+    heme.Reads { document_links: .Some(water_links) }
 }
 
 priv fn resolve_link(mut _state: Lookup, workspace: heme.Workspace, link: heme.DocumentLink,
@@ -113,8 +121,8 @@ priv fn resolve_link(mut _state: Lookup, workspace: heme.Workspace, link: heme.D
 }
 
 test "a document link belongs to its source revision" {
-    let server = heme.Server.checked(move Lookup {}, assists: .{
-        document_links: .Some(water_links), resolve_document_link: .Some(resolve_link)
+    let server = heme.Server.checked_with_reads(move Lookup {}, water_reads, assists: .{
+        resolve_document_link: .Some(resolve_link)
     })?
     let client = heme.TestClient.new(move server)?
     let uri = "untitled:entry"

@@ -1,0 +1,111 @@
+namespace heme
+
+priv const LINK_TIPS: str = r#"{"textDocument":{"documentLink":{"tooltipSupport":true}}}"#
+
+priv fn first_returned_assist(body: str) -> str from {} fails { std.json.Bad, std.Malformed } {
+    let item = std.json.Cursor.new(body).field("result")?.index(0)?
+    std.text.from_utf8_slice(item.raw()?)?
+}
+
+@tag("native")
+test "queued link and lens workers keep their admitted revisions across edits" {
+    let open = open_msg("untitled:a", r#"🔬 水\r\nx"#)
+    let edit = change_body(2, "文")
+    let before = [nav_req(r#""001/水""#, "textDocument/documentLink"), nav_req("7", "textDocument/codeLens")]
+    let after = nav_req("8", "textDocument/documentLink")
+    for tips in [false, true] {
+        let caps = if tips { LINK_TIPS } else { "{}" }
+        let serial = Server.checked(move AssistIndex {}, serial_assists())?
+        let plain = assist_workers(false)?
+        let indexed = assist_workers(true)?
+        start_script(mut serial, open, caps)?
+        start_script(mut plain, open, caps)?
+        start_script(mut indexed, open, caps)?
+        let want = read_script(mut serial, before, edit, after)?
+        assert want[0].contains("001/水") && want[0].contains("untitled:v1")
+        assert want[0].contains("Open v1") == tips && want[0].contains("Always supplied") == tips
+        assert want[1].contains("v1") && want[2].contains("untitled:v2")
+        assert worker_script(mut plain, assist_table(), before, edit, after)? == want
+        assert indexed_script(mut indexed, ReadSnapshot.reads<AssistIndex>(), before, edit, after)? == want
+        let old_link = assist_wire("documentLink/resolve", first_returned_assist(want[0])?)
+        let old_lens = assist_wire("codeLens/resolve", first_returned_assist(want[1])?)
+        let current = assist_wire("documentLink/resolve", first_returned_assist(want[2])?)
+        assert assist_reply(plain.handle(old_link)?)?.field("error")?.field("code")?.as_i64()? == CONTENT_MODIFIED.to_i64()
+        assert assist_reply(indexed.handle(old_lens)?)?.field("error")?.field("code")?.as_i64()? == CONTENT_MODIFIED.to_i64()
+        assert assist_reply(indexed.handle(current)?)?.field("result")?.field("target")?.as_str()? == "untitled:resolved-2"
+    }
+}
+
+@tag("native")
+test "analysis offers keep lazy link and lens policy without retaining unrelated preferences" {
+    let h = assist_followups()
+    h.analyze = .Some({ mut service, ctx, mut _client =>
+        if ctx.offer_reads() { service.resolved.push("offered") }
+    })
+    let server = Server.checked_with_reads(move AssistIndex {}, assist_table, move h)?
+    let _ = server.handle(START.replace("{}", LINK_TIPS))?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", "🔬水"))
+    assert accepted(rig.x, nav_req("1", "textDocument/documentLink"))
+    assert accepted(rig.x, nav_req("2", "textDocument/codeLens"))
+    assert settle_service(mut rig, mut server)? == 1 && server.service.resolved == ["offered"]
+    for _ in 0..2 {
+        assert begin(mut rig) && rig.taken[0].lease.preferences.is_none()
+        finish(mut rig, 0, 0, assist_table())
+    }
+    let replies = bodies(rig.x)
+    assert replies.len() == 2 && replies[0].contains("Open v1") && replies[1].contains("v1")
+    let body = assist_wire("codeLens/resolve", first_returned_assist(replies[1])?)
+    let resolved = server.handle(body)?
+    assert assist_reply(resolved)?.field("result")?.field("command")?.field("title")?.as_str()? == "Run v1"
+    assert rig.x.read_load().snapshots == 0
+}
+
+@tag("native")
+test "dynamic registration gates worker discovery and service resolution together" {
+    let caps = r#"{"textDocument":{"documentLink":{"dynamicRegistration":true},"codeLens":{"dynamicRegistration":true}}}"#
+    for link in [true, false] {
+        let (method, follow, capability) = if link {
+            ("textDocument/documentLink", "documentLink/resolve", "documentLinkProvider")
+        } else { ("textDocument/codeLens", "codeLens/resolve", "codeLensProvider") }
+        let provider: DynamicProvider = if link { .DocumentLinks } else { .CodeLenses }
+        let h = assist_followups()
+        h.dynamic_providers = [provider]
+        let server = Server.checked_with_reads(move AssistIndex {}, assist_table, move h)?
+        let hello = server.handle(START.replace("{}", caps))?
+        let announced = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert announced.get_field(capability)?.is_none()
+        let _ = server.handle(READY)?
+        let _ = server.handle(open_msg("untitled:a", "水"))?
+        assert server.client.register_provider("assist", provider)? == 1
+        let reg = drain_client(mut server.client)?
+        let offered = std.json.Cursor.new(reg[0]).field("params")?.field("registrations")?.index(0)?
+        assert offered.field("method")?.as_str()? == method
+        assert offered.field("registerOptions")?.field("resolveProvider")?.as_bool()?
+        let request = nav_req("9", method)
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        assert accepted(rig.x, request) && accepted(rig.x, assist_wire(follow, "{}"))
+        assert settle_service(mut rig, mut server)? == 2 && !begin(mut rig)
+        let inactive = bodies(rig.x)
+        assert inactive.len() == 2 && inactive[0].contains("-32601") && inactive[1].contains("-32601")
+        assert accepted(rig.x, ALLOW_FIRST) && accepted(rig.x, request)
+        assert settle_service(mut rig, mut server)? == 2 && begin(mut rig)
+        finish(mut rig, 0, 0, assist_table())
+        let results = bodies(rig.x)
+        let resolve = assist_wire(follow, first_returned_assist(results[0])?)
+        assert accepted(rig.x, resolve) && settle_service(mut rig, mut server)? == 1 && !begin(mut rig)
+        let responses = bodies(rig.x)
+        assert responses[0].contains(if link { "untitled:resolved-1" } else { "test.run" })
+        assert server.client.unregister_provider("assist")? == 2
+        let _ = drain_client(mut server.client)?
+        assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+        assert accepted(rig.x, request) && accepted(rig.x, resolve)
+        assert settle_service(mut rig, mut server)? == 3 && !begin(mut rig)
+        let inactive_again = bodies(rig.x)
+        assert inactive_again.len() == 2 && inactive_again[0].contains("-32601") && inactive_again[1].contains("-32601")
+        assert server.service.resolved.len() == 1
+    }
+}

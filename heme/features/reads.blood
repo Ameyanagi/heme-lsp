@@ -1,5 +1,14 @@
 namespace heme
 
+// Freeze the service's resolution choices when admitting an immutable read.
+// Editor capabilities are independent and travel in ReadSupport.
+@derive(Copy)
+priv struct ReadPolicy {
+    completion: CompletionPolicy = CompletionPolicy {}
+    resolve_links: bool = false
+    resolve_lenses: bool = false
+}
+
 // Negotiated once during initialization. The variable-length lists live
 // outside ReadSupport so the queue and provider contexts stay small.
 priv struct ReadPreferences {
@@ -87,6 +96,8 @@ pub struct Reads {
     pub semantic_tokens_range: Option<fn(ReadContext, Range) -> Answer<SemanticTokens>> = .None
     pub inline_value: Option<fn(ReadContext, Range, InlineValueContext) -> Answer<Vec<InlineValue>>> = .None
     pub inlay_hint: Option<fn(ReadContext, Range) -> Answer<Vec<InlayHint>>> = .None
+    pub document_links: Option<fn(ReadContext) -> Answer<Vec<DocumentLink>>> = .None
+    pub code_lenses: Option<fn(ReadContext) -> Answer<Vec<CodeLens>>> = .None
 }
 
 // Validation, capability negotiation and routing need only the methods.
@@ -110,6 +121,8 @@ priv struct ReadMethods {
     semantic_tokens_range: bool = false
     inline_value: bool = false
     inlay_hint: bool = false
+    document_links: bool = false
+    code_lenses: bool = false
 }
 
 priv fn has_any_read(methods: ReadMethods) -> bool {
@@ -135,6 +148,8 @@ priv fn read_methods(reads: Reads) -> ReadMethods {
         semantic_tokens_range: reads.semantic_tokens_range.is_some()
         inline_value: reads.inline_value.is_some()
         inlay_hint: reads.inlay_hint.is_some()
+        document_links: reads.document_links.is_some()
+        code_lenses: reads.code_lenses.is_some()
     }
 }
 
@@ -208,6 +223,8 @@ priv enum ReadMethod {
     SemanticTokensRange
     InlineValue
     InlayHint
+    DocumentLinks
+    CodeLenses
 }
 
 // A validated request, without the function that answers it.
@@ -229,6 +246,8 @@ priv enum ReadCall {
     SemanticTokensRange { span: Range }
     InlineValue { span: Range, stop: InlineValueContext }
     InlayHint { span: Range }
+    DocumentLinks { lazy: bool }
+    CodeLenses { lazy: bool }
 }
 
 priv struct ReadPlan {
@@ -262,6 +281,8 @@ priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
         "textDocument/semanticTokens/range" => if reads.semantic_tokens_range { .Some(.SemanticTokensRange) } else { .None },
         "textDocument/inlineValue" => if reads.inline_value { .Some(.InlineValue) } else { .None },
         "textDocument/inlayHint" => if reads.inlay_hint { .Some(.InlayHint) } else { .None },
+        "textDocument/documentLink" => if reads.document_links { .Some(.DocumentLinks) } else { .None },
+        "textDocument/codeLens" => if reads.code_lenses { .Some(.CodeLenses) } else { .None },
         _ => .None,
     }
 }
@@ -269,12 +290,22 @@ priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
 // None means that the request has already been answered in out.
 priv fn plan_read(targets: TargetDocs, client: Client, method: ReadMethod, req: jsonrpc.Request, mut out: std.bytes.Bytes)
     -> Option<ReadPlan> from { targets } fails { std.json.Bad } {
-    plan_read_in(targets, method, req, client.read_completion, client.stale_request_support(req.method), mut out)?
+    plan_read_in(targets, method, req, client.read_policy, client.stale_request_support(req.method), mut out)?
+}
+
+priv fn document_read_call(method: ReadMethod, policy: ReadPolicy) -> Option<ReadCall> {
+    match method {
+        .Symbols => .Some(.Symbols),
+        .FoldingRange => .Some(.FoldingRange),
+        .DocumentLinks => .Some(.DocumentLinks(policy.resolve_links)),
+        .CodeLenses => .Some(.CodeLenses(policy.resolve_lenses)),
+        _ => .None,
+    }
 }
 
 // A worker admitted during analysis sees the same request checks as one
 // dispatched normally. Only the available set of documents changes.
-priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Request, completion: CompletionPolicy,
+priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Request, policy: ReadPolicy,
     stale: StaleRequestSupport, mut out: std.bytes.Bytes) -> Option<ReadPlan> from { targets } fails { std.json.Bad } {
     let raw: view str = raw_params(req.params)
     let params = std.json.Cursor.new(raw)
@@ -288,10 +319,9 @@ priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Reque
         let SelectionInput { document, positions } = move input
         return .Some(ReadPlan { document, call: .SelectionRange(move positions), stale })
     }
-    if method is .Symbols || method is .FoldingRange {
+    if document_read_call(method, policy) is .Some(call) {
         let .Some(uri) = query_uri(params, req.id, mut out)? else { return .None }
         let .Some(document) = query_target_in(targets, uri, req.id, mut out) else { return .None }
-        let call: ReadCall = if method is .Symbols { .Symbols } else { .FoldingRange }
         return .Some(ReadPlan { document, call: move call, stale })
     }
     let mode: PointMode = match method {
@@ -303,7 +333,7 @@ priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Reque
     let PointRequest { document, point, trigger, include_declaration } = move input
     let call: ReadCall = match method {
         .Completion => .Completion(CompletionInput {
-            at: point, trigger: move trigger, prefs: completion
+            at: point, trigger: move trigger, prefs: policy.completion
         }),
         .Hover => .Hover(point),
         .Definition => .Definition(point),
@@ -315,7 +345,7 @@ priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Reque
         .LinkedEditingRange => .LinkedEditingRange(point),
         .Moniker => .Moniker(point),
         .Symbols | .FoldingRange | .SelectionRange | .SemanticTokensFull | .SemanticTokensRange |
-        .InlineValue | .InlayHint => return .None,
+        .InlineValue | .InlayHint | .DocumentLinks | .CodeLenses => return .None,
     }
     .Some(ReadPlan { document, call: move call, stale })
 }

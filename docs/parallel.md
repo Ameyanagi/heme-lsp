@@ -161,8 +161,12 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `semantic_tokens_range` | `textDocument/semanticTokens/range` | `Range` | `Answer<SemanticTokens>` |
 | `inline_value` | `textDocument/inlineValue` | `Range`, `InlineValueContext` | `Answer<Vec<InlineValue>>` |
 | `inlay_hint` | `textDocument/inlayHint` | `Range` | `Answer<Vec<InlayHint>>` |
+| `document_links` | `textDocument/documentLink` | *(none)* | `Answer<Vec<DocumentLink>>` |
+| `code_lenses` | `textDocument/codeLens` | *(none)* | `Answer<Vec<CodeLens>>` |
 
 A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
+
+[Link and lens discovery](assists.md#discover-links-and-lenses-on-workers) can run on workers while resolvers stay in `Handlers.assists`. Use `ctx.support.document_link_tooltips` to skip computing a tooltip the editor would discard. Attach a revision-specific key with `item.set_snapshot_data(ctx.document, key)` when resolution depends on the exact source text.
 
 Selection reads receive normalized carets in editor order, including duplicates. Return one chain per caret in that order. Use `SelectionRange.at(point)` for an empty leaf and `widen(parent)` to add distinct parents. Requests with more than 64 KiB of selection parameters run inline so large decoded lists stay out of the worker queue.
 

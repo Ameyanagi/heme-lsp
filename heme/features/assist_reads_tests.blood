@@ -1,0 +1,213 @@
+namespace heme
+
+priv struct AssistIndex {
+    resolved: Vec<str> = []
+}
+
+priv fn indexed_links(doc: Document, version: i32, tooltips: bool) -> Answer<Vec<DocumentLink>> {
+    if doc.version() != version { return Answer.content_modified("Wrong link snapshot") }
+    let .Some(range) = doc.full_line_range(0) else { return .Empty }
+    let link = DocumentLink { range }
+    if tooltips { link.tooltip = .Some("Open v$version") }
+    if !link.set_snapshot_data(doc, version) { return .Empty }
+    let direct = DocumentLink { range, target: .Some("untitled:v$version"), tooltip: .Some("Always supplied") }
+    .Value([move link, move direct])
+}
+
+priv fn indexed_lenses(doc: Document, version: i32) -> Answer<Vec<CodeLens>> {
+    if doc.version() != version { return Answer.content_modified("Wrong lens snapshot") }
+    let .Some(range) = doc.full_line_range(0) else { return .Empty }
+    let lens = CodeLens { range }
+    if !lens.set_snapshot_data(doc, version) { return .Empty }
+    .Value([move lens, CodeLens.label(range, "v$version")])
+}
+
+priv fn assist_table() -> Reads {
+    Reads {
+        document_links: .Some({ ctx =>
+            indexed_links(ctx.document, ctx.document.version(), ctx.support.document_link_tooltips)
+        })
+        code_lenses: .Some({ ctx => indexed_lenses(ctx.document, ctx.document.version()) })
+    }
+}
+
+impl ReadSnapshot<i32> for AssistIndex {
+    fn snapshot_key(_s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey.for_document(doc, 4))
+    }
+    fn build_snapshot(_s: Self, doc: Document, _w: Workspace) -> Option<i32> { .Some(doc.version()) }
+    fn reads() -> SnapshotReads<i32> {
+        SnapshotReads {
+            document_links: .Some({ version, ctx =>
+                indexed_links(ctx.document, version, ctx.support.document_link_tooltips)
+            })
+            code_lenses: .Some({ version, ctx => indexed_lenses(ctx.document, version) })
+        }
+    }
+}
+
+priv fn assist_followups() -> Handlers<AssistIndex> {
+    Handlers<AssistIndex> { assists: .{
+        resolve_document_link: .Some({ mut state, workspace, link, mut _client =>
+            let .Some(key) = link.resolve_snapshot<i32>(workspace.documents) else {
+                return Answer.content_modified("Stale link")
+            }
+            state.resolved.push("link ${key.document.uri()}")
+            .Value(DocumentLinkResolution.target("untitled:resolved-${key.value}"))
+        })
+        resolve_code_lens: .Some({ mut state, workspace, lens, mut _client =>
+            let .Some(key) = lens.resolve_snapshot<i32>(workspace.documents) else {
+                return Answer.content_modified("Stale lens")
+            }
+            state.resolved.push("lens ${key.document.uri()}")
+            .Value(Command { title: "Run v${key.value}", command: "test.run" })
+        })
+    } }
+}
+
+priv fn serial_assists() -> Handlers<AssistIndex> {
+    let h = assist_followups()
+    h.assists.document_links = .Some({ mut _s, ctx, mut client =>
+        indexed_links(ctx.document, ctx.document.version(), client.support().document_link_tooltips)
+    })
+    h.assists.code_lenses = .Some({ mut _s, ctx, mut _c => indexed_lenses(ctx.document, ctx.document.version()) })
+    h
+}
+
+priv fn assist_workers(indexed: bool) -> Server<AssistIndex> fails { RegistrationError } {
+    if indexed { Server.checked_with_snapshot(move AssistIndex {}, assist_followups())? }
+    else { Server.checked_with_reads(move AssistIndex {}, assist_table, assist_followups())? }
+}
+
+test "assist reads keep link and lens resolve on the service across document lifetimes" {
+    let uri = "untitled:a"
+    for indexed in [false, true] {
+        for modern in [true, false] {
+            let options = TestOptions {}
+            if modern { options.profile = .Modern }
+            let c = TestClient.with_options(assist_workers(indexed)?, move options)?
+            let caps = c.capabilities()
+            assert caps.document_links.get()?.resolve && caps.code_lenses.get()?.resolve
+            c.open(uri, "sample", "a🔬水\nb")?
+            let links = c.document_links(uri)?.get()?
+            let lenses = c.code_lenses(uri)?.get()?
+            assert links.len() == 2 && lenses.len() == 2 && links[0].range == lenses[0].range
+            assert links[0].range.end == pos(0, 4)
+            assert links[0].tooltip.is_some() == modern && links[1].tooltip.is_some() == modern
+            if modern { assert links[0].tooltip == .Some("Open v1") }
+            assert links[0].target.is_none() && links[1].target == .Some("untitled:v1")
+            assert lenses[0].command.is_none() && lenses[1].command is .Some(cmd) && cmd.title == "v1"
+            assert c.resolve_document_link(links[0])?.target == .Some("untitled:resolved-1")
+            assert c.resolve_code_lens(lenses[0])?.command.get()?.title == "Run v1"
+            assert c.state().resolved == ["link untitled:a", "lens untitled:a"]
+            c.close(uri)?
+            assert c.document_links(uri)?.is_none() && c.code_lenses(uri)?.is_none()
+            c.open(uri, "sample", "a🔬水\nb")?
+            assert (try c.resolve_document_link(links[0])) is .Err(.Rejected { code: -32801, .. })
+            assert (try c.resolve_code_lens(lenses[0])) is .Err(.Rejected { code: -32801, .. })
+            assert c.state().resolved.len() == 2
+            c.shutdown()?
+        }
+    }
+}
+
+priv fn immediate_assists() -> Reads {
+    Reads {
+        document_links: .Some({ ctx => .Value([DocumentLink {
+            range: ctx.document.full_range(), target: .Some("untitled:now")
+        }]) })
+        code_lenses: .Some({ ctx => .Value([CodeLens.label(ctx.document.full_range(), "Done")]) })
+    }
+}
+
+test "assist reads require registered resolvers before accepting a deferred link or lens" {
+    for deferred in [true, false] {
+        let table: fn() -> Reads = if deferred { assist_table } else { immediate_assists }
+        let server = Server.checked_with_reads(move AssistIndex {}, table)?
+        let init = server.handle(INIT)?
+        let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+        assert !caps.field("documentLinkProvider")?.field("resolveProvider")?.as_bool()?
+        assert !caps.field("codeLensProvider")?.field("resolveProvider")?.as_bool()?
+        let _ = server.handle(READY)?
+        let _ = server.handle(OPEN)?
+        for method in ["textDocument/documentLink", "textDocument/codeLens"] {
+            let response = server.handle(assist_wire(method, ASSIST_DOC))?
+            let reply = assist_reply(response)?
+            if deferred { assert reply.field("error")?.field("code")?.as_i64()? == -32603 }
+            else { assert reply.field("result")?.index(0)?.field("range")?.raw()?.len() > 0 }
+        }
+        for method in ["documentLink/resolve", "codeLens/resolve"] {
+            let response = server.handle(assist_wire(method, "{}"))?
+            assert assist_reply(response)?.field("error")?.field("code")?.as_i64()? == -32601
+        }
+    }
+}
+
+test "assist reads negotiate each resolver independently" {
+    for link in [true, false] {
+        let h = assist_followups()
+        if link { h.assists.resolve_code_lens = .None } else { h.assists.resolve_document_link = .None }
+        let server = Server.checked_with_reads(move AssistIndex {}, assist_table, move h)?
+        let c = TestClient.new(move server)?
+        assert c.capabilities().document_links.get()?.resolve == link
+        assert c.capabilities().code_lenses.get()?.resolve == !link
+        let uri = "untitled:a"
+        c.open(uri, "sample", "x")?
+        let links = try c.document_links(uri)
+        let lenses = try c.code_lenses(uri)
+        if link {
+            assert links is .Ok(.Some(_)) && lenses is .Err(.Rejected { code: -32603, .. })
+        } else {
+            assert lenses is .Ok(.Some(_)) && links is .Err(.Rejected { code: -32603, .. })
+        }
+        c.shutdown()?
+    }
+}
+
+test "assist reads validate parameters preserve IDs and stay silent on notifications" {
+    for indexed in [true, false] {
+        let s = assist_workers(indexed)?
+        let _ = s.handle(INIT)?
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN)?
+        for method in ["textDocument/documentLink", "textDocument/codeLens", "documentLink/resolve", "codeLens/resolve"] {
+            for raw in ["{}", r#"{"textDocument":{"uri":"  "}}"#, r#"{"textDocument":{"uri":7}}"#] {
+                let body = assist_wire(method, raw)
+                let responses = s.handle(body)?
+                assert assist_reply(responses)?.field("error")?.field("code")?.as_i64()? == -32602
+                assert s.handle(body.replace(r#""id":"assist/🔬","#, ""))?.is_empty()
+            }
+            let notification = assist_wire(method, assist_params(method)).replace(r#""id":"assist/🔬","#, "")
+            assert s.handle(notification)?.is_empty()
+        }
+        assert s.service.resolved.is_empty()
+    }
+}
+
+test "assist reads reject duplicate registration and options that require a mutable client" {
+    for link in [true, false] {
+        let h = serial_assists()
+        if link { h.assists.code_lenses = .None } else { h.assists.document_links = .None }
+        let field = if link { "reads.document_links" } else { "reads.code_lenses" }
+        let method = if link { "textDocument/documentLink" } else { "textDocument/codeLens" }
+        assert (try h.validate_with_reads(assist_table())) is .Err(e) && e.field == field
+        let server = Server.new(move AssistIndex {}, move h)
+        assert (try server.register_reads(assist_table)) is .Err(.Duplicate(duplicate)) && duplicate == method
+        assert (try server.register_snapshot_reads()) is .Err(.Duplicate(duplicate)) && duplicate == method
+        let work: WorkDoneProvider = if link { .DocumentLinks } else { .CodeLenses }
+        let hooks = assist_followups()
+        hooks.work_done_progress = [work]
+        assert (try hooks.validate_with_reads(assist_table())) is .Err(e) &&
+            e.field == "work_done_progress[0]" && e.message.contains(field)
+        hooks.work_done_progress.clear()
+        hooks.partial_batch_size = 2
+        assert (try hooks.validate_with_reads(assist_table())) is .Err(e) && e.field == "partial_batch_size"
+    }
+    let table = assist_table()
+    let h = assist_followups()
+    table.code_lenses = .None
+    assert (try h.validate_with_reads(table)) is .Err(e) && e.field == "assists.resolve_code_lens"
+    table = assist_table()
+    table.document_links = .None
+    assert (try h.validate_with_reads(table)) is .Err(e) && e.field == "assists.resolve_document_link"
+}
