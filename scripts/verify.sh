@@ -11,13 +11,31 @@ verify_dev() {
     blood test --frozen --engine native --slowest 10
 }
 
+# Use Blood's own test discovery, including any tag exclusions. Keep tests
+# from one file together and distribute the largest files round-robin.
+select_shard() {
+    local part=$1 total=$2 paths
+    shift 2
+    paths=$(blood test --frozen --list --json "$@" | jq -er \
+        --argjson part "$part" --argjson total "$total" '
+        if .ok and .listed == (.choices | length) then .choices
+        else error("Incomplete Blood test list") end
+        | group_by(.path) | sort_by(-length, .[0].path)
+        | if length < $total then error("More shards than test files") else . end
+        | to_entries[] | select(.key % $total == $part - 1)
+        | .value[0].path
+    ')
+    mapfile -t test_files <<<"$paths"
+    echo "Running $suite shard $part/$total (${#test_files[@]} test files)"
+}
+
 verify_release() {
-    blood test --frozen --release --slowest 10
-    blood test --frozen --release --seeds 256 --tag property --slowest 10
+    blood test --frozen --release --slowest 10 "${test_files[@]}"
+    blood test --frozen --release --seeds 256 --tag property --slowest 10 "${test_files[@]}"
 }
 
 verify_vm_tests() {
-    blood test --frozen --engine vm --skip-tag native --slowest 10
+    blood test --frozen --engine vm --skip-tag native --slowest 10 "${test_files[@]}"
 }
 
 verify_vm_fuzz() {
@@ -124,10 +142,11 @@ verify_protocol() {
 }
 
 groups='all|native|dev|release|vm|vm-tests|vm-fuzz|models|concurrency|protocol|mutations'
-usage="Usage: $0 [--temporary-store] [$groups]"
+usage="Usage: $0 [--temporary-store] [$groups] [PART/TOTAL]"
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then
     echo "$usage"
     echo "The default suite is all. Run mutations separately."
+    echo "Only release and vm-tests accept a shard, for example: $0 vm-tests 1/3 (requires jq)."
     echo "--temporary-store uses a fresh Blood compiler store and removes it on exit."
     echo "Reports, executables and shared package and object caches remain available."
     exit 0
@@ -138,9 +157,20 @@ if [[ ${1:-} == --temporary-store ]]; then
     shift
 fi
 suite=${1-all}
-if (( $# > 1 )) || [[ ! $suite =~ ^($groups)$ ]]; then
+if (( $# > 2 )) || [[ ! $suite =~ ^($groups)$ ]]; then
     echo "$usage" >&2
     exit 2
+fi
+test_files=()
+if (( $# == 2 )); then
+    if [[ $suite != release && $suite != vm-tests ]] ||
+        [[ ! $2 =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] ||
+        (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+        echo "$usage" >&2
+        exit 2
+    fi
+    part=${BASH_REMATCH[1]}
+    total=${BASH_REMATCH[2]}
 fi
 
 if [[ $temporary_store == true ]]; then
@@ -157,6 +187,13 @@ elif [[ $suite == mutations ]]; then
     rm -f dist/mutation-coverage.json
 fi
 scripts/fetch.sh
+if (( $# == 2 )); then
+    if [[ $suite == vm-tests ]]; then
+        select_shard "$part" "$total" --skip-tag native
+    else
+        select_shard "$part" "$total"
+    fi
+fi
 case "$suite" in
     all)
         # The complete native suite already includes each model test.

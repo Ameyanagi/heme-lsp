@@ -474,7 +474,7 @@ After building `heme-checks`, use `./heme-checks mutations 2 6 > shard-2.json` t
 
 ## CI and releases
 
-Run `scripts/verify.sh` for the core correctness checks. To repeat a single CI job, pass its suite name as the argument.
+Run `scripts/verify.sh` for the core correctness checks. To repeat one suite, pass its name as the argument.
 
 | Suite | Checks |
 | --- | --- |
@@ -486,7 +486,11 @@ Run `scripts/verify.sh` for the core correctness checks. To repeat a single CI j
 | `concurrency` | 2,048 generated schedules per interleaving test and ThreadSanitizer |
 | `protocol` | Native peer, stdio, cancellation and installed consumer tests |
 
-For a combined run, `scripts/verify.sh native` runs both `dev` and `release`. Use `scripts/verify.sh vm` to run both VM jobs. CI gives each job a separate timeout so a long fuzz run leaves the full test budget available to the other jobs.
+For a combined run, `scripts/verify.sh native` runs both `dev` and `release`. Use `scripts/verify.sh vm` to run both VM suites.
+
+CI runs `release` and `vm-tests` in three parallel jobs each. To reproduce one job, run `scripts/verify.sh release 2/3` or `scripts/verify.sh vm-tests 2/3`. Omit the fraction to run the entire suite. Only the split runs require `jq`.
+
+Each job uses Blood's test list to group tests by file, sorting by decreasing test count and then by path. Files go to each job in turn. The VM list excludes tests tagged `native`. Each release job also runs the 256-seed property sweep for its files.
 
 Packaging waits for every group, all mutation workers, memory checks and both editor tests.
 
