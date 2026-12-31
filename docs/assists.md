@@ -156,10 +156,12 @@ priv fn water_signature(ctx: heme.ReadContext, at: heme.Position,
     let prefix = ctx.line_prefix(at) ?? ""
     if !prefix.ends_with("fn(🔬, ") { return .Empty }
     let label = "fn(🔬, 水)"
-    let .Some(water) = heme.ParameterInformation.from_bytes(label, 9, 12) else { return .Empty }
+    let parameters = heme.ParameterCursor.new(label)
+    let .Some(scope) = parameters.parameter(3, 7) else { return .Empty }
+    let .Some(water) = parameters.parameter(9, 12) else { return .Empty }
     let item = heme.SignatureInformation {
         label, documentation: .Some(.Text("Two inputs"))
-        parameters: [heme.ParameterInformation.named("🔬"), move water]
+        parameters: [move scope, move water]
         active_parameter: .Index(1)
     }
     .Value(heme.SignatureHelp { signatures: [move item], active_signature: .Some(0) })
@@ -191,6 +193,8 @@ test "two read providers describe the same call site" {
     editor.shutdown()?
 }
 ```
+
+Use `ParameterInformation.named("water")` when the name appears in the label. For one byte span, `ParameterInformation.from_bytes(label, start, end)` works directly. A `ParameterCursor` reuses the preceding scan when you have several spans in byte order. To inspect an editor's previous signature, `cursor.text(parameter.label)` borrows the matching text and `cursor.span(parameter.label)` returns its UTF-8 byte offsets. For repeated names, both methods look for the next match and wrap to the start if needed. Numeric offsets identify the exact occurrence.
 
 Use `.Index(i)` for a zero-based parameter, `.Default` to omit the field and `.Inactive` for an explicit lack of selection. Heme sends null only to clients supporting it. When the client lacks per-signature selection, Heme copies the selected overload's choice to the top level. Editors without label-offset support get the corresponding substring. Use `.Markdown(text)` for formatted documentation. Clients preferring plain text get the source as a string.
 

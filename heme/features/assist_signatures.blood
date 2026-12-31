@@ -47,21 +47,8 @@ pub fn ParameterInformation.named(move name: str) -> ParameterInformation {
 /// Convert an end-exclusive span in the UTF-8 label, independently of the
 /// position encoding used to find the call site in the document.
 pub fn ParameterInformation.from_bytes(label: str, start: u64, end: u64) -> Option<ParameterInformation> {
-    if start > end || end > label.len() || !label.is_char_boundary(start) || !label.is_char_boundary(end) {
-        return .None
-    }
-    let a = utf16_len(label[..start])
-    let b = a + utf16_len(label[start..end])
-    .Some(ParameterInformation { label: .Offsets { start: a, end: b } })
-}
-
-priv fn parameter_text(label: str, offsets: ParameterLabel) -> Option<view str> from { label } {
-    let .Offsets { start, end } = offsets else { return .None }
-    if start > end || end > 2147483647 { return .None }
-    let (a, first) = resolve_column(label, start, .Utf16)?
-    let (b, last) = resolve_column(label[a..], end - start, .Utf16)?
-    if start != first || last != end - start { return .None }
-    .Some(label[a..a + b])
+    let cursor = ParameterCursor.new(label)
+    cursor.parameter(start, end)
 }
 
 priv fn signature_context(slot: FieldSpan, raw: [u8]) -> Option<SignatureHelpContext> from {} fails { std.json.Bad } {
@@ -187,7 +174,7 @@ priv fn effective_parameter(parameter: ActiveParameter, count: u64) -> ActivePar
 
 // Apply the LSP index defaults before exposing a client's previous selection
 // to a callback, and before publishing the provider's current selection.
-priv fn prepare_signatures(mut help: SignatureHelp) -> bool {
+priv fn prepare_signatures(mut help: SignatureHelp, keep_offsets: bool = true) -> bool {
     let active = help.active_signature ?? 0
     if active > 2147483647 || !valid_parameter_index(help.active_parameter) { return false }
     // Only an editor's context reaches this. A provider's empty answer is null.
@@ -201,13 +188,20 @@ priv fn prepare_signatures(mut help: SignatureHelp) -> bool {
         help.active_signature = .Some(0)
     }
     help.active_parameter = effective_parameter(help.active_parameter, help.signatures[active].parameters.len())
+    let expanded = 0u64
     for sig in mut help.signatures {
         if blank_text(sig.label) || !valid_parameter_index(sig.active_parameter) { return false }
         sig.active_parameter = effective_parameter(sig.active_parameter, sig.parameters.len())
+        let cursor = ParameterCursor.new(sig.label)
         for i in 0..sig.parameters.len() {
-            match sig.parameters[i].label {
-                .Text(value) => if !sig.label.contains(value) { return false },
-                .Offsets { .. } => if parameter_text(sig.label, sig.parameters[i].label).is_none() { return false },
+            let .Some((a, b)) = cursor.span(sig.parameters[i].label) else { return false }
+            if !keep_offsets && sig.parameters[i].label is .Offsets {
+                // Repeated references to the same long span can expand a
+                // compact list of pairs far beyond the message limit.
+                expanded += b - a
+                if expanded > MAX_MESSAGE_BYTES { return false }
+                let text: view str = sig.label[a..b]
+                sig.parameters[i].label = .Text(text.to_owned())
             }
         }
     }
@@ -233,11 +227,8 @@ priv fn adapt_signatures(mut help: SignatureHelp, support: SignatureSupport) {
             sig.active_parameter = .Default
         }
         adapt_signature_docs(mut sig.documentation, support)
-        for i in 0..sig.parameters.len() {
-            adapt_signature_docs(mut sig.parameters[i].documentation, support)
-            if !support.offsets && parameter_text(sig.label, sig.parameters[i].label) is .Some(text) {
-                sig.parameters[i].label = .Text(text.to_owned())
-            }
+        for parameter in mut sig.parameters {
+            adapt_signature_docs(mut parameter.documentation, support)
         }
     }
 }
@@ -250,7 +241,7 @@ priv fn encode_signatures(id: jsonrpc.Id, mut answer: Answer<SignatureHelp>, sup
         .Value(help) => {
             if help.signatures.is_empty() {
                 jsonrpc.encode_result_null_into(id, mut out)
-            } else if !prepare_signatures(mut help) {
+            } else if !prepare_signatures(mut help, support.offsets) {
                 reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid signature help", mut out)
             } else {
                 adapt_signatures(mut help, support)

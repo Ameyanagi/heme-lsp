@@ -1,0 +1,106 @@
+namespace heme
+
+test "parameter cursor locates repeated names and keeps the last successful boundary on errors" {
+    let label = "f(x, 🔬, x)"
+    let cursor = ParameterCursor.new(label)
+    assert cursor.span(.Text("x")) == .Some((2, 3))
+    assert cursor.span(.Text("xyz")).is_none()
+    assert cursor.span(.Text("x")) == .Some((11, 12))
+    assert cursor.span(.Text("x")) == .Some((2, 3))
+    let scope = cursor.parameter(5, 9).get()?
+    assert scope.label == .Offsets { start: 5, end: 7 }
+    assert cursor.parameter(6, 9).is_none() && cursor.parameter(5, 7).is_none()
+    assert cursor.parameter(7, 3).is_none() && cursor.parameter(9, 14).is_none()
+    assert cursor.span(.Offsets { start: 6, end: 7 }).is_none()
+    assert cursor.span(.Offsets { start: 5, end: 6 }).is_none()
+    assert cursor.span(.Offsets { start: 7, end: 5 }).is_none()
+    assert cursor.span(.Offsets { start: 0, end: 12 }).is_none()
+    assert cursor.span(.Offsets { start: 2147483648, end: 2147483648 }).is_none()
+    assert cursor.span(.Text("x")) == .Some((11, 12))
+    assert cursor.text(scope.label).get()? == "🔬"
+    assert cursor.span(.Offsets { start: 7, end: 7 }) == .Some((9, 9))
+    assert cursor.text(.Text("x")).get()? == "x"
+    assert cursor.span(.Offsets { start: 11, end: 11 }) == .Some((13, 13))
+    assert cursor.parameter(2, 3).get()?.label == .Offsets { start: 2, end: 3 }
+}
+
+test "a parameter cursor resolves a later named argument after a numeric one" {
+    let cursor = ParameterCursor.new("a: 水, b: 水")
+    assert cursor.span(.Offsets { start: 0, end: 4 }) == .Some((0, 6))
+    assert cursor.span(.Text("水")) == .Some((11, 14))
+    assert cursor.span(.Text("水")) == .Some((3, 6))
+    assert cursor.span(.Text("a: 水")) == .Some((0, 6))
+    assert cursor.span(.Text("水, b")) == .Some((3, 9))
+}
+
+// Build the code-unit map one scalar at a time, including the unaddressable
+// middle of every surrogate pair. No line splitting applies inside a label.
+priv fn signature_boundaries(label: str) -> Vec<Option<u64>> from {} {
+    let ends: Vec<Option<u64>> = [.Some(0)]
+    for i in 0..label.len() {
+        if !label.is_char_boundary(i + 1) { continue }
+        if i >= 3 && label.byte(i - 3) >= 0xf0u8 { ends.push(.None) }
+        ends.push(.Some(i + 1))
+    }
+    ends
+}
+
+@tag("property")
+test "parameter cursor agrees with scalar boundaries for forward backward and mixed byte spans" (seed: u64, mut t: std.Tape) {
+    let chars = ["水", "🔬", "x", "é", "🥘", "␠", "é", "\r", "\n", "\u{0}", "🧑‍⚖️"]
+    let label = ""
+    for _ in 0..t.pick(42) { label.push(chars[t.pick(chars.len())]) }
+    let ends = signature_boundaries(label)
+    let cursor = ParameterCursor.new(label)
+    for _ in 0..24 {
+        let start = t.pick(ends.len() + 1)
+        let end = t.pick(ends.len() + 1)
+        let query = ParameterLabel.Offsets { start, end }
+        let resolved = cursor.span(query)
+        if start <= end && end < ends.len() && ends[start] is .Some(a) && ends[end] is .Some(b) {
+            assert resolved == .Some((a, b))
+            assert cursor.text(query).get()? == label[a..b]
+            assert cursor.parameter(a, b).get()?.label == query
+        } else { assert resolved.is_none() }
+        let first = label.floor_char_boundary(t.pick(label.len() + 1))
+        let last = label.floor_char_boundary(t.pick(label.len() + 1))
+        let a = std.num.min(first, last)
+        let b = std.num.max(first, last)
+        let item = cursor.parameter(a, b).get()?
+        let .Offsets { start: lo, end: hi } = item.label else { assert false; return }
+        assert ends[lo] == .Some(a) && ends[hi] == .Some(b)
+    }
+}
+
+test "signature downgrade keeps repeated and out of order labels in provider order" {
+    let parameters: Vec<ParameterInformation> = [
+        ParameterInformation { label: .Offsets { start: 9, end: 10 } },
+        ParameterInformation.named("🔬"),
+        ParameterInformation { label: .Offsets { start: 2, end: 4 } },
+        ParameterInformation { label: .Offsets { start: 9, end: 10 } }
+    ]
+    let sig = SignatureInformation { label: "f(🔬, y, 水)", parameters }
+    let help = SignatureHelp { signatures: [move sig] }
+    assert prepare_signatures(mut help, false)
+    let args = help.signatures[0].parameters
+    assert args[0].label == .Text("水") && args[1].label == .Text("🔬")
+    assert args[2].label == .Text("🔬") && args[3].label == .Text("水")
+}
+
+@tag("native")
+test "converting repeated signature offsets to strings stops before a compact answer expands beyond the frame" {
+    let width = 65536u64
+    let count = MAX_MESSAGE_BYTES / width + 1
+    let item = ParameterInformation { label: .Offsets { start: 0, end: width } }
+    let row = SignatureInformation { label: "x".repeat(width), parameters: Vec.filled(count, item) }
+    let help = SignatureHelp { signatures: [move row] }
+    assert prepare_signatures(mut help)
+    let answer = Answer.Value(move help)
+    let out = std.bytes.Bytes.new()
+    encode_signatures(.Str("popup"), mut answer, SignatureSupport {}, mut out)
+    assert out.len() < 256
+    let response = std.json.Cursor.new(out)
+    assert response.field("id")?.as_str()? == "popup"
+    assert response.field("error")?.field("code")?.as_i64()? == -32603
+    assert response.get_field("result")?.is_none()
+}
