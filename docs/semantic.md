@@ -192,6 +192,8 @@ semantic: heme.SemanticHandlers {
 
 ## Debugger values and hints
 
+To show results before the provider finishes, pass a vector of inline values or inlay hints to [`client.stream`](partial-results.md). Use `Handlers.partial_batch_size` for automatic batches of these items. The separate `semantic.partial_batch_size` controls semantic tokens.
+
 [Inline values](https://github.com/microsoft/language-server-protocol/blob/gh-pages/_specifications/lsp/3.18/language/inlineValue.md)
 receive a signed `frame_id` and an independently checked `stopped_location`.
 Return `.Text`, `.VariableLookup` or `.EvaluatableExpression` with a range

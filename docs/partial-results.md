@@ -7,7 +7,7 @@ A search through many files takes time. An editor that offers a `partialResultTo
 | Show matches before the search ends | `client.stream(ctx, mut found)` in the provider |
 | Split a long list that is already complete | `Handlers.partial_batch_size` |
 
-They cover the [nine list methods](#lists-that-can-arrive-in-parts) below. Provider signatures stay the same, and an editor without a token gets one ordinary reply.
+They cover the [15 list methods](#lists-that-can-arrive-in-parts) below. Provider signatures stay the same, and an editor without a token gets one ordinary reply.
 
 ## Show matches while the search runs
 
@@ -88,11 +88,11 @@ let handlers = heme.Handlers<Notes> {
 
 Heme checks the complete list before it sends the first batch. A list of up to 500 visible items stays an ordinary reply. Heme counts folds after applying the editor’s line and range limits. Batches do not make the first match appear before the provider returns.
 
-One size applies to all nine methods. It also splits a longer list passed to `stream`. Zero, the default, turns it off. `Server.checked` rejects a batch size if no registered handler can use it.
+One size applies to all 15 methods. It also splits a longer list passed to `stream`. Zero, the default, turns it off. `Server.checked` rejects a batch size if no registered handler can use it.
 
 ## Lists that can arrive in parts
 
-| Provider | Items | What Heme adapts in every part |
+| Provider | Items | What Heme checks or adapts in each part |
 | --- | --- | --- |
 | `references` | `Location` | Nothing |
 | `definition`, `structure.declaration`, `structure.type_definition`, `structure.implementation` | `Location` or `LocationLink` | Links become locations if the editor lacks `linkSupport` for this method |
@@ -100,6 +100,16 @@ One size applies to all nine methods. It also splits a longer list passed to `st
 | `structure.folding_range` | `FoldingRange` | Columns, kinds and labels follow the editor. `rangeLimit` counts the folds of all parts together |
 | `assists.document_links` | `DocumentLink` | Tooltips need `tooltipSupport` |
 | `assists.code_lenses` | `CodeLens` | Nothing |
+| `assists.document_colors` | `ColorInformation` | The color and its range must be valid |
+| `assists.color_presentations` | `ColorPresentation` | Each choice must produce a valid set of edits for the requested range |
+| `semantic.inlay_hint` | `InlayHint` | Each position must touch the requested range. Heme checks label links and edits |
+| `semantic.inline_value` | `InlineValue` | Each value must fit in the requested range |
+| `structure.moniker` | `Moniker` | The scheme and identifier must be present |
+| `inline_completion` | `InlineCompletionItem` | Each range must fit on one line. Each command must have an identifier |
+
+For inline completion, stream a vector of items and return the remaining items in `InlineCompletionList`. The progress messages carry arrays. The ordinary reply keeps its `items` wrapper. After a stream, `TestClient.inline_completion` decodes the final `[]` as an empty list. See the [downstream test for inline suggestions and hints](../tests/consumer/partial_results_tests.blood).
+
+The two color methods return arrays even when the provider returns `.Empty`. A list that has already sent a page always ends with `[]` on success.
 
 Anywhere else, and for items of another method, `stream` leaves the vector alone. A type outside this table does not compile.
 

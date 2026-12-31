@@ -9,9 +9,15 @@ priv enum PartialRule {
     References
     Goto { links: bool }
     Highlights
-    Folds
+    Folds { sent: u64 }
     DocumentLinks { lazy: bool, tooltips: bool }
     CodeLenses { lazy: bool }
+    InlayHints { selection: Range }
+    InlineValues { selection: Range }
+    InlineCompletions
+    Colors
+    Presentations { requested: Range }
+    Monikers
 }
 
 // A complete result holds locations or links, never a mixture.
@@ -29,7 +35,6 @@ priv struct PartialItems {
     begun: bool = false
     invalid: bool = false
     shape: TargetShape = .Open
-    folds: u64 = 0
 }
 
 // Use the resolved provider's own choices for links and lazy items. A
@@ -48,7 +53,8 @@ priv trait PartialItem {
     /// Check every item, then adapt the list to the editor. This must agree
     /// with the complete reply of the same method.
     fn fit(mut items: Vec<Self>, ctx: Context, mut state: PartialItems) -> bool
-    fn put(item: Self, rule: PartialRule, mut out: [u8], mut at: u64)
+    /// Only a capability downgrade needs to replace the item's JSON writer.
+    fn put_alternative(_item: Self, _rule: PartialRule, mut _out: [u8], mut _at: u64) -> bool { false }
 }
 
 priv fn keeps_shape(mut state: PartialItems, shape: TargetShape) -> bool {
@@ -62,10 +68,6 @@ impl PartialItem for Location {
     fn fit(mut items: Vec<Location>, ctx: Context, mut state: PartialItems) -> bool {
         keeps_shape(mut state, .Locations) && valid_locations_in(.Workspace(ctx.workspace.documents), items)
     }
-
-    fn put(item: Location, _rule: PartialRule, mut out: [u8], mut at: u64) {
-        std.Json.to_json(item, mut out, mut at)
-    }
 }
 
 impl PartialItem for LocationLink {
@@ -76,16 +78,14 @@ impl PartialItem for LocationLink {
     }
 
     // Write the downgraded location in place, without taking the link apart.
-    fn put(link: LocationLink, rule: PartialRule, mut out: [u8], mut at: u64) {
-        if rule is .Goto(true) {
-            std.Json.to_json(link, mut out, mut at)
-            return
-        }
+    fn put_alternative(link: LocationLink, rule: PartialRule, mut out: [u8], mut at: u64) -> bool {
+        if rule is .Goto(true) { return false }
         std.json.put(mut out, mut at, "{\"uri\":")
         std.json.put_str(mut out, mut at, link.target_uri)
         std.json.put(mut out, mut at, ",\"range\":")
         std.Json.to_json(link.target_selection_range, mut out, mut at)
         std.json.put(mut out, mut at, "}")
+        true
     }
 }
 
@@ -95,10 +95,6 @@ impl PartialItem for DocumentHighlight {
     fn fit(mut items: Vec<DocumentHighlight>, ctx: Context, mut _state: PartialItems) -> bool {
         structure_highlights(ctx.document, items)
     }
-
-    fn put(item: DocumentHighlight, _rule: PartialRule, mut out: [u8], mut at: u64) {
-        std.Json.to_json(item, mut out, mut at)
-    }
 }
 
 impl PartialItem for FoldingRange {
@@ -107,13 +103,10 @@ impl PartialItem for FoldingRange {
     // rangeLimit counts the folds of a document, not those of one message.
     fn fit(mut items: Vec<FoldingRange>, ctx: Context, mut state: PartialItems) -> bool {
         let .Some(.Folding(support)) = ctx.input else { return false }
-        if !fit_folds(mut items, ctx.document, support, state.folds) { return false }
-        state.folds += items.len()
+        let .Folds(sent) = state.rule else { return false }
+        if !fit_folds(mut items, ctx.document, support, sent) { return false }
+        state.rule = .Folds(sent + items.len())
         true
-    }
-
-    fn put(item: FoldingRange, _rule: PartialRule, mut out: [u8], mut at: u64) {
-        std.Json.to_json(item, mut out, mut at)
     }
 }
 
@@ -124,10 +117,6 @@ impl PartialItem for DocumentLink {
         let .DocumentLinks { lazy, tooltips } = state.rule else { return false }
         fit_links(mut items, ctx.document, tooltips, lazy)
     }
-
-    fn put(item: DocumentLink, _rule: PartialRule, mut out: [u8], mut at: u64) {
-        std.Json.to_json(item, mut out, mut at)
-    }
 }
 
 impl PartialItem for CodeLens {
@@ -136,9 +125,56 @@ impl PartialItem for CodeLens {
     fn fit(mut items: Vec<CodeLens>, ctx: Context, mut state: PartialItems) -> bool {
         valid_lenses(items, ctx.document, state.rule is .CodeLenses(true))
     }
+}
 
-    fn put(item: CodeLens, _rule: PartialRule, mut out: [u8], mut at: u64) {
-        std.Json.to_json(item, mut out, mut at)
+impl PartialItem for InlayHint {
+    fn belongs(rule: PartialRule) -> bool { rule is .InlayHints(_) }
+
+    fn fit(mut items: Vec<InlayHint>, ctx: Context, mut state: PartialItems) -> bool {
+        let .InlayHints(selection) = state.rule else { return false }
+        valid_hints(ctx, selection, items)
+    }
+}
+
+impl PartialItem for InlineValue {
+    fn belongs(rule: PartialRule) -> bool { rule is .InlineValues(_) }
+
+    fn fit(mut items: Vec<InlineValue>, ctx: Context, mut state: PartialItems) -> bool {
+        let .InlineValues(selection) = state.rule else { return false }
+        valid_inline_values(ctx.document, selection, items)
+    }
+}
+
+impl PartialItem for InlineCompletionItem {
+    fn belongs(rule: PartialRule) -> bool { rule is .InlineCompletions }
+
+    fn fit(mut items: Vec<InlineCompletionItem>, ctx: Context, mut _state: PartialItems) -> bool {
+        valid_inline_items(ctx.document, items)
+    }
+}
+
+impl PartialItem for ColorInformation {
+    fn belongs(rule: PartialRule) -> bool { rule is .Colors }
+
+    fn fit(mut items: Vec<ColorInformation>, ctx: Context, mut _state: PartialItems) -> bool {
+        valid_colors(ctx.document, items)
+    }
+}
+
+impl PartialItem for ColorPresentation {
+    fn belongs(rule: PartialRule) -> bool { rule is .Presentations(_) }
+
+    fn fit(mut items: Vec<ColorPresentation>, ctx: Context, mut state: PartialItems) -> bool {
+        let .Presentations(requested) = state.rule else { return false }
+        valid_presentations(ctx.document, requested, items)
+    }
+}
+
+impl PartialItem for Moniker {
+    fn belongs(rule: PartialRule) -> bool { rule is .Monikers }
+
+    fn fit(mut items: Vec<Moniker>, _ctx: Context, mut _state: PartialItems) -> bool {
+        structure_monikers(items)
     }
 }
 
@@ -146,7 +182,9 @@ priv fn put_items<T: PartialItem + std.Json + std.Storable>(items: [T], rule: Pa
     std.json.put(mut out, mut at, "[")
     for i in 0..items.len() {
         if i > 0 { std.json.put(mut out, mut at, ",") }
-        PartialItem.put<T>(items[i], rule, mut out, mut at)
+        if !PartialItem.put_alternative<T>(items[i], rule, mut out, mut at) {
+            std.Json.to_json(items[i], mut out, mut at)
+        }
     }
     std.json.put(mut out, mut at, "]")
 }
@@ -239,8 +277,9 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
 }
 
 /// Send the items a provider has found so far, while it goes on searching.
-/// Works in definition, references, the location, highlight and folding
-/// providers of structure, and document_links and code_lenses of assists.
+/// Works with locations and links, references, highlights, folding ranges,
+/// monikers, document links, code lenses, colors and color presentations,
+/// inlay hints, inline values and inline completion items.
 ///
 /// Use the request's original context. A page that fits in the outgoing
 /// queue empties items, and a concurrent connection delivers it at once.
@@ -277,6 +316,11 @@ priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client, se
         let problem = match state.rule {
             .DocumentLinks { .. } => "Invalid document link",
             .CodeLenses(_) => "Invalid code lens",
+            .InlayHints(_) => "Invalid inlay hint",
+            .InlineValues(_) => "Invalid inline value range",
+            .InlineCompletions => "Invalid inline completion item",
+            .Colors => "Invalid document color",
+            .Presentations(_) => "Invalid color presentation or overlapping edits",
             _ => "Invalid structure provider result",
         }
         reject(id, jsonrpc.ERR_INTERNAL_ERROR, problem, mut out)

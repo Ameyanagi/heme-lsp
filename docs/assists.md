@@ -132,6 +132,8 @@ Heme reads these preferences once at initialization. A repeated `signatureInform
 
 ## Offer colors and replacements
 
+Both color methods support [partial results](partial-results.md). Pass a vector of colors or presentations to `client.stream` during the search, or set `Handlers.partial_batch_size` to split a long answer automatically.
+
 Register both color handlers. They share the LSP `colorProvider` capability. Use `Color.rgb(r, g, b)` for opaque normalized components, `Color.rgba8(r, g, b, a)` for byte channels, or a `Color` record with all four components in `[0, 1]`. The color passed to the presentation provider may be a new value chosen by the user.
 
 A `ColorPresentation` with only a `label` replaces the requested range with that label. Set `text_edit` to insert different text or replace another span. Every `additional_text_edits` entry refers to the same original document. Heme checks all edits together for exact coordinates, overlap and size. Preview the choice with `doc.apply_edits(move choice.edits(requested))?`. The server waits for an editor change before updating its document.

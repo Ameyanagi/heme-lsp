@@ -54,6 +54,8 @@ test "changing two words after an emoji uses the original positions" {
 - `TestError.Rejected` carries the protocol code, message and optional data. An unavailable method returns `-32601`. `TestError.Unexpected` covers problems such as an ambiguous fixture, an invalid edit or an undecodable reply.
 - `workspace()` exposes the current documents. `state()` gives a read-only view of your service. Prefer an assertion on the editor's result when that result tells you what happened.
 
+After a streamed `inline_completion` request, the final list is empty. Read [the pages](partial-results.md#lists-that-can-arrive-in-parts) in order with `let pages: Vec<Vec<heme.InlineCompletionItem>> = client.partial_results(token)?` before sending the next request.
+
 ## Find a test helper
 
 All names below are methods on `heme.TestClient`. To see a signature in the version you installed, run this command in your package.
