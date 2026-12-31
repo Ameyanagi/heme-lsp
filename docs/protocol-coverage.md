@@ -2,7 +2,9 @@
 
 The [coverage test](../verification/protocol_coverage_tests.blood) lists each LSP method that crossed the wire, with the direction and message kind that were observed.
 
-Run `scripts/verify.sh models` to write `dist/protocol-coverage.json`, or download `model-coverage` from CI. For a focused check, run the test directly.
+Run `scripts/verify.sh models` to write `dist/protocol-coverage.json` and
+`dist/protocol-samples.json`, or download `model-coverage` from CI. For a
+focused check, run the test directly.
 
 ```sh
 blood test --frozen --tag coverage --show-output
@@ -11,6 +13,22 @@ blood test --frozen -k 'report each LSP method' --show-output 2>&1 |
 ```
 
 The report is one line of JSON after the prefix `HEME_PROTOCOL_COVERAGE `. The test prints it only if every check passed.
+
+## Inspect a message and its reply
+
+The separate `HEME_PROTOCOL_SAMPLES ` line contains one example per method and
+direction. To see the hover request, its document position and Heme's reply, run
+
+```sh
+jq '.samples[] | select(.message.method == "textDocument/hover")' dist/protocol-samples.json
+```
+
+These messages come from the test sessions. No editor logs are collected.
+Each entry has a `direction` relative to Heme and a `message` object. An incoming
+request also has a `reply` with the same ID, even when its `result` is `null`.
+Notifications and outgoing messages have no `reply`. The test re-encodes the
+JSON values on one line, so whitespace and string escaping can differ from the
+original frames.
 
 ## Compare the report with LSP 3.18
 

@@ -16,6 +16,34 @@ priv struct WireEvidence {
     kind: WireKind
     /// The response ID, or what a notification was seen to do.
     observed: str
+    message: str
+    reply: str = ""
+}
+
+// Keep the compact JSON objects in a separate artifact so existing users
+// of the method inventory can continue to read its strict version 1 schema.
+@derive(std.Json, Eq)
+priv struct ProtocolSample {
+    direction: str
+    @std.Json(raw: true) message: str
+    @std.Json(raw: true, omit_empty: true) reply: str = ""
+}
+
+@derive(std.Json, Eq)
+priv struct ProtocolSamples {
+    schema_version: u32 = 1
+    samples: Vec<ProtocolSample> = []
+}
+
+priv fn protocol_samples(evidence: [WireEvidence]) -> ProtocolSamples from {} {
+    let rows = ProtocolSamples {}
+    for row in evidence {
+        rows.samples.push(ProtocolSample {
+            direction: if row.direction is .Incoming { "incoming" } else { "outgoing" }
+            message: row.message.clone(), reply: row.reply.clone()
+        })
+    }
+    rows
 }
 
 /// The last body a session handed to Heme, and everything Heme sent back.
@@ -33,7 +61,7 @@ priv fn wire_message(body: [u8], direction: WireDirection) -> Option<WireEvidenc
     if method.is_empty() { return .None }
     let id = message.get_view("id")
     .Some(WireEvidence {
-        method, direction
+        method, direction, message: message.encode()
         kind: if id.is_some() { .Request } else { .Notification }
         observed: if id is .Some(value) { "id ${value.encode()}" } else { "emitted" }
     })
@@ -47,6 +75,7 @@ priv fn wire_answered(x: WireExchange) -> Option<WireEvidence> from {} {
     let reply = (try std.json.Value.parse_bytes(x.received[x.received.len() - 1])).ok()?
     if reply.len() != 3 || reply.get_view("jsonrpc") != .Some(.Str("2.0")) { return .None }
     if reply.get_view("id") != request.get_view("id") || reply.get_view("result").is_none() { return .None }
+    row.reply = reply.encode()
     .Some(row)
 }
 
@@ -185,8 +214,13 @@ test "report each LSP method observed on the wire in its direction and kind" {
     assert report.directional == 97 && report.distinct == 95 && report.methods.len() == 97
     let payload = std.json.encode(report)
     assert std.json.Cursor.new(payload).decode<ProtocolReport>()? == report
+    let samples = protocol_samples(evidence)
+    assert samples.samples.len() == report.directional
+    let values = std.json.encode(samples)
+    assert std.json.Cursor.new(values).decode<ProtocolSamples>()? == samples
     provide { std.sys.Host } {
         std.sys.Stdio.eprintln("HEME_PROTOCOL_COVERAGE $payload")
+        std.sys.Stdio.eprintln("HEME_PROTOCOL_SAMPLES $values")
         std.sys.Stdio.eprintln("HEME_PROTOCOL_ROW=Verified ${report.distinct} LSP methods across ${report.directional} combinations of method and direction. Incoming calls cover ${report.tower} Tower methods and ${report.incoming} additional methods. Heme also emitted ${report.outgoing} outgoing methods.")
     }
 }
@@ -243,7 +277,10 @@ priv const WIRE_GOOD: str = r#"{"jsonrpc":"2.0","id":"a/1","result":null}"#
 
 test "wire evidence requires a finished exchange" {
     let row = wire_answered(wire_exchange(WIRE_ASK, [WIRE_NOTE, WIRE_GOOD])).get()?
-    assert row == WireEvidence { method: "test/ask", direction: .Incoming, kind: .Request, observed: r#"id "a/1""# }
+    assert row.method == "test/ask" && row.direction is .Incoming && row.kind is .Request
+    assert row.observed == r#"id "a/1""#
+    assert std.json.Value.parse(row.message)? == std.json.Value.parse(WIRE_ASK)?
+    assert std.json.Value.parse(row.reply)? == std.json.Value.parse(WIRE_GOOD)?
 
     let refused: Vec<Vec<str>> = [
         [], [WIRE_NOTE], [WIRE_GOOD, WIRE_NOTE],
@@ -256,7 +293,9 @@ test "wire evidence requires a finished exchange" {
     assert wire_answered(WireExchange {}).is_none()
 
     let heard = wire_noticed(wire_exchange(WIRE_NOTE, []), "changed").get()?
-    assert heard == WireEvidence { method: "test/note", direction: .Incoming, kind: .Notification, observed: "changed" }
+    assert heard.method == "test/note" && heard.direction is .Incoming && heard.kind is .Notification
+    assert heard.observed == "changed" && heard.reply.is_empty()
+    assert std.json.Value.parse(heard.message)? == std.json.Value.parse(WIRE_NOTE)?
     assert wire_noticed(wire_exchange(WIRE_NOTE, []), " ").is_none()
     assert wire_noticed(wire_exchange(WIRE_ASK, []), "changed").is_none()
     assert wire_noticed(WireExchange {}, "changed").is_none()
@@ -266,4 +305,33 @@ test "wire evidence requires a finished exchange" {
     for body in [WIRE_GOOD, "{}", r#"{"method":"test/note"}"#, r#"{"jsonrpc":"2.0","method":""}"#] {
         assert wire_message(std.bytes.of_str(body), .Outgoing).is_none()
     }
+}
+
+test "protocol samples keep parameters and distinguish an explicit null result from no reply" {
+    let ask = r#"{
+        "jsonrpc":"2.0", "method":"test/ask", "id":"a/1",
+        "params":{"name":"water\n水","version":17,"fraction":12.50}
+    }"#
+    let sent = wire_message(std.bytes.of_str(ask), .Outgoing).get()?
+    let done = wire_answered(wire_exchange(ask, [WIRE_GOOD])).get()?
+    let notice = wire_noticed(wire_exchange(WIRE_NOTE, []), "changed").get()?
+    let samples = protocol_samples([sent, done, notice])
+    let raw = std.json.encode(samples)
+    assert !raw.contains("\n")
+    let all = std.json.Cursor.new(raw).field("samples")?
+    for index in 0..2 {
+        let entry = all.index(index)?
+        assert entry.field("direction")?.as_str()? == (if index == 0 { "outgoing" } else { "incoming" })
+        let message = entry.field("message")?
+        assert message.field("method")?.as_str()? == "test/ask" && message.field("id")?.as_str()? == "a/1"
+        let params = message.field("params")?
+        assert params.field("name")?.as_str()? == "water\n水"
+        assert params.field("version")?.as_i64()? == 17 && params.field("fraction")?.raw()?.to_str()? == "12.50"
+    }
+    assert all.index(0)?.get_field("reply")?.is_none()
+    let reply = all.index(1)?.field("reply")?
+    assert reply.field("id")?.as_str()? == "a/1"
+    reply.field("result")?.as_null()?
+    assert all.index(2)?.field("message")?.get_field("params")?.is_none()
+    assert all.index(2)?.get_field("reply")?.is_none()
 }
