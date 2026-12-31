@@ -346,6 +346,8 @@ Run `blood cache prune --dry-run` to preview what Blood would reclaim from previ
 
 ## Benchmarks
 
+Run `blood bench --frozen -k bench_execution_` to measure [queue admission and dispatch](../heme/execution/queue_cost_tests.blood) for 1, 64 or 1,024 decoded requests. The refill case drains 2,048 requests with a steady backlog for the first half. The cancellation case answers 512 repeated IDs and dispatches the rest. Each run includes the traffic lock and wakeups on one thread. It excludes parsing, provider calls and thread scheduling.
+
 Run `blood bench --frozen -k bench_transport_` for [framing costs](../heme/wire/framing_cost_tests.blood). This measures two header shapes, a burst of 10,000 frames and a warmed writer handling one small reply, 16 notifications or a 512 KiB body. The sink counts bytes and reads the final byte of each chunk. The large-body case measures the cost of handing off borrowed data. Use the stdio suite for actual I/O.
 
 The [long-line list benchmarks](../heme/features/list_cost_tests.blood) time validation and serialization for 2,048 inlay hints, inline values or document colors on a single 224 KiB UTF-16-indexed line. Run `blood bench --frozen -k bench_list_` to include both provider orders. The VM checks ordered lookups without heap allocation and compares mixed ranges with independent byte round trips.

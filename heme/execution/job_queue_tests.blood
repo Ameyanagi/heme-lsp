@@ -1,0 +1,90 @@
+namespace heme
+
+priv fn numbered_job(seq: u64) -> Job {
+    Job { work: .Overdue(seq.to_i64()), id: .Some(.Int(seq.to_i64())), seq, size: seq + 50 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn steady_turns(mut queue: JobQueue, width: u64, count: u64) -> bool {
+    for i in 0..count {
+        let .Some(job) = pop_job(mut queue) else { return false }
+        if job.seq != i || !(job.work is .Overdue(n)) || n != i.to_i64() { return false }
+        push_job(mut queue, numbered_job(width + i))
+    }
+    true
+}
+
+test "a steady job queue recycles consumed slots without reallocating or reordering" {
+    let q = JobQueue {}
+    q.entries.reserve(64)
+    let capacity = q.entries.cap()
+    let width = capacity / 2
+    for i in 0..width { push_job(mut q, numbered_job(i)) }
+    let turns = 7 * capacity + 3
+    assert steady_turns(mut q, width, turns)
+    assert q.entries.len() == width + q.first && q.entries.cap() == capacity
+    for i in 0..q.first { assert q.entries[i].work is .Nothing && q.entries[i].id.is_none() }
+    for i in 0..width { assert pop_job(mut q).get()?.seq == turns + i }
+    assert q.first == 0 && q.entries.is_empty() && pop_job(mut q).is_none()
+}
+
+test "a job queue filters only live jobs and releases cancelled entries immediately" {
+    let q = JobQueue {}
+    for i in 0..10 { push_job(mut q, numbered_job(i)) }
+    for i in 0..3 { assert pop_job(mut q).get()?.seq == i }
+    let seen: Vec<u64> = []
+    keep_jobs(mut q) { job => seen.push(job.seq); job.seq % 2 == 1 }
+    assert seen == [3, 4, 5, 6, 7, 8, 9]
+    assert q.first == 0 && q.entries.len() == 4
+    for i in [3u64, 5, 7, 9] { assert pop_job(mut q).get()?.seq == i }
+    assert pop_job(mut q).is_none()
+}
+
+@tag("property")
+test "a job queue agrees with a short list across drains, refills and bulk cancellations" (seed: u64, mut t: std.Tape) {
+    let q = JobQueue {}
+    let expected: Vec<u64> = []
+    for i in 0..100 {
+        let action = t.pick(12)
+        if action < 7 {
+            push_job(mut q, numbered_job(i))
+            expected.push(i)
+        } else if action < 10 {
+            let got = pop_job(mut q)
+            if expected.is_empty() { assert got.is_none() }
+            else { assert got.get()?.seq == expected.remove(0)? }
+        } else if action == 10 {
+            let digit = t.pick(4)
+            keep_jobs(mut q, { job => job.seq % 4 != digit })
+            expected = [n for n in expected if n % 4 != digit]
+        } else {
+            clear_jobs(mut q)
+            expected.clear()
+        }
+        assert q.first <= q.entries.len()
+        assert q.entries.len() - q.first == expected.len()
+        for j in 0..expected.len() {
+            let job = q.entries[q.first + j]
+            assert job.seq == expected[j] && job.size == expected[j] + 50
+        }
+    }
+}
+
+@tag("native")
+test "a full execution queue keeps its byte budget and ID order while admissions replace replies" {
+    let x = Execution.new(ExecutionLimits { bytes: 1024 * 64 })
+    defer Execution.close(move x)
+    for i in 0..1024 { assert x.offer(queued_request(i)).is_none() }
+    for i in 0..3101 {
+        assert x.offer(queued_request(99999)).is_some()
+        assert run_queued(x, i)
+        assert x.offer(queued_request(i + 1024)).is_none()
+        let load = x.load()
+        assert load.queued == 1024 && load.queued_bytes == 65536
+    }
+    assert x.offer(Incoming { work: .Cancel(.Int(3210)) }).is_none()
+    assert x.load().queued == 1023 && x.load().queued_bytes == 65472
+    for i in 3101..4125 { if i != 3210 { assert run_queued(x, i) } }
+    assert sent(x)? == ["3210 -32800"]
+    assert x.load().queued == 0 && x.load().queued_bytes == 0
+}

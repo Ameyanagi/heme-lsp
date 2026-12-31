@@ -36,7 +36,7 @@ priv struct Job { work: Work, id: Option<jsonrpc.Id>, size: u64, at: u64 = 0, po
 // reply. A reused id is therefore a new request, never the one already answered.
 priv linear struct Traffic {
     limits: ExecutionLimits
-    queue: Vec<Job> = []
+    queue: JobQueue = JobQueue {}
     next_seq: u64 = 0
     bytes: u64 = 0
     busy: bool = false
@@ -169,7 +169,7 @@ priv fn Execution.wake_all(execution: Execution) {
 
 pub fn Execution.load(execution: Execution) -> ExecutionLoad {
     execution.traffic.with { mut t => ExecutionLoad {
-        queued: t.queue.len(), queued_bytes: t.bytes, running: t.busy
+        queued: queued(t).len(), queued_bytes: t.bytes, running: t.busy
         output_messages: t.output.len() + t.writing, output_bytes: t.output_bytes + t.writing_bytes
         events: t.events.len()
     } }
@@ -208,20 +208,20 @@ priv fn settle(mut t: Traffic, execution: Execution, target: Option<jsonrpc.Id>)
         if move running is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
         if t.cancellable { execution.current.cancel() }
     }
-    let i: u64 = 0
-    while i < t.queue.len() {
-        let hit = if target is .Some(id) { same_id(t.queue[i].id, id) } else { t.queue[i].id.is_some() }
-        if !hit { i += 1; continue }
-        if (try t.queue.remove(i)) is .Ok(job) {
-            t.bytes -= job.size
-            if job.id is .Some(id) { queue_output(mut t, cancelled_reply(id)) }
-        }
+    let jobs = std.mem.replace(mut t.queue, move JobQueue {})
+    keep_jobs(mut jobs) { job =>
+        let .Some(id) = job.id else { return true }
+        if target is .Some(wanted) && wanted != id { return true }
+        t.bytes -= job.size
+        queue_output(mut t, cancelled_reply(id))
+        false
     }
+    t.queue = move jobs
 }
 
 priv fn is_outstanding(t: Traffic, target: jsonrpc.Id) -> bool {
     if same_id(t.running, target) { return true }
-    for job in t.queue { if same_id(job.id, target) { return true } }
+    for job in queued(t) { if same_id(job.id, target) { return true } }
     for slot in t.suspended { if slot.id == target { return true } }
     read_outstanding(t.reads, target)
 }
@@ -309,7 +309,7 @@ priv fn admit(mut t: Traffic, execution: Execution, move incoming: Incoming, now
     let Incoming { work, id, size } = move incoming
     t.next_seq += 1
     t.bytes += size
-    t.queue.push(Job { work: move work, id: move id, size, at: now, seq: t.next_seq })
+    push_job(mut t.queue, Job { work: move work, id: move id, size, at: now, seq: t.next_seq })
     .None
 }
 
@@ -424,7 +424,7 @@ pub fn Execution.abort(execution: Execution) {
         t.parked = false
         t.blocked = .None
         t.unseen.clear()
-        t.queue.clear()
+        clear_jobs(mut t.queue)
         discard_events(mut t)
         t.shutdowns = 0
         t.bytes = 0
@@ -458,9 +458,13 @@ priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u
         }
         if t.expired && t.departed {
             // Requests were settled. Only the exit status is still of interest.
-            t.queue.retain({ job => is_lifecycle(job.work) || job.id.is_some() })
-            t.bytes = 0
-            for job in t.queue { t.bytes += job.size }
+            let bytes = 0u64
+            keep_jobs(mut t.queue) { job =>
+                if !is_lifecycle(job.work) && job.id.is_none() { return false }
+                bytes += job.size
+                true
+            }
+            t.bytes = bytes
             discard_events(mut t)
         }
         let job = if overdue_call(t, limit, now) is .Some(id) {
@@ -469,7 +473,7 @@ priv fn next_job(execution: Execution, limit: Option<ReplyLimit> = .None, now: u
             Job { work: .Posted(event), id: .None, size: 0 }
         } else {
             if waits_for_reads(t) { return Step.Idle }
-            let .Ok(next) = try t.queue.remove(0) else { return if t.ended { Step.Done } else { Step.Idle } }
+            let .Some(next) = pop_job(mut t.queue) else { return if t.ended { Step.Done } else { Step.Idle } }
             t.bytes -= next.size
             note_progress(mut t, now)
             move next
