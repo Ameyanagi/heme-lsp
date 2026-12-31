@@ -82,30 +82,41 @@ pub fn InlayHint.fits(hint: InlayHint, doc: Document) -> bool {
 priv fn semantic_valid_location(workspace: Workspace, location: Location, check_open: bool) -> bool {
     if location.uri.is_empty() || !location.range.valid() { return false }
     if check_open && workspace.documents.get(location.uri) is .Some(target) &&
-        !semantic_exact_range(target, location.range) { return false }
+        !exact_range(target, location.range) { return false }
     true
 }
 
-priv fn semantic_valid_hint(workspace: Workspace, doc: Option<view Document>, hint: InlayHint, check_locations: bool) -> bool {
-    if !semantic_hint_coordinates(doc, hint) || !semantic_tooltip(hint.tooltip) { return false }
+// A label can point at the same document many times. Use one pair of
+// cursors for these locations and keep foreign document checks separate.
+priv fn semantic_hint_label(workspace: Workspace, doc: Option<view Document>, hint: InlayHint,
+    mut locations: RangeSweep) -> bool {
+    if !semantic_tooltip(hint.tooltip) { return false }
     match hint.label {
         .Text(value) => !value.is_empty(),
         .Parts(parts) => {
             if parts.is_empty() { return false }
             for part in parts {
-                if part.value.is_empty() || !semantic_tooltip(part.tooltip) { return false }
-                if part.location is .Some(location) && !semantic_valid_location(workspace, location, check_locations) {
-                    return false
-                }
-                if !runnable(part.command) { return false }
+                if part.value.is_empty() || !semantic_tooltip(part.tooltip) || !runnable(part.command) { return false }
+                let .Some(location) = part.location else { continue }
+                if doc is .Some(source) && location.uri == source.uri() {
+                    if location.uri.is_empty() || !location.range.valid() ||
+                        !sweep_range(source, mut locations, location.range) { return false }
+                } else if !semantic_valid_location(workspace, location, doc.is_some()) { return false }
             }
             true
         },
     }
 }
 
+// A resolve request does not carry its document. The label locations in
+// the request can refer to a snapshot the editor has since replaced.
+priv fn semantic_valid_hint(workspace: Workspace, hint: InlayHint) -> bool {
+    let unused = RangeSweep {}
+    semantic_hint_coordinates(.None, hint) && semantic_hint_label(workspace, .None, hint, mut unused)
+}
+
 priv fn semantic_valid_resolved(workspace: Workspace, original: InlayHint, hint: InlayHint) -> bool {
-    if !semantic_valid_hint(workspace, .None, hint, false) { return false }
+    if !semantic_valid_hint(workspace, hint) { return false }
     if original.label is .Parts(before) && hint.label is .Parts(after) {
         for i in 0..after.len() {
             if before[i].location.is_none() && after[i].location is .Some(location) &&
@@ -115,15 +126,33 @@ priv fn semantic_valid_resolved(workspace: Workspace, original: InlayHint, hint:
     true
 }
 
+priv fn valid_hints(ctx: Context, selection: Range, hints: [InlayHint]) -> bool {
+    let doc = ctx.document
+    let positions = RangeSweep {}
+    let edits = RangeSweep {}
+    let locations = RangeSweep {}
+    let reverse = hints.len() > 1 && !hints[0].position.at_or_before(hints[hints.len() - 1].position)
+    for i in 0..hints.len() {
+        let hint = hints[if reverse { hints.len() - 1 - i } else { i }]
+        if !selection.touches(hint.position) || !hint.position.valid() ||
+            !sweep_column(doc, mut positions.starts, mut positions.pending, hint.position) ||
+            !semantic_hint_label(ctx.workspace, .Some(doc), hint, mut locations) { return false }
+        let .Some(changes) = hint.text_edits else { continue }
+        // A single edit cannot overlap itself. If even an insertion fits,
+        // only the exact endpoints need to be checked against the snapshot.
+        if changes.len() == 1 && doc.text.len() + changes[0].new_text.len() <= MAX_MESSAGE_BYTES {
+            let span = changes[0].range
+            if !span.valid() || !sweep_range(doc, mut edits, span) { return false }
+        } else if !semantic_hint_edits(.Some(doc), changes) { return false }
+    }
+    finish_sweep(doc, move positions) && finish_sweep(doc, move edits) && finish_sweep(doc, move locations)
+}
+
 priv fn semantic_encode_hints(id: jsonrpc.Id, ctx: Context, selection: Range, answer: Answer<Vec<InlayHint>>,
     mut out: std.bytes.Bytes) {
-    if answer is .Value(hints) {
-        for hint in hints {
-            if !selection.touches(hint.position) || !semantic_valid_hint(ctx.workspace, .Some(ctx.document), hint, true) {
-                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid inlay hint", mut out)
-                return
-            }
-        }
+    if answer is .Value(hints) && !valid_hints(ctx, selection, hints) {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid inlay hint", mut out)
+        return
     }
     encode_answer(id, answer, mut out)
 }

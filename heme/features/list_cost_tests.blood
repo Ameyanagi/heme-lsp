@@ -1,0 +1,198 @@
+namespace heme
+
+// Each 112-byte segment starts with a two-unit character in UTF-16.
+// Put the results on one line so repeated scans of its prefix are visible.
+priv struct DecoratedLine {
+    doc: Document
+    selection: Range
+    hints: Vec<InlayHint>
+    values: Vec<InlineValue>
+    colors: Vec<ColorInformation>
+}
+
+priv fn decorated_line(n: u64, reverse: bool) -> DecoratedLine {
+    let doc = fixture("🔬水".repeat(16 * n), .Utf16)
+    let hints = Vec.with_capacity<InlayHint>(n)
+    let values = Vec.with_capacity<InlineValue>(n)
+    let colors = Vec.with_capacity<ColorInformation>(n)
+    for i in 0..n {
+        let start = pos(0, 48 * i)
+        let range = Range { start, end: pos(0, 48 * i + 3) }
+        hints.push(InlayHint { position: start, label: .Text("x:") })
+        values.push(.Text { range, text: "value" })
+        colors.push(ColorInformation { range, color: Color.rgb(0.5, 0.0, 1.0) })
+    }
+    if reverse { hints.reverse(); values.reverse(); colors.reverse() }
+    let selection = Range { start: pos(0, 0), end: pos(0, 48 * n) }
+    DecoratedLine { doc, selection, hints, values, colors }
+}
+
+@derive(Copy)
+priv enum Decoration { Hints, Values, Colors }
+
+// Measure validation and serialization of a provider response. Document
+// construction, result generation and JSON-RPC dispatch are outside the loop.
+priv fn decoration_cost(mut b: std.perf.Bencher, kind: Decoration, reverse: bool) -> u64 {
+    let line = decorated_line(2048, reverse)
+    let docs = Documents.new()
+    let settings = Settings {}
+    let ctx = Context { document: line.doc, workspace: workspace_view(docs, settings, .Utf16) }
+    let hints: Answer<Vec<InlayHint>> = .Value(move line.hints)
+    let values: Answer<Vec<InlineValue>> = .Value(move line.values)
+    let colors: Answer<Vec<ColorInformation>> = .Value(move line.colors)
+    let total = 0u64
+    while b.step() {
+        let out = std.bytes.Bytes.new()
+        match kind {
+            .Hints => semantic_encode_hints(.Int(7), ctx, line.selection, hints, mut out),
+            .Values => semantic_encode_inline(.Int(7), line.doc, line.selection, values, mut out),
+            .Colors => encode_colors(.Int(7), colors, line.doc, mut out),
+        }
+        if out.len() < 2048 { return 0 }
+        total += out.len()
+    }
+    total
+}
+
+pub fn bench_list_hints(mut b: std.perf.Bencher) -> u64 { decoration_cost(mut b, .Hints, false) }
+pub fn bench_list_hints_reverse(mut b: std.perf.Bencher) -> u64 { decoration_cost(mut b, .Hints, true) }
+pub fn bench_list_values(mut b: std.perf.Bencher) -> u64 { decoration_cost(mut b, .Values, false) }
+pub fn bench_list_values_reverse(mut b: std.perf.Bencher) -> u64 { decoration_cost(mut b, .Values, true) }
+pub fn bench_list_colors(mut b: std.perf.Bencher) -> u64 { decoration_cost(mut b, .Colors, false) }
+pub fn bench_list_colors_reverse(mut b: std.perf.Bencher) -> u64 { decoration_cost(mut b, .Colors, true) }
+
+@budget(max_steps: 2_200_000, max_heap_allocs: 0)
+priv fn check_line(ctx: Context, line: DecoratedLine, kind: Decoration) -> bool {
+    match kind {
+        .Hints => valid_hints(ctx, line.selection, line.hints),
+        .Values => valid_inline_values(ctx.document, line.selection, line.values),
+        .Colors => valid_colors(ctx.document, line.colors),
+    }
+}
+
+test "ordered inlay hints and inline values share a line scan in either direction" {
+    let docs = Documents.new()
+    let settings = Settings {}
+    for reverse in [false, true] {
+        let line = decorated_line(128, reverse)
+        let ctx = Context { document: line.doc, workspace: workspace_view(docs, settings, .Utf16) }
+        assert check_line(ctx, line, .Hints)
+        assert check_line(ctx, line, .Values)
+        assert check_line(ctx, line, .Colors)
+    }
+}
+
+@budget(max_steps: 6_500_000, max_heap_allocs: 0)
+priv fn rich_line(ctx: Context, line: DecoratedLine, choices: [ColorPresentation]) -> bool {
+    valid_hints(ctx, line.selection, line.hints) && valid_presentations(ctx.document, line.selection, choices)
+}
+
+test "a sorted list of hint edits and same-document label links keeps independent cursors" {
+    let docs = Documents.new()
+    let settings = Settings {}
+    for reverse in [false, true] {
+        let line = decorated_line(96, reverse)
+        let choices: Vec<ColorPresentation> = []
+        for i in 0..line.hints.len() {
+            let range = line.values[i].range()
+            let loc = Location { uri: line.doc.uri().to_owned(), range }
+            line.hints[i].label = .Parts([InlayHintLabelPart { value: "x", location: .Some(move loc) }])
+            line.hints[i].text_edits = .Some([TextEdit { range, new_text: "x" }])
+            choices.push(ColorPresentation { label: "#0FF", text_edit: .Some(TextEdit { range, new_text: "cyan" }) })
+        }
+        let ctx = Context { document: line.doc, workspace: workspace_view(docs, settings, .Utf16) }
+        assert rich_line(ctx, line, choices)
+    }
+}
+
+priv fn exact_reference(doc: Document, position: Position) -> bool {
+    let .Some(at) = doc.offset_at(position) else { return false }
+    doc.position_at(at) == .Some(position)
+}
+
+// Mix random order, ties and overlaps. Compare to independent byte
+// round trips, including invalid interior bytes and UTF-16 units.
+@tag("property")
+test "list range validation matches exact byte round trips without reordering" (seed: u64, mut t: std.Tape) {
+    let encodings = [Encoding.Utf8, .Utf16, .Utf32]
+    let doc = fixture("🔬水abc🙂\r\nab\rßは", encodings[seed % 3])
+    let points: Vec<Position> = []
+    for i in 0..=doc.text.len() {
+        if doc.position_at(i) is .Some(p) { points.push(p) }
+    }
+    let spans: Vec<Range> = []
+    for i in 0..(1 + t.pick(30)) {
+        let a = points[t.pick(points.len())]
+        let b = points[t.pick(points.len())]
+        let range = if a.at_or_before(b) { Range { start: a, end: b } } else { Range { start: b, end: a } }
+        spans.push(range)
+    }
+    if t.pick(2) == 1 {
+        let p = pos(t.pick(4), t.pick(20))
+        let i = t.pick(spans.len())
+        if t.pick(2) == 1 { spans[i].start = p } else { spans[i].end = p }
+    }
+    let before = spans.clone()
+    let expected = spans.all(|span| {
+        span.valid() && exact_reference(doc, span.start) && exact_reference(doc, span.end)
+    })
+    assert exact_list_ranges(doc, spans.len(), |i| { .Some(spans[i]) }) == expected
+    assert spans == before
+}
+
+test "a backward jump cannot hide a split emoji in a range or hint position" {
+    let line = decorated_line(4, false)
+    let docs = Documents.new()
+    let settings = Settings {}
+    let ctx = Context { document: line.doc, workspace: workspace_view(docs, settings, .Utf16) }
+    let split = pos(0, 1)
+    let bad = Range { start: pos(0, 0), end: split }
+    line.hints[2].position = split
+    line.values[2] = .Text { range: bad, text: "x" }
+    line.colors[2].range = bad
+    assert !valid_hints(ctx, line.selection, line.hints)
+    assert !valid_inline_values(line.doc, line.selection, line.values)
+    assert !valid_colors(line.doc, line.colors)
+    line.hints[2].position = pos(0, 0)
+    line.hints[2].text_edits = .Some([TextEdit { range: bad, new_text: "x" }])
+    assert !valid_hints(ctx, line.selection, line.hints)
+    line.hints[2].text_edits = .None
+    let first = Location { uri: line.doc.uri().to_owned(), range: line.values[1].range() }
+    line.hints[1].label = .Parts([InlayHintLabelPart { value: "x", location: .Some(move first) }])
+    let loc = Location { uri: line.doc.uri().to_owned(), range: bad }
+    line.hints[2].label = .Parts([InlayHintLabelPart { value: "x", location: .Some(move loc) }])
+    assert !valid_hints(ctx, line.selection, line.hints)
+}
+
+@budget(max_steps: 4_500_000, max_heap_allocs: 0)
+priv fn check_assists(doc: Document, mut links: Vec<DocumentLink>, lenses: [CodeLens],
+    completions: Vec<InlineCompletionItem>) -> bool {
+    fit_links(mut links, doc, false, true) && valid_lenses(lenses, doc, true) && valid_inline_items(doc, completions)
+}
+
+test "links, lenses and inline completions check reverse ranges in provider order" {
+    let line = decorated_line(96, true)
+    let links: Vec<DocumentLink> = []
+    let lenses: Vec<CodeLens> = []
+    let items: Vec<InlineCompletionItem> = []
+    for value in line.values {
+        let range = value.range()
+        links.push(DocumentLink { range })
+        lenses.push(CodeLens { range })
+        items.push(InlineCompletionItem { insert_text: .Text("x"), range: .Some(range) })
+    }
+    assert check_assists(line.doc, mut links, lenses, items)
+    for i in 0..items.len() {
+        let expected = line.values[i].range()
+        assert links[i].range == expected && lenses[i].range == expected && items[i].range == .Some(expected)
+    }
+    items[0].range = .None
+    assert valid_inline_items(line.doc, items)
+    let bad = Range { start: pos(0, 0), end: pos(0, 1) }
+    items[2].range = .Some(bad)
+    lenses[2].range = bad
+    links[2].range = bad
+    assert !valid_inline_items(line.doc, items)
+    assert !valid_lenses(lenses, line.doc, true)
+    assert !fit_links(mut links, line.doc, false, true)
+}
