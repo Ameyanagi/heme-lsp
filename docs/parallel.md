@@ -67,7 +67,7 @@ For any request with a position, `ctx.offset_at(at)` and `ctx.line_prefix(at)` r
 
 Pass the same named function `reads` to both calls. Blood does not let stored function values cross threads, so `serve_registered` cannot take it from the server. `checked_with_reads`, `serve_registered` and each worker call `reads` once. It must return the same providers every time. Heme checks which methods are present. It cannot compare function identities.
 
-`checked_with_reads` makes every check of [`Server.checked`](registration.md) and also covers the reads. A `document_symbol_label` works with an outline from `reads`. A `RegistrationError` rejects an empty record, a provider registered in both places and an option that a read cannot honor.
+`checked_with_reads` makes every check of [`Server.checked`](registration.md) and also covers the reads. For a server with only read providers, `heme.Server.checked_with_reads(move State {}, reads)?` is enough. A `document_symbol_label` works with an outline from `reads`. A `RegistrationError` rejects an empty read table, a provider registered in both places and an option that a read cannot honor.
 
 `serve_registered` checks the server before reading input. It fails with `Empty` if the server has no reads or the workers implement a different set of methods. It fails with `Started` if the server has already been initialized.
 

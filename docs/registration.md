@@ -27,6 +27,8 @@ priv fn checked_explicit() -> heme.Server<State> fails { heme.RegistrationError 
 
 ## API
 
+All four constructors default to an empty `Handlers<S>`. If the server only serves reads, use `heme.Server.checked_with_reads(move service, reads)?` or `heme.Server.checked_with_snapshot(move service)?`. You can add callbacks as named fields or build a table incrementally with `heme.Handlers.new<State>()`. Both read constructors still check for at least one provider.
+
 - `Handlers.validate()` borrows `Handlers<S>` and fails with `RegistrationError { field: str, message: str }` on the first static mistake.
 - `Server.checked(move service, move handlers)` calls `handlers.validate()?` before forwarding to `Server.new(move service, move handlers)`. Because `handlers` is the trailing struct parameter, Blood also accepts inline handler fields such as `heme.Server.checked(move State {}, hover: .Some(hover))?`.
 - `Server.checked_with_reads(move service, reads, move handlers)` also validates and adds [parallel read providers](parallel.md). It calls the named function `reads` once. Inline handler fields work here too, as in `heme.Server.checked_with_reads(move State {}, reads, document_symbol_label: .Some("Outline"))?`. Pass the result to `TestClient`, a serial host or `heme_concurrent.serve_registered`.
