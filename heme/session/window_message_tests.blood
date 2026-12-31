@@ -1,0 +1,137 @@
+namespace heme
+
+@tag("native")
+test "oversized window notifications preserve queued work without copying the message" {
+    let c = Client { phase: .Ready }
+    let huge = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6)
+    c.log_message(.Info, "before")
+    let before = std.perf.heap_bytes()
+    c.log_message(.Warning, huge)
+    c.show_message(.Error, huge)
+    let waste = std.perf.heap_bytes() - before
+    assert c.messages.len() == 1 && c.queued_bytes == c.messages[0].len() && c.error.is_none()
+    assert waste < 4096
+    c.show_message(.Info, "after")
+    let out = drain_client(mut c)?
+    assert out.len() == 2
+    assert std.json.Cursor.new(out[0]).field("params")?.decode<WindowMessage>()?.message == "before"
+    assert std.json.Cursor.new(out[1]).field("params")?.decode<WindowMessage>()?.message == "after"
+}
+
+@tag("native")
+test "refused window prompts borrow the text and leave the next request ID available" {
+    let c = Client { phase: .Ready }
+    let huge = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6)
+    let before = std.perf.heap_bytes()
+    let refused = try c.show_message_request(.Info, huge, move [])
+    let waste = std.perf.heap_bytes() - before
+    assert refused is .Err(.TooLarge) && waste < 4096
+    assert c.pending.is_empty() && c.messages.is_empty() && c.queued_bytes == 0
+    assert c.show_message_request(.Info, "proceed", move [])? == 1
+}
+
+test "window helpers preserve levels and message text during initialization and normal work" {
+    for phase in [ClientPhase.Initializing, .Ready] {
+        for level in [MessageType.Error, .Warning, .Info, .Log, .Debug] {
+            for text in ["", "a\"\\\u{1f}字\n", "long\t✏".repeat(128)] {
+                let c = Client { phase }
+                c.try_log_message(level, text)?
+                c.log_message(level, text)
+                c.try_show_message(level, text)?
+                c.show_message(level, text)
+                let events = drain_client(mut c)?
+                assert events.len() == 4
+                for i in 0..events.len() {
+                    let method = if i < 2 { "window/logMessage" } else { "window/showMessage" }
+                    let reference = std.bytes.Bytes.new()
+                    jsonrpc.encode_notification_typed_into(method, WindowMessage {
+                        level, message: text.clone()
+                    }, mut reference)?
+                    assert events[i].view_of() == reference.view_of()
+                }
+            }
+        }
+    }
+}
+
+test "checked window messages respect closed, failed, and full queues" {
+    for phase in [ClientPhase.Closed, .Ready] {
+        let c = Client { phase }
+        if phase == .Ready { c.error = .Some(.InvalidOutput) }
+        assert (try c.try_log_message(.Info, "log")) is .Err(.NotReady)
+        assert (try c.try_show_message(.Warning, "show")) is .Err(.NotReady)
+        assert c.messages.is_empty() && c.queued_bytes == 0
+        if phase == .Ready {
+            c.log_message(.Info, "log")
+            c.show_message(.Warning, "show")
+            assert c.messages.is_empty() && c.queued_bytes == 0
+        }
+    }
+    let c = Client { phase: .Initializing }
+    for _ in 0..MAX_CLIENT_MESSAGES { c.try_log_message(.Log, "starting")? }
+    let count = c.queued_bytes
+    assert (try c.try_log_message(.Log, "more")) is .Err(.QueueFull)
+    assert (try c.try_show_message(.Info, "popup")) is .Err(.QueueFull)
+    assert c.messages.len() == MAX_CLIENT_MESSAGES && c.queued_bytes == count
+    c.show_message(.Error, "start failed")
+    assert c.messages.len() == MAX_CLIENT_MESSAGES + 1
+    let _ = drain_client(mut c)?
+    c.try_show_message(.Info, "retry")?
+    assert c.messages.len() == 1 && c.queued_bytes == c.messages[0].len()
+}
+
+@tag("native")
+test "window limits include the envelope and escapes before allocating text" {
+    let c = Client { phase: .Ready }
+    for n in [1u64, 8192u64] {
+        let text = "\u{1f}\"水".repeat(n)
+        c.try_show_message(.Debug, text)?
+        let size = c.queued_bytes
+        let reference = drain_client(mut c)?
+        c.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+        let before = std.perf.heap_bytes()
+        let refused = try c.try_show_message(.Debug, text)
+        let rejected = std.perf.heap_bytes() - before
+        assert refused is .Err(.QueueFull) && rejected < 1024
+        assert c.messages.is_empty() && c.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+        c.queued_bytes -= 1
+        let start = std.perf.heap_bytes()
+        c.try_show_message(.Debug, text)?
+        let used = std.perf.heap_bytes() - start
+        assert c.queued_bytes == MAX_MESSAGE_BYTES && c.messages.len() == 1
+        assert c.messages[0].view_of() == reference[0].view_of() && used <= size + 1024
+        let _ = drain_client(mut c)?
+    }
+    let huge = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6)
+    let start = std.perf.heap_bytes()
+    let log = try c.try_log_message(.Error, huge)
+    let popup = try c.try_show_message(.Info, huge)
+    let wasted = std.perf.heap_bytes() - start
+    assert log is .Err(.TooLarge) && popup is .Err(.TooLarge)
+    assert wasted < 1024 && c.messages.is_empty() && c.queued_bytes == 0
+}
+
+@tag("native")
+test "window messages and prompts allocate only one escaped frame on a warm connection" {
+    let c = Client { phase: .Ready }
+    let first = c.show_message_request(.Info, "warmup", move [])?
+    forget_call(mut c, first)
+    for text in ["ok", "a\"水\n".repeat(8192)] {
+        for mode in 0u64..3 {
+            c.messages.clear()
+            c.queued_bytes = 0
+            let allocs = std.perf.heap_allocs()
+            let before = std.perf.heap_bytes()
+            if mode == 0 { c.log_message(.Log, text) }
+            else if mode == 1 { c.try_show_message(.Warning, text)? }
+            else { let _ = c.show_message_request(.Info, text, move [])? }
+            let used = std.perf.heap_bytes() - before
+            let count = std.perf.heap_allocs() - allocs
+            assert count == 1 && c.messages.len() == 1
+            assert c.queued_bytes <= used && used < c.queued_bytes + 128
+            let echoed = std.json.Cursor.new(c.messages[0]).field("params")?.field("message")?.as_str()?
+            assert echoed == text
+            if mode == 2 { forget_call(mut c, c.next_id - 1) }
+        }
+    }
+}

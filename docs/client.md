@@ -131,7 +131,9 @@ For [signature help](assists.md#show-the-active-argument), `client.support().rea
 - Create a registration with `heme.Registration.new("watch", "workspace/didChangeWatchedFiles")`. Attach typed method-specific options with `set_options(value)`. Save `registration.unregistration()` for the matching removal. Check the response before relying on a registration. Heme checks the entire batch and writes the LSP 3.x spelling `unregisterations`. Avoid registering a capability twice for the same selector. To gate an existing server handler on the editor's reply, opt into [managed registration](dynamic-registration.md).
 - `TextDocumentRegistrationOptions` carries the editor's default selector (`.None`) or a list of `DocumentFilter` values. A text filter can match a language, URI scheme and glob. For a notebook cell, use `notebook` with an optional `language` and put any scheme or glob on the notebook. Check `client.support().text_filter_relative_pattern` before using `GlobPattern.relative_uri` or `relative_folder`. The editor's [watched-file](watched-files.md) flag is independent.
 
-Use `log_message` for a log entry and `show_message` for a popup. Both accept `.Debug` for LSP 3.18 peers. A `show_document` target needs a URI scheme and no literal whitespace. For example, encode a space as `%20`.
+Use `log_message` for a log entry and `show_message` for a popup. Both accept `.Debug` for LSP 3.18 peers. Use `client.try_log_message(level, text)?` and `client.try_show_message(level, text)?` to handle [queue limits](#bounds-and-verification). They work during initialization and normal operation. The original methods skip a message if the escaped notification exceeds 16 MiB.
+
+A `show_document` target needs a URI scheme and no literal whitespace. For example, encode a space as `%20`.
 
 `publish_diagnostics` includes the document version. `client.support().diagnostic_versions` tells you whether the editor reports interpreting this field. Keep checking for stale work on the server, especially when the editor ignores versions. Use `publish_unversioned` for a URI managed outside the open document store.
 
