@@ -258,8 +258,16 @@ A tokenizer often reports UTF-8 byte offsets from the start of a line.
 Use `doc.line_range(line, start, end)` for one token. For a stream, keep a
 cursor from `doc.positions()`. Its `line_range` method accepts the same
 arguments and reuses nearby columns even when a provider visits an earlier
-token. Switch to `range` for absolute byte offsets in the same snapshot.
+token. You can switch between both directions on the same cursor.
 Create a fresh cursor after an edit.
+
+| Starting point | Cursor method | Result |
+| --- | --- | --- |
+| Absolute byte offset | `at(offset)` | Editor position |
+| Absolute byte span | `range(start, end)` | Editor range |
+| Bytes within a line | `line_range(line, start, end)` | Editor range |
+| Editor position | `offset_at(point)` | Absolute byte offset |
+| Editor range | `byte_range(range)` | Absolute byte span |
 
 ```blood
 namespace greeting
@@ -273,9 +281,14 @@ test "a tokenizer reports line-local bytes and the editor receives UTF-16 column
     assert doc.slice(left).get()? == "水"
     let icon = cursor.range(6, 10).get()?
     assert icon.start.line == 1 && icon.end.character == 2
+    assert cursor.byte_range(left).get()? == (11u64, 14u64)
+    assert cursor.offset_at(right.start).get()? == 17
+    assert cursor.at(17).get()? == right.start
     assert cursor.line_range(1, 1, 4).is_none()
 }
 ```
 
 Line-relative ranges exclude the line terminator. A reversed span, a missing
-line or an endpoint inside a UTF-8 scalar returns `None`.
+line or an endpoint inside a UTF-8 scalar returns `None`. Converting from editor
+coordinates clamps a long column to the end of the line and rejects a split
+UTF-16 pair. Only `byte_range` accepts `(line_count, 0)` as an alternative EOF.
