@@ -1,0 +1,136 @@
+namespace heme
+
+// Adjacent entries use a different file and different scalar boundaries.
+// Restarting at column zero on every URI change makes this input quadratic.
+priv struct TargetLists {
+    docs: Documents = Documents.new()
+    locations: Vec<Location> = []
+    links: Vec<LocationLink> = []
+    incoming: Vec<IncomingCall> = []
+    hints: Vec<InlayHint> = []
+}
+
+priv fn target_lists(n: u64, grouped: bool) -> TargetLists {
+    let batch = TargetLists {}
+    let _ = overlay_commit(mut batch.docs, Document.new("file:a", "test", 1, "🔬x".repeat(n), .Utf16))
+    let _ = overlay_commit(mut batch.docs, Document.new("file:b", "test", 1, "x🔬".repeat(n), .Utf16))
+    for i in 0..n {
+        let a = grouped || i % 2 == 0
+        let start = 3 * i
+        let span = replacement(start, start + 3, "").range
+        let selected = replacement(start, start + (if a { 2 } else { 1 }), "").range
+        let uri = if a { "file:a" } else { "file:b" }
+        let loc = Location { uri: uri.clone(), range: selected }
+        batch.locations.push(loc.clone())
+        batch.links.push(LocationLink {
+            origin_selection_range: .Some(span), target_uri: uri.clone(), target_range: span, target_selection_range: selected
+        })
+        let node = HierarchyItem.new("f", .Function, move Location { uri: uri.clone(), range: span }, selected)
+        batch.incoming.push(IncomingCall { caller: move node, from_ranges: [selected] })
+        let part = InlayHintLabelPart { value: "f", location: .Some(move loc) }
+        batch.hints.push(InlayHint { position: span.start, label: .Parts([move part]) })
+    }
+    batch
+}
+
+@budget(max_steps: 5_000_000, max_heap_allocs: 64)
+priv fn check_target_lists(batch: TargetLists) -> bool {
+    let .Some(doc) = batch.docs.get("file:a") else { return false }
+    let targets = TargetDocs.Workspace(batch.docs)
+    valid_locations_in(targets, batch.locations) && valid_links_in(doc, targets, batch.links) &&
+        hierarchy_incoming(batch.docs, batch.incoming) && valid_hints_in(doc, targets, doc.full_range(), batch.hints)
+}
+
+test "interleaved references links calls and hint targets share one scan per open file" {
+    assert check_target_lists(target_lists(256, false))
+}
+
+@derive(Copy)
+priv enum TargetListKind { Locations, Links, Incoming, Hints }
+
+priv fn measure_targets(mut b: std.perf.Bencher, kind: TargetListKind, grouped: bool) -> u64 {
+    let batch = target_lists(1024, grouped)
+    let .Some(doc) = batch.docs.get("file:a") else { return 0 }
+    let selection = doc.full_range()
+    let targets = TargetDocs.Workspace(batch.docs)
+    let seen = 0u64
+    while b.step() {
+        let valid = match kind {
+            .Locations => valid_locations_in(targets, batch.locations),
+            .Links => valid_links_in(doc, targets, batch.links),
+            .Incoming => hierarchy_incoming(batch.docs, batch.incoming),
+            .Hints => valid_hints_in(doc, targets, selection, batch.hints),
+        }
+        if valid { seen += batch.locations.len() }
+    }
+    seen
+}
+
+pub fn bench_targets_interleaved_locations(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Locations, false) }
+pub fn bench_targets_interleaved_links(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Links, false) }
+pub fn bench_targets_interleaved_incoming(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Incoming, false) }
+pub fn bench_targets_interleaved_hints(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Hints, false) }
+pub fn bench_targets_grouped_locations(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Locations, true) }
+pub fn bench_targets_grouped_links(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Links, true) }
+pub fn bench_targets_grouped_incoming(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Incoming, true) }
+pub fn bench_targets_grouped_hints(mut b: std.perf.Bencher) -> u64 { measure_targets(mut b, .Hints, true) }
+
+@tag("native")
+test "ordered target lists alternate between two open documents without allocating" {
+    let batch = target_lists(256, false)
+    let before = std.perf.heap_allocs()
+    assert check_target_lists(batch)
+    assert std.perf.heap_allocs() == before
+}
+
+priv fn target_hints(locations: Vec<Location>, include: bool) -> InlayHint from {} {
+    let parts: Vec<InlayHintLabelPart> = []
+    for location in locations {
+        let part = InlayHintLabelPart { value: "x" }
+        if include { part.location = .Some(location.clone()) }
+        parts.push(move part)
+    }
+    InlayHint { position: pos(0, 0), label: .Parts(move parts) }
+}
+
+test "a deferred Unicode endpoint on any of four interleaved targets invalidates the complete list" {
+    let c = TestClient.new(index_server())?
+    let uris = ["file:a", "file:b", "file:c", "file:d"]
+    for uri in uris {
+        c.open(uri, "test", if uri == "file:d" { "x🔬x🔬x🔬" } else { "🔬x🔬x🔬x" })?
+    }
+    let workspace = c.workspace()
+    let docs = workspace.documents
+    let targets = TargetDocs.Workspace(docs)
+    let source = fixture("x", .Utf16)
+    for bad in 0..5 {
+        let locations: Vec<Location> = []
+        let links: Vec<LocationLink> = []
+        let incoming: Vec<IncomingCall> = []
+        for start in [3u64, 0u64, 6u64] {
+            for i in 0..uris.len() {
+                let doc = docs.get(uris[i]).get()?
+                let span = replacement(start, start + 3, "").range
+                let width = if i == 3 { 1u64 } else { 2u64 }
+                let exact = replacement(start, start + width, "").range
+                let selected = if i == bad && start == 0 { replacement(0, 3 - width, "").range } else { exact }
+                locations.push(doc.location(selected))
+                links.push(doc.location_link(span, selected))
+                let caller = doc.hierarchy_item("x", .Function, span, exact)
+                incoming.push(IncomingCall { caller, from_ranges: [selected] })
+            }
+        }
+        let correct = bad == 4
+        assert valid_locations_in(targets, locations) == correct
+        assert valid_links_in(source, targets, links) == correct
+        assert hierarchy_incoming(docs, incoming) == correct
+        let hint = target_hints(locations, true)
+        let original = target_hints(locations, false)
+        assert valid_hints_in(source, targets, source.full_range(), [hint.clone()]) == correct
+        // An older echoed target can be stale. A new target must fit.
+        assert semantic_valid_hint(workspace, hint)
+        assert semantic_valid_resolved(workspace, original, hint) == correct
+        assert semantic_valid_resolved(workspace, hint, hint)
+    }
+    c.shutdown()?
+}
