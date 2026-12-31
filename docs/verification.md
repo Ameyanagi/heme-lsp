@@ -334,6 +334,8 @@ Run `blood cache prune --dry-run` to preview what Blood would reclaim from previ
 
 ## Benchmarks
 
+Use `blood bench --frozen -k bench_snapshot_nearby_` to compare [caret-relative spans](provider-design.md#find-a-token-at-the-caret) with `doc.line_range`. Both look up the same four-byte name after a 28-byte or 224 KiB Unicode prefix. The benchmark times the provider's conversion after dispatch has already located the caret. A [VM budget](../heme/text/caret_tests.blood) also checks that looking up the token and the prefix takes no heap allocations and avoids recounting the line.
+
 Run `blood bench --frozen --json --samples 7 --warmup-ms 50 --min-ms 50` to collect all of the in-process measurements in one build. CI partitions the results by name into `snapshots.json`, `provider-edits.json`, `closed-files.json`, `columns.json` and `providers.json`. The commands below select one group at a time. The stdio and downstream workloads run separately.
 
 The [diagnostic benchmarks](../heme/features/diagnostic_performance_tests.blood) measure direct publication and a retained `DiagnosticSet`. The large cases publish 2,048 findings from 16 analyzers to editors with and without rich fields. Publication includes draining the client buffer. The other cases measure replacing a single source, constructing new findings or pruning 256 current documents. [Wire comparisons](../heme/features/diagnostic_publication_tests.blood) use a derived encoder for the expected bytes. [State comparisons](../heme/features/diagnostic_traces_tests.blood) replay edits, reopenings, limits and cleanup against an independent store. Both use Blood's `verify.check_compare` with 512 trials and six deliberately incorrect alternatives each.

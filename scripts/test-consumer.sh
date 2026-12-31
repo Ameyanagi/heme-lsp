@@ -182,6 +182,7 @@ guide="$(dirname "$readme")/docs/test-client.md"
 extract_example "$guide" 1 edit_tests.blood
 extract_example "$(dirname "$readme")/docs/dynamic-registration.md" 1 dynamic_tests.blood
 extract_example "$(dirname "$readme")/docs/provider-design.md" 1 counts_tests.blood
+extract_example "$(dirname "$readme")/docs/provider-design.md" 2 numbers_tests.blood
 extract_example "$(dirname "$readme")/docs/roundtrips.md" 1 preview_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 1 pages_tests.blood
 timeouts="$(dirname "$readme")/docs/editor-timeouts.md"

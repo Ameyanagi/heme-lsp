@@ -70,6 +70,12 @@ Use `ctx.document.byte_change_since(old)` when the final text matters more than 
 
 The comparison preserves the longest unchanged prefix and then the longest remaining suffix. Each boundary falls between Unicode scalars and outside a CRLF pair. For an editor range use `old.range(change.start, change.previous_end())`. The comparison allocates no heap storage and can read the entire document. Use `doc.changes_since(old)` for whole lines.
 
+### Move cached ranges after a line change
+
+For a `LineChange` from `doc.changes_since(old)`, use `change.shift_range(old_range)` to move a cached range into the new snapshot. Ranges entirely before the change keep their coordinates. Those entirely after it move by the difference in line counts. A range touching replaced text or spanning newly inserted lines gives `None`, so you can recompute it.
+
+For example, insert two lines before line 5. A range ending at `(5, 0)` from an earlier line keeps that end. A caret at `(5, 0)` moves with the original line to `(7, 0)`. Use `shift_line` or `shift_position` for a single coordinate. All three helpers assume the same position encoding across snapshots. They check where text moved. Your provider still decides whether an earlier edit changed the meaning of that text.
+
 For a single keystroke, `change.edits[0].byte_change(old)` can usually do less work. It uses the supplied range directly, as in the [incremental provider example](provider-design.md). It preserves the requested span even when the text is unchanged. If a change forms a CRLF across its boundary, the exact inserted byte span can end inside the new CRLF. Use the snapshot comparison when you need both ends to convert back to editor positions.
 
 ## Apply the right ranges

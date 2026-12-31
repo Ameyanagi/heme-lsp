@@ -78,3 +78,41 @@ test "the incremental count agrees with a clean open and forgets closed files" {
 - The edit removes an emoji that occupies two UTF-16 units and replaces it with two scalars. The test checks an independent expected answer as well as agreement with a fresh server. A shared bug can otherwise make both paths agree.
 
 If you have only two snapshots, `doc.byte_change_since(old)` gives one replacement covering all the differences. It can scan the entire file. [Measure both approaches](verification.md#benchmarks) when a fresh computation is cheap. See [document events](document-events.md) for exact sequences and [Blood verification](verify-provider.md#use-bloods-model-interface) for checking a policy over every transition in a finite model.
+
+## Find a token at the caret
+
+Suppose you want to show a hover over the number in `第１２条`. Choose which characters belong to the number. Heme finds the matching run on both sides of the caret, borrows the text and supplies the range to highlight. The same code works when the editor counts UTF-8 bytes, UTF-16 units or Unicode scalars.
+
+Save this as `numbers_tests.blood` in the [greeting package](../README.md#build-your-first-server).
+
+```blood
+namespace greeting
+
+@derive(Copy)
+priv struct Numbers {}
+
+priv fn number_hover(mut _s: Numbers, ctx: heme.Context, point: heme.Position, mut _client: heme.Client)
+    -> heme.Answer<heme.Hover> {
+    let .Some(caret) = ctx.caret(point) else { return .Empty }
+    let number = caret.token({ c => (c >= '0' && c <= '9') || (c >= 0xff10 && c <= 0xff19) })
+    let .Some(found) = number else { return .Empty }
+    .Value(heme.Hover { text: "Article ${found.text}", range: .Some(found.range) })
+}
+
+test "a hover covers only the article number" {
+    let server = heme.Server.new(move Numbers {}, hover: .Some(number_hover))
+    let client = heme.TestClient.new(move server)?
+    let uri = "untitled:article"
+    let point = client.open_at(uri, "notes", "🔬 第１|２条")?
+    let result = client.hover(uri, point)?.get()?
+    assert result.contents.value == "Article １２"
+    assert result.range == .Some(client.find(uri, "１２")?)
+    client.shutdown()?
+}
+```
+
+`caret.token` includes the matching run just before a trailing caret. It returns `None` when neither neighbor matches. For a language with context-sensitive boundaries, run your scanner on `caret.line()` at `caret.byte_in_line()`. Pass its line-local byte offsets to `caret.span(start, end)` to get the same `LineSpan` with `text` and `range`. The line, `caret.prefix()` and `caret.suffix()` exclude the line break.
+
+`Context` and `ReadContext` reuse the position already checked during dispatch. `doc.caret(point)` also works on a standalone snapshot. `caret.position()` gives the clamped editor position and `caret.offset()` gives the byte offset from the start of the file.
+
+For a selection across lines, `doc.slice(range)` preserves the original line breaks. `doc.byte_range(range)` returns `(start, end)` with an exclusive end. Both follow `doc.replace` for editor input. Long columns clamp to the line end and `(doc.line_count(), 0)` means EOF. Reversed ranges, invalid lines and split scalars give `None`. Keep a copy with `.to_owned()` only if you need the text after the callback returns.

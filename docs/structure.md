@@ -20,14 +20,13 @@ priv struct State {}
 priv fn expand(mut _state: State, ctx: heme.Context, points: [heme.Position], mut _client: heme.Client)
     -> heme.Answer<Vec<heme.SelectionRange>> {
     let doc = ctx.document
-    let .Some(whole) = doc.range(0, doc.text().len()) else { return .Empty }
+    let whole = doc.full_range()
     let results: Vec<heme.SelectionRange> = []
     for point in points {
-        let .Some(text) = doc.line(point.line) else { return .Empty }
-        let .Some(line) = doc.line_range(point.line, 0, text.len()) else { return .Empty }
+        let .Some(line) = doc.full_line_range(point.line) else { return .Empty }
         let item = heme.SelectionRange.at(point)
-        if line != item.range { let _ = item.push_parent(line) }
-        if whole != line { let _ = item.push_parent(whole) }
+        let _ = item.widen(line)
+        let _ = item.widen(whole)
         results.push(move item)
     }
     .Value(move results)
@@ -39,6 +38,8 @@ priv fn outline_server() -> heme.Server<State> {
     heme.Server.new(move State {}, move handlers)
 }
 ```
+
+`full_line_range` excludes the line break. `full_range()` covers the entire snapshot through `doc.end_position()`, including a trailing line break. `widen` skips a step when it would repeat the last selection, for instance on a one-line file.
 
 Put the following test in a sibling `*_tests.blood` file. Each of the 14 requests has a typed `TestClient` method with the same name as its provider field.
 

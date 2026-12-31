@@ -1,0 +1,100 @@
+namespace heme
+
+test "a caret borrows a line and converts local spans in both directions" {
+    for enc in [Encoding.Utf8, .Utf16, .Utf32] {
+        let doc = fixture("first\r\na水🔬bc\r\n", enc)
+        let line = doc.line(1).get()?
+        for byte in 0..=line.len() {
+            if !line.is_char_boundary(byte) { continue }
+            let point = pos(1, enc.units(line[..byte]))
+            let caret = doc.caret(point).get()?
+            assert caret.line() == line && caret.position() == point
+            assert caret.byte_in_line() == byte && caret.offset() == 7 + byte
+            assert caret.prefix() == line[..byte] && caret.suffix() == line[byte..]
+            for start in 0..(line.len() + 2) {
+                for end in 0..(line.len() + 2) {
+                    let expected = doc.line_range(1, start, end)
+                    if caret.span(start, end) is .Some(span) {
+                        assert expected == .Some(span.range) && span.text == line[start..end]
+                    } else { assert expected.is_none() }
+                }
+            }
+        }
+        assert doc.caret(pos(1, 2147483647)).get()?.position() == pos(1, enc.units(line))
+        assert doc.caret(pos(1, 2147483648)).is_none()
+        assert doc.caret(pos(2, 99)).get()?.prefix() == ""
+        assert doc.caret(pos(3, 0)).is_none()
+        if enc is .Utf16 { assert doc.caret(pos(1, 3)).is_none() }
+        if enc is .Utf8 { assert doc.caret(pos(1, 2)).is_none() }
+    }
+}
+
+test "a token uses the provider's scalar rule and stays on its own line" {
+    for enc in [Encoding.Utf8, .Utf16, .Utf32] {
+        let doc = fixture("ab\r\n 水🔬x .\nYY", enc)
+        let range = doc.line_range(1, 1, 9).get()?
+        for prefix in [" ", " 水", " 水🔬", " 水🔬x"] {
+            let caret = doc.caret(pos(1, enc.units(prefix))).get()?
+            let token = caret.token({ c => c != ' ' && c != '.' }).get()?
+            assert token.text == "水🔬x" && token.range == range
+            assert doc.slice(token.range).get()? == token.text
+        }
+        let at = doc.caret(pos(1, 0)).get()?
+        assert at.token({ c => c != ' ' }).is_none()
+        assert at.token({ _ => true }).get()?.text == " 水🔬x ."
+        assert doc.caret(pos(2, 2)).get()?.token({ _ => true }).get()?.text == "YY"
+    }
+}
+
+// Reusing the point supplied by the dispatcher should only visit the token.
+@budget(max_steps: 4000, max_heap_allocs: 0)
+priv fn local_token(ctx: Context, at: Position) -> Option<Range> {
+    let caret = ctx.caret(at)?
+    let prefix = caret.span(0, caret.byte_in_line())?
+    if prefix.range.end != at { return .None }
+    let word = caret.token({ c => c != ' ' })?
+    if word.text != "cat🔬" { return .None }
+    .Some(word.range)
+}
+
+test "a provider does not rescan a long Unicode prefix to read a short token" {
+    let doc = fixture("first\r\n${"水🔬".repeat(8192)} cat🔬 x", .Utf16)
+    let server = Server.new(move Echo {}, move Handlers<Echo> {})
+    let at = pos(1, 8192 * 3 + 2)
+    let point = resolve_point(doc, at).get()?
+    let input = ContextInput.Point(point)
+    let ctx = Context { document: doc, workspace: server.workspace(), input: .Some(input) }
+    assert local_token(ctx, at) == .Some(Range { start: pos(1, 24577), end: pos(1, 24582) })
+    let .Some(first) = ctx.caret(pos(0, 3)) else { assert false; return }
+    assert first.suffix() == "st"
+    assert ctx.caret(pos(1, 2)).is_none()
+}
+
+// The two cases select the same token given its line-local byte offsets.
+// Dispatch already resolved the editor position before calling the provider.
+priv fn measure_nearby_span(mut b: std.perf.Bencher, count: u64, reuse: bool) -> u64 {
+    let prefix = "水🔬".repeat(count)
+    let doc = fixture("first\r\n${prefix}name\r\n", .Utf16)
+    let point = pos(1, count * 3 + 1)
+    let server = Server.new(move Echo {}, move Handlers<Echo> {})
+    let .Some(resolved) = resolve_point(doc, point) else { return 0 }
+    let input = ContextInput.Point(resolved)
+    let ctx = Context { document: doc, workspace: server.workspace(), input: .Some(input) }
+    let result = 0u64
+    while b.step() {
+        if reuse {
+            let .Some(caret) = ctx.caret(point) else { return 0 }
+            let .Some(span) = caret.span(prefix.len(), prefix.len() + 4) else { return 0 }
+            result += span.range.end.character
+        } else {
+            let .Some(span) = doc.line_range(1, prefix.len(), prefix.len() + 4) else { return 0 }
+            result += span.end.character
+        }
+    }
+    result
+}
+
+pub fn bench_snapshot_nearby_caret(mut b: std.perf.Bencher) -> u64 { measure_nearby_span(mut b, 32768, true) }
+pub fn bench_snapshot_nearby_line(mut b: std.perf.Bencher) -> u64 { measure_nearby_span(mut b, 32768, false) }
+pub fn bench_snapshot_nearby_caret_short(mut b: std.perf.Bencher) -> u64 { measure_nearby_span(mut b, 4, true) }
+pub fn bench_snapshot_nearby_line_short(mut b: std.perf.Bencher) -> u64 { measure_nearby_span(mut b, 4, false) }
