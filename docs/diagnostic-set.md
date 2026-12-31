@@ -79,6 +79,84 @@ exercises retries after a full queue and after reopening a document at the
 same version. Run `blood test --frozen -k 'checked diagnostic retries'`
 to replay the model.
 
+### Retry on a later turn
+
+For a service with [alarms](background-work.md), schedule one retry per URI.
+Keep the original snapshot key so an edit or a reopen invalidates the job.
+A later analysis replaces the alarm for that URI. A service without a clock
+can keep the key for its next callback.
+
+This example makes one retry and logs an error if scheduling or delivery
+fails. The test fills the queue with log entries to exercise that path.
+The `removed` hook cancels any outstanding retry and frees stored findings.
+
+```blood
+namespace greeting
+
+priv struct Review {
+    findings: heme.DiagnosticSet = heme.DiagnosticSet.new()
+    pending: Map<str, heme.SnapshotId> = Map.new<str, heme.SnapshotId>()
+}
+
+priv fn deliver(mut review: Review, ctx: heme.Context, mut client: heme.Client) {
+    let key = ctx.document.snapshot_id()
+    let uri = key.uri().to_owned()
+    let _ = client.cancel_alarm(uri)
+    let _ = review.pending.remove(uri)
+    match try review.findings.try_publish(ctx.workspace, key, mut client) {
+        .Ok(_) => return,
+        .Err(.QueueFull) => {
+            if client.set_alarm(uri, 1) {
+                review.pending.insert(move uri, move key)
+                return
+            }
+        },
+        .Err(_) => (),
+    }
+    client.log_message(.Warning, "Could not queue this review")
+}
+
+priv fn retry_review(mut review: Review, ws: heme.Workspace, uri: str, mut client: heme.Client) {
+    let .Some(key) = review.pending.remove(uri) else { return }
+    if (try review.findings.try_publish(ws, key, mut client)).is_err() {
+        client.log_message(.Warning, "Review retry failed")
+    }
+}
+
+test "an idle turn delivers the original review after the queue drains" {
+    let handlers = heme.Handlers<Review> {
+        alarm: .Some(retry_review)
+        removed: .Some({ mut review, _ws, uri, _why, mut client =>
+            let _ = client.cancel_alarm(uri)
+            let _ = review.pending.remove(uri)
+            let _ = review.findings.drop(uri)
+        })
+        analyze: .Some({ mut review, ctx, mut client =>
+            let key = ctx.document.snapshot_id()
+            let note = heme.Diagnostic { range: ctx.document.full_range(), message: "Check the title" }
+            if (try review.findings.update(ctx.workspace, key, "style", move [move note])).is_err() { return }
+            for _ in 0..heme.MAX_CLIENT_MESSAGES { client.log_message(.Log, "working") }
+            deliver(mut review, ctx, mut client)
+        })
+    }
+    let editor = heme.TestClient.new(heme.Server.new(move Review {}, move handlers))?
+    let uri = "untitled:chapter"
+    editor.open(uri, "text", "Title")?
+    assert editor.diagnostics(uri).is_none() && editor.state().pending.len() == 1
+    editor.advance(1)?
+    let report = editor.diagnostics(uri).get()?
+    assert report.version == .Some(1) && report.diagnostics[0].message == "Check the title"
+    assert editor.state().pending.is_empty()
+    editor.replace(uri, "New title")?
+    assert editor.state().pending.len() == 1
+    editor.close(uri)?
+    editor.advance(1)?
+    assert editor.messages().is_empty() && editor.state().pending.is_empty()
+    assert editor.state().findings.is_empty()
+    editor.shutdown()?
+}
+```
+
 ## Semantics
 
 - **Snapshot-scoped grouping.** Buckets are keyed by document URI and exact

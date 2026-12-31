@@ -191,3 +191,53 @@ test "a glossary resolves a current definition and rejects a stale location" {
 ```
 
 The key belongs to one connection and one open revision. The editor controls the returned data. Validate the key against the live index and check any coordinates you add. For files that can stay closed, use `set_data` and your index's own revision check.
+
+## Keep a selection after an edit
+
+A tokenizer usually works in UTF-8 bytes. Editors often use UTF-16 columns.
+Here a microscope takes four bytes and two UTF-16 units. The caret after
+the following space is at byte five of its line, even though the editor
+sent column three. Ask the caret for the span so the two units stay
+separate.
+
+When a change leaves the entire token on an unchanged line, `shift_range`
+moves it to its new line. If it touches a changed line, recompute the token.
+The two snapshots must use the same position encoding. Recheck any rules
+that depend on earlier lines, such as whether the token is in a comment.
+
+```blood
+namespace greeting
+
+test "a cached token follows its unchanged line across a multiline edit" {
+    let before = heme.Document.new("untitled:note", "text", 1, "old\r\n🔬 TODO", .Utf16)
+    let point = heme.Position { line: 1, character: 3 }
+    let caret = before.caret(point).get()?
+    let column = caret.byte_in_line()
+    assert column == 5
+    let token = caret.span(column, column + 4).get()?
+    assert token.text == "TODO"
+    let (start, end) = before.byte_range(token.range).get()?
+    assert start == 10 && end == 14
+
+    // An editor can end a whole-line selection one line past the file.
+    let line = before.normalize_selection(heme.Range {
+        start: .{ line: 1, character: 0 }, end: .{ line: 2, character: 0 }
+    }).get()?
+    assert line.end == before.end_position()
+    let selection = heme.SelectionRange.new(token.range)
+    assert selection.push_parent(line)
+    assert selection.widen(before.full_range())
+    let preview = heme.markdown_fence(caret.line())
+    assert preview.contains("🔬 TODO")
+
+    let after = heme.Document.new("untitled:note", "text", 2, "updated\r\ncontext\r\n🔬 TODO", .Utf16)
+    let change = after.changes_since(before).get()?
+    assert change.shift_line(0).is_none()
+    assert change.shift_line(1) == .Some(2)
+    let moved = change.shift_range(token.range).get()?
+    assert change.shift_position(point) == .Some(moved.start)
+    assert moved.start.line == 2 && moved.start.character == 3
+    let (a, b) = after.byte_range(moved).get()?
+    assert after.text()[a..b] == token.text
+}
+```
