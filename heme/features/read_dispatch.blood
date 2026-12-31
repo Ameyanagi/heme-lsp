@@ -1,0 +1,170 @@
+namespace heme
+
+// Only the callback arguments differ between document and indexed reads.
+// Keep validation, editor preferences and reply encoding in one dispatcher.
+@derive(Copy)
+priv enum ReadSource<I> {
+    Plain { reads: view Reads }
+    Indexed { reads: view SnapshotReads<I> }
+}
+
+priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadContext, mut out: std.bytes.Bytes) {
+    answer_worker<()>(.Plain(reads), (), call, id, ctx, mut out)
+}
+
+priv fn answer_snapshot_read<I>(reads: SnapshotReads<I>, snapshot: I, call: ReadCall, id: jsonrpc.Id,
+    ctx: ReadContext, mut out: std.bytes.Bytes) {
+    answer_worker<I>(.Indexed(reads), snapshot, call, id, ctx, mut out)
+}
+
+priv fn answer_worker<I>(source: ReadSource<I>, index: I, call: ReadCall, id: jsonrpc.Id,
+    ctx: ReadContext, mut out: std.bytes.Bytes) {
+    if write_read_reply(source, index, call, id, ctx, mut out).is_none() {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Read provider is missing", mut out)
+    }
+}
+
+priv fn write_read_reply<I>(source: ReadSource<I>, index: I, call: ReadCall, id: jsonrpc.Id,
+    ctx: ReadContext, mut out: std.bytes.Bytes) -> Option<()> {
+    let targets = TargetDocs.Single(ctx.document)
+    match call {
+        .Completion(input) => {
+            let context = completing(ctx, input)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.completion?; run(context, input.at.position, input.trigger) },
+                .Indexed(reads) => { let run = reads.completion?; run(index, context, input.at.position, input.trigger) },
+            }
+            let list = std.mem.replace(mut answer, .Empty)
+            write_read_completion(id, move list, ctx, input, mut out)
+        },
+        .Hover(at) => {
+            let context = read_at(ctx, at)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.hover?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.hover?; run(index, context, at.position) },
+            }
+            encode_hover(id, answer, ctx.document, ctx.support.hover_markdown, mut out)
+        },
+        .Symbols => {
+            // A read returns a single response and has no session for partial notifications.
+            let answer = match source {
+                .Plain(reads) => { let run = reads.document_symbols?; run(ctx) },
+                .Indexed(reads) => { let run = reads.document_symbols?; run(index, ctx) },
+            }
+            let symbols = std.mem.replace(mut answer, .Empty)
+            encode_symbols(id, move symbols, ctx.document, ctx.support, 0, mut out, mut Client {})
+        },
+        .Definition(at) => {
+            let context = read_at(ctx, at)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.definition?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.definition?; run(index, context, at.position) },
+            }
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.definition_links, mut out)
+        },
+        .References { at, include_declaration } => {
+            let context = read_at(ctx, at)
+            let params = ReferenceParams { position: at.position, include_declaration }
+            let answer = match source {
+                .Plain(reads) => { let run = reads.references?; run(context, params) },
+                .Indexed(reads) => { let run = reads.references?; run(index, context, params) },
+            }
+            encode_references(id, answer, targets, mut out)
+        },
+        .DocumentHighlight(at) => {
+            let context = read_at(ctx, at)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.document_highlight?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.document_highlight?; run(index, context, at.position) },
+            }
+            encode_highlights(id, answer, ctx.document, mut out)
+        },
+        .Declaration(at) => {
+            let context = read_at(ctx, at)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.declaration?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.declaration?; run(index, context, at.position) },
+            }
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.declaration_links, mut out)
+        },
+        .TypeDefinition(at) => {
+            let context = read_at(ctx, at)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.type_definition?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.type_definition?; run(index, context, at.position) },
+            }
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.type_definition_links, mut out)
+        },
+        .Implementation(at) => {
+            let context = read_at(ctx, at)
+            let answer = match source {
+                .Plain(reads) => { let run = reads.implementation?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.implementation?; run(index, context, at.position) },
+            }
+            encode_goto(id, mut answer, ctx.document, targets, ctx.support.implementation_links, mut out)
+        },
+        .FoldingRange => {
+            let .Preferences(prefs) = ctx.input else { return .None }
+            let answer = match source {
+                .Plain(reads) => { let run = reads.folding_range?; run(ctx, prefs.folding) },
+                .Indexed(reads) => { let run = reads.folding_range?; run(index, ctx, prefs.folding) },
+            }
+            let folds = std.mem.replace(mut answer, .Empty)
+            structure_folds(id, mut folds, ctx.document, prefs.folding, mut out)
+        },
+        .SelectionRange(positions) => {
+            let reply = match source {
+                .Plain(reads) => { let run = reads.selection_range?; run(ctx, positions) },
+                .Indexed(reads) => { let run = reads.selection_range?; run(index, ctx, positions) },
+            }
+            structure_answer(id, reply, mut out) { values => structure_selections(ctx.document, positions, values) }
+        },
+        .LinkedEditingRange(at) => {
+            let context = read_at(ctx, at)
+            let reply = match source {
+                .Plain(reads) => { let run = reads.linked_editing_range?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.linked_editing_range?; run(index, context, at.position) },
+            }
+            encode_linked(id, reply, ctx.document, at.position, mut out)
+        },
+        .Moniker(at) => {
+            let context = read_at(ctx, at)
+            let reply = match source {
+                .Plain(reads) => { let run = reads.moniker?; run(context, at.position) },
+                .Indexed(reads) => { let run = reads.moniker?; run(index, context, at.position) },
+            }
+            structure_answer(id, reply, mut out, structure_monikers)
+        },
+        .SemanticTokensFull => {
+            let .Preferences(prefs) = ctx.input else { return .None }
+            let answer = match source {
+                .Plain(reads) => { let run = reads.semantic_tokens_full?; run(ctx) },
+                .Indexed(reads) => { let run = reads.semantic_tokens_full?; run(index, ctx) },
+            }
+            semantic_encode_tokens(id, ctx.document, prefs.vocabulary, mut answer, 0, mut out, mut Client {})
+        },
+        .SemanticTokensRange(span) => {
+            let .Preferences(prefs) = ctx.input else { return .None }
+            let answer = match source {
+                .Plain(reads) => { let run = reads.semantic_tokens_range?; run(ctx, span) },
+                .Indexed(reads) => { let run = reads.semantic_tokens_range?; run(index, ctx, span) },
+            }
+            semantic_encode_tokens(id, ctx.document, prefs.vocabulary, mut answer, 0, mut out, mut Client {})
+        },
+        .InlineValue { span, stop } => {
+            let answer = match source {
+                .Plain(reads) => { let run = reads.inline_value?; run(ctx, span, stop) },
+                .Indexed(reads) => { let run = reads.inline_value?; run(index, ctx, span, stop) },
+            }
+            semantic_encode_inline(id, ctx.document, span, answer, mut out)
+        },
+        .InlayHint(span) => {
+            let answer = match source {
+                .Plain(reads) => { let run = reads.inlay_hint?; run(ctx, span) },
+                .Indexed(reads) => { let run = reads.inlay_hint?; run(index, ctx, span) },
+            }
+            semantic_encode_hints(id, ctx.document, targets, span, answer, mut out)
+        },
+    }
+    .Some(())
+}
