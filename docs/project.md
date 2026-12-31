@@ -109,7 +109,11 @@ The two kinds of updates have different negotiation rules.
 
 The registration ID `"format"` names the subscription. The returned integer identifies the pending request. Check its reply in `Handlers.response` before treating the subscription as accepted. A successful registration returns JSON null. Call `client.unregister_configuration("format")` to stop it.
 
-Omit the sections argument for all settings. A single name becomes `section: "example.format"` on the wire. Several names become an array. Names must be distinct, nonblank and free of control characters. To combine requests, pass `Registration.configuration(id, sections)` and other registrations to `client.register_capability`. Keep `reg.unregistration()` or construct `Unregistration.configuration(id)` to remove it later. The typed options are `DidChangeConfigurationRegistrationOptions`.
+**To track values without a callback**, name the sections you need. A single name becomes `section: "example.format"` on the wire. Several names become an array. Names must be distinct, nonblank and free of control characters. Heme stores the complete settings value, so a push such as `{"example":{"format":{"width":96}}}` needs a matching nested type.
+
+**To refresh on any change**, omit the sections argument. Some editors, including the [VS Code language client](https://github.com/microsoft/vscode-languageserver-node/blob/main/client/src/common/configuration.ts), can then send `settings: null`. Null clears the tracked value. Use `did_change_configuration` to request fresh values with `client.configuration_section` and make an initial request in `initialized`. The [client example](client.md#load-a-setting) shows how to keep the latest reply.
+
+To combine requests, pass `Registration.configuration(id, sections)` and other registrations to `client.register_capability`. Keep `reg.unregistration()` or construct `Unregistration.configuration(id)` to remove it later. The typed options are `DidChangeConfigurationRegistrationOptions`.
 
 See the [downstream example](../tests/consumer/client_tests.blood) for the request and the following changes. Use [watched files](watched-files.md) to subscribe to file events separately.
 

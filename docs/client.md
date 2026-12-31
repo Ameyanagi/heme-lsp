@@ -8,7 +8,7 @@ When a command or custom request needs to wait for an editor answer, [return a `
 
 ## Load a setting
 
-This service keeps its default until the editor supplies a usable value. The [downstream test](../tests/consumer/client_tests.blood) exercises this pattern with a minimal editor, a successful reply, an unrelated ID and an error.
+This service asks for a setting at startup and refreshes it whenever the editor signals a change. It keeps its default until it receives a usable value. The [downstream test](../tests/consumer/client_tests.blood) also delivers two replies in reverse order.
 
 ```blood
 namespace example
@@ -16,18 +16,29 @@ namespace example
 @derive(Copy, std.Json)
 priv struct Format { width: u32 }
 
+@derive(Copy)
 priv struct Formatter {
     pending: Option<i64> = .None
     width: u32 = 80
 }
 
 priv fn load_format(mut service: Formatter, _workspace: heme.Workspace, mut client: heme.Client) {
-    let item = heme.ConfigurationItem { section: .Some("example.format") }
-    match try client.configuration(move [move item]) {
+    service.pending = .None
+    match try client.configuration_section("example.format") {
         .Ok(id) => service.pending = .Some(id),
         .Err(.Unsupported) => (),
         .Err(_) => client.log_message(.Warning, "Could not request settings"),
     }
+}
+
+priv fn watch_format(mut service: Formatter, workspace: heme.Workspace, mut client: heme.Client) {
+    // A subscription is optional. Always try the initial request.
+    match try client.register_configuration("changes") {
+        .Ok(_) => (),
+        .Err(.Unsupported) => (),
+        .Err(_) => client.log_message(.Warning, "Could not subscribe to setting changes"),
+    }
+    load_format(mut service, workspace, mut client)
 }
 
 priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace,
@@ -38,18 +49,24 @@ priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace,
         client.log_message(.Warning, error.message)
         return
     }
-    let .Ok(.Some(options)) = try reply.configuration<Format>(0) else { return }
+    let .Ok(.Some(options)) = try reply.configuration<Format>() else { return }
     service.width = options.width
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
     let handlers = heme.Handlers<Formatter> {
-        initialized: .Some(load_format), response: .Some(receive_format)
+        initialized: .Some(watch_format)
+        project: heme.ProjectHandlers { did_change_configuration: .Some(load_format) }
+        response: .Some(receive_format)
     }
     let server = heme.Server.new(move Formatter {}, move handlers)
     server.serve_stdio() ?? 1u8
 }
 ```
+
+The unfiltered [subscription](project.md#keep-settings-and-folders-current) can carry just a change signal. The handler always asks for the section it needs. It forgets the previous request ID first, so even a delayed reply that arrives after a failed refresh cannot overwrite newer preferences. A null setting, a decoding error or an unsupported request leaves the last usable value in place.
+
+For a document, use `client.configuration_section("example.format", .Some(ctx.document.uri()))`. Section names must be nonblank and free of control characters. A supplied scope URI must be nonblank. For several settings, pass a vector of `ConfigurationItem` values to `client.configuration(move items)`. Decode each at its original zero-based index with `reply.configuration<T>(index)`. The index defaults to zero. In tests, inspect the outgoing batch with `message.params<heme.ConfigurationParams>()?`.
 
 A response carries the original `method`, the exact `id` and either a result or `error`. A remote or local protocol error has a signed `code`, a `message` and optional `error.data<T>()`. The callback sees the **current** workspace. Recheck the relevant snapshot before acting on a late answer. Heme releases the pending slot before invoking the callback, so it can send a follow-up request.
 
@@ -92,7 +109,7 @@ For presentation choices, check `client.support().reads`. Its `hover_markdown` f
 
 | Request on `client` | Editor capability | Success on `reply` |
 | --- | --- | --- |
-| `configuration(move items)` | `workspace.configuration` | `configuration<T>(index)?` decodes the requested setting. A null item returns `.None` |
+| `configuration_section(section)` or `configuration(move items)` | `workspace.configuration` | `configuration<T>()?` decodes the first setting. Supply an index for another item. A null item returns `.None` |
 | `workspace_folders()` | `workspace.workspaceFolders` | `workspace_folders()?` distinguishes null from an empty folder list |
 | `apply_edit(workspace, move edit)` | `workspace.applyEdit` and `workspace.workspaceEdit.documentChanges` | `edit_result()?` has `applied`, optional `failure_reason` and optional `failed_change` |
 | `show_message_request(level, message, move actions)` | Basic prompts are always available | `selected_action()?` returns the selected `MessageActionItem` or `.None` for dismissal |

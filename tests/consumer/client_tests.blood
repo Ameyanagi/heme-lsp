@@ -4,11 +4,18 @@ namespace downstream
 priv struct Format { width: u32 }
 
 @derive(Copy, std.Json)
+priv struct ExampleSettings { format: Format }
+
+@derive(Copy, std.Json)
+priv struct PushedSettings { example: ExampleSettings }
+
+@derive(Copy, std.Json)
 priv struct WorkspaceFeatures { configuration: bool = true }
 
 @derive(Copy, std.Json)
 priv struct EditorFeatures { workspace: WorkspaceFeatures }
 
+@derive(Copy)
 priv struct Formatter {
     pending: Option<i64> = .None
     width: u32 = 80
@@ -16,8 +23,8 @@ priv struct Formatter {
 }
 
 priv fn load_format(mut service: Formatter, _workspace: heme.Workspace, mut client: heme.Client) {
-    let item = heme.ConfigurationItem { section: .Some("example.format") }
-    match try client.configuration(move [move item]) {
+    service.pending = .None
+    match try client.configuration_section("example.format") {
         .Ok(id) => service.pending = .Some(id),
         .Err(heme.ClientError.Unsupported) => service.unavailable = true,
         .Err(_) => client.log_message(.Warning, "Could not request settings"),
@@ -32,7 +39,7 @@ priv fn receive_format(mut service: Formatter, _workspace: heme.Workspace, reply
         client.log_message(.Warning, error.message)
         return
     }
-    let .Ok(.Some(options)) = try reply.configuration<Format>(0) else { return }
+    let .Ok(.Some(options)) = try reply.configuration<Format>() else { return }
     service.width = options.width
 }
 
@@ -173,12 +180,64 @@ test "a downstream server tracks workspace settings and folders without empty ev
     let id = editor.messages()[0].id.get()?
     assert editor.state().pending == .Some(id)
     editor.respond_null(id)?
-    editor.did_change_configuration(Format { width: 96 })?
+    editor.did_change_configuration(PushedSettings { example: ExampleSettings { format: Format { width: 96 } } })?
     editor.did_change_workspace_folders(move heme.WorkspaceFoldersChangeEvent {
         added: [heme.WorkspaceFolder { uri: "mem:docs", name: "Docs" }], removed: []
     })?
-    assert editor.workspace().settings.configuration<Format>()?.get()?.width == 96
+    assert editor.workspace().settings.configuration<PushedSettings>()?.get()?.example.format.width == 96
     assert editor.workspace().settings.workspace_folders().get()?[0].name == "Docs"
     assert editor.messages().is_empty()
+    editor.shutdown()?
+}
+
+priv fn watch_format(mut service: Formatter, workspace: heme.Workspace, mut client: heme.Client) {
+    match try client.register_configuration("changes") {
+        .Ok(_) => (),
+        .Err(.Unsupported) => (),
+        .Err(_) => client.log_message(.Warning, "Could not subscribe to setting changes"),
+    }
+    load_format(mut service, workspace, mut client)
+}
+
+test "unfiltered configuration changes refresh one section and ignore late replies" {
+    let handlers = heme.Handlers<Formatter> {
+        initialized: .Some(watch_format)
+        project: heme.ProjectHandlers { did_change_configuration: .Some(load_format) }
+        response: .Some(receive_format)
+    }
+    let server = heme.Server.checked(move Formatter {}, move handlers)?
+    let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+    let messages = editor.messages()
+    assert messages.len() == 2 && messages[0].method == "client/registerCapability"
+    let batch = messages[0].params<heme.RegistrationParams>()?
+    let reg = batch.registrations[0]
+    assert reg.options<heme.DidChangeConfigurationRegistrationOptions>()?.get()?.sections.is_empty()
+    assert messages[1].method == "workspace/configuration"
+    let subscribe = messages[0].id.get()?
+    let initial = messages[1].id.get()?
+    editor.respond_null(subscribe)?
+    assert editor.state().pending == .Some(initial)
+    let values: Vec<Format> = [Format { width: 94 }]
+    editor.respond(initial, values)?
+    assert editor.state().width == 94 && editor.state().pending.is_none()
+    let signal: Option<Format> = .None
+    let requests: Vec<i64> = []
+    for _ in 0..2 {
+        editor.did_change_configuration(signal)?
+        assert editor.workspace().settings.configuration<PushedSettings>()?.is_none()
+        let calls = editor.messages()
+        assert calls.len() == 1 && calls[0].method == "workspace/configuration"
+        let params = calls[0].params<heme.ConfigurationParams>()?
+        assert params.items.len() == 1 && params.items[0].section == .Some("example.format")
+        assert params.items[0].scope_uri.is_none()
+        assert editor.state().pending == calls[0].id && editor.state().width == 94
+        requests.push(calls[0].id.get()?)
+    }
+    assert requests[0] != requests[1]
+    let newest: Vec<Format> = [Format { width: 108 }]
+    editor.respond(requests[1], newest)?
+    assert editor.state().width == 108 && editor.state().pending.is_none()
+    editor.respond(requests[0], values)?
+    assert editor.state().width == 108 && editor.messages().is_empty()
     editor.shutdown()?
 }
