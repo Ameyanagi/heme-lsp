@@ -1,0 +1,69 @@
+namespace heme
+
+priv const TELEMETRY_PREFIX: str = r#"{"jsonrpc":"2.0","method":"telemetry/event","params":"#
+
+// A custom writer may put arbitrary JSON whitespace before the first token.
+priv fn telemetry_is_scalar(prefix: [u8]) -> Option<bool> {
+    let first = std.json.skip_ws(prefix, 0)
+    if first == prefix.len() { return .None }
+    .Some(prefix[first] != '{' && prefix[first] != '[')
+}
+
+priv fn check_telemetry_size(size: u64, remaining: u64) fails { ClientError } {
+    if size > MAX_MESSAGE_BYTES { fail .TooLarge }
+    if size > remaining { fail .QueueFull }
+}
+
+// Classify the value while measuring it. Write long values into the final
+// frame and validate the exact slice supplied by the provider.
+priv fn telemetry_frame(remaining: u64, put: |mut [u8], mut u64|) -> std.bytes.Bytes from {} fails { ClientError } {
+    let scratch = [0u8; 256]
+    let len = 0u64
+    put(mut scratch, mut len)
+    if len > MAX_MESSAGE_BYTES { fail .TooLarge }
+    let shape = telemetry_is_scalar(scratch[..std.num.min(len, scratch.len())])
+    let wrap = shape ?? false
+    let size = TELEMETRY_PREFIX.len() + len + 1
+    check_telemetry_size(if wrap { size + 2 } else { size }, remaining)?
+    let capacity = if shape == .Some(false) { size } else { std.num.min(size + 2, remaining) }
+    let out = std.bytes.Bytes.with_capacity(capacity)
+    out.push_str(TELEMETRY_PREFIX)
+    if wrap { out.push_byte('[') }
+    let start = out.len()
+    if len <= scratch.len() { out.push_bytes(scratch[..len]) }
+    else if put_result(len, mut out, put) != len { fail .InvalidParams }
+
+    // A long whitespace prefix can hide a scalar beyond the scratch space.
+    // Only that case needs to open a gap for the first bracket.
+    if len > scratch.len() || shape.is_none() {
+        let .Some(scalar) = telemetry_is_scalar(out.view_of()[start..]) else { fail .InvalidParams }
+        // A second pass that changes kind could hide a container one level
+        // deeper than allowed. Only a whitespace prefix may defer the choice.
+        if shape.is_some() && wrap != scalar { fail .InvalidParams }
+        if scalar && !wrap {
+            check_telemetry_size(size + 2, remaining)?
+            out.push_byte(' ')
+            out.copy_within(start + 1, start, len)
+            out.copy_from_slice(start, "[", 0, 1)
+            start += 1
+            wrap = true
+        }
+    }
+    if wrap {
+        // Check before wrapping, otherwise two comma-separated values could
+        // become a legal array and an invalid provider would appear to work.
+        if (try jsonrpc.validate_json_value_bytes(out.view_of()[start..])).is_err() { fail .InvalidParams }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    if !wrap && !(client_params_fit(out.view_of(), start, start + len) ?? false) { fail .InvalidParams }
+    out
+}
+
+/// As in Tower, pass through objects and arrays. Wrap any other single JSON
+/// value in an array so the notification always has structured parameters.
+pub fn Client.telemetry_event<T: std.Json>(mut client: Client, data: T) fails { ClientError } {
+    let remaining = notification_room(client)?
+    let out = telemetry_frame(remaining) { mut dst, mut at => std.Json.to_json(data, mut dst, mut at) }?
+    record_notification(mut client, move out)
+}

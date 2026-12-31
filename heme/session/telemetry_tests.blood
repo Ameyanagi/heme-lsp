@@ -1,0 +1,106 @@
+namespace heme
+
+priv const TELEMETRY_HEADER: str = r#"{"jsonrpc":"2.0","method":"telemetry/event","params":"#
+
+test "telemetry preserves padding and wraps exactly one scalar across the scratch boundary" {
+    let c = Client { phase: .Initializing }
+    for n in [0u64, 1, 248, 255, 256, 257, 513] {
+        for (value, wrap) in [
+            ("null", true), ("true", true), ("-1e6", true), (r#""水🔬[]""#, true),
+            ("[]", false), (r#"{"text":"a\\b"}"#, false)
+        ] {
+            let raw = "${" ".repeat(n)}$value \n"
+            let params = if wrap { "[$raw]" } else { raw.clone() }
+            let expected = "$TELEMETRY_HEADER$params}"
+            c.queued_bytes = MAX_MESSAGE_BYTES - expected.len() + 1
+            assert (try c.telemetry_event(WatchedRawJson { raw: raw.clone() })) is .Err(.QueueFull)
+            assert c.messages.is_empty() && c.pending_count() == 0
+            c.queued_bytes -= 1
+            c.telemetry_event(WatchedRawJson { raw })?
+            assert c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+            assert c.messages[0].to_str()? == expected
+            assert c.next_id == 1 && c.pending_count() == 0
+            c.messages.clear()
+        }
+    }
+}
+
+test "telemetry rejects extra values before brackets could hide a malformed payload" {
+    let c = Client { phase: .Ready }
+    for invalid in ["", " ", "null,42", r#""a","b""#, r#"true],"id":7,"n":[""#,
+        r#"{},"id":1"#, r#""\ud800""#, r#"{"a":"\udc00"}"#, "[] []", "[1,]", "NaN"] {
+        for n in [0u64, 256, 640] {
+            let data = WatchedRawJson { raw: "${" ".repeat(n)}$invalid" }
+            assert (try c.telemetry_event(data)) is .Err(.InvalidParams)
+            assert c.messages.is_empty() && c.queued_bytes == 0 && c.next_id == 1
+        }
+    }
+    c.telemetry_event("ok")?
+    assert c.messages.len() == 1
+}
+
+test "telemetry respects closed failed and saturated sessions" {
+    let c = Client {}
+    assert (try c.telemetry_event("no")) is .Err(.NotReady)
+    c.phase = .Ready
+    c.error = .Some(.InvalidOutput)
+    assert (try c.telemetry_event("no")) is .Err(.NotReady)
+    c.error = .None
+    assert c.messages.is_empty() && c.queued_bytes == 0
+    for i in 0..MAX_CLIENT_MESSAGES { c.telemetry_event(i)? }
+    let before = c.queued_bytes
+    assert (try c.telemetry_event("no")) is .Err(.QueueFull)
+    assert c.messages.len() == MAX_CLIENT_MESSAGES && c.queued_bytes == before
+    assert drain_client(mut c)?.len() == MAX_CLIENT_MESSAGES
+    c.telemetry_event("ok")?
+    assert c.messages.len() == 1 && c.pending_count() == 0
+}
+
+test "telemetry validates the final shape and size after measuring a custom writer" {
+    let array = "${nested_array(std.json.MAX_DEPTH - 1)}${" ".repeat(300)}"
+    let wrong_shape = try telemetry_frame(MAX_MESSAGE_BYTES) { mut dst, mut at =>
+        if dst.len() == 256 {
+            dst[0] = '"'
+            at = array.len()
+        } else { std.json.put(mut dst, mut at, array) }
+    }
+    assert wrong_shape is .Err(.InvalidParams)
+    let unstable = try telemetry_frame(MAX_MESSAGE_BYTES) { mut dst, mut at =>
+        if dst.len() == 256 {
+            dst[0] = '['
+            at = 257
+        } else { std.json.put(mut dst, mut at, "[1]") }
+    }
+    assert unstable is .Err(.InvalidParams)
+    let broken = try telemetry_frame(MAX_MESSAGE_BYTES) { mut dst, mut at =>
+        std.json.put(mut dst, mut at, r#""abc""#)
+        dst[2] = 0xff
+    }
+    assert broken is .Err(.InvalidParams)
+}
+
+@tag("property")
+test "telemetry matches a separately framed reference at the last available byte" (seed: u64, mut t: std.Tape) {
+    let typed = ["水", "🍇", "a", " \t", "\"", "\\", "\u{0}", "\r\n", "{["]
+    let text = typed[t.pick(typed.len())].repeat(t.pick(200))
+    let shape = t.pick(5)
+    let token = match shape {
+        0 => std.json.encode(text),
+        1 => std.json.encode(t.pick(1234567)),
+        2 => "false",
+        3 => std.json.encode<Vec<str>>([text.clone(), text.clone()]),
+        _ => std.json.encode(ClientPayload { text }),
+    }
+    let raw = "${"\t".repeat(t.pick(320))}$token${" ".repeat(t.pick(30))}"
+    let params = if shape < 3 { "[$raw]" } else { raw.clone() }
+    let reference = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into("telemetry/event", .Some(move params), mut reference)?
+    let c = Client { phase: .Ready, queued_bytes: MAX_MESSAGE_BYTES - reference.len() + 1 }
+    let payload = WatchedRawJson { raw }
+    assert (try c.telemetry_event(payload)) is .Err(.QueueFull)
+    assert c.messages.is_empty()
+    c.queued_bytes -= 1
+    c.telemetry_event(payload)?
+    assert c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+    assert c.messages[0].view_of() == reference.view_of()
+}

@@ -156,7 +156,7 @@ heme.Diagnostic { range, message: "Unused name: total", markdown: .Some("Unused 
 
 Heme sends `markdown` only to an editor that set `textDocument.diagnostic.markupMessageSupport` to `true`. Every other editor gets `message`. This applies to published and pulled diagnostics and to those attached to code actions. LSP defines no separate flag for published diagnostics, so Heme ignores one under `publishDiagnostics`. Check `client.diagnostic_support().markdown` before building expensive formatting. VS Code's language client currently declines Markdown messages. Escape any document text you place in `markdown`, because Heme passes it through unchanged.
 
-`telemetry_event(data)` accepts a typed value. It forwards objects and arrays and wraps a scalar in a one-element array. Use telemetry only when your service has permission to collect that data.
+`telemetry_event(data)` accepts a typed value. It forwards objects and arrays and wraps a scalar in a one-element array. Heme counts the wrapper and the JSON-RPC envelope against the same outgoing byte limit. A failed send leaves the queue intact. Use telemetry only when your service has permission to collect that data.
 
 ## Extensions and failures
 

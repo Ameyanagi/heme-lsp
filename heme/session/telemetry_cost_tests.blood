@@ -1,0 +1,91 @@
+namespace heme
+
+// Include escaping, the JSON-RPC envelope and validation in the measured send.
+priv fn telemetry_cost<T: std.Json>(mut b: std.perf.Bencher, value: T) -> u64 {
+    let c = Client { phase: .Ready }
+    let total = 0u64
+    while b.step() {
+        if (try c.telemetry_event(value)).is_err() { return 0 }
+        total += c.queued_bytes
+        c.messages.clear()
+        c.queued_bytes = 0
+    }
+    total
+}
+
+pub fn bench_telemetry_event_count(mut b: std.perf.Bencher) -> u64 { telemetry_cost(mut b, 42u64) }
+
+pub fn bench_telemetry_event_small(mut b: std.perf.Bencher) -> u64 {
+    telemetry_cost(mut b, ClientProbe { n: 42 })
+}
+
+pub fn bench_telemetry_event_object(mut b: std.perf.Bencher) -> u64 {
+    telemetry_cost(mut b, ClientPayload { text: "abc\"水\n".repeat(8192) })
+}
+
+pub fn bench_telemetry_event_scalar(mut b: std.perf.Bencher) -> u64 {
+    telemetry_cost(mut b, "abc\"水\n".repeat(8192))
+}
+
+pub fn bench_telemetry_event_rows(mut b: std.perf.Bencher) -> u64 {
+    telemetry_cost(mut b, [ClientProbe { n: i.to_i32() } for i in 0..1024u64])
+}
+
+@tag("native")
+test "telemetry admits one escaped frame and refuses a short queue before copying large values" {
+    let c = Client { phase: .Ready }
+    let payload = ClientPayload { text: "abc\"水\n".repeat(8192) }
+    for scalar in [true, false] {
+        c.queued_bytes = 0
+        if scalar { c.telemetry_event(payload.text)? }
+        else { c.telemetry_event(payload)? }
+        let size = c.queued_bytes
+        c.messages.clear()
+        c.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+        let before = std.perf.heap_bytes()
+        let refused = if scalar { try c.telemetry_event(payload.text) } else { try c.telemetry_event(payload) }
+        let wasted = std.perf.heap_bytes() - before
+        assert refused is .Err(.QueueFull)
+        assert c.messages.is_empty() && c.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+        assert wasted < 1024
+        c.queued_bytes -= 1
+        let start = std.perf.heap_bytes()
+        if scalar { c.telemetry_event(payload.text)? }
+        else { c.telemetry_event(payload)? }
+        let used = std.perf.heap_bytes() - start
+        assert c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+        assert size <= used && used < size + 1024
+        let params = std.json.Cursor.new(c.messages[0]).field("params")?
+        if scalar { assert params.index(0)?.as_str()? == payload.text }
+        else { assert params.field("text")?.as_str()? == payload.text }
+        c.messages.clear()
+    }
+}
+
+@tag("native")
+test "the telemetry byte limit counts escaped data both scalar brackets and the whole envelope" {
+    let c = Client { phase: .Ready }
+    let n = MAX_MESSAGE_BYTES - TELEMETRY_HEADER.len() - 5
+    let text = "a".repeat(n - 6)
+    text.push("\u{1f}")
+    c.telemetry_event(text)?
+    assert c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+    let payload = std.json.Cursor.new(c.messages[0]).field("params")?
+    assert payload.index(0)?.as_str()? == text
+    let _ = drain_client(mut c)?
+    text.push("!")
+    let before = std.perf.heap_bytes()
+    let refused = try c.telemetry_event(text)
+    let waste = std.perf.heap_bytes() - before
+    assert refused is .Err(.TooLarge) && waste < 1024
+    assert c.messages.is_empty() && c.queued_bytes == 0 && c.pending_count() == 0
+
+    // Padding hides the opening bracket from the initial sizing pass.
+    // Arrays already at the limit have no space for a redundant wrapper.
+    let prefix = " ".repeat(MAX_MESSAGE_BYTES - TELEMETRY_HEADER.len() - 3)
+    c.telemetry_event(WatchedRawJson { raw: "$prefix[]" })?
+    assert c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+    let _ = drain_client(mut c)?
+    assert (try c.telemetry_event(WatchedRawJson { raw: "${prefix}0" })) is .Err(.TooLarge)
+    assert c.messages.is_empty() && c.queued_bytes == 0
+}
