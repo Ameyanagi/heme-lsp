@@ -1,0 +1,71 @@
+namespace checks
+
+// The meta model calls registerOptions LSPAny on Registration. Its precise
+// type lives on each feature, sometimes under a shared registrationMethod.
+priv fn registration_owner(signature: LspSignature) -> str from {} {
+    if signature.registration_method is .Some(method) { return method.clone() }
+    // Two follow-up requests repeat the parent's options without naming it.
+    // Reject inconsistent shapes when both declarations are indexed below.
+    match signature.method {
+        "textDocument/colorPresentation" => "textDocument/documentColor",
+        "textDocument/rangesFormatting" => "textDocument/rangeFormatting",
+        _ => signature.method.clone(),
+    }
+}
+
+priv fn registration_shapes(types: LspTypes) -> Map<str, std.json.Value> from {} fails { Failure } {
+    let shapes = Map.new<str, std.json.Value>()
+    for name in types.methods.keys() {
+        let .Some(signature) = types.methods.get_view(name) else { continue }
+        let .Some(shape) = signature.registration_options else { continue }
+        let owner = registration_owner(signature)
+        if owner.trim_view().is_empty() { fail Failure { message: "Empty registration method for $name" } }
+        if shapes.get_view(owner) is .Some(previous) {
+            if previous != shape { fail Failure { message: "Conflicting registration types for $owner" } }
+        } else { shapes.insert(move owner, shape.clone()) }
+    }
+    shapes
+}
+
+priv const FOLDER_CHANGES: str = "workspace/didChangeWorkspaceFolders"
+
+// The artifact contains one example per subscription, even when a single
+// client/registerCapability request registered several of them together.
+priv fn check_registrations(types: LspTypes, entries: [std.json.Value], mut problems: Vec<str>)
+    from {} fails { Failure } {
+    let shapes = registration_shapes(types)?
+    // Workspace folder changes use changeNotifications. There is no options
+    // type in 3.18. Heme sends the empty object for this one subscription.
+    let folders = types.methods.contains(FOLDER_CHANGES) && !shapes.contains(FOLDER_CHANGES)
+    let ids = Set.new<str>()
+    let seen = Set.new<str>()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.len() != 3 || !distinct_members(entry) {
+            problems.push("malformed registration at index $i")
+            continue
+        }
+        let .Some(id) = entry.get_view("id") else { problems.push("missing registration ID at index $i"); continue }
+        let .Some(key) = entry.get_view("method") else { problems.push("missing registration method at index $i"); continue }
+        let method = key.as_str() ?? ""
+        let label = "registration ${key.encode()}"
+        let token = id.as_str() ?? ""
+        if token.trim_view().is_empty() || !ids.insert(move token) {
+            problems.push("$label invalid or repeated ID ${id.encode()}")
+        }
+        if !seen.insert(method.clone()) { problems.push("$label repeated sample") }
+        let .Some(value) = entry.get_view("registerOptions") else { problems.push("$label missing registerOptions"); continue }
+        if shapes.get_view(method) is .Some(spec) {
+            if lsp_problem(types, spec, value, "registerOptions") is .Some(issue) {
+                problems.push("$label ${issue.path}: ${issue.reason}")
+            }
+        } else if folders && method == FOLDER_CHANGES {
+            if !value.is_object() || value.len() != 0 { problems.push("$label expected empty options") }
+        } else { problems.push("$label has no matching registration method") }
+    }
+    let expected = shapes.keys()
+    if folders { expected.push(FOLDER_CHANGES.clone()) }
+    for method in expected {
+        if !seen.contains(method) { problems.push("missing registration: ${std.json.encode(method)}") }
+    }
+}

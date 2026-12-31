@@ -30,9 +30,40 @@ Notifications have no `reply`. The test re-encodes the
 JSON values on one line, so whitespace and string escaping can differ from the
 original frames.
 
-The message file uses schema version 2. The checker also accepts archived
-version 1 files, which recorded only server replies. The method inventory
-continues to use its original version 1 schema.
+The message file uses schema version 3. The checker also reads archived
+version 1 files with server replies and version 2 files with replies in both
+directions. The method inventory keeps its original version 1 schema.
+
+## Inspect a subscription
+
+The `registrations` array contains 48 objects from real `client/registerCapability`
+requests. For instance, this query shows which cells the editor should send
+and whether the server asked for notebook save events.
+
+```sh
+jq '.registrations[] | select(.method == "notebookDocument/sync") | .registerOptions' dist/protocol-samples.json
+```
+
+The [registration checker](../checks/protocol_registrations.blood) looks up
+the option type for each method. Checking only the request envelope would
+allow any JSON value in `registerOptions`. An incorrect cell language, for
+example, produces a diagnostic at the precise field.
+
+```text
+registration "notebookDocument/sync" registerOptions.notebookSelector[0].cells[1].language: expected string
+```
+
+The test records one example per subscription. A missing method, a repeated
+example or an ambiguous ID fails the comparison. The 42 provider entries and
+six document, notebook, configuration and file subscriptions are additional
+examples of one request method. They leave the method totals unchanged.
+
+The checker follows `registrationMethod` for notebooks and semantic tokens.
+[Color presentation](https://github.com/microsoft/language-server-protocol/blob/f0e04f524315ea1e9d431437c6a566abdc1b59cb/_specifications/lsp/3.18/language/colorPresentation.md)
+shares the document color provider. [Multiple ranges](https://github.com/microsoft/language-server-protocol/blob/f0e04f524315ea1e9d431437c6a566abdc1b59cb/_specifications/lsp/3.18/language/rangeFormatting.md)
+share the range formatting provider. Declarations that share a registration
+must agree on its type. Workspace folder changes have no registration type
+in the pinned model. The checker requires Heme's empty options object there.
 
 ## Compare the report with LSP 3.18
 
@@ -149,5 +180,5 @@ Add it to its inventory and exercise it in the matching wire test. For an incomi
 - `capability` is inventory metadata. The wire tests check advertisement and negotiation separately.
 - The editor replies come from a simulated client. The [request tests](../verification/server_to_client_requests_tests.blood) also exercise typed decoders, remote errors and unsupported capabilities.
 - The test calls `Server.handle` directly, and `Execution` for `$/cancelRequest`. The [native peer](../checks/protocol.blood) covers stdio.
-- Type checks cover the recorded values. They do not prove that every possible value is accepted or rejected correctly. URI fields are checked as strings. Rules about document state, relationships between fields, error responses and method-specific registration options need separate tests.
+- Type checks cover the recorded values. They do not prove that every possible value is accepted or rejected correctly. URI fields are checked as strings. Rules about document state, relationships between fields, error responses and the effects of accepting or declining a subscription need separate tests.
 - The four extra details and nine paths missing from the model depend on reviewed rules. If a future model supplies a missing path, the model takes precedence.
