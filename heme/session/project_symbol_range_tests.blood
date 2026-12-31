@@ -1,0 +1,179 @@
+namespace heme
+
+priv const SYMBOL_QUERY_PAGE: str = r#"{"query":"q","partialResultToken":"p"}"#
+
+priv fn symbol_target_server(lazy: bool) -> Server<Index> fails { ProtocolError } {
+    let handlers = Handlers<Index> {}
+    handlers.project.workspace_symbol_batch_size = 1
+    handlers.project.workspace_symbols = .Some({ mut _s, _workspace, params, mut _client =>
+        let results: Vec<WorkspaceSymbol> = [
+            WorkspaceSymbol.at("foreign", .Class, move Location { uri: "mem:closed", range: replacement(100, 200, "").range })
+        ]
+        let symbol = WorkspaceSymbol.deferred(params.query.clone(), .Class, "file:///a")
+        match params.query {
+            "split" => { symbol.location.range = .Some(replacement(1, 2, "").range) },
+            "past" => { symbol.location.range = .Some(replacement(2, 4, "").range) },
+            "okay" => { symbol.location.range = .Some(replacement(0, 2, "").range) },
+            _ => (),
+        }
+        results.push(move symbol)
+        .Value(move results)
+    })
+    handlers.project.resolve_workspace_symbol = .Some({ mut service, _workspace, symbol, mut _c =>
+        service.visited.push(symbol.name.clone())
+        match symbol.name {
+            "stale" => .Error { code: CONTENT_MODIFIED, message: "Refresh symbols" },
+            "keep" => .Empty,
+            "bad" => .Value(replacement(0, 1, "").range),
+            _ => .Value(replacement(2, 3, "").range),
+        }
+    })
+    let s = Server.new(move Index {}, move handlers)
+    let _ = s.handle(if lazy { PROJECT_INIT } else { INIT })?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", "🔬x"))?
+    s
+}
+
+priv fn symbol_query_page(query: str) -> str {
+    project_test_request("workspace/symbol", SYMBOL_QUERY_PAGE.replace("\"q\"", "\"$query\""))
+}
+
+priv fn resolve_range_query(name: str, range: Option<Range>) -> str {
+    let symbol = WorkspaceSymbol.deferred(name.clone(), .Class, "file:///a")
+    symbol.location.range = range
+    project_test_request("workspaceSymbol/resolve", std.json.encode(symbol))
+}
+
+test "a late workspace symbol on a split scalar or beyond the line prevents all progress pages" {
+    for lazy in [false, true] {
+        let s = symbol_target_server(lazy)?
+        for name in ["split", "past"] {
+            let reply = s.handle(symbol_query_page(name))?
+            assert reply.len() == 1 && project_test_error(reply)? == -32603
+        }
+        let good = s.handle(symbol_query_page("okay"))?
+        assert good.len() == 3
+        let external = symbols_batch(good[0])?.index(0)?.decode<WorkspaceSymbol>()?
+        assert external.location.uri == "mem:closed" && external.location.range.get()?.end == pos(0, 200)
+        let result = symbols_batch(good[1])?.index(0)?.decode<WorkspaceSymbol>()?
+        assert result.name == "okay" && result.location.range == .Some(replacement(0, 2, "").range)
+        assert std.json.Cursor.new(good[2]).field("id")?.as_str()? == "project-🔬"
+        assert std.json.Cursor.new(good[2]).field("result")?.raw()?.to_str()? == "[]"
+    }
+}
+
+test "workspace resolution checks eager and explicit provider ranges against the current open text" {
+    let legacy = symbol_target_server(false)?
+    assert project_test_error(legacy.handle(symbol_query_page("bad"))?)? == -32603
+    assert legacy.service.visited == ["bad"]
+    let lazy = symbol_target_server(true)?
+    let deferred = lazy.handle(symbol_query_page("bad"))?
+    assert deferred.len() == 3 && lazy.service.visited.is_empty()
+    let symbol = symbols_batch(deferred[1])?.index(0)?.decode<WorkspaceSymbol>()?
+    assert symbol.location.range.is_none()
+    let req = project_test_request("workspaceSymbol/resolve", std.json.encode(symbol))
+    assert project_test_error(lazy.handle(req)?)? == -32603
+    assert lazy.service.visited == ["bad"]
+}
+
+test "old workspace symbol positions reach the resolver but only current positions can be returned" {
+    let s = symbol_target_server(true)?
+    let old = replacement(1, 40, "").range
+    assert project_test_error(s.handle(resolve_range_query("stale", .Some(old)))?)? == -32801
+    let fresh = project_test_result(s.handle(resolve_range_query("new", .Some(old)))?)?.decode<WorkspaceSymbol>()?
+    assert fresh.location.range == .Some(replacement(2, 3, "").range)
+    assert project_test_error(s.handle(resolve_range_query("keep", .Some(old)))?)? == -32801
+    let exact = replacement(0, 2, "").range
+    let same = project_test_result(s.handle(resolve_range_query("keep", .Some(exact)))?)?.decode<WorkspaceSymbol>()?
+    assert same.location.range == .Some(exact)
+    let invalid = replacement(3, 2, "").range
+    assert project_test_error(s.handle(resolve_range_query("new", .Some(invalid)))?)? == -32602
+    assert s.service.visited == ["stale", "new", "keep", "keep"]
+}
+
+test "workspace symbols cannot offer concrete coordinates in a lost overlay" {
+    let s = symbol_target_server(true)?
+    let bad = r#"{"textDocument":{"uri":"file:///a","version":2},"contentChanges":false}"#
+    let lost = project_test_note("textDocument/didChange", bad)
+    for note in s.handle(lost)? { assert std.json.Cursor.new(note).get_field("id")?.is_none() }
+    assert s.documents().needs_refresh("file:///a")
+    assert project_test_error(s.handle(symbol_query_page("okay"))?)? == -32603
+    assert project_test_error(s.handle(resolve_range_query("new", .None))?)? == -32603
+    let fixed = bad.replace(":2", ":3").replace("false", r#"[{"text":"🔬x"}]"#)
+    assert s.handle(project_test_note("textDocument/didChange", fixed))?.is_empty()
+    assert s.handle(symbol_query_page("okay"))?.len() == 3
+}
+
+priv fn alternating_symbols(n: u64, together: bool) -> (Documents, Vec<WorkspaceSymbol>) {
+    let docs = Documents.new()
+    let _ = overlay_commit(mut docs, Document.new("file:a", "test", 1, "🔬x".repeat(n), .Utf16))
+    let _ = overlay_commit(mut docs, Document.new("file:b", "test", 2, "x🔬".repeat(n), .Utf16))
+    let symbols = Vec.with_capacity<WorkspaceSymbol>(n * 2)
+    for i in 0..2 * n {
+        let a = if together { i < n } else { i % 2 == 0 }
+        let start = 3 * (if together { i % n } else { i / 2 })
+        let span = replacement(start, start + (if a { 2 } else { 1 }), "").range
+        let loc = Location { uri: if a { "file:a" } else { "file:b" }, range: span }
+        symbols.push(WorkspaceSymbol.at("f", .Function, move loc))
+    }
+    (move docs, move symbols)
+}
+
+@budget(max_steps: 1_600_000, max_heap_allocs: 12)
+priv fn bounded_workspace_ranges(docs: Documents, symbols: [WorkspaceSymbol]) -> bool {
+    project_symbol_ranges(docs, symbols)
+}
+
+test "workspace symbols share scans across interleaved open documents without sorting output" {
+    for together in [false, true] {
+        let (docs, symbols) = alternating_symbols(256, together)
+        assert bounded_workspace_ranges(docs, symbols)
+        assert symbols[1].location.uri == (if together { "file:a" } else { "file:b" })
+        let last = symbols.len() - 1
+        symbols[last].location.range = .Some(replacement(765, 767, "").range)
+        assert !project_symbol_ranges(docs, symbols)
+    }
+}
+
+test "deferred out of order workspace endpoints are checked independently in every open document" {
+    for bad in [0u64, 1u64] {
+        let (docs, symbols) = alternating_symbols(4, false)
+        symbols.swap(bad, 6 + bad)
+        assert project_symbol_ranges(docs, symbols)
+        symbols[6 + bad].location.range = .Some(replacement(0, bad + 1, "").range)
+        assert !project_symbol_ranges(docs, symbols)
+    }
+}
+
+@tag("property")
+test "workspace range sweeps agree with independent position lookups on interleaved targets" (seed: u64, mut t: std.Tape) {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let docs = Documents.new()
+        let _ = overlay_commit(mut docs, Document.new("file:a", "test", 1, "a🔬β\r\n🌲", enc))
+        let _ = overlay_commit(mut docs, Document.new("file:b", "test", 1, "🌲水🔬\nabc", enc))
+        let _ = overlay_commit(mut docs, Document.new("file:c", "test", 1, "é界x\nzyx", enc))
+        let uris = ["file:a", "file:b", "file:c", "mem:closed"]
+        let symbols: Vec<WorkspaceSymbol> = []
+        let expected = true
+        let n = t.pick(20) + 1
+        let disturbed = t.pick(n + 1)
+        for i in 0..n {
+            let uri = uris[t.pick(4)]
+            let symbol = WorkspaceSymbol.deferred("x", .Function, uri.clone())
+            if i == disturbed || t.pick(4) != 0 {
+                let span = if i == disturbed {
+                    let line = t.pick(3)
+                    let start = t.pick(9)
+                    Range { start: pos(line, start), end: pos(line, start + t.pick(3)) }
+                } else if docs.get(uri) is .Some(doc) {
+                    doc.full_line_range(t.pick(2)).get()?
+                } else { replacement(4, 8, "").range }
+                expected = expected && site_matches(docs, uri, span)
+                symbol.location.range = .Some(span)
+            }
+            symbols.push(move symbol)
+        }
+        assert project_symbol_ranges(docs, symbols) == expected
+    }
+}

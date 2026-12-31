@@ -115,6 +115,21 @@ test "only build the workspace label when its parts match" {
 
 Return `WorkspaceSymbol.deferred` and register `resolve_workspace_symbol` to postpone a range. [Workspace providers](project.md) describes the callbacks. An editor whose `resolveSupport.properties` includes `location.range` receives `WorkspaceSymbol[]` with your data. For any other editor, Heme resolves every range during the search and sends `SymbolInformation[]`.
 
+For an open file, each concrete workspace range must land on exact
+character boundaries in the editor's encoding. Heme checks the entire
+search before sending the first page, even when it resolves missing
+ranges eagerly. A file awaiting a full text refresh cannot supply a
+concrete range. For a closed file, Heme checks coordinate bounds and
+ordering. The provider is responsible for matching its contents.
+
+An editor can send a range from an earlier revision to
+`workspaceSymbol/resolve`. A structurally valid range reaches the resolver
+so it can refresh the location. If the resolver returns `.Empty` and the
+old range no longer fits, Heme returns `ContentModified`. A newly supplied
+range that does not fit produces `InternalError`. For open sources, use
+[snapshot keys](provider-design.md#resolve-items-on-the-original-document)
+to detect stale symbols even when the old coordinates still fit.
+
 ## Test it
 
 `TestClient` advertises tags, all 26 kinds, hierarchy and labels in the default and `Modern` profiles. Read the label from `client.capabilities().symbols`. The `Minimal` [profile](test-profiles.md) has none of these, so use `flat_symbols` with it.

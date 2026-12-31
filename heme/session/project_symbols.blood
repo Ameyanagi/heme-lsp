@@ -6,6 +6,35 @@ priv fn project_valid_symbol(symbol: WorkspaceSymbol, documents: Documents) -> b
     true
 }
 
+// Incoming symbols may describe an earlier revision. Only concrete
+// outgoing ranges have to fit the current document. Unknown external
+// files have no overlay against which to check their character columns.
+priv fn project_symbol_ranges(docs: Documents, symbols: [WorkspaceSymbol]) -> bool {
+    let targets = TargetDocs.Workspace(docs)
+    let ranges = TargetRanges {}
+    let at = 0u64
+    while at < symbols.len() {
+        let first = at
+        let uri = symbols[first].location.uri
+        at += 1
+        while at < symbols.len() && symbols[at].location.uri == uri { at += 1 }
+        if docs.needs_refresh(uri) {
+            for i in first..at { if symbols[i].location.range.is_some() { return false } }
+            continue
+        }
+        let .Some(slot) = target_slot(targets, uri) else { continue }
+        let .Some(doc) = document_at(targets, slot) else { return false }
+        let group = symbols[first..at]
+        let reverse = group[0].location.range is .Some(a) && group[group.len() - 1].location.range is .Some(b) &&
+            !a.start.at_or_before(b.start)
+        for i in 0..group.len() {
+            let item = group[if reverse { group.len() - 1 - i } else { i }]
+            if item.location.range is .Some(span) && !sweep_target(mut ranges, slot, doc, span) { return false }
+        }
+    }
+    finish_targets(targets, move ranges)
+}
+
 priv fn project_adapt_symbol(mut symbol: WorkspaceSymbol, support: ProjectSymbolSupport) {
     if !has_kind(support.kinds, symbol_number(symbol.kind)) { symbol.kind = legacy_symbol(symbol.kind) }
     if support.deprecated && !symbol.tags.is_empty() { symbol.tags.truncate(1) }
@@ -13,10 +42,11 @@ priv fn project_adapt_symbol(mut symbol: WorkspaceSymbol, support: ProjectSymbol
 }
 
 // Both the eager compatibility path and explicit resolution must return a
-// concrete range or a request error. The resolve result cannot be null, but
-// an empty answer can leave a range the editor already has.
+// concrete range or a request error. A search checks all exact positions
+// together, while a standalone request checks the returned span here.
 priv fn project_resolve<S: std.Storable>(mut service: S, handlers: ProjectHandlers<S>, workspace: Workspace,
-    id: jsonrpc.Id, symbol: WorkspaceSymbol, mut out: std.bytes.Bytes, mut client: Client) -> Option<Range> {
+    id: jsonrpc.Id, symbol: WorkspaceSymbol, mut out: std.bytes.Bytes, mut client: Client,
+    valid: Range -> bool) -> Option<Range> {
     if workspace.is_cancelled() {
         reject(id, REQUEST_CANCELLED, "Request cancelled", mut out)
         return .None
@@ -32,11 +62,15 @@ priv fn project_resolve<S: std.Storable>(mut service: S, handlers: ProjectHandle
     }
     match answer {
         .Value(span) => {
-            if span.valid() { return .Some(span) }
+            if valid(span) { return .Some(span) }
             reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid workspace symbol range", mut out)
         },
         .Empty => {
-            if symbol.location.range.is_some() { return symbol.location.range }
+            if symbol.location.range is .Some(span) {
+                if valid(span) { return .Some(span) }
+                reject(id, CONTENT_MODIFIED, "Workspace symbol location is stale", mut out)
+                return .None
+            }
             reject(id, REQUEST_FAILED, "Workspace symbol could not be resolved", mut out)
         },
         .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
@@ -61,7 +95,8 @@ priv fn project_symbols<S: std.Storable>(mut service: S, handlers: ProjectHandle
                     return
                 }
                 if symbols[i].location.range.is_none() && !support.resolve {
-                    let .Some(span) = project_resolve(mut service, handlers, workspace, id, symbols[i], mut out, mut client)
+                    let .Some(span) = project_resolve(mut service, handlers, workspace, id, symbols[i], mut out, mut client,
+                        |value: Range| { value.valid() })
                         else { return }
                     symbols[i].location.range = .Some(span)
                 }
@@ -73,6 +108,10 @@ priv fn project_symbols<S: std.Storable>(mut service: S, handlers: ProjectHandle
                     }
                     project_adapt_symbol(mut symbols[i], support)
                 }
+            }
+            if !project_symbol_ranges(workspace.documents, symbols) {
+                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid workspace symbol range", mut out)
+                return
             }
             if workspace.is_cancelled() {
                 reject(id, REQUEST_CANCELLED, "Request cancelled", mut out)
