@@ -20,7 +20,7 @@ Leaving the whole `command` field absent requests lazy resolution. A blank title
 
 ## Resolve a lens on demand
 
-This example puts a lens on the first line. The editor returns the lens when it needs the command. The resolver checks the current document before sending a URI and range to a command implemented by an editor extension.
+This example puts a lens on the first line. When the editor asks for a command, the resolver checks that the lens still belongs to the same open document. Closing and reopening the file invalidates the lens even if the text and editor version stay the same.
 
 ```blood
 namespace downstream
@@ -28,32 +28,26 @@ namespace downstream
 @derive(Copy)
 priv struct Lookup {}
 
-@derive(std.Json)
-priv struct LensKey { uri: str, version: i32 }
-
 priv fn lenses(mut _state: Lookup, ctx: heme.Context, mut _client: heme.Client)
     -> heme.Answer<Vec<heme.CodeLens>> {
     let doc = ctx.document
-    let .Some(first) = doc.line(0) else { return .Empty }
-    if first.is_empty() { return .Value([]) }
-    let .Some(range) = doc.line_range(0, 0, first.len()) else { return .Empty }
+    let .Some(range) = doc.full_line_range(0) else { return .Empty }
+    if range.start == range.end { return .Value([]) }
     let lens = heme.CodeLens { range }
-    lens.set_data(LensKey { uri: doc.uri().to_owned(), version: doc.version() })
+    if !lens.set_snapshot_data(doc, 0u64) { return .Empty }
     .Value([move lens])
 }
 
 priv fn lookup(mut _state: Lookup, workspace: heme.Workspace, lens: heme.CodeLens, mut _client: heme.Client)
     -> heme.Answer<heme.Command> {
-    let .Some(key) = lens.data<LensKey>() ?? .None else {
-        return .Error { code: heme.INVALID_PARAMS, message: "Missing lookup key" }
+    let .Some(key) = lens.resolve_snapshot<u64>(workspace.documents) else {
+        return heme.Answer.content_modified("Refresh the code lenses")
     }
-    let .Some(doc) = workspace.documents.get(key.uri) else { return .Empty }
-    let .Some(first) = doc.line(0) else { return .Empty }
-    if key.version != doc.version() || doc.line_range(0, 0, first.len()) != .Some(lens.range) {
-        return .Error { code: heme.CONTENT_MODIFIED, message: "The first line changed" }
+    if key.value != 0 || key.document.full_line_range(key.value) != .Some(lens.range) {
+        return .Empty
     }
     let command = heme.Command { title: "Look up", command: "example.lookup" }
-    command.add_argument(key.uri)
+    command.add_argument(key.document.uri().to_owned())
     command.add_argument(lens.range)
     .Value(move command)
 }
@@ -73,11 +67,19 @@ test "the editor can resolve a lens after an emoji" {
     assert items[0].command.is_none()
     let resolved = client.resolve_code_lens(items[0])?
     let command = resolved.command.get()?
-    assert command.argument<str>(0)? == .Some(uri)
+    assert command.argument<str>(0)?.get()? == uri
     assert command.argument<heme.Range>(1)?.get()?.end.character == 3
+    client.close(uri)?
+    client.open(uri, "sample", "🔬水")?
+    let stale = try client.resolve_code_lens(items[0])
+    assert stale is .Err(.Rejected { code, .. }) && code == heme.CONTENT_MODIFIED
     client.shutdown()?
 }
 ```
+
+Both links and lenses support `set_snapshot_data(doc, value)`. Use a small key such as a line number or an index entry. It can be any `std.Json` value. The method returns `false` for a detached document, invalid line numbers or a multiline lens. Heme validates character boundaries when it encodes the list.
+
+Use `let .Some(key) = item.resolve_snapshot<T>(workspace.documents) else { ... }` in the resolver. The returned `SnapshotData<T>` holds a borrowed `document` and the decoded `value`. Missing or malformed data, a mismatched range or method, and an expired document revision give `.None`. Keep these keys on one connection. The editor controls the returned JSON, so check the value and any relevant text against your own index before acting on it.
 
 To show links or lenses while a slow provider is still running, [send them in parts](partial-results.md).
 
@@ -85,24 +87,48 @@ For an eager lens, set `command: .Some(command)` when constructing the item. An 
 
 `resolve_document_link` returns `heme.DocumentLinkResolution`, where omitted fields keep what the editor sent. Use `heme.DocumentLinkResolution.target(uri)` for only a target URI, `heme.DocumentLinkResolution.with_tooltip(uri, tooltip)` for both, or `heme.DocumentLinkResolution.tooltip(tooltip)` to supply or update only the tooltip on an existing link. Check `client.support().document_link_tooltips` before computing an expensive tooltip. This flag is cached at initialization. A helper with only `Settings` can use `settings.document_link_tooltip_support()`. Link tooltips may span multiple lines (including `\n`, `\r`, and `\t`) and contain Unicode. Heme rejects blank tooltips, non-formatting control characters (`0x00`–`0x1F` other than `\t`/`\n`/`\r`, `0x7F`, and `0x80`–`0x9F`), and non-string/structured JSON values on both provider output and inbound `documentLink/resolve`. Valid tooltips travel only to editors offering `textDocument.documentLink.tooltipSupport` and are omitted on downlevel while preserving the links.
 
+Here the link provider attaches the text under the link as its key.
+
 ```blood
+priv fn water_links(mut _state: Lookup, ctx: heme.Context, mut _client: heme.Client)
+    -> heme.Answer<Vec<heme.DocumentLink>> {
+    let .Some(range) = ctx.document.full_line_range(0) else { return .Empty }
+    if ctx.document.slice(range) != .Some("水") { return .Value([]) }
+    let link = heme.DocumentLink { range }
+    if !link.set_snapshot_data(ctx.document, "水") { return .Empty }
+    .Value([move link])
+}
+
 priv fn resolve_link(mut _state: Lookup, workspace: heme.Workspace, link: heme.DocumentLink,
     mut client: heme.Client) -> heme.Answer<heme.DocumentLinkResolution> {
-    let .Some(key) = link.data<LensKey>() ?? .None else {
-        return .Error { code: heme.INVALID_PARAMS, message: "Missing link key" }
+    let .Some(key) = link.resolve_snapshot<str>(workspace.documents) else {
+        return heme.Answer.content_modified("Refresh the document links")
     }
-    if workspace.documents.version(key.uri) != .Some(key.version) {
-        return .Error { code: heme.CONTENT_MODIFIED, message: "The link target changed" }
-    }
+    if key.value != "水" || key.document.slice(link.range) != .Some("水") { return .Empty }
     if client.support().document_link_tooltips {
         .Value(heme.DocumentLinkResolution.with_tooltip("untitled:water", "Open water"))
     } else {
         .Value(heme.DocumentLinkResolution.target("untitled:water"))
     }
 }
+
+test "a document link belongs to its source revision" {
+    let server = heme.Server.checked(move Lookup {}, assists: .{
+        document_links: .Some(water_links), resolve_document_link: .Some(resolve_link)
+    })?
+    let client = heme.TestClient.new(move server)?
+    let uri = "untitled:entry"
+    client.open(uri, "sample", "水")?
+    let links = client.document_links(uri)?.get()?
+    assert client.resolve_document_link(links[0])?.target == .Some("untitled:water")
+    client.replace(uri, "海")?
+    let stale = try client.resolve_document_link(links[0])
+    assert stale is .Err(.Rejected { code, .. }) && code == heme.CONTENT_MODIFIED
+    client.shutdown()?
+}
 ```
 
-Resolve requests carry the item without a document identifier. Use `set_data(value)` and `data<T>()` on either item for typed state. A missing attachment and an explicit null both yield `.None`, and Heme sends either one back as it came. Any other value must decode as `T`. The editor can alter the item, so check identity, version and any relevant text again. If an operation depends on one specific document lifetime, track a generation in your service as versions can repeat after reopening. Heme keeps the range and data when filling in a target or command. It cannot verify scalar boundaries without a source document.
+For a key with a lifetime independent of an open document, use `set_data(value)` and `data<T>()`. A missing attachment and an explicit null both yield `.None` in this API, and Heme sends either one back as it came. Any other value must decode as `T`. Resolve requests carry the item without a document identifier. Include any required identity in your key. Heme preserves the range and data when filling in a target or command.
 
 [`Command`](../heme/features/assist_items.blood) can hold different types in adjacent argument slots. Use `command.set_arguments(["one", "two"])` to replace the whole list with values of a single type. With no arguments the field is absent. An explicitly empty list remains `[]`. Returning a command does not execute it.
 

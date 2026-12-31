@@ -1,0 +1,138 @@
+namespace heme
+
+test "link and lens snapshot data recover the source and preserve exact nested keys" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:水/\"🔬"
+    c.open(uri, "test", "水\nmore")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let range = doc.full_line_range(0).get()?
+    let link = DocumentLink { range: doc.full_range(), tooltip: .Some("Hover") }
+    let lens = CodeLens { range }
+    assert link.set_snapshot_data(doc, sample_symbol_key())
+    let absent: Option<str> = .None
+    assert lens.set_snapshot_data(doc, absent)
+    let echo = std.json.decode<DocumentLink>(std.json.encode(link))?
+    echo.tooltip = .None
+    let .Some(found) = echo.resolve_snapshot<SymbolKey>(docs) else { assert false; return }
+    assert found.document.uri() == uri && found.document.text() == "水\nmore" && found.value == sample_symbol_key()
+    let reflected = std.json.decode<CodeLens>(std.json.encode(lens))?
+    let .Some(other) = reflected.resolve_snapshot<Option<str>>(docs) else { assert false; return }
+    assert other.document.uri() == found.document.uri() && other.value.is_none()
+    assert link.resolve_snapshot<u64>(docs).is_none()
+    assert lens.resolve_snapshot<str>(docs).is_none()
+}
+
+test "assist snapshot keys reject mismatched methods ranges sources and altered data" {
+    let c = TestClient.new(index_server())?
+    for uri in ["untitled:a", "untitled:b"] { c.open(uri, "test", "hello")? }
+    let docs = c.workspace().documents
+    let doc = docs.get("untitled:a").get()?
+    let range = doc.full_range()
+    let link = DocumentLink { range }
+    let lens = CodeLens { range }
+    assert link.set_snapshot_data(doc, "word")
+    assert lens.set_snapshot_data(doc, "word")
+    let detached = Document.new("untitled:a", "test", 1, "hello", .Utf16)
+    assert !link.set_snapshot_data(detached, "other") && !lens.set_snapshot_data(detached, "other")
+    let .Some(found) = link.resolve_snapshot<str>(docs) else { assert false; return }
+    assert found.document.uri() == "untitled:a" && found.value == "word"
+    assert lens.resolve_snapshot<str>(docs).is_some()
+    let crossed = CodeLens { range, data_json: link.data_json.clone() }
+    assert crossed.resolve_snapshot<str>(docs).is_none()
+    let switched = DocumentLink { range, data_json: lens.data_json.clone() }
+    assert switched.resolve_snapshot<str>(docs).is_none()
+    let original = link.data_json.clone()
+    for broken in ["", "null", "[]", "{", "17", original.replace("word", "other"),
+        original.replace(r#""revision":""#, r#""revision":"0"#),
+        original.replace("untitled:a", "untitled:b"), original.replace("untitled:a", "untitled:c")] {
+        link.data_json = broken.clone()
+        assert link.resolve_snapshot<str>(docs).is_none()
+    }
+    link.data_json = move original
+    link.range.end.character -= 1
+    lens.range.start.character += 1
+    assert link.resolve_snapshot<str>(docs).is_none()
+    assert lens.resolve_snapshot<str>(docs).is_none()
+}
+
+test "assist snapshot keys expire on edits and reopening even with identical text and version" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:reused"
+    c.open(uri, "test", "hello")?
+    let first = c.workspace().documents.get(uri).get()?
+    let link = DocumentLink { range: first.full_range() }
+    let lens = CodeLens { range: first.full_range() }
+    assert link.set_snapshot_data(first, 7u64) && lens.set_snapshot_data(first, 9u64)
+    c.close(uri)?
+    assert link.resolve_snapshot<u64>(c.workspace().documents).is_none()
+    c.open(uri, "test", "hello")?
+    assert c.workspace().documents.version(uri) == .Some(1)
+    assert link.resolve_snapshot<u64>(c.workspace().documents).is_none()
+    assert lens.resolve_snapshot<u64>(c.workspace().documents).is_none()
+    let next = c.workspace().documents.get(uri).get()?
+    assert link.set_snapshot_data(next, 7u64) && lens.set_snapshot_data(next, 9u64)
+    assert link.resolve_snapshot<u64>(c.workspace().documents).is_some()
+    assert lens.resolve_snapshot<u64>(c.workspace().documents).is_some()
+    c.replace(uri, "hello")?
+    assert link.resolve_snapshot<u64>(c.workspace().documents).is_none()
+    assert lens.resolve_snapshot<u64>(c.workspace().documents).is_none()
+}
+
+test "assist snapshot keys check exact ranges and require lenses to fit on a single line" {
+    let c = TestClient.new(index_server())?
+    c.open("untitled:test", "test", "🔬\r\nabc")?
+    let docs = c.workspace().documents
+    let doc = docs.get("untitled:test").get()?
+    let lens = CodeLens { range: doc.full_range() }
+    assert !lens.set_snapshot_data(doc, 5u64)
+    for bad in [pos(0, 1), pos(0, 3), pos(2, 0)] {
+        let range = Range { start: pos(0, 0), end: bad }
+        let link = DocumentLink { range }
+        if link.set_snapshot_data(doc, 1u64) {
+            assert link.resolve_snapshot<u64>(docs).is_none()
+        }
+        lens.range = range
+        if lens.set_snapshot_data(doc, 9u64) {
+            assert lens.resolve_snapshot<u64>(docs).is_none()
+        }
+    }
+}
+
+// Stamping the last column of a long non-ASCII line should not scan it
+// again. Both list encoders already validate exact ranges in document order.
+@budget(max_steps: 16000, max_heap_allocs: 32)
+priv fn stamp_last_word(doc: Document, mut link: DocumentLink) -> bool {
+    link.set_snapshot_data(doc, 29u64)
+}
+
+test "assist snapshot keys leave exact column validation to the ordered list pass" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:long"
+    c.open(uri, "test", "🔬".repeat(8192))?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let link = DocumentLink { range: Range { start: pos(0, 16382), end: pos(0, 16384) } }
+    assert stamp_last_word(doc, mut link)
+    let .Some(found) = link.resolve_snapshot<u64>(docs) else { assert false; return }
+    assert found.value == 29 && found.document.slice(link.range) == .Some("🔬")
+}
+
+@tag("native")
+test "link and lens snapshot data borrow large documents without copying their text" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:large"
+    c.open(uri, "test", "key\n${"水".repeat(262144)}")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let range = doc.full_line_range(0).get()?
+    let link = DocumentLink { range }
+    let lens = CodeLens { range }
+    let before = std.perf.heap_bytes()
+    assert link.set_snapshot_data(doc, 7u64) && lens.set_snapshot_data(doc, 8u64)
+    let .Some(found) = link.resolve_snapshot<u64>(docs) else { assert false; return }
+    let .Some(other) = lens.resolve_snapshot<u64>(docs) else { assert false; return }
+    let bytes = std.perf.heap_bytes() - before
+    assert found.value == 7 && other.value == 8 && found.document.text().len() == other.document.text().len()
+    assert bytes < 8192 && link.data_json.len() < 160 && lens.data_json.len() < 160
+}
