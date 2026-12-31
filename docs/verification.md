@@ -78,6 +78,8 @@ covers a skipped case.
 
 The [dynamic provider matrix](../verification/registration_options_tests.blood) toggles editor support for each of 42 provider families. On all 84 inputs it compares the entire initialization capability object, the registration method and the exact option payload or absence of a request. A portable test compares the options of all 42 providers in one batch.
 
+The [document sync matrix](../verification/document_sync_tests.blood) checks 24 static cases and 72 dynamic cases. It checks the three subscription IDs and selectors, verifies that save notifications stay independent, and follows both registration and removal replies. An early or repeated reply must leave the other request alone.
+
 The [registration model](../verification/registration_tests.blood) checks two independent registration IDs through installation, removal, cancellation, late replies and shutdown. Its 17 states and 241 transitions include cases where only one ID remains active. A negative control treats a refusal as an acceptance and must produce a counterexample.
 
 The [document opening model](../verification/open_fields_tests.blood) explores 7 states and 245 transitions. From every state it tries all 24 field orders and 11 other inputs, including a filtered language, duplicate fields, a damaged UTF-16 unit, a second target and a close. It observes both the readable snapshot and which files are eligible for closed-file edits. Accepting a duplicate version must produce a one-step counterexample.

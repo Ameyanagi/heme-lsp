@@ -1,0 +1,176 @@
+namespace conformance
+
+// The expected wire objects below are independent of the framework codecs.
+// An editor can reject either request. Its reply must settle exactly one ID.
+@derive(Copy, Show)
+priv enum SyncScope { Default, Files, Cells }
+
+@derive(Copy, Show)
+priv enum SyncOutcome { Decline, Remove, Retain }
+
+@derive(Copy, Show)
+priv struct SyncScenario {
+    request: bool
+    full: bool
+    saves: bool
+    scope: SyncScope
+    outcome: SyncOutcome
+}
+
+priv fn request_sync(mut state: SyncScenario, _ws: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_document_sync() { return }
+    let options = heme.TextDocumentChangeRegistrationOptions {
+        sync_kind: if state.full { .Full } else { .Incremental }
+        document_selector: match state.scope {
+            .Default => .None,
+            .Files => .Some([heme.DocumentFilter { scheme: .Some("file"), language: .Some("blood") }]),
+            .Cells => .Some([heme.DocumentFilter { notebook: .Some(.Type("lab")), language: .Some("python") }]),
+        }
+    }
+    let _ = try client.register_document_sync("doc", move options)
+}
+
+priv fn sync_reply(mut _state: SyncScenario, _ws: heme.Workspace, reply: heme.ClientResponse, mut client: heme.Client) {
+    if reply.method == "client/registerCapability" && reply.id == 1 {
+        if reply.is_null() { let _ = try client.unregister_document_sync("doc") }
+        else if reply.error.is_some() { client.log_message(.Info, "declined") }
+    } else if reply.method == "client/unregisterCapability" && reply.id == 2 {
+        if reply.is_null() { client.log_message(.Info, "removed") }
+        else if reply.error.is_some() { client.log_message(.Info, "retained") }
+    }
+}
+
+priv fn sync_batch(wire: [u8], t: SyncScenario, remove: bool) needs { std.test.Asserts }
+    fails { std.json.Bad, std.NotFound } {
+    let method = if remove { "client/unregisterCapability" } else { "client/registerCapability" }
+    let list = if remove { "unregisterations" } else { "registrations" }
+    let body = s2c_expect_request(wire, if remove { 2 } else { 1 }, method, true)?
+    let items = s2c_at(body, list).get()?
+    assert body.len() == 1 && items.len() == 3
+    let selector = match t.scope {
+        .Default => "null",
+        .Files => r#"[{"language":"blood","scheme":"file"}]"#,
+        .Cells => r#"[{"notebook":"lab","language":"python"}]"#,
+    }
+    let kind = if t.full { "1" } else { "2" }
+    let ids = ["doc/open", "doc/change", "doc/close"]
+    let methods = ["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"]
+    for i in 0..3 {
+        let entry = s2c_at(items, "$i").get()?
+        assert s2c_str(entry, "method") == .Some(methods[i].clone())
+        assert s2c_str(entry, "id") == .Some(ids[i].clone())
+        if remove { assert entry.len() == 2; continue }
+        assert entry.len() == 3
+        let suffix = if i == 1 { ",\"syncKind\":$kind" } else { "" }
+        let expected = std.json.Value.parse("{\"documentSelector\":$selector$suffix}")?
+        let actual = s2c_at(entry, "registerOptions").get()?
+        std.test.assert_eq("$t", symbol_sorted(actual), symbol_sorted(expected))
+    }
+}
+
+priv fn sync_settlement(mut server: heme.Server<SyncScenario>, t: SyncScenario) needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad, std.NotFound } {
+    assert server.pending_client_requests() == 1
+    assert server.handle(s2c_reply_ok(2, "null"))?.is_empty()
+    assert server.pending_client_requests() == 1
+    let refused = s2c_reply_err(1, -32803, "declined")
+    let accepted = s2c_reply_ok(1, "null")
+    let replies = server.handle(if t.outcome is .Decline { refused } else { accepted })?
+    assert replies.len() == 1
+    assert server.handle(s2c_reply_ok(1, "null"))?.is_empty()
+    if !(t.outcome is .Decline) {
+        sync_batch(replies[0], t, true)?
+        assert server.pending_client_requests() == 1
+        let removal = if t.outcome is .Remove { s2c_reply_ok(2, "null") } else { s2c_reply_err(2, -32803, "busy") }
+        replies = server.handle(removal)?
+        assert replies.len() == 1
+        assert server.handle(s2c_reply_ok(2, "null"))?.is_empty()
+    }
+    let expected = match t.outcome { .Decline => "declined", .Remove => "removed", .Retain => "retained" }
+    let log = s2c_expect_notification(replies[0], "window/logMessage", true)?
+    assert log.len() == 2 && s2c_i64(log, "type") == .Some(3) && s2c_str(log, "message") == .Some(expected)
+}
+
+priv fn check_sync_scenario(mut matrix: heme_verify.Matrix, t: SyncScenario, flag: str, supported: bool)
+    needs { std.test.Asserts } fails { heme.ProtocolError, heme.RegistrationError, std.json.Bad, std.NotFound } {
+    let server = heme.Server.checked(move t,
+        dynamic_document_sync: t.request,
+        initialized: .Some(request_sync), response: .Some(sync_reply),
+        project: heme.ProjectHandlers<SyncScenario> { will_save: .Some({ mut _s, _ctx, _why, mut _c => () }) })?
+    let caps = r#"{"textDocument":{"synchronization":{FLAG"willSave":SAVE}}}"#
+        .replace("FLAG", flag).replace("SAVE", if t.saves { "true" } else { "false" })
+    let init = server.handle(s2c_init_payload(caps))?
+    assert init.len() == 1
+    let reply = s2c_expect_response(init[0], 1)?
+    let sync = s2c_at(reply, "capabilities.textDocumentSync").get()?
+    let dynamic = supported && t.request
+    let _ = matrix.always("only one synchronization mode",
+        s2c_bool(sync, "openClose") == .Some(!dynamic) &&
+        s2c_u64(sync, "change") == .Some(if dynamic { 0u64 } else { 2u64 }))
+    let _ = matrix.always("save negotiation stays independent",
+        if t.saves { s2c_bool(sync, "willSave") == .Some(true) } else { !s2c_has(sync, "willSave") })
+
+    let frames = server.handle(s2c_initialized_payload())?
+    let _ = matrix.always("one request for all three subscriptions",
+        frames.len() == (if dynamic { 1 } else { 0 }))
+    if dynamic {
+        sync_batch(frames[0], t, false)?
+        sync_settlement(mut server, t)?
+        if t.full { matrix.reachable("full text") } else { matrix.reachable("ranged edits") }
+        match t.scope {
+            .Default => matrix.reachable("default selector"),
+            .Files => matrix.reachable("language and scheme"),
+            .Cells => matrix.reachable("notebook cells"),
+        }
+        match t.outcome {
+            .Decline => matrix.reachable("editor refuses registration"),
+            .Retain => matrix.reachable("editor refuses removal"),
+            .Remove => matrix.reachable("editor accepts both"),
+        }
+    } else {
+        if supported && !t.request { matrix.reachable("editor permission alone stays static") }
+        if !supported && t.request { matrix.reachable("static fallback") }
+    }
+    let _ = matrix.always("no stranded calls", server.pending_client_requests() == 0)
+    matrix.case_checked()
+}
+
+priv fn document_sync_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.RegistrationError, std.json.Bad, std.NotFound } {
+    let matrix = heme_verify.Matrix.new()
+    for name in ["only one synchronization mode", "save negotiation stays independent",
+        "one request for all three subscriptions", "no stranded calls"] { matrix.expect_each(name) }
+    for name in ["full text", "ranged edits", "default selector", "language and scheme", "notebook cells",
+        "editor refuses registration", "editor refuses removal", "editor accepts both",
+        "editor permission alone stays static", "static fallback"] { matrix.expect(.Reachable, name) }
+    let flags = [
+        ("", false),
+        (r#""dynamicRegistration":false,"#, false),
+        (r#""dynamicRegistration":null,"#, false),
+        (r#""dynamicRegistration":1,"#, false),
+        (r#""dynamicRegistration":true,"dynamic\u0052egistration":true,"#, false),
+        (r#""dynamicRegistration":true,"#, true),
+        (r#""dynamic\u0052egistration":true,"#, true),
+    ]
+    for (flag, supported) in flags { for request in [false, true] { for saves in [false, true] {
+        // Only vary a selector, kind or reply when the editor can observe it.
+        if !request || !supported {
+            let t = SyncScenario { request, saves, full: false, scope: .Default, outcome: .Remove }
+            check_sync_scenario(mut matrix, t, flag, supported)?
+            continue
+        }
+        for full in [false, true] { for scope in [SyncScope.Default, .Files, .Cells] {
+            for outcome in [SyncOutcome.Decline, .Remove, .Retain] {
+                let t = SyncScenario { request, full, saves, scope, outcome }
+                check_sync_scenario(mut matrix, t, flag, supported)?
+            }
+        } }
+    } } }
+    matrix.finish("Document sync negotiation and subscription replies", 96)
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "dynamic document synchronization negotiates one batch and correlates both replies" {
+    let _ = document_sync_matrix()?
+}
