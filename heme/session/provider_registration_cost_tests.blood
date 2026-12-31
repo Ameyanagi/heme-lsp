@@ -1,0 +1,119 @@
+namespace heme
+
+priv fn hover_registration_client() -> Client {
+    let client = Client { phase: .Ready }
+    let _ = client.dynamic.insert("textDocument/hover")
+    client.providers.insert("textDocument/hover", ProviderOffer {
+        provider: .Hover, options: r#"{"workDoneProgress":true}"#
+    })
+    client
+}
+
+// Charge one owned selector per registration, then abandon the request
+// before acknowledgement so the next iteration can reuse the same ID.
+priv fn measure_provider_registration(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let client = hover_registration_client()
+    let selector: Option<Vec<DocumentFilter>> = if count == 0 { .None } else { language_filters(count).document_selector }
+    let bytes = 0u64
+    while b.step() {
+        let .Ok(id) = try client.register_provider("hover", .Hover, move selector.clone()) else { return 0 }
+        bytes += client.queued_bytes
+        forget_call(mut client, id)
+        client.next_id = 1
+        client.messages.clear()
+        client.queued_bytes = 0
+    }
+    bytes
+}
+
+pub fn bench_provider_subscription_default(mut b: std.perf.Bencher) -> u64 { measure_provider_registration(mut b, 0) }
+pub fn bench_provider_subscription_one(mut b: std.perf.Bencher) -> u64 { measure_provider_registration(mut b, 1) }
+pub fn bench_provider_subscription_batch(mut b: std.perf.Bencher) -> u64 { measure_provider_registration(mut b, 32) }
+pub fn bench_provider_subscription_many(mut b: std.perf.Bencher) -> u64 { measure_provider_registration(mut b, 256) }
+
+@tag("native")
+test "a typed provider checks queue space before copying selector bytes or reserving its ID" {
+    let client = hover_registration_client()
+    let id = client.register_provider("mode", .Hover, move language_filters(256).document_selector)?
+    let size = client.queued_bytes
+    assert size > 9_000 && client.messages.len() == 1
+    forget_call(mut client, id)
+    client.messages.clear()
+    client.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+    let denied = language_filters(256).document_selector
+    let before = std.perf.heap_bytes()
+    let refused = try client.register_provider("mode", .Hover, move denied)
+    let waste = std.perf.heap_bytes() - before
+    assert refused is .Err(.QueueFull) && client.next_id == 2 && client.pending_count() == 0
+    assert client.messages.is_empty() && client.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+    assert !client.registrations.contains("mode") && waste < 4096
+
+    client.queued_bytes -= 1
+    let admitted = language_filters(256).document_selector
+    let start = std.perf.heap_bytes()
+    let sent = client.register_provider("mode", .Hover, move admitted)?
+    let used = std.perf.heap_bytes() - start
+    assert sent == 2 && client.messages.len() == 1 && client.queued_bytes == MAX_MESSAGE_BYTES
+    assert client.registrations.contains("mode") && !client.registration_active("mode")
+    assert size <= used && used < size + 4096
+    let root = std.json.Cursor.new(client.messages[0])
+    let item = root.field("params")?.field("registrations")?.index(0)?
+    assert item.field("method")?.as_str()? == "textDocument/hover"
+    let options = item.field("registerOptions")?
+    assert options.field("workDoneProgress")?.as_bool()?
+    assert options.field("documentSelector")?.index(255)?.field("language")?.as_str()? == "language-255"
+    forget_call(mut client, sent)
+    assert !client.registrations.contains("mode")
+}
+
+test "typed provider validation matches generic subscription errors and leaves IDs reusable" {
+    let relative = DocumentFilter {
+        pattern: .Some(GlobPattern.relative_uri("file:///root", "**/*.blood"))
+    }
+    for supported in [false, true] {
+        let typed = hover_registration_client()
+        typed.support.text_filter_relative_pattern = supported
+        let generic = hover_registration_client()
+        generic.support.text_filter_relative_pattern = supported
+        for invalid in [
+            DocumentFilter {},
+            DocumentFilter { language: .Some(" blood") },
+            DocumentFilter { scheme: .Some("1bad") },
+            DocumentFilter { notebook: .Some(.Type("lab")), scheme: .Some("file") },
+            DocumentFilter { notebook: .Some(.Document(NotebookDocumentFilter {})) }
+        ] {
+            // Keep validating after a relative filter even if the editor
+            // doesn't support it. Invalid parameters take precedence.
+            let filters: Vec<DocumentFilter> = [relative.clone(), invalid.clone()]
+            let typed_result = try typed.register_provider("hover", .Hover, move .Some(filters.clone()))
+            let batch_result = try generic.register_capability(move [hover_registration(move filters)])
+            assert typed_result is .Err(.InvalidParams) && batch_result is .Err(.InvalidParams)
+        }
+        assert (try typed.register_provider("", .Hover)) is .Err(.InvalidParams)
+        assert typed.pending_count() == 0 && typed.registrations.is_empty() && typed.messages.is_empty()
+        let one = try typed.register_provider("hover", .Hover, move .Some([relative.clone()]))
+        let batch = try generic.register_capability(move [hover_registration(move [relative.clone()])])
+        if supported {
+            assert one is .Ok(1) && batch is .Ok(1)
+            assert typed.messages[0].view_of() == generic.messages[0].view_of()
+            assert (try typed.register_provider("hover", .Hover)) is .Err(.InvalidParams)
+        } else {
+            assert one is .Err(.Unsupported) && batch is .Err(.Unsupported)
+            assert typed.register_provider("hover", .Hover)? == 1
+        }
+    }
+}
+
+@tag("native")
+test "oversized typed provider selectors fail before allocating a temporary options object" {
+    let client = hover_registration_client()
+    let large = "x".repeat(MAX_MESSAGE_BYTES + 1)
+    let scope: Vec<DocumentFilter> = [DocumentFilter { language: .Some(large.clone()) }]
+    let before = std.perf.heap_bytes()
+    let bad_id = try client.register_provider(large, .Hover)
+    let bad_scope = try client.register_provider("mode", .Hover, move .Some(move scope))
+    let waste = std.perf.heap_bytes() - before
+    assert bad_id is .Err(.TooLarge) && bad_scope is .Err(.TooLarge) && waste < 4096
+    assert client.messages.is_empty() && client.registrations.is_empty() && client.pending_count() == 0
+    assert client.register_provider("mode", .Hover)? == 1
+}
