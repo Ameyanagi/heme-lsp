@@ -1,0 +1,200 @@
+namespace heme
+
+@derive(Copy)
+priv struct ColorIndex {
+    no_key: bool = false
+    no_build: bool = false
+    offered: bool = false
+}
+
+priv fn color_items(doc: Document, version: i32) -> Answer<Vec<ColorInformation>> {
+    if doc.version() != version { return Answer.content_modified("Wrong color snapshot") }
+    if doc.text().is_empty() { return .Empty }
+    let range = doc.full_line_range(0) ?? doc.full_range()
+    let color = Color { red: 0.25, green: 0.0, blue: 1.0, alpha: 0.75 }
+    if doc.text() == "invalid" { color.green = 2.0 }
+    .Value([ColorInformation { range, color }])
+}
+
+priv fn color_options(doc: Document, version: i32, span: Range, color: Color) -> Answer<Vec<ColorPresentation>> {
+    if doc.version() != version { return Answer.content_modified("Wrong presentation snapshot") }
+    if doc.text().is_empty() || color.red != 0.25 || color.green != 0.0 || color.blue != 1.0 || color.alpha != 0.75 {
+        return .Empty
+    }
+    let edit = TextEdit { range: span, new_text: "v$version" }
+    if doc.text() == "invalid" { edit.range.end = pos(97, 0) }
+    .Value([ColorPresentation { label: "Version $version", text_edit: .Some(move edit) }])
+}
+
+priv fn read_color_options(ctx: ReadContext, version: i32, span: Range, color: Color) -> Answer<Vec<ColorPresentation>> {
+    let .Some(at) = read_point(ctx) else { return .Empty }
+    if at.position != span.start || ctx.document.offset_at(span.start) != .Some(at.offset) { return .Empty }
+    color_options(ctx.document, version, span, color)
+}
+
+priv fn color_table() -> Reads {
+    Reads {
+        document_colors: .Some({ ctx => color_items(ctx.document, ctx.document.version()) })
+        color_presentations: .Some({ ctx, span, value =>
+            read_color_options(ctx, ctx.document.version(), span, value)
+        })
+    }
+}
+
+priv fn only_discovery() -> Reads { Reads { document_colors: color_table().document_colors } }
+priv fn only_presentations() -> Reads { Reads { color_presentations: color_table().color_presentations } }
+
+priv fn serial_colors() -> Handlers<ColorIndex> {
+    Handlers<ColorIndex> { assists: .{
+        document_colors: .Some({ mut _s, ctx, mut _c => color_items(ctx.document, ctx.document.version()) })
+        color_presentations: .Some({ mut _s, ctx, range, color, mut _c =>
+            color_options(ctx.document, ctx.document.version(), range, color)
+        })
+    } }
+}
+
+impl ReadSnapshot<i32> for ColorIndex {
+    fn snapshot_key(s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        if s.no_key { .None } else { .Some(SnapshotKey.for_document(doc, 4)) }
+    }
+    fn build_snapshot(s: Self, doc: Document, _w: Workspace) -> Option<i32> {
+        if s.no_build { .None } else { .Some(doc.version()) }
+    }
+    fn reads() -> SnapshotReads<i32> {
+        SnapshotReads {
+            document_colors: .Some({ version, ctx => color_items(ctx.document, version) })
+            color_presentations: .Some({ version, ctx, span, color => read_color_options(ctx, version, span, color) })
+        }
+    }
+}
+
+priv fn color_workers(indexed: bool) -> Server<ColorIndex> fails { RegistrationError } {
+    if indexed { Server.checked_with_snapshot(move ColorIndex {})? }
+    else { Server.checked_with_reads(move ColorIndex {}, color_table)? }
+}
+
+test "color workers round trip components and normalize the presentation range in every encoding" {
+    let uri = "untitled:a"
+    for indexed in [true, false] {
+        for encoding in [Encoding.Utf8, .Utf16, .Utf32] {
+            let c = TestClient.with_options(color_workers(indexed)?, move TestOptions { encoding })?
+            assert c.capabilities().document_colors == .Some(true)
+            let range = assist_span(encoding)
+            assert c.document_colors(uri)?.is_empty()
+            assert c.color_presentations(uri, range, Color.rgb(0.0, 0.0, 0.0))?.is_empty()
+            c.open(uri, "sample", "a🔬水\r\nx")?
+            let items = c.document_colors(uri)?
+            assert items.len() == 1 && items[0].range == Range { start: pos(0, 0), end: range.end }
+            let input = Range { start: range.start, end: pos(0, 2147483647) }
+            let options = c.color_presentations(uri, input, items[0].color)?
+            assert options.len() == 1 && options[0].label == "Version 1"
+            assert options[0].text_edit is .Some(edit) && edit.range == range && edit.new_text == "v1"
+            c.close(uri)?
+            c.open(uri, "sample", "")?
+            assert c.document_colors(uri)?.is_empty()
+            assert c.color_presentations(uri, range, items[0].color)?.is_empty()
+            c.shutdown()?
+        }
+    }
+}
+
+test "color reads use arrays when the index key or snapshot is absent" {
+    for no_key in [true, false] {
+        let s = Server.checked_with_snapshot(move ColorIndex { no_key, no_build: !no_key })?
+        let c = TestClient.new(move s)?
+        let uri = "untitled:a"
+        c.open(uri, "sample", "a🔬水")?
+        assert c.document_colors(uri)?.is_empty()
+        let color = Color { red: 0.25, green: 0.0, blue: 1.0, alpha: 0.75 }
+        assert c.color_presentations(uri, assist_span(.Utf16), color)?.is_empty()
+        c.shutdown()?
+    }
+}
+
+test "color workers reject invalid provider outputs malformed or stale requests and ignore notifications" {
+    for indexed in [true, false] {
+        let s = color_workers(indexed)?
+        let _ = s.handle(INIT)?
+        let _ = s.handle(READY)?
+        let _ = s.handle(assist_open())?
+        for method in ["textDocument/documentColor", "textDocument/colorPresentation"] {
+            let valid = assist_wire(method, assist_params(method))
+            assert s.handle(valid.replace(r#""id":"assist/🔬","#, ""))?.is_empty()
+            for input in ["{}", assist_params(method).replace("file:///a", " ")] {
+                let req = assist_wire(method, input)
+                assert assist_reply(s.handle(req)?)?.field("error")?.field("code")?.as_i64()? == -32602
+                assert s.handle(req.replace(r#""id":"assist/🔬","#, ""))?.is_empty()
+            }
+        }
+        for input in [ASSIST_COLOR.replace("0.25", "1.05"), ASSIST_COLOR.replace(":3}", ":2}"),
+            ASSIST_COLOR.replace(":4}", ":2}"), ASSIST_COLOR.replace(r#""line":0,"character":4"#, r#""line":2,"character":0"#)] {
+            let response = s.handle(assist_wire("textDocument/colorPresentation", input))?
+            assert assist_reply(response)?.field("error")?.field("code")?.as_i64()? == -32602
+        }
+        let _ = s.handle(BAD_CHANGE)?
+        for method in ["textDocument/documentColor", "textDocument/colorPresentation"] {
+            let response = s.handle(assist_wire(method, assist_params(method)))?
+            assert assist_reply(response)?.field("error")?.field("code")?.as_i64()? == CONTENT_MODIFIED.to_i64()
+        }
+        let broken = TestClient.new(color_workers(indexed)?)?
+        broken.open("file:///a", "sample", "invalid")?
+        for method in ["textDocument/documentColor", "textDocument/colorPresentation"] {
+            let response = broken.server.handle(assist_wire(method, assist_params(method)))?
+            assert assist_reply(response)?.field("error")?.field("code")?.as_i64()? == -32603
+        }
+        broken.shutdown()?
+    }
+}
+
+test "a color capability can split discovery and presentation between service and workers" {
+    for discovery in [true, false] {
+        let reads: fn() -> Reads = if discovery { only_discovery } else { only_presentations }
+        let h = serial_colors()
+        if discovery { h.assists.document_colors = .None } else { h.assists.color_presentations = .None }
+        h.partial_batch_size = 2
+        let server = Server.checked_with_reads(move ColorIndex {}, reads, move h)?
+        let c = TestClient.new(move server)?
+        assert c.capabilities().document_colors == .Some(true)
+        let uri = "untitled:a"
+        c.open(uri, "sample", "a🔬水")?
+        let item = c.document_colors(uri)?[0]
+        let choices = c.color_presentations(uri, item.range, item.color)?
+        assert choices[0].label == "Version 1"
+        c.shutdown()?
+    }
+}
+
+test "color registration prevents duplicate missing and progress dependent workers" {
+    for discovery in [true, false] {
+        let reads: fn() -> Reads = if discovery { only_discovery } else { only_presentations }
+        let missing = if discovery { "assists.color_presentations" } else { "assists.document_colors" }
+        let field = if discovery { "reads.document_colors" } else { "reads.color_presentations" }
+        let method = if discovery { "textDocument/documentColor" } else { "textDocument/colorPresentation" }
+        let h = Handlers<ColorIndex> {}
+        assert (try h.validate_with_reads(reads())) is .Err(e) && e.field == missing
+        let s = Server.new(move ColorIndex {}, move h)
+        s.register_reads(reads)?
+        let hello = s.handle(INIT)?
+        assert std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.get_field("colorProvider")?.is_none()
+        let _ = s.handle(READY)?
+        let _ = s.handle(assist_open())?
+        for name in ["textDocument/documentColor", "textDocument/colorPresentation"] {
+            let answer = s.handle(assist_wire(name, assist_params(name)))?
+            assert assist_reply(answer)?.field("error")?.field("code")?.as_i64()? == -32601
+        }
+        let duplicate = serial_colors()
+        assert (try duplicate.validate_with_reads(reads())) is .Err(e) && e.field == field
+        let second = Server.new(move ColorIndex {}, move duplicate)
+        assert (try second.register_reads(reads)) is .Err(.Duplicate(other)) && other == method
+        let mixed = serial_colors()
+        if discovery { mixed.assists.document_colors = .None } else { mixed.assists.color_presentations = .None }
+        mixed.work_done_progress = [.DocumentColors]
+        assert (try mixed.validate_with_reads(reads())) is .Err(e) &&
+            e.field == "work_done_progress[0]" && e.message.contains(field)
+        mixed.work_done_progress.clear()
+        mixed.dynamic_providers = [.DocumentColors]
+        mixed.validate_with_reads(reads())?
+    }
+    let h = Handlers<ColorIndex> { partial_batch_size: 2 }
+    assert (try h.validate_with_reads(color_table())) is .Err(e) && e.field == "partial_batch_size"
+}

@@ -1,0 +1,123 @@
+namespace heme
+
+priv fn color_job(id: str, presentation: bool) -> str {
+    let method = if presentation { "textDocument/colorPresentation" } else { "textDocument/documentColor" }
+    assist_wire(method, assist_params(method))
+        .replace("file:///a", "untitled:a")
+        .replace("assist/🔬", id)
+        .replace(r#""character":4"#, r#""character":999"#)
+}
+
+@tag("native")
+test "queued color workers agree with the service on the original and edited line ends" {
+    let open = open_msg("untitled:a", "a🔬水")
+    let edit = change_body(2, "a🔬水b")
+    let before = [color_job("000/水", false), color_job("000/🔬", true)]
+    let after = color_job("last", true)
+    let serial = Server.checked(move ColorIndex {}, serial_colors())?
+    let plain = color_workers(false)?
+    let indexed = color_workers(true)?
+    start_script(mut serial, open)?
+    start_script(mut plain, open)?
+    start_script(mut indexed, open)?
+    let want = read_script(mut serial, before, edit, after)?
+    assert want[0].contains("000/水") && want[0].contains(r#""alpha":0.75"#)
+    assert want[1].contains("000/🔬") && want[1].contains("Version 1") && want[1].contains(r#""character":4"#)
+    assert want[2].contains("Version 2") && want[2].contains(r#""character":5"#)
+    assert worker_script(mut plain, color_table(), before, edit, after)? == want
+    assert indexed_script(mut indexed, ReadSnapshot.reads<ColorIndex>(), before, edit, after)? == want
+}
+
+@tag("native")
+test "missing color indexes after a hook or a failed build release the read and answer with an array" {
+    for hook in [true, false] {
+        let s = Server.checked_with_snapshot(move ColorIndex { no_build: !hook })?
+        start_script(mut s, open_msg("untitled:a", "a🔬水"))?
+        if hook {
+            s.handlers.requests.before = .Some({ mut state, _workspace, _info => {
+                state.no_key = true
+                .Ok(())
+            } })
+        }
+        let rig = new_snap_rig<i32>(ReadLimits {})
+        defer close_snap_rig(move rig)
+        for presentation in [false, true] {
+            s.service.no_key = false
+            assert accepted(rig.x.execution, color_job("held", presentation))
+            assert settle_snap_service(mut rig, mut s)? == 1 && !begin_snap(mut rig)
+            assert s.service.no_key == hook
+            let replies = bodies(rig.x.execution)
+            assert replies.len() == 1 && replies[0].contains(r#""id":"held""#) && replies[0].contains(r#""result":[]"#)
+            assert rig.x.snapshot_load().active == 0 && rig.x.execution.read_load().snapshots == 0
+        }
+    }
+}
+
+@tag("native")
+test "dynamic color workers activate and deactivate both requests together" {
+    let caps = r#"{"textDocument":{"colorProvider":{"dynamicRegistration":true}}}"#
+    let h = Handlers<ColorIndex> { dynamic_providers: [.DocumentColors] }
+    let s = Server.checked_with_reads(move ColorIndex {}, color_table, move h)?
+    let hello = s.handle(START.replace("{}", caps))?
+    assert std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?.get_field("colorProvider")?.is_none()
+    let _ = s.handle(READY)?
+    let _ = s.handle(open_msg("untitled:a", "a🔬水"))?
+    assert s.client.register_provider("colors", .DocumentColors)? == 1
+    let reg = drain_client(mut s.client)?
+    let entry = std.json.Cursor.new(reg[0]).field("params")?.field("registrations")?.index(0)?
+    assert entry.field("method")?.as_str()? == "textDocument/documentColor"
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    let discover = color_job("d", false)
+    let present = color_job("p", true)
+    for step in 0..3 {
+        if step == 1 { assert accepted(rig.x, ALLOW_FIRST) }
+        if step == 2 {
+            assert s.client.unregister_provider("colors")? == 2
+            let _ = drain_client(mut s.client)?
+            assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+        }
+        assert accepted(rig.x, discover) && accepted(rig.x, present)
+        assert settle_service(mut rig, mut s)? == (if step == 0 { 2 } else { 3 })
+        if step == 1 {
+            for _ in 0..2 {
+                assert begin(mut rig)
+                finish(mut rig, 0, 0, color_table())
+            }
+            let answers = bodies(rig.x)
+            assert answers.len() == 2 && answers[0].contains(r#""color":{"#) && answers[1].contains("Version 1")
+        } else {
+            assert !begin(mut rig)
+            let answers = bodies(rig.x)
+            assert answers.len() == 2 && answers[0].contains("-32601") && answers[1].contains("-32601")
+        }
+    }
+}
+
+@tag("native")
+test "analysis offers both color methods and leaves a different document for normal routing" {
+    let caps = r#"{"textDocument":{"colorProvider":{"dynamicRegistration":true}}}"#
+    let h = Handlers<ColorIndex> { dynamic_providers: [.DocumentColors] }
+    h.analyze = .Some({ mut service, ctx, mut _client => service.offered = ctx.offer_reads() })
+    let s = Server.checked_with_reads(move ColorIndex {}, color_table, move h)?
+    let _ = s.handle(START.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    assert s.client.register_provider("colors", .DocumentColors)? == 1
+    let _ = drain_client(mut s.client)?
+    let _ = s.handle(ALLOW_FIRST)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", "a🔬水"))
+    assert accepted(rig.x, color_job("one", false)) && accepted(rig.x, color_job("two", true))
+    assert accepted(rig.x, color_job("other", true).replace("untitled:a", "untitled:b"))
+    assert settle_service(mut rig, mut s)? == 2 && s.service.offered
+    assert rig.x.read_load().waiting == 2
+    let first = bodies(rig.x)
+    assert first.len() == 1 && first[0].contains("other") && first[0].contains(r#""result":[]"#)
+    for _ in 0..2 {
+        assert begin(mut rig)
+        finish(mut rig, 0, 0, color_table())
+    }
+    let replies = bodies(rig.x)
+    assert replies.len() == 2 && replies[0].contains(r#""alpha":0.75"#) && replies[1].contains("Version 1")
+}

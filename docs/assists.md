@@ -166,7 +166,9 @@ Heme reads these preferences once at initialization. A repeated `signatureInform
 
 ## Offer colors and replacements
 
-Both color methods support [partial results](partial-results.md). Pass a vector of colors or presentations to `client.stream` during the search, or set `Handlers.partial_batch_size` to split a long answer automatically.
+Register `document_colors` and `color_presentations` independently in `Handlers.assists`, [`Reads`](parallel.md#choosing-a-provider) or [`SnapshotReads<I>`](indexed-reads.md). A worker sees an immutable document. Its presentation callback receives the normalized range and the chosen color, and `ctx.caret(range.start)` reuses the checked position. A missing document or index produces `[]` for either method.
+
+Service handlers can send [partial results](partial-results.md). Pass a vector of colors or presentations to `client.stream` during the search, or set `Handlers.partial_batch_size` to split a long answer automatically. A worker returns the list in one reply.
 
 Register both color handlers. They share the LSP `colorProvider` capability. Use `Color.rgb(r, g, b)` for opaque normalized components, `Color.rgba8(r, g, b, a)` for byte channels, or a `Color` record with all four components in `[0, 1]`. The color passed to the presentation provider may be a new value chosen by the user.
 

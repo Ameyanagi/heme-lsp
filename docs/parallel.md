@@ -163,8 +163,12 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `inlay_hint` | `textDocument/inlayHint` | `Range` | `Answer<Vec<InlayHint>>` |
 | `document_links` | `textDocument/documentLink` | *(none)* | `Answer<Vec<DocumentLink>>` |
 | `code_lenses` | `textDocument/codeLens` | *(none)* | `Answer<Vec<CodeLens>>` |
+| `document_colors` | `textDocument/documentColor` | *(none)* | `Answer<Vec<ColorInformation>>` |
+| `color_presentations` | `textDocument/colorPresentation` | `Range`, `Color` | `Answer<Vec<ColorPresentation>>` |
 
 A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
+
+[Color discovery and presentation](assists.md#offer-colors-and-replacements) share one capability. Register both methods. For example, scan a large document on a worker and keep a presentation callback that depends on session settings in `Handlers.assists`.
 
 [Link and lens discovery](assists.md#discover-links-and-lenses-on-workers) can run on workers while resolvers stay in `Handlers.assists`. Use `ctx.support.document_link_tooltips` to skip computing a tooltip the editor would discard. Attach a revision-specific key with `item.set_snapshot_data(ctx.document, key)` when resolution depends on the exact source text.
 

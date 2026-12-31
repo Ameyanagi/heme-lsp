@@ -143,7 +143,8 @@ The service updates the index on **every** accepted text change. Heme calls
 `snapshot_key` on the service thread. It may call it again after a request
 hook or while waiting for space, so keep it cheap and free of side effects.
 `build_snapshot` creates a shared copy on a cache miss. Check `workspace.is_cancelled()` between expensive steps and return `.None` if asked to stop. Returning
-`.None` from either method answers `null`. The worker only borrows the
+`.None` from either method gives the editor an empty array for [color requests](assists.md#offer-colors-and-replacements)
+and `null` for the other reads. The worker only borrows the
 index and the document. Poll `ctx.is_cancelled()` during long operations.
 
 The same server works in [TestClient](test-client.md) and on the Blood VM.
