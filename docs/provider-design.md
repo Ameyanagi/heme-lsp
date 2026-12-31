@@ -122,3 +122,5 @@ test "a hover covers only the article number" {
 `Context` and `ReadContext` reuse the position already checked during dispatch. `doc.caret(point)` also works on a standalone snapshot. `caret.position()` gives the clamped editor position and `caret.offset()` gives the byte offset from the start of the file.
 
 For a selection across lines, `doc.slice(range)` preserves the original line breaks. `doc.byte_range(range)` returns `(start, end)` with an exclusive end. Both follow `doc.replace` for editor input. Long columns clamp to the line end and `(doc.line_count(), 0)` means EOF. Reversed ranges, invalid lines and split scalars give `None`. Keep a copy with `.to_owned()` only if you need the text after the callback returns.
+
+When a custom request takes a selection, `doc.normalize_selection(range)` gives you the same editor coordinates a formatting or code action provider receives. The selection must start on an existing line. Its end can be `(doc.line_count(), 0)`, which Heme converts to `doc.end_position()`. For example, selecting the last line of `"ab\nxyz"` from `(1, 0)` to `(2, 0)` gives the range from `(1, 0)` to `(1, 3)`.
