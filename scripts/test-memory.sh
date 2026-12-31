@@ -8,14 +8,18 @@ if (( $# > 1 )) || [[ ! $suite =~ ^(all|asan|underflow)$ ]]; then
     exit 2
 fi
 export BLOOD_NO_VERDICT_CACHE=1
-# The combined report replays every model in one test. Memory instrumentation
-# can take several minutes here. Keep normal and per-model limits intact.
+# The combined report replays every model in one instrumented test.
 report_timeout='conformance.report successful graph replays and named transition coverage=900'
 if [[ $suite != underflow ]]; then
     blood test --frozen --asan --timeout="$report_timeout"
 fi
 if [[ $suite != asan ]]; then
-    blood test --frozen --guard=underflow --timeout="$report_timeout"
+    # Guard pages make allocation-heavy replays much slower on hosted runners.
+    # Both streaming tests exercise search_coverage with different batch limits.
+    blood test --frozen --guard=underflow --slowest 10 --timeout="$report_timeout" \
+        --timeout='conformance.folds stream in batches under one limit, and each request starts clean=240' \
+        --timeout='conformance.references stream while a search runs, and each request starts clean=240' \
+        --timeout='heme.parallel indexed navigation preserves dynamic gating, linkSupport, includeDeclaration and revisions=120'
 fi
 if [[ $suite == underflow ]]; then
     exit 0

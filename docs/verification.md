@@ -443,7 +443,7 @@ scripts/package.sh
 
 Set `NVIM_BIN` and `VSCODE_BIN` to executable paths if the editor binaries are outside PATH. The CI installer checks the pinned Linux editor archives before extraction. Run `scripts/test-memory.sh asan` for AddressSanitizer on the tests and native stdio programs. Run `scripts/test-memory.sh underflow` for guard pages on the in-process tests. Omitting the argument runs both checks.
 
-Both memory checks allow up to 15 minutes for the combined graph report. It replays all models in a single test under instrumentation. Individual models and ordinary runs keep their default time limits.
+Both memory checks allow up to 15 minutes for the combined graph report, which replays all models in a single test. Guard pages make frequent allocations particularly expensive. The underflow run allows four minutes each for the [fold and reference streams](../verification/partial_stream_tests.blood) and two minutes for [parallel indexed navigation](../heme/execution/navigation_model_tests.blood). It prints the ten slowest tests. These three overrides apply only to the underflow run.
 
 Packaging uses the committed HEAD, writes a reproducible gzip archive and a SHA-256 checksum in `dist/`, then exercises the archive as a downstream package. Commit changes before testing the archive. A push of an existing stable `vX.Y.Z` tag matching the library manifest enables the release job after every gate succeeds. Only that job gets repository write permission. It verifies the downloaded checksum and attaches the tested files to a GitHub release. A main-branch push or manual run never publishes a release.
 
