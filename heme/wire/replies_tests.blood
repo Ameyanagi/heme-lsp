@@ -40,3 +40,68 @@ test "empty replies keep their negotiated kind and append a single escaped ID" {
         assert reference.view_of() == out.view_of()
     }
 }
+
+@tag("native")
+test "large replies allow for UUIDs and fully escaped string ids before allocating a payload" {
+    let text = "0123456789abcdef".repeat(8192)
+    let size = text.len() + 2
+    for key in ["550e8400-e29b-41d4-a716-446655440000", "\n\"\u{0}水".repeat(60)] {
+        let id = jsonrpc.Id.Str(key.clone())
+        let expected = std.bytes.Bytes.new()
+        jsonrpc.encode_result_into(id, text, mut expected)
+        for hint in [0u64, 128, size, MAX_SAMPLED_BYTES + 1] {
+            let out = std.bytes.Bytes.new()
+            let before = std.perf.heap_allocs()
+            sized_result(id, text, hint, mut out)
+            let used = std.perf.heap_allocs() - before
+            assert out.view_of() == expected.view_of()
+            assert used == if hint == 128 { 2 } else { 1 }
+            assert out.cap() <= out.len() + 128
+        }
+        let direct = std.bytes.Bytes.new()
+        let before = std.perf.heap_allocs()
+        result_with(id, size, mut direct) { mut dst => std.json.push_str(mut dst, text) }
+        assert std.perf.heap_allocs() - before == 1 && direct.view_of() == expected.view_of()
+    }
+}
+
+@tag("native")
+test "a refused size estimate releases its large reservation even with an existing prefix" {
+    let value = "x".repeat(MAX_MESSAGE_BYTES)
+    for prefix in ["", "previous"] {
+        let out = std.bytes.Bytes.new()
+        out.push_str(prefix)
+        sized_result(.Int(7), value, MAX_SAMPLED_BYTES, mut out)
+        assert out.len() < 256 && out.cap() < 4096
+        assert out.to_str()?.starts_with(prefix)
+        let reply = std.json.Cursor.new(out.view_of()[prefix.len()..])
+        assert reply.field("id")?.as_i64()? == 7 && reply.field("error")?.field("code")?.as_i64()? == -32603
+    }
+}
+
+@tag("native")
+test "invalid raw JSON is rejected before allocating a result frame" {
+    let value = r#"["x","#.repeat(65536)
+    let out = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    raw_result(.Int(3), value, "Invalid result", mut out)
+    let allocated = std.perf.heap_bytes() - before
+    assert out.len() < 256 && out.cap() < 4096 && allocated < 4096
+    assert std.json.Cursor.new(out).field("error")?.field("code")?.as_i64()? == -32603
+}
+
+test "raw replies allow exactly the available nesting depth and require one strict value" {
+    let levels = std.json.MAX_DEPTH - 1
+    let full = "${"[".repeat(levels)}${"]".repeat(levels)}"
+    let out = std.bytes.Bytes.new()
+    raw_result(.Int(4), full, "Invalid", mut out)
+    let reply = std.json.Cursor.new(out)
+    assert reply.field("result")?.raw()?.to_str()? == full
+    for bad in ["", " ", "[$full]", "[$full] false", "true null", r#"{"a":"\ud800"}"#] {
+        let failure = std.bytes.Bytes.new()
+        raw_result(.Int(4), bad, "Invalid", mut failure)
+        let root = std.json.Cursor.new(failure)
+        assert root.field("id")?.as_i64()? == 4 && root.get_field("result")?.is_none()
+        assert root.field("error")?.field("code")?.as_i64()? == -32603
+    }
+}

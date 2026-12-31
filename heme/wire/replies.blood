@@ -83,16 +83,25 @@ priv fn raw_result(id: jsonrpc.Id, json: str, invalid: str, mut out: std.bytes.B
         reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
         return
     }
-    let start = out.len()
-    out.reserve(size)
-    if (try jsonrpc.encode_result_raw_into(id, json, mut out)).is_err() {
-        out.truncate(start)
+    if json.is_empty() || !valid_data(json, 1) {
         reject(id, jsonrpc.ERR_INTERNAL_ERROR, invalid, mut out)
+        return
     }
+    out.reserve(size)
+    out.push_str(RESULT_PREFIX)
+    out.push_str(json)
+    result_end(id, mut out)
 }
 
-priv fn result_start(estimate: u64, mut out: std.bytes.Bytes) {
-    out.reserve(64 + estimate)
+// An integer, null or three fully escaped bytes fit in 32 bytes with the
+// closing fields. Larger string IDs can otherwise double a full buffer.
+priv fn result_tail(id: jsonrpc.Id) -> u64 {
+    if id is .Str(text) && text.len() > 3 { return RESULT_ID.len() + json_size(id) + 1 }
+    32
+}
+
+priv fn result_start(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes) {
+    out.reserve(RESULT_PREFIX.len() + estimate + result_tail(id))
     out.push_str(RESULT_PREFIX)
 }
 
@@ -113,13 +122,14 @@ priv fn empty_result(id: jsonrpc.Id, value: EmptyResult, mut out: std.bytes.Byte
         oversized_error(id, "Result exceeds maximum message size", mut out)
         return
     }
+    if id is .Str(text) && text.len() > 3 { out.reserve(literal.len() + reply_frame_size(id, RESULT_PREFIX)) }
     out.push_str(RESULT_PREFIX)
     out.push_str(literal)
     result_end(id, mut out)
 }
 
 priv fn result_with(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, write: |mut std.bytes.Bytes|) {
-    result_start(estimate, mut out)
+    result_start(id, estimate, mut out)
     write(mut out)
     result_end(id, mut out)
 }
@@ -138,6 +148,14 @@ priv fn put_result(room: u64, mut out: std.bytes.Bytes, put: |mut [u8], mut u64|
     used
 }
 
+// After a short write only the caller's prefix and possibly the JSON-RPC
+// opening are live. Use the measured size instead of doubling the old block.
+priv fn resize_reply_buffer(mut out: std.bytes.Bytes, capacity: u64) {
+    let next = std.bytes.Bytes.with_capacity(capacity)
+    next.push_bytes(out.view_of())
+    out = move next
+}
+
 // Very small or uncertain estimates use the stack. The same writer counts
 // any excess bytes, so a bad estimate never triggers an oversized retry.
 // On overflow, leave the caller's original prefix intact for an error.
@@ -149,7 +167,7 @@ priv fn try_sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes
         put(mut scratch, mut room)
         if !result_fits(id, room) { return false }
         // The initial 64-byte buffer fits a 30-byte result with a one-digit ID.
-        if room <= 30 { out.push_str(RESULT_PREFIX) } else { result_start(room, mut out) }
+        if room <= 30 && !(id is .Str(_)) { out.push_str(RESULT_PREFIX) } else { result_start(id, room, mut out) }
         if room <= scratch.len() {
             out.push_bytes(scratch[..room])
         } else {
@@ -157,14 +175,16 @@ priv fn try_sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes
         }
     } else {
         let base = out.len()
-        result_start(room, mut out)
+        result_start(id, room, mut out)
         let needed = put_result(room, mut out, put)
         if !result_fits(id, needed) {
             out.truncate(base)
+            if out.cap() > base + 4096 { resize_reply_buffer(mut out, base) }
             return false
         }
         if needed > room {
-            out.reserve(needed + 32)
+            let capacity = out.len() + needed + result_tail(id)
+            if capacity > out.cap() { resize_reply_buffer(mut out, capacity) }
             let _ = put_result(needed, mut out, put)
         }
     }
