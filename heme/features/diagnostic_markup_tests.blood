@@ -145,6 +145,71 @@ priv fn hinted(batch: str) -> str {
     ACTION_REQUEST.replace("[]", batch.replace(":R", ":SPAN").replace("SPAN", span))
 }
 
+test "quick fixes keep diagnostic tags, help links and related locations sent by another provider" {
+    let s = markup_server(markup_caps(""))?
+    let _ = s.handle(OPEN)?
+    let reply = s.handle(hinted(r#"[
+        {"range":R,"message":"unused","code":17,"tags":[1,2],
+         "codeDescription":{"href":"https://example.invalid/rules/17"},
+         "relatedInformation":[{"location":{"uri":"untitled:other","range":R},"message":"Declared here"}]},
+        {"range":R,"message":"other"}
+    ]"#))?
+    assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "act"
+    assert s.service.hints.len() == 2
+    let raw = std.json.encode(s.service.hints[0])
+    let hint = std.json.Cursor.new(raw)
+    assert hint.get_field("tags")?.is_some()
+    assert hint.field("tags")?.decode<Vec<u64>>()? == [1u64, 2]
+    assert hint.field("codeDescription")?.field("href")?.as_str()? == "https://example.invalid/rules/17"
+    let related = hint.field("relatedInformation")?.index(0)?
+    assert related.field("message")?.as_str()? == "Declared here"
+    assert related.field("location")?.field("uri")?.as_str()? == "untitled:other"
+    assert hint.get_field("severity")?.is_none()
+}
+
+test "unrecognized diagnostic metadata never hides another valid hint or related location" {
+    let s = markup_server(markup_caps(""))?
+    let _ = s.handle(OPEN)?
+    let reply = s.handle(hinted(r#"[
+        {"range":R,"message":"one","code":"7","tags":[984,2,null,1,"old"],
+         "codeDescription":{"href":false},
+         "relatedInformation":[null,{"message":"broken"},
+           {"location":{"uri":"   ","range":R},"message":"empty URI"},
+           {"location":{"uri":"untitled:a","range":{"start":{"line":1,"character":0},"end":{"line":0,"character":0}}},"message":"backwards"},
+           {"location":{"uri":"untitled:a","range":R},"message":"kept"}]},
+        {"range":R,"message":"two","tags":"bad","relatedInformation":1,
+         "codeDescription":{"href":"https://example.invalid/no-code"}},
+        {"range":R,"message":false},
+        {"range":R,"message":"three","code":3,"tags":null,"relatedInformation":null,
+         "codeDescription":{"href":" "}}
+    ]"#))?
+    assert reply.len() == 1 && std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "act"
+    let hints = s.service.hints
+    assert hints.len() == 3 && hints[0].has_code("7")
+    assert hints[0].tags == [DiagnosticTag.Deprecated, .Unnecessary]
+    assert hints[0].related_information.len() == 1 && hints[0].related_information[0].message == "kept"
+    assert hints[1].message == "two" && hints[1].tags.is_empty() && hints[1].related_information.is_empty()
+    assert hints[2].message == "three" && hints[2].has_numeric_code(3)
+    for hint in hints { assert hint.code_description.is_none() }
+}
+
+test "an editor hint can round trip a rich finding or supply a missing severity" {
+    let item = perf_rich_diagnostic("file:///original", 3, "analyzer")
+    let hint = item.reported()
+    assert hint.tags == item.tags
+    assert std.json.encode(hint) == std.json.encode(item)
+    let back = hint.to_diagnostic(.Hint)
+    assert std.json.encode(back) == std.json.encode(item)
+    assert back.severity == .Warning && back.message == item.message && back.markdown == item.markdown
+    hint.severity = .None
+    let decoded = std.json.decode<ReportedDiagnostic>(std.json.encode(hint))?
+    assert decoded.severity.is_none() && decoded.to_diagnostic(.Hint).severity == .Hint
+    assert decoded.to_diagnostic().severity == .Error
+    assert decoded.tags == item.tags && decoded.data<Options>()?.get()?.mode == "fix"
+    assert decoded.related_information[0].location.uri == "file:///original"
+    assert decoded.code_description.get()?.href == "https://example.invalid/rules/DEP-042"
+}
+
 test "incoming markup messages keep their text, code type and opaque data" {
     // Reading does not depend on what this editor can display.
     for extra in ["", r#","diagnostic":{"markupMessageSupport":true}"#] {
