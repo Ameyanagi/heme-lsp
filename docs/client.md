@@ -135,6 +135,10 @@ Use `log_message` for a log entry and `show_message` for a popup. Both accept `.
 
 `publish_diagnostics` includes the document version. `client.support().diagnostic_versions` tells you whether the editor reports interpreting this field. Keep checking for stale work on the server, especially when the editor ignores versions. Use `publish_unversioned` for a URI managed outside the open document store.
 
+Use `client.try_publish_diagnostics(doc, findings)?` or `client.try_publish_unversioned(uri, findings)?` to keep the list for reuse. Both borrow a slice, including an empty slice to clear previous findings. They require a ready connection and check the [queue limits](#bounds-and-verification). If `.QueueFull` occurs, retry a current report after the queue drains. For several analyzers, [`DiagnosticSet.try_publish`](diagnostic-set.md#checked-publication) also checks the snapshot on every attempt.
+
+A single publication must fit in 16 MiB after capability filtering and JSON escaping. The checked methods return `.TooLarge` when it cannot fit. The original methods skip that report. The editor keeps its previous findings in either case. Reduce the report before retrying. Splitting one document's diagnostics across several notifications would replace the earlier findings.
+
 ### Diagnostic codes
 
 Use `code: .Some(.Text("E001"))` for a string or `code: .Some(.Integer(7))` for a signed 32-bit integer. Omit the field for an uncoded finding. Publishing, pulling, attaching findings to actions and calling `diagnostic.reported()` preserve the distinction between `7` and `"7"`. An editor can also return a code from another service. Check the source and document before applying a fix.
@@ -212,7 +216,7 @@ Use `editor.send_progress(.String("scan"), move value)?` in a test. Decode outbo
 ## Bounds and verification
 
 - A connection issues positive numeric IDs from 1 through 2,147,483,647, independently of incoming request IDs. `next_request_id()` reserves a fresh number without opening a call. IDs are never reused. Exhaustion returns `.IdExhausted`.
-- Limits are 64 pending requests, 64 progress tokens and 256 queued messages per batch. Checked sends enforce a 16 MiB budget for the current batch. An early flush on the concurrent runner starts a new batch. Method names and retained text tokens are limited to 4,096 UTF-8 bytes. Existing diagnostic and window notifications and required protocol cleanup can still be emitted.
+- Limits are 64 pending requests, 64 progress tokens and 256 queued messages per batch. Checked sends enforce a 16 MiB budget for the current batch. An early flush on the concurrent runner starts a new batch. Method names and retained text tokens are limited to 4,096 UTF-8 bytes. The original diagnostic and window methods and required protocol cleanup can still emit messages after the batch fills.
 - `.QueueFull` signals exhausted capacity. `.TooLarge` signals an oversized message or name. Other local failures include `.NotReady`, `.Unsupported`, `.InvalidParams`, `.InvalidProgress` and `.InvalidEdit(reason)`. A rejected send consumes no request ID or pending slot.
 - Heme counts the escaped method, parameters and ID before reserving the message buffer. Parameters must encode one JSON object or array and fit within Blood's nesting limit inside the request. The `value` in a progress notification sits one level deeper. Invalid encoding returns `.InvalidParams` and leaves the queue unchanged.
 - In tests, read `editor.messages()[i].id` and reply with `respond(id, value)`, `respond_null(id)`, `respond_error(id, code, message)` or `respond_error_with_data(id, code, message, data)`. Each exchange replaces the last-action messages.

@@ -1,0 +1,162 @@
+namespace heme
+
+@tag("native")
+test "oversized diagnostic publications leave the queue and the next notification intact" {
+    let client = Client { phase: .Ready, diagnostics: perf_full_support() }
+    let doc = Document.new("file:///a", "text", 17, "ok", .Utf16)
+    let item = perf_plain_diagnostic(0, "syntax")
+    item.message = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6)
+    let findings: Vec<Diagnostic> = [move item]
+    let huge_uri = "\u{0}".repeat(MAX_MESSAGE_BYTES / 6)
+    client.publish_diagnostics(doc, move [])
+    let before = std.perf.heap_bytes()
+    client.publish_diagnostics(doc, move findings)
+    client.publish_unversioned(huge_uri, move [])
+    let waste = std.perf.heap_bytes() - before
+    assert client.messages.len() == 1 && client.queued_bytes == client.messages[0].len()
+    assert waste < 4096 && client.error.is_none()
+    client.publish_unversioned(doc.uri, move [perf_plain_diagnostic(0, "next")])
+    let out = drain_client(mut client)?
+    assert out.len() == 2
+    let result = std.json.Cursor.new(out[1]).field("params")?.decode<PublishedDiagnostics>()?
+    assert result.version.is_none() && result.diagnostics[0].source == .Some("next")
+}
+
+test "checked diagnostic publications respect lifecycle, freshness and transport errors" {
+    let .Some(fix) = build_diag_perf_fixture(2, 1, true, perf_full_support()) else { assert false; return }
+    let ws = workspace_view(fix.documents, fix.settings, .Utf16)
+    let doc = ws.documents.lookup(fix.snapshot).get()?
+    let stale = Document.new(doc.uri.clone(), "blood", doc.version, "old", .Utf16).snapshot_id()
+    for phase in [ClientPhase.Closed, .Initializing, .Ready] {
+        let c = Client { phase }
+        if phase == .Ready { c.error = .Some(.InvalidOutput) }
+        assert (try c.try_publish_diagnostics(doc, [])) is .Err(.NotReady)
+        assert (try c.try_publish_unversioned(doc.uri(), [])) is .Err(.NotReady)
+        assert (try fix.set.try_publish(ws, fix.snapshot, mut c)) is .Err(.NotReady)
+        assert !fix.set.try_publish(ws, stale, mut c)?
+        assert c.messages.is_empty() && c.queued_bytes == 0
+    }
+    assert !fix.set.try_publish(ws, stale, mut fix.client)?
+    assert fix.client.messages.is_empty()
+    assert fix.set.drop(doc.uri)
+    assert fix.set.try_publish(ws, fix.snapshot, mut fix.client)?
+    let clear = std.json.Cursor.new(fix.client.messages[0]).field("params")?.decode<PublishedDiagnostics>()?
+    assert clear.uri == doc.uri && clear.version == .Some(doc.version) && clear.diagnostics.is_empty()
+}
+
+test "checked diagnostic publications retry borrowed and merged findings after a full queue" {
+    let .Some(fix) = build_diag_perf_fixture(2, 2, false, perf_full_support()) else { assert false; return }
+    let ws = workspace_view(fix.documents, fix.settings, .Utf16)
+    let doc = ws.documents.lookup(fix.snapshot).get()?
+    let items = fix.set.diagnostics(ws, fix.snapshot).get()?
+    let c = Client { phase: .Ready }
+    for _ in 0..MAX_CLIENT_MESSAGES { c.send_notification_no_params("tick")? }
+    let before = c.queued_bytes
+    assert (try c.try_publish_diagnostics(doc, items)) is .Err(.QueueFull)
+    assert (try c.try_publish_unversioned(doc.uri, items)) is .Err(.QueueFull)
+    assert (try fix.set.try_publish(ws, fix.snapshot, mut c)) is .Err(.QueueFull)
+    assert c.messages.len() == MAX_CLIENT_MESSAGES && c.queued_bytes == before
+    // A necessary clear is independent of the checked send quota.
+    report_invalidation(mut c, doc.uri, .Some(doc.version), true)
+    let prior = drain_client(mut c)?
+    assert prior.len() == MAX_CLIENT_MESSAGES + 1
+    let clear = std.json.Cursor.new(prior[MAX_CLIENT_MESSAGES]).field("params")?.decode<PublishedDiagnostics>()?
+    assert clear.uri == doc.uri && clear.version == .Some(doc.version) && clear.diagnostics.is_empty()
+
+    c.try_publish_diagnostics(doc, items)?
+    c.try_publish_unversioned(doc.uri, items)?
+    assert fix.set.try_publish(ws, fix.snapshot, mut c)?
+    let out = drain_client(mut c)?
+    assert out.len() == 3 && out[0].view_of() == out[2].view_of()
+    for i in 0..out.len() {
+        let params = std.json.Cursor.new(out[i]).field("params")?.decode<PublishedDiagnostics>()?
+        assert params.uri == doc.uri && params.diagnostics.len() == 4
+        assert params.version == if i == 1 { .None } else { .Some(doc.version) }
+        assert params.diagnostics[0].source == .Some("analyzer-00")
+        assert params.diagnostics[3].source == .Some("analyzer-01")
+    }
+}
+
+@tag("native")
+test "checked diagnostic publications admit exactly one maximum frame including the version and URI" {
+    let doc = Document.new("untitled:\"\\\t水", "test", -2147483648, "a", .Utf16)
+    let c = Client { phase: .Ready }
+    let rows = [diag_item(0, "")]
+    c.try_publish_diagnostics(doc, rows)?
+    let space = MAX_MESSAGE_BYTES - c.queued_bytes
+    let _ = drain_client(mut c)?
+    let body = "\u{1f}".repeat(space / 6)
+    let tail = "a".repeat(space % 6)
+    rows[0].message = "$body$tail!"
+    let before = std.perf.heap_bytes()
+    let refused = try c.try_publish_diagnostics(doc, rows)
+    let waste = std.perf.heap_bytes() - before
+    assert refused is .Err(.TooLarge) && waste < 4096
+    assert c.messages.is_empty() && c.queued_bytes == 0
+    rows[0].message = "$body$tail"
+    let start = std.perf.heap_bytes()
+    c.try_publish_diagnostics(doc, rows)?
+    let used = std.perf.heap_bytes() - start
+    assert c.queued_bytes == MAX_MESSAGE_BYTES && c.messages.len() == 1
+    assert c.messages[0].len() == MAX_MESSAGE_BYTES && used <= MAX_MESSAGE_BYTES + 4096
+    assert (try c.try_publish_unversioned(doc.uri, [])) is .Err(.QueueFull)
+}
+
+@tag("native")
+test "checked diagnostic publications account for remaining bytes after escaping" {
+    let c = Client { phase: .Ready, diagnostics: perf_full_support() }
+    let uri = "untitled:\\\"日本"
+    let items = [rich_diag(uri, "\u{1f}\"".repeat(12288))]
+    c.try_publish_unversioned(uri, items)?
+    let size = c.queued_bytes
+    let first = drain_client(mut c)?
+    c.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+    let before = std.perf.heap_bytes()
+    let refused = try c.try_publish_unversioned(uri, items)
+    let waste = std.perf.heap_bytes() - before
+    assert refused is .Err(.QueueFull) && waste < 4096
+    assert c.queued_bytes == MAX_MESSAGE_BYTES - size + 1 && c.messages.is_empty()
+    c.queued_bytes -= 1
+    c.try_publish_unversioned(uri, items)?
+    assert c.queued_bytes == MAX_MESSAGE_BYTES && c.messages[0].view_of() == first[0].view_of()
+}
+
+@tag("native")
+test "merged diagnostic limits apply after projecting each contributor for the editor" {
+    let .Some(fix) = build_diag_perf_fixture(0, 0, false, perf_full_support()) else { assert false; return }
+    let ws = workspace_view(fix.documents, fix.settings, .Utf16)
+    for name in ["alpha", "beta"] {
+        let item = diag_item(0, name)
+        item.markdown = .Some("\u{1f}".repeat(MAX_MESSAGE_BYTES / 12))
+        fix.set.update(ws, fix.snapshot, name, move [move item])?
+    }
+    let before = std.perf.heap_bytes()
+    let outcome = try fix.set.try_publish(ws, fix.snapshot, mut fix.client)
+    let waste = std.perf.heap_bytes() - before
+    assert outcome is .Err(.TooLarge) && waste < 4096
+    assert fix.client.messages.is_empty() && fix.client.queued_bytes == 0
+    assert fix.set.diagnostic_count(fix.snapshot.uri()) == 2
+
+    let plain = Client { phase: .Ready }
+    assert fix.set.try_publish(ws, fix.snapshot, mut plain)?
+    let params = std.json.Cursor.new(plain.messages[0]).field("params")?.decode<PublishedDiagnostics>()?
+    assert params.diagnostics.len() == 2 && params.diagnostics[0].message == "alpha"
+    assert params.diagnostics[1].message == "beta" && params.diagnostics[1].markdown.is_none()
+}
+
+@tag("native")
+test "a diagnostic outside the sizing sample cannot truncate or bypass the wire limit" {
+    let rows: Vec<Diagnostic> = [diag_item(i, "x") for i in 0u64..64]
+    let c = Client { phase: .Ready }
+    rows[63].message = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6)
+    let before = std.perf.heap_bytes()
+    let refused = try c.try_publish_unversioned("file:///sample", rows)
+    let waste = std.perf.heap_bytes() - before
+    assert refused is .Err(.TooLarge) && c.queued_bytes == 0 && c.messages.is_empty()
+    assert waste < 16384
+
+    rows[63].message = "hi\"".repeat(4096)
+    c.try_publish_unversioned("file:///sample", rows)?
+    let decoded = std.json.Cursor.new(c.messages[0]).field("params")?.decode<PublishedDiagnostics>()?
+    assert decoded.diagnostics.len() == rows.len() && decoded.diagnostics[63].message == rows[63].message
+}

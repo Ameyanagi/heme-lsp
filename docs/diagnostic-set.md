@@ -54,6 +54,25 @@ match try s.diagnostics.update_and_publish(workspace, key, "nlp", move findings,
 }
 ```
 
+## Checked publication
+
+Use `update` followed by `try_publish` when a service needs to know whether
+the merged report reached the outgoing queue. The set retains each analyzer's
+results on every outcome.
+
+| Result of `try s.diagnostics.try_publish(ctx.workspace, key, mut client)` | What to do |
+| --- | --- |
+| `.Ok(true)` | The current report or clear is queued. |
+| `.Ok(false)` | Discard this stale job. The snapshot check runs first. |
+| `.Err(.QueueFull)` | Retry the same key once the queue drains. Heme rechecks the snapshot. |
+| `.Err(.TooLarge)` | Reduce the merged findings. The encoded notification exceeds 16 MiB. |
+| `.Err(.NotReady)` | The client cannot accept a report at this stage of the session. |
+
+Heme measures the complete notification after applying the editor's
+capabilities. A rejected report leaves existing editor markers untouched.
+Each publication replaces all markers for its URI, so sending separate
+reports for each analyzer would lose results.
+
 ## Semantics
 
 - **Snapshot-scoped grouping.** Buckets are keyed by document URI and exact
@@ -97,7 +116,8 @@ match try s.diagnostics.update_and_publish(workspace, key, "nlp", move findings,
 | `DiagnosticSet.new()` | Create a set with default ownership limits. |
 | `DiagnosticSet.with_limits(limits)` | Create a set with custom `DiagnosticLimits` (`0` fields fall back to defaults). |
 | `update(ws, key, source, move items)` | Replace one analyzer bucket for a current `SnapshotId` (`fails { DiagnosticSetError }`). |
-| `publish(ws, key, mut client) -> bool` | Publish merged diagnostics for a current `SnapshotId`, or emit nothing and return `false`. |
+| `publish(ws, key, mut client) -> bool` | Return whether the snapshot is current. A closed client or oversized report queues nothing. |
+| `try_publish(ws, key, mut client) -> bool` | Return `true` when queued, `false` when stale, or fail with `ClientError`. |
 | `update_and_publish(ws, key, source, move items, mut client)` | Run `update` and immediately `publish` on success (`fails { DiagnosticSetError }`). |
 | `diagnostics(ws, key) -> Option<Vec<Diagnostic>>` | Clone stably ordered merged diagnostics for a current `SnapshotId`, or `None` if stale. |
 | `drop(uri) -> bool` | Remove all stored buckets for `uri`. |
