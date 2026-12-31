@@ -14,7 +14,7 @@ if (( $# == 1 )); then
     cp -- "$1" "$work/metaModel.json"
 fi
 cd "$(dirname "$0")/.."
-if [[ ! -s dist/protocol-coverage.json ]]; then
+if [[ ! -s dist/protocol-coverage.json || ! -s dist/protocol-samples.json ]]; then
     echo 'Run scripts/verify.sh models first to record wire observations.' >&2
     exit 1
 fi
@@ -25,9 +25,10 @@ if (( $# == 0 )); then
 fi
 printf '%s  %s\n' "$digest" "$work/metaModel.json" | sha256sum --check
 blood build --frozen --release checks.main -o "$work/heme-checks"
-# The peer writes diagnostics and its success line to stderr. Keep both
+# The peer writes diagnostics and its results to stderr. Keep both
 # visible, and append to the CI summary only after a successful comparison.
-"$work/heme-checks" protocol-coverage "$work/metaModel.json" dist/protocol-coverage.json 2>&1 | tee "$work/result"
+"$work/heme-checks" protocol-coverage "$work/metaModel.json" \
+    dist/protocol-coverage.json dist/protocol-samples.json 2>&1 | tee "$work/result"
 if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     { echo; cat "$work/result"; } >>"$GITHUB_STEP_SUMMARY"
 fi

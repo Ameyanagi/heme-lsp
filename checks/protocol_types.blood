@@ -1,0 +1,236 @@
+namespace checks
+
+// The independent peer reads the pinned meta model. The tool keeps the type
+// expressions as JSON so nested expressions and named references need no
+// generated Blood code or dependency on the Heme codecs.
+@derive(std.Json)
+priv struct LspSignature {
+    method: str
+    params: Option<std.json.Value> = .None
+    result: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct LspDefinitions {
+    structures: Vec<std.json.Value>
+    @std.Json(rename: "typeAliases") aliases: Vec<std.json.Value>
+    enumerations: Vec<std.json.Value>
+    requests: Vec<LspSignature>
+    notifications: Vec<LspSignature>
+}
+
+@derive(Copy)
+priv enum LspTypeKind { Structure, Alias, Enumeration }
+priv struct LspDefinition { kind: LspTypeKind, body: std.json.Value }
+priv struct LspTypes {
+    definitions: Map<str, LspDefinition> = Map.new<str, LspDefinition>()
+    methods: Map<str, LspSignature> = Map.new<str, LspSignature>()
+}
+
+priv fn add_lsp_types(mut types: LspTypes, entries: [std.json.Value], kind: LspTypeKind)
+    from {} fails { Failure } {
+    for item in entries {
+        let .Some(name) = item.get_view("name") else { fail Failure { message: "Unnamed LSP type" } }
+        let key = name.as_str() ?? ""
+        if key.is_empty() || types.definitions.contains(key) {
+            fail Failure { message: "Invalid or repeated LSP type ${name.encode()}" }
+        }
+        types.definitions.insert(move key, LspDefinition { kind, body: item.clone() })
+    }
+}
+
+priv fn add_signatures(mut types: LspTypes, methods: [LspSignature]) from {} fails { Failure } {
+    for method in methods {
+        if method.method.is_empty() || types.methods.contains(method.method) {
+            fail Failure { message: "Invalid or repeated LSP method ${std.json.encode(method.method)}" }
+        }
+        types.methods.insert(method.method.clone(), method.clone())
+    }
+}
+
+priv fn lsp_types(text: str) -> LspTypes from {} fails { Failure } {
+    let model = decode_input<LspDefinitions>("LSP type definitions", text)?
+    let types = LspTypes {}
+    add_lsp_types(mut types, model.structures, .Structure)?
+    add_lsp_types(mut types, model.aliases, .Alias)?
+    add_lsp_types(mut types, model.enumerations, .Enumeration)?
+    add_signatures(mut types, model.requests)?
+    add_signatures(mut types, model.notifications)?
+    types
+}
+
+// The model is pinned, but the CLI also accepts a model supplied by hand.
+// Bound both the length of a reference chain and the work of trying nested
+// alternatives. Neither a cycle nor an exponential union should hang CI.
+priv const LSP_TYPE_DEPTH: u64 = 96
+priv const LSP_TYPE_STEPS: u64 = 100_000
+
+priv struct TypeProblem {
+    path: str
+    reason: str
+    // Count actual members and array elements visited, never the length
+    // of a property name or the number of aliases in a schema.
+    matched: u64 = 0
+    missing: bool = false
+}
+
+priv fn mismatch(path: str, reason: str, missing: bool = false) -> Option<TypeProblem> {
+    .Some(TypeProblem { path: path.clone(), reason: reason.clone(), missing })
+}
+
+priv fn inside_member(move issue: TypeProblem) -> Option<TypeProblem> {
+    issue.matched += 1
+    .Some(move issue)
+}
+
+priv fn lsp_base_value(name: str, value: std.json.Value) -> bool {
+    match name {
+        "integer" => {
+            let .Some(n) = value.as_i64() else { return false }
+            n >= -2147483648 && n <= 2147483647
+        },
+        "uinteger" => {
+            let .Some(n) = value.as_u64() else { return false }
+            n <= 2147483647
+        },
+        "decimal" => value is .Number(_),
+        "URI" | "DocumentUri" | "string" => value is .Str(_),
+        "boolean" => value is .Bool(_),
+        "null" => value is .Null,
+        _ => false,
+    }
+}
+
+priv fn lsp_enum_value(definition: std.json.Value, value: std.json.Value) -> bool {
+    let .Some(base) = definition.get_view("type") else { return false }
+    let .Some(name) = base.get_view("name") else { return false }
+    if base.get_view("kind") != .Some(.Str("base")) || !lsp_base_value(name.as_str() ?? "", value) { return false }
+    if definition.get_view("supportsCustomValues") == .Some(.Bool(true)) { return true }
+    let .Some(.List(items)) = definition.get_view("values") else { return false }
+    for i in 0..items.len() {
+        if items[i].get_view("value") is .Some(member) && member == value { return true }
+    }
+    false
+}
+
+// Extensions are permitted. Check the declared properties, including optional
+// ones when present. Missing a required nullable property is still an error.
+priv fn lsp_record(types: LspTypes, shape: std.json.Value, value: std.json.Value, path: str,
+    depth: u64, mut remaining: u64) -> Option<TypeProblem> from {} {
+    if !value.is_object() { return mismatch(path, "expected an object") }
+    for key in ["extends", "mixins"] {
+        let .Some(list) = shape.get_view(key) else { continue }
+        let .List(parents) = list else { return mismatch(path, "invalid $key in type definition") }
+        for i in 0..parents.len() {
+            let issue = lsp_match(types, parents[i], value, path, depth + 1, mut remaining)
+            if issue.is_some() { return issue }
+        }
+    }
+    let .Some(.List(fields)) = shape.get_view("properties") else { return mismatch(path, "missing property definitions") }
+    for i in 0..fields.len() {
+        let .Some(key) = fields[i].get_view("name") else { return mismatch(path, "unnamed property") }
+        let .Some(name) = key.as_str() else { return mismatch(path, "invalid property name") }
+        let .Some(spec) = fields[i].get_view("type") else { return mismatch(path, "missing property type") }
+        let .Some(actual) = value.get_view(name) else {
+            if fields[i].get_view("optional") == .Some(.Bool(true)) { continue }
+            return mismatch("$path.$name", "required property is absent", true)
+        }
+        let issue = lsp_match(types, spec, actual, "$path.$name", depth + 1, mut remaining)
+        if issue is .Some(problem) { return inside_member(move problem) }
+    }
+    .None
+}
+
+priv fn lsp_named(types: LspTypes, name: str, value: std.json.Value, path: str,
+    depth: u64, mut remaining: u64) -> Option<TypeProblem> from {} {
+    let .Some(definition) = types.definitions.get_view(name) else {
+        return mismatch(path, "unresolved type ${std.json.encode(name)}")
+    }
+    match definition.kind {
+        .Structure => lsp_record(types, definition.body, value, path, depth, mut remaining),
+        .Alias => {
+            let .Some(spec) = definition.body.get_view("type") else { return mismatch(path, "invalid alias $name") }
+            lsp_match(types, spec, value, path, depth + 1, mut remaining)
+        },
+        .Enumeration => {
+            if lsp_enum_value(definition.body, value) { .None } else { mismatch(path, "expected a $name value") }
+        },
+    }
+}
+
+priv fn lsp_match(types: LspTypes, shape: std.json.Value, value: std.json.Value, path: str,
+    depth: u64, mut remaining: u64) -> Option<TypeProblem> from {} {
+    if depth >= LSP_TYPE_DEPTH || remaining == 0 { return mismatch(path, "LSP type traversal limit exceeded") }
+    remaining -= 1
+    let .Some(kind) = shape.get_view("kind") else { return mismatch(path, "missing type kind") }
+    match kind {
+        .Str("base") | .Str("reference") => {
+            let .Some(key) = shape.get_view("name") else { return mismatch(path, "unnamed type") }
+            let .Some(name) = key.as_str() else { return mismatch(path, "invalid type name") }
+            if kind == .Str("reference") { return lsp_named(types, name, value, path, depth, mut remaining) }
+            if lsp_base_value(name, value) { .None } else { mismatch(path, "expected $name") }
+        },
+        .Str("literal") => {
+            let .Some(record) = shape.get_view("value") else { return mismatch(path, "missing literal shape") }
+            lsp_record(types, record, value, path, depth, mut remaining)
+        },
+        .Str("stringLiteral") => {
+            let .Some(.Str(expected)) = shape.get_view("value") else { return mismatch(path, "missing literal string") }
+            if value.as_str_view() == .Some(expected) { .None } else { mismatch(path, "expected ${std.json.encode(expected)}") }
+        },
+        .Str("array") => {
+            let .List(items) = value else { return mismatch(path, "expected an array") }
+            let .Some(spec) = shape.get_view("element") else { return mismatch(path, "missing element type") }
+            for i in 0..items.len() {
+                let issue = lsp_match(types, spec, items[i], "$path[$i]", depth + 1, mut remaining)
+                if issue is .Some(problem) { return inside_member(move problem) }
+            }
+            .None
+        },
+        .Str("tuple") => {
+            let .Some(.List(specs)) = shape.get_view("items") else { return mismatch(path, "missing tuple types") }
+            let .List(items) = value else { return mismatch(path, "expected a tuple") }
+            if specs.len() != items.len() { return mismatch(path, "expected a tuple of length ${specs.len()}") }
+            for i in 0..items.len() {
+                let issue = lsp_match(types, specs[i], items[i], "$path[$i]", depth + 1, mut remaining)
+                if issue is .Some(problem) { return inside_member(move problem) }
+            }
+            .None
+        },
+        .Str("map") => {
+            let .Object { keys, values } = value else { return mismatch(path, "expected a map") }
+            let .Some(key) = shape.get_view("key") else { return mismatch(path, "missing map key type") }
+            let .Some(spec) = shape.get_view("value") else { return mismatch(path, "missing map value type") }
+            for i in 0..keys.len() {
+                let member = "$path[${std.json.encode(keys[i])}]"
+                let issue = lsp_match(types, key, .Str(keys[i].clone()), member, depth + 1, mut remaining)
+                if issue is .Some(problem) { return inside_member(move problem) }
+                let problem = lsp_match(types, spec, values[i], member, depth + 1, mut remaining)
+                if problem is .Some(child) { return inside_member(move child) }
+            }
+            .None
+        },
+        .Str("or") => {
+            let .Some(.List(options)) = shape.get_view("items") else { return mismatch(path, "missing union types") }
+            // Prefer a problem inside an otherwise matching object over an
+            // unhelpful failure to match e.g. the null arm of the same union.
+            let best = TypeProblem { path: path.clone(), reason: "no matching union alternative" }
+            for i in 0..options.len() {
+                let .Some(issue) = lsp_match(types, options[i], value, path, depth + 1, mut remaining) else { return .None }
+                if issue.matched > best.matched ||
+                    (issue.matched == best.matched && issue.missing && !best.missing) {
+                    best = move issue
+                }
+                if remaining == 0 { return mismatch(path, "LSP type traversal limit exceeded") }
+            }
+            .Some(move best)
+        },
+        _ => mismatch(path, "unsupported LSP type kind ${kind.encode()}"),
+    }
+}
+
+priv fn lsp_problem(types: LspTypes, shape: std.json.Value, value: std.json.Value, path: str)
+    -> Option<TypeProblem> from {} {
+    let remaining = LSP_TYPE_STEPS
+    lsp_match(types, shape, value, path, 0, mut remaining)
+}

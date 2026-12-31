@@ -1,0 +1,143 @@
+namespace checks
+
+priv const TYPE_FIXTURE: str = r#"{
+    "metaData":{"version":"3.18.0"},
+    "requests":[{"method":"test/thing","messageDirection":"both","params":{"kind":"reference","name":"Child"},
+        "result":{"kind":"base","name":"null"}}],
+    "notifications":[{"method":"test/stop","messageDirection":"clientToServer"}],
+    "structures":[
+        {"name":"Base","properties":[{"name":"version","type":{"kind":"base","name":"integer"}}]},
+        {"name":"Mixin","properties":[{"name":"ready","type":{"kind":"base","name":"boolean"}}]},
+        {"name":"Child","extends":[{"kind":"reference","name":"Base"}],
+            "mixins":[{"kind":"reference","name":"Mixin"}],"properties":[
+            {"name":"name","type":{"kind":"reference","name":"Label"}},
+            {"name":"items","optional":true,"type":{"kind":"array","element":{"kind":"reference","name":"Child"}}}
+        ]}
+    ],
+    "enumerations":[
+        {"name":"Color","type":{"kind":"base","name":"uinteger"},"values":[{"value":1},{"value":2}]},
+        {"name":"Style","type":{"kind":"base","name":"string"},"supportsCustomValues":true,"values":[{"value":"normal"}]}
+    ],
+    "typeAliases":[
+        {"name":"Label","type":{"kind":"base","name":"string"}},
+        {"name":"Cycle","type":{"kind":"reference","name":"Cycle"}}
+    ]
+}"#
+
+test "LSP type index reads definitions and message signatures independently" {
+    let types = lsp_types(TYPE_FIXTURE)?
+    assert types.definitions.len() == 7 && types.methods.len() == 2
+    assert types.definitions.get("Label")?.kind is .Alias
+    assert types.definitions.get("Child")?.kind is .Structure
+    assert types.definitions.get("Color")?.kind is .Enumeration
+    let ask = types.methods.get("test/thing")?
+    assert ask.params.get()?.get_view("name") == .Some(.Str("Child"))
+    assert ask.result.get()?.get_view("name") == .Some(.Str("null"))
+    assert types.methods.get("test/stop")?.params.is_none()
+    assert (try lsp_types(TYPE_FIXTURE.replace("Mixin", "Base"))).is_err()
+    assert (try lsp_types(TYPE_FIXTURE.replace("test/stop", "test/thing"))).is_err()
+}
+
+priv fn type_problem(shape: str, raw: str) -> str fails { Failure, std.json.Bad } {
+    let types = lsp_types(TYPE_FIXTURE)?
+    let issue = lsp_problem(types, std.json.Value.parse(shape)?, std.json.Value.parse(raw)?, "root")
+    if issue is .Some(problem) { "${problem.path}: ${problem.reason}" } else { "" }
+}
+
+test "LSP type rules enforce inherited fields, mixins, optional recursion and aliases" {
+    let child = r#"{"kind":"reference","name":"Child"}"#
+    let valid = r#"{"name":"a","version":3,"ready":false,"extra":"ok"}"#
+    assert type_problem(child, valid)? == ""
+    assert type_problem(child, r#"{"name":"a","version":3}"#)? == "root.ready: required property is absent"
+    assert type_problem(child, r#"{"name":"a","ready":true}"#)? == "root.version: required property is absent"
+    assert type_problem(child, valid.replace(r#""a""#, "false"))? == "root.name: expected string"
+    let nested = valid.replace(r#""ok""#, r#"null,"items":[ITEM]"#).replace("ITEM", valid)
+    assert type_problem(child, nested)? == ""
+    let bad = nested.replace(r#"[{"name":"a""#, r#"[{"name":null"#)
+    assert type_problem(child, bad)? == "root.items[0].name: expected string"
+}
+
+test "LSP type rules keep integer boundaries, decimals, strings and booleans separate" {
+    let integer = r#"{"kind":"base","name":"integer"}"#
+    let unsigned = integer.replace("integer", "uinteger")
+    for value in ["0", "2147483647"] {
+        assert type_problem(integer, value)? == ""
+        assert type_problem(unsigned, value)? == ""
+    }
+    for value in ["-2147483648", "-1"] {
+        assert type_problem(integer, value)? == ""
+        assert type_problem(unsigned, value)? == "root: expected uinteger"
+    }
+    for value in ["-2147483649", "2147483648", "0.5", "true", r#""1""#] {
+        assert type_problem(integer, value)? == "root: expected integer"
+        assert type_problem(unsigned, value)? == "root: expected uinteger"
+    }
+    let decimal = integer.replace("integer", "decimal")
+    assert type_problem(decimal, "1e-3")? == ""
+    assert type_problem(decimal, "null")? == "root: expected decimal"
+    for name in ["DocumentUri", "URI", "string"] {
+        let spec = integer.replace("integer", name)
+        assert type_problem(spec, r#""file:///a""#)? == ""
+        assert type_problem(spec, "0")? == "root: expected $name"
+    }
+    assert type_problem(integer.replace("integer", "boolean"), "0")? == "root: expected boolean"
+}
+
+test "LSP type rules check closed enums and the underlying type of extensible enums" {
+    let color = r#"{"kind":"reference","name":"Color"}"#
+    assert type_problem(color, "2")? == ""
+    for bad in ["0", "3", r#""1""#] {
+        assert type_problem(color, bad)? == "root: expected a Color value"
+    }
+    let style = color.replace("Color", "Style")
+    assert type_problem(style, r#""custom""#)? == ""
+    assert type_problem(style, "1")? == "root: expected a Style value"
+}
+
+test "LSP type rules validate every tuple item and both sides of a map" {
+    let shape = r#"{"kind":"map","key":{"kind":"reference","name":"Label"},
+        "value":{"kind":"tuple","items":[{"kind":"base","name":"uinteger"},{"kind":"base","name":"string"}]}}"#
+    assert type_problem(shape, r#"{"a":[1,"b"],"b":[2,"c"]}"#)? == ""
+    assert type_problem(shape, r#"{"a":[1]}"#)? == r#"root["a"]: expected a tuple of length 2"#
+    assert type_problem(shape, r#"{"a":[1,"b"],"水":[2,null]}"#)? == r#"root["水"][1]: expected string"#
+    assert type_problem(shape.replace("Label", "Color"), r#"{"a":[1,"b"]}"#)? == r#"root["a"]: expected a Color value"#
+}
+
+test "LSP type rules distinguish an omitted property from a nullable one in a union" {
+    let shape = r#"{"kind":"or","items":[{"kind":"base","name":"null"},
+        {"kind":"literal","value":{"properties":[
+            {"name":"mode","type":{"kind":"stringLiteral","value":"active"}},
+            {"name":"payload","type":{"kind":"base","name":"null"}}
+        ]}}]}"#
+    assert type_problem(shape, "null")? == ""
+    assert type_problem(shape, r#"{"mode":"active","payload":null}"#)? == ""
+    assert type_problem(shape, r#"{"mode":"other","payload":null}"#)? == r#"root.mode: expected "active""#
+    assert type_problem(shape, r#"{"mode":"active"}"#)? == "root.payload: required property is absent"
+    assert type_problem(shape, r#"{"mode":"active","payload":false}"#)? == "root.payload: expected null"
+}
+
+test "LSP type rules stop cyclic aliases and reject unsupported and unresolved types" {
+    let cycle = r#"{"kind":"reference","name":"Cycle"}"#
+    assert type_problem(cycle, "0")? == "root: LSP type traversal limit exceeded"
+    assert type_problem(cycle.replace("Cycle", "Undefined"), "0")? == r#"root: unresolved type "Undefined""#
+    assert type_problem(r#"{"kind":"new"}"#, "0")? == r#"root: unsupported LSP type kind "new""#
+    let budget = 2u64
+    let issue = lsp_match(lsp_types(TYPE_FIXTURE)?, std.json.Value.parse(
+        r#"{"kind":"or","items":[{"kind":"base","name":"string"},{"kind":"base","name":"null"}]}"#
+    )?, .Null, "root", 0, mut budget)
+    assert budget == 0 && issue.get()?.reason == "LSP type traversal limit exceeded"
+}
+
+test "LSP type diagnostics prefer actual fields over longer missing names in alternate formats" {
+    let shape = r#"{"kind":"or","items":[
+        {"kind":"literal","value":{"properties":[
+            {"name":"language","type":{"kind":"base","name":"string"}},
+            {"name":"value","type":{"kind":"base","name":"string"}}]}},
+        {"kind":"literal","value":{"properties":[
+            {"name":"kind","type":{"kind":"base","name":"string"}},
+            {"name":"value","type":{"kind":"base","name":"string"}}]}}
+    ]}"#
+    let content = r#"{"kind":"plaintext","value":17}"#
+    assert type_problem(shape, content)? == "root.value: expected string"
+    assert type_problem(shape, r#"{"language":"blood","value":17}"#)? == "root.value: expected string"
+}

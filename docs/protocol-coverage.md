@@ -43,7 +43,8 @@ The second command uses Microsoft's [3.18.0 meta model](https://github.com/micro
 It verifies the downloaded file's SHA-256 digest and runs the Blood checker.
 To use the same snapshot offline, pass its path as the only argument to
 `scripts/check-protocol.sh`. Only this comparison needs the upstream file.
-CI compares the paths before uploading the reports and shows the result in the **Blood models** job summary.
+CI checks the paths and message types before uploading the reports and shows
+both results in the **Blood models** job summary.
 
 The checker expands `both` into two directions and matches each observed method,
 direction and message kind. It compares incoming paths with `serverCapability`
@@ -71,6 +72,31 @@ The summary accounts for the other 27 rows separately.
 When updating the protocol version, review changes to the model, the method
 inventories, the explicit exceptions and the wire tests together before
 updating the pinned URL and digest.
+
+## Check the recorded values
+
+The [independent checker](../checks/protocol_samples.blood) matches each example
+to exactly one inventory row by method, direction and kind. It checks the
+request ID against the inventory and the reply, preserving the distinction
+between the number `7` and the string `"7"`. Each incoming request must end in
+a successful reply. A duplicate object member anywhere in a message or reply
+fails the check.
+
+For the current inventory it checks **88 parameter values**, **9 messages
+without parameters** and **54 server results**. The [type checker](../checks/protocol_types.blood)
+follows the model's aliases, base structures, mixins, enumerations, unions,
+arrays, tuples, maps and literal types. It permits extra properties inside
+extensible objects and checks declared optional properties when present.
+For example, `initialize.params.rootUri` can be `null` but must be present.
+An omitted property produces a diagnostic like this one.
+
+```text
+incoming request "initialize" params.rootUri: required property is absent
+```
+
+To compare just the inventory in a separate tool, omit the last argument of
+`heme-checks protocol-coverage META_MODEL REPORT [SAMPLES]`. The CI script
+requires both files to avoid silently skipping type checks.
 
 ## What counts
 
@@ -117,4 +143,5 @@ Add it to its inventory and exercise it in the matching wire test. For an incomi
 - `capability` is inventory metadata. The wire tests check advertisement and negotiation separately.
 - Outgoing rows prove emission. The [request tests](../verification/server_to_client_requests_tests.blood) check the editor's replies.
 - The test calls `Server.handle` directly, and `Execution` for `$/cancelRequest`. The [native peer](../checks/protocol.blood) covers stdio.
-- The checker does not compare parameter, result, error or registration option schemas. The four extra details and nine paths missing from the model depend on reviewed rules. If a future model supplies a missing path, the model takes precedence.
+- Type checks cover the recorded values. They do not prove that every possible value is accepted or rejected correctly. URI fields are checked as strings. Rules about document state, relationships between fields, error responses and method-specific registration options need separate tests.
+- The four extra details and nine paths missing from the model depend on reviewed rules. If a future model supplies a missing path, the model takes precedence.

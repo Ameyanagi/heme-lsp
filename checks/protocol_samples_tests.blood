@@ -1,0 +1,105 @@
+namespace checks
+
+// This tiny protocol deliberately reuses one request in both directions.
+// Only the incoming request should contribute a server result.
+priv const SAMPLE_MESSAGES: str = r#"{"schema_version":1,"samples":[
+    {"direction":"outgoing","message":{"jsonrpc":"2.0","id":7,"method":"test/thing",
+        "params":{"name":"client","version":2,"ready":true}}},
+    {"direction":"incoming","message":{"jsonrpc":"2.0","method":"test/stop"}},
+    {"direction":"incoming","message":{"jsonrpc":"2.0","method":"test/thing","id":"7",
+        "params":{"name":"server","version":1,"ready":false}},
+        "reply":{"jsonrpc":"2.0","id":"7","result":null}}
+]}"#
+
+priv fn sample_report() -> WireReport {
+    let inbound = wire_row("test/thing", "incoming", "request", "tower")
+    inbound.observed = r#"id "7""#
+    let outbound = wire_row("test/thing", "outgoing", "request", "outgoing")
+    outbound.observed = "id 7"
+    WireReport {
+        schema_version: 1, directional: 3, distinct: 2, tower: 1, incoming: 1, outgoing: 1
+        methods: [inbound, outbound, wire_row("test/stop", "incoming", "notification", "incoming")]
+    }
+}
+
+priv fn sample_error(text: str) -> str {
+    try { let _ = compare_samples(TYPE_FIXTURE, sample_report(), text)?; "" } catch {
+        Failure { message } => message
+    }
+}
+
+test "protocol sample comparison checks inputs in either direction and only incoming results" {
+    let summary = compare_samples(TYPE_FIXTURE, sample_report(), SAMPLE_MESSAGES)?
+    assert summary == "Protocol samples match LSP 3.18.0: parameters=2, server results=1, messages without parameters=1"
+    let bad_client = SAMPLE_MESSAGES.replace(r#""version":2"#, r#""version":false"#)
+    assert sample_error(bad_client).contains(r#"outgoing request "test/thing" params.version: expected integer"#)
+    let bad_server = SAMPLE_MESSAGES.replace(r#""ready":false"#, r#""ready":null"#)
+    assert sample_error(bad_server).contains(r#"incoming request "test/thing" params.ready: expected boolean"#)
+    let wrong = SAMPLE_MESSAGES.replace(r#""result":null"#, r#""result":0"#)
+    assert sample_error(wrong).contains(r#"incoming request "test/thing" result: expected null"#)
+    let error = SAMPLE_MESSAGES.replace(r#""result":null"#, r#""error":{}"#)
+    assert sample_error(error).contains(r#"incoming request "test/thing" missing result"#)
+}
+
+test "protocol sample comparison distinguishes null, omitted and extra parameters" {
+    let missing = SAMPLE_MESSAGES.replace(r#","id":7,"method":"test/thing",
+        "params":{"name":"client","version":2,"ready":true}"#, r#","id":7,"method":"test/thing""#)
+    assert sample_error(missing).contains(r#"outgoing request "test/thing" missing params"#)
+    let extra = SAMPLE_MESSAGES.replace(r#""method":"test/stop""#, r#""method":"test/stop","params":null"#)
+    assert sample_error(extra).contains(r#"incoming notification "test/stop" unexpected params"#)
+    let bad = SAMPLE_MESSAGES.replace(r#""version":1"#, r#""version":2,"version":1"#)
+    let issue = sample_error(bad)
+    assert issue.contains("malformed message at sample 2")
+}
+
+test "protocol sample comparison binds IDs exactly and refuses replies to other messages" {
+    let wrong = SAMPLE_MESSAGES.replace(r#""id":"7","result""#, r#""id":7,"result""#)
+    assert sample_error(wrong).contains("mismatched ID")
+    let report = SAMPLE_MESSAGES.replace(r#""id":7"#, r#""id":"7""#)
+    assert sample_error(report).contains("differs from the observed request ID")
+    let reply = r#","reply":{"jsonrpc":"2.0","id":"7","result":null}"#
+    let without = SAMPLE_MESSAGES.replace(",\n        \"reply\":{\"jsonrpc\":\"2.0\",\"id\":\"7\",\"result\":null}", "")
+    assert sample_error(without).contains("missing or malformed reply")
+    let stop = r#""method":"test/stop"}"#
+    let unsolicited = SAMPLE_MESSAGES.replace(stop, "$stop$reply")
+    assert sample_error(unsolicited).contains(r#"incoming notification "test/stop" unexpected reply"#)
+    let client = r#""ready":true}}"#
+    let outgoing = SAMPLE_MESSAGES.replace(client, "$client$reply")
+    assert sample_error(outgoing).contains(r#"outgoing request "test/thing" unexpected reply"#)
+}
+
+test "protocol sample comparison requires one well-formed example per reported direction and kind" {
+    let duplicate = SAMPLE_MESSAGES.replace("outgoing", "incoming")
+    let problems = sample_error(duplicate)
+    assert problems.contains(r#"repeated sample: incoming request "test/thing""#)
+    assert problems.contains(r#"missing sample: outgoing request "test/thing""#)
+    let unexpected = SAMPLE_MESSAGES.replace(r#""id":7,"#, "")
+    assert sample_error(unexpected).contains(r#"unexpected sample: outgoing notification "test/thing""#)
+    for change in [r#""id":null"#, r#""id":true"#, r#""id":2147483648"#, r#""id":1,"result":null"#] {
+        assert sample_error(SAMPLE_MESSAGES.replace(r#""id":7"#, change)).contains("malformed message at sample 0")
+    }
+    assert sample_error(SAMPLE_MESSAGES.replace("2.0", "1.0")).contains("malformed message at sample 0")
+    assert sample_error(SAMPLE_MESSAGES.replace("outgoing", "up")).contains("malformed message at sample 0")
+    assert sample_error(SAMPLE_MESSAGES.replace("schema_version", "schema")).contains("Malformed protocol samples")
+    assert sample_error(SAMPLE_MESSAGES.replace(r#""schema_version":1"#, r#""schema_version":2"#)).contains("sample schema:")
+}
+
+@tag("native")
+test "protocol sample comparison runs through the file checker and rejects stale evidence" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write_atomic("model.json", TYPE_FIXTURE)?
+        std.sys.Fs.write_atomic("report.json", std.json.encode(sample_report()))?
+        std.sys.Fs.write_atomic("samples.json", SAMPLE_MESSAGES)?
+        protocol_coverage("model.json", "report.json", .Some("samples.json"))?
+        std.sys.Fs.write_atomic("samples.json", SAMPLE_MESSAGES.replace(r#""id":7"#, r#""id":8"#))?
+        assert (try { protocol_coverage("model.json", "report.json", .Some("samples.json"))?; false } catch {
+            Failure { message } => message.contains("differs from the observed request ID"),
+            std.sys.IoError { .. } => false,
+        })
+        assert (try { protocol_coverage("model.json", "report.json", .Some("absent.json"))?; false } catch {
+            std.sys.IoError { path, .. } => path == "absent.json",
+            Failure { .. } => false,
+        })
+        protocol_coverage("model.json", "report.json")?
+    }
+}

@@ -1,0 +1,155 @@
+namespace checks
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireSample {
+    direction: str
+    message: std.json.Value
+    // Keep absence distinct from an explicit null or a malformed envelope.
+    @std.Json(raw: true) reply: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireSamples {
+    schema_version: u32
+    samples: Vec<WireSample>
+}
+
+priv struct SampleResult {
+    problems: Vec<str> = []
+    params: u64 = 0
+    absent: u64 = 0
+    results: u64 = 0
+}
+
+priv fn distinct_members(value: std.json.Value) -> bool from {} {
+    match value {
+        .List(items) => {
+            for i in 0..items.len() {
+                if !distinct_members(items[i]) { return false }
+            }
+        },
+        .Object { keys, values } => {
+            let seen = Set.new<str>()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) || !distinct_members(values[i]) { return false }
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn sample_params(types: LspTypes, signature: LspSignature, message: std.json.Value, label: str,
+    mut result: SampleResult) from {} {
+    match (signature.params, message.get_view("params")) {
+        (.Some(spec), .Some(value)) => {
+            if lsp_problem(types, spec, value, "params") is .Some(issue) {
+                result.problems.push("$label ${issue.path}: ${issue.reason}")
+            } else { result.params += 1 }
+        },
+        (.Some(_), .None) => result.problems.push("$label missing params"),
+        (.None, .Some(_)) => result.problems.push("$label unexpected params"),
+        (.None, .None) => { result.absent += 1 },
+    }
+}
+
+priv fn sample_reply(types: LspTypes, signature: LspSignature, sample: WireSample, label: str,
+    mut result: SampleResult) from {} {
+    if sample.direction != "incoming" || sample.message.get_view("id").is_none() {
+        if !sample.reply.is_empty() { result.problems.push("$label unexpected reply") }
+        return
+    }
+    let .Ok(reply) = try std.json.Value.parse(sample.reply) else {
+        result.problems.push("$label missing or malformed reply")
+        return
+    }
+    if reply.len() != 3 || reply.get_view("jsonrpc") != .Some(.Str("2.0")) ||
+        reply.get_view("id") != sample.message.get_view("id") || !distinct_members(reply) {
+        result.problems.push("$label malformed reply or mismatched ID")
+        return
+    }
+    let .Some(value) = reply.get_view("result") else {
+        result.problems.push("$label missing result")
+        return
+    }
+    let .Some(spec) = signature.result else {
+        result.problems.push("$label missing result type")
+        return
+    }
+    if lsp_problem(types, spec, value, "result") is .Some(issue) {
+        result.problems.push("$label ${issue.path}: ${issue.reason}")
+    } else { result.results += 1 }
+}
+
+priv fn sample_triple(sample: WireSample) -> Option<WireTriple> from {} {
+    if sample.direction != "incoming" && sample.direction != "outgoing" { return .None }
+    let message = sample.message
+    if message.get_view("jsonrpc") != .Some(.Str("2.0")) || !distinct_members(message) { return .None }
+    let method = message.get_view("method")?.as_str()?
+    let fields: u64 = if message.get_view("params").is_some() { 3 } else { 2 }
+    let kind = if message.get_view("id") is .Some(id) {
+        if !(id is .Str(_)) && !lsp_base_value("integer", id) { return .None }
+        fields += 1
+        "request"
+    } else { "notification" }
+    if message.len() != fields { return .None }
+    .Some(WireTriple { method, direction: sample.direction.clone(), kind })
+}
+
+priv fn row_label(row: WireRow) -> str {
+    describe(WireTriple { method: row.method.clone(), direction: row.direction.clone(), kind: row.kind.clone() })
+}
+
+// Bind each sample to the independently checked report before walking types.
+// Totals alone would allow one successful exchange to mask a missing method.
+priv fn check_samples(types: LspTypes, report: WireReport, samples: WireSamples) -> SampleResult from {} {
+    let result = SampleResult {}
+    if samples.schema_version != 1 { result.problems.push("sample schema: expected 1, found ${samples.schema_version}") }
+    let observations = Map.new<str, str>()
+    for row in report.methods { observations.insert(row_label(row), row.observed.clone()) }
+    let seen = Set.new<str>()
+    for i in 0..samples.samples.len() {
+        let sample = samples.samples[i]
+        let .Some(triple) = sample_triple(sample) else {
+            result.problems.push("malformed message at sample $i")
+            continue
+        }
+        let label = describe(triple)
+        let .Some(observed) = observations.get_view(label) else {
+            result.problems.push("unexpected sample: $label")
+            continue
+        }
+        if !seen.insert(label.clone()) {
+            result.problems.push("repeated sample: $label")
+            continue
+        }
+        if sample.message.get_view("id") is .Some(id) && observed != "id ${id.encode()}" {
+            result.problems.push("$label differs from the observed request ID")
+        }
+        let .Some(signature) = types.methods.get_view(triple.method) else {
+            result.problems.push("missing signature for $label")
+            continue
+        }
+        sample_params(types, signature, sample.message, label, mut result)
+        sample_reply(types, signature, sample, label, mut result)
+    }
+    for row in report.methods {
+        let label = row_label(row)
+        if !seen.contains(label) { result.problems.push("missing sample: $label") }
+    }
+    result
+}
+
+priv fn compare_samples(model_text: str, report: WireReport, text: str) -> str from {} fails { Failure } {
+    let types = lsp_types(model_text)?
+    let samples = decode_input<WireSamples>("protocol samples", text)?
+    let result = check_samples(types, report, samples)
+    if !result.problems.is_empty() {
+        let message = "Protocol samples do not match LSP $LSP_VERSION (problems: ${result.problems.len()})"
+        for problem in result.problems { message.push("\n  $problem") }
+        fail Failure { message }
+    }
+    "Protocol samples match LSP $LSP_VERSION: parameters=${result.params}, server results=${result.results}, messages without parameters=${result.absent}"
+}
