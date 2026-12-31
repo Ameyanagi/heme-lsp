@@ -1,0 +1,127 @@
+namespace heme
+
+// Keep the provider work constant so the small requests also reveal any
+// regression from indexing extra fields in a shared decoder.
+priv fn point_probe() -> Server<PayloadProbe> fails { ProtocolError } {
+    let handlers = Handlers<PayloadProbe> {
+        hover: .Some({ mut s, _ctx, p, mut _c =>
+            s.calls += 1
+            s.count = p.character
+            Answer.Empty
+        })
+        completion: .Some({ mut s, _ctx, p, trigger, mut _c =>
+            s.calls += 1
+            if trigger is .Character(".") { s.count = p.character } else { s.count = 0 }
+            Answer.Empty
+        })
+        completion_triggers: ["."]
+        references: .Some({ mut s, _ctx, params, mut _c =>
+            s.calls += 1
+            if params.include_declaration { s.count = params.position.character } else { s.count = 0 }
+            Answer.Empty
+        })
+        rename: .Some({ mut s, _ctx, _p, name, mut _c =>
+            s.calls += 1
+            s.count = name.len()
+            Answer.Empty
+        })
+        on_type_formatting: .Some({ mut s, _ctx, p, ch, options, mut _c =>
+            s.calls += 1
+            if ch == "." && options.tab_size == 4 { s.count = p.character } else { s.count = 0 }
+            Answer.Empty
+        })
+        formatting_triggers: ["."]
+    }
+    let server = Server.new(move PayloadProbe {}, move handlers)
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server
+}
+
+priv const PROBE_COMPLETION: str = r#""context":{"triggerKind":2,"triggerCharacter":"."},"#
+priv const PROBE_REFS: str = r#""context":{"includeDeclaration":true},"#
+priv const PROBE_RENAME: str = r#""newName":"after","#
+priv const PROBE_TYPE: str = r#""options":{"tabSize":4,"insertSpaces":true},"ch":".","#
+
+priv fn point_wire(method: str, extra: str, size: u64 = 0) -> str {
+    let prefix = if size == 0 { "" } else { "\"padding\":\"${"x".repeat(size)}\"," }
+    let params = r#"{EXTRA"position":{"line":0,"character":99},"textDocument":{"uri":"file:///a"}}"#
+    payload_wire(method, params.replace("EXTRA", "$prefix$extra"))
+}
+
+test "point requests check only their chosen context and pass the clamped position" {
+    let server = point_probe()?
+    let off = Server.new(move PayloadProbe {}, move Handlers<PayloadProbe> {})
+    let _ = off.handle(INIT)?
+    let _ = off.handle(READY)?
+    let _ = off.handle(OPEN)?
+    for (method, fields, key, escaped, value) in [
+        ("hover", "", "position", r#"\u0070osition"#, r#"{"line":0,"character":99}"#)
+        ("completion", PROBE_COMPLETION, "triggerCharacter", r#"triggerCharact\u0065r"#, r#"".""#)
+        ("references", PROBE_REFS, "includeDeclaration", r#"includeDeclara\u0074ion"#, "true")
+        ("rename", PROBE_RENAME, "newName", r#"new\u004eame"#, r#""after""#)
+        ("onTypeFormatting", PROBE_TYPE, "ch", r#"\u0063h"#, r#"".""#)
+        ("onTypeFormatting", PROBE_TYPE, "options", r#"opti\u006fns"#, r#"{"tabSize":4,"insertSpaces":true}"#)
+    ] {
+        let body = point_wire(method, fields, 128)
+        let name = "\"$key\":"
+        let before = server.service.calls
+        for first in ["null", value.clone()] {
+            let repeated = body.replace(name, "\"$escaped\":$first,$name")
+            assert repeated != body
+            let rejected = server.handle(repeated)?
+            assert error_code(rejected)? == -32602
+            assert std.json.Cursor.new(rejected[0]).field("id")?.as_str()? == "input\"水"
+            assert error_code(off.handle(repeated)?)? == -32601
+            assert server.handle(repeated.replace(r#""id":"input\"水","#, ""))?.is_empty()
+            assert server.service.calls == before
+        }
+        let ignored = if method == "completion" || method == "references" {
+            r#""options":null,"options":0,"#
+        } else {
+            r#""context":null,"context":0,"#
+        }
+        let accepted = point_wire(method, "$ignored$fields", 128).replace(name, "\"$escaped\":")
+        let reply = server.handle(accepted)?
+        assert reply.len() == 1 && std.json.Cursor.new(reply[0]).get_field("result")?.is_some()
+        assert server.service.calls == before + 1 && server.service.count == 5
+    }
+}
+
+@budget(max_steps: 130_000)
+priv fn extension_references(doc: Document, raw: [u8]) -> bool fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let .Some(input) = point_request(.Single(doc), .References, raw, .Int(3), mut out)? else { return false }
+    input.include_declaration && input.point.position == pos(0, 5)
+}
+
+test "references skip a leading extension once while locating the point and context" {
+    let doc = Document.new("file:///a", "test", 1, "hello", .Utf16)
+    let body = point_wire("references", PROBE_REFS, 8192)
+    let params = std.json.Cursor.new(body).field("params")?
+    assert extension_references(doc, params.raw()?)?
+    let no = body.replace("true", "false")
+    let params_no = std.json.Cursor.new(no).field("params")?
+    assert !extension_references(doc, params_no.raw()?)?
+    let server = point_probe()?
+    let _ = server.handle(no)?
+    assert server.service.calls == 1 && server.service.count == 0
+}
+
+priv fn point_cost(mut b: std.perf.Bencher, method: str, extra: str, size: u64 = 0) -> u64 {
+    let .Ok(server) = try point_probe() else { return 0 }
+    time_query(mut b, mut server, point_wire(method, extra, size))
+}
+
+pub fn bench_point_hover(mut b: std.perf.Bencher) -> u64 { point_cost(mut b, "hover", "") }
+pub fn bench_point_completion(mut b: std.perf.Bencher) -> u64 { point_cost(mut b, "completion", PROBE_COMPLETION) }
+pub fn bench_point_references(mut b: std.perf.Bencher) -> u64 { point_cost(mut b, "references", PROBE_REFS) }
+pub fn bench_point_rename(mut b: std.perf.Bencher) -> u64 { point_cost(mut b, "rename", PROBE_RENAME) }
+pub fn bench_point_on_type(mut b: std.perf.Bencher) -> u64 { point_cost(mut b, "onTypeFormatting", PROBE_TYPE) }
+pub fn bench_point_refs_extension(mut b: std.perf.Bencher) -> u64 {
+    point_cost(mut b, "references", PROBE_REFS, 8192)
+}
+pub fn bench_point_type_extension(mut b: std.perf.Bencher) -> u64 {
+    point_cost(mut b, "onTypeFormatting", PROBE_TYPE, 8192)
+}
