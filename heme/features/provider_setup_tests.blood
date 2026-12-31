@@ -1,0 +1,119 @@
+namespace heme
+
+priv const SETUP_CAPS: str = r#"{"workspace":{"textDocumentContent":{}}}"#
+
+priv fn setup_table(count: u64) -> Handlers<RegState> from {} {
+    let table = registration_table(count)
+    table.on_type_formatting = .Some(reg_on_type)
+    table.formatting_triggers = ["\n", "。", "🔬"]
+    move table
+}
+
+// Include the owned table, startup validation, negotiation and the complete
+// initialize response. Every iteration starts with an independent connection.
+priv fn measure_setup(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let table = setup_table(count)
+    let request = INIT.replace("{}", SETUP_CAPS)
+    let bytes = 0u64
+    while b.step() {
+        let .Ok(server) = try Server.checked(move RegState {}, table.clone()) else { return 0 }
+        let .Ok(out) = try server.handle(request) else { return 0 }
+        if server.handlers.project.text_document_content.is_none() { return 0 }
+        bytes += out[0].len()
+    }
+    bytes
+}
+
+pub fn bench_provider_setup_one(mut b: std.perf.Bencher) -> u64 { measure_setup(mut b, 1) }
+pub fn bench_provider_setup_small(mut b: std.perf.Bencher) -> u64 { measure_setup(mut b, 16) }
+pub fn bench_provider_setup_many(mut b: std.perf.Bencher) -> u64 { measure_setup(mut b, 256) }
+
+test "server setup filters invalid and repeated names in the same order as their first appearances" {
+    let table = setup_table(1)
+    table.code_action_kinds = ["", "refactor", "a..b", "quickfix.編集", "refactor", "source"]
+    table.formatting_triggers = ["ab", "\n", "。", "", "\n", "🔬", "。"]
+    table.project.commands = [" run", "tool.水", "tool.水", "tool.水火", "bad\nname", "run"]
+    table.project.text_document_content = .Some(TextDocumentContentProvider {
+        schemes: ["file", "git+repo", "no:", "file", "note", "a".repeat(MAX_CLIENT_NAME_BYTES + 1)]
+        run: reg_content
+    })
+    assert (try table.validate()).is_err()
+    let server = Server.new(move RegState {}, move table)
+    let caps = BUSY_EDITOR.replace(r#""workspace":{"#, r#""workspace":{"textDocumentContent":{},"#)
+    let out = server.handle(INIT.replace("{}", caps))?
+    let reply = std.json.Cursor.new(out[0])
+    assert reply.field("id")?.as_str()? == "1"
+    let offered = reply.field("result")?.field("capabilities")?
+    assert offered.field("executeCommandProvider")?.field("commands")?.decode<Vec<str>>()? == ["tool.水", "tool.水火", "run"]
+    let content_options = offered.field("workspace")?.field("textDocumentContent")?
+    assert content_options.field("schemes")?.decode<Vec<str>>()? == ["file", "git+repo", "note"]
+    let typing = offered.field("documentOnTypeFormattingProvider")?
+    assert typing.field("firstTriggerCharacter")?.as_str()? == "\n"
+    assert typing.field("moreTriggerCharacter")?.decode<Vec<str>>()? == ["。", "🔬"]
+    let actions = offered.field("codeActionProvider")?
+    assert actions.field("codeActionKinds")?.decode<Vec<str>>()? == ["refactor", "quickfix.編集", "source"]
+    assert server.handlers.code_action_kinds == ["refactor", "quickfix.編集", "source"]
+    assert server.handlers.formatting_triggers == ["\n", "。", "🔬"]
+    assert server.handlers.project.commands == ["tool.水", "tool.水火", "run"]
+    let .Some(content) = server.handlers.project.text_document_content else { assert false; return }
+    assert content.schemes == ["file", "git+repo", "note"]
+}
+
+test "server setup keeps defaults separate from an entirely invalid list" {
+    let table = setup_table(2)
+    table.code_action_kinds = [".", "bad..kind", "  "]
+    table.formatting_triggers = ["", "ab"]
+    table.project.commands = ["  ", "padded "]
+    table.project.text_document_content = .Some(TextDocumentContentProvider { schemes: ["3x", "-git"], run: reg_content })
+    let server = Server.new(move RegState {}, move table)
+    let caps = BUSY_EDITOR.replace(r#""workspace":{"#, r#""workspace":{"textDocumentContent":{},"#)
+    let out = server.handle(INIT.replace("{}", caps))?
+    let offered = std.json.Cursor.new(out[0]).field("result")?.field("capabilities")?
+    for key in ["codeActionProvider", "documentOnTypeFormattingProvider", "executeCommandProvider"] {
+        assert offered.get_field(key)?.is_none()
+    }
+    assert server.handlers.project.text_document_content.is_none()
+    assert server.handlers.code_action_kinds.is_empty() && server.handlers.formatting_triggers.is_empty()
+}
+
+test "server setup applies default quick fixes and notebook selectors for every constructor" {
+    let table = Handlers<RegState> {
+        language_ids: ["notes"]
+        notebooks: .{ notebook_types: ["nb"], did_open: .Some(reg_nb_open) }
+        code_actions: .Some(reg_actions)
+    }
+    let unchecked = Server.new(move RegState {}, table.clone())
+    let checked = Server.checked(move RegState {}, table.clone())?
+    let reads = Server.checked_with_reads(move RegState {}, checked_hover_only, move table)?
+    let snapshot = Server.checked_with_snapshot(move DefaultBorrowService {},
+        language_ids: ["notes"], notebooks: .{ notebook_types: ["nb"] },
+        code_actions: .Some({ _s, _ctx, _range, _req, _client => Answer.Empty }),
+    )?
+    let expected = NotebookSelector.of_type("nb").with_languages(["notes"])
+    assert unchecked.handlers.notebooks.selectors == [expected.clone()]
+    assert checked.handlers.notebooks.selectors == unchecked.handlers.notebooks.selectors
+    assert reads.handlers.notebooks.selectors == unchecked.handlers.notebooks.selectors
+    assert snapshot.handlers.notebooks.selectors == unchecked.handlers.notebooks.selectors
+    assert unchecked.handlers.code_action_kinds == ["quickfix"]
+    assert checked.handlers.code_action_kinds == ["quickfix"]
+    assert reads.handlers.code_action_kinds == ["quickfix"]
+    assert snapshot.handlers.code_action_kinds == ["quickfix"]
+}
+
+@tag("native")
+test "server setup does not copy validated actions or project names to filter them" {
+    let table = setup_table(256)
+    let client = Client {}
+    let settings = Settings { capabilities: .Set(editor_capabilities(SETUP_CAPS.clone())) }
+    let start = std.perf.heap_allocs()
+    let server = Server.checked(move RegState {}, move table)?
+    let ready = std.perf.heap_allocs()
+    let _ = project_configure(mut server.handlers.project, mut settings, client, [])
+    let configured = std.perf.heap_allocs()
+    assert ready - start <= 40 && configured - ready <= 20
+    assert server.handlers.code_action_kinds.len() == 256
+    assert server.handlers.formatting_triggers == ["\n", "。", "🔬"]
+    assert server.handlers.project.commands.len() == 256
+    let .Some(content) = server.handlers.project.text_document_content else { assert false; return }
+    assert content.schemes.len() == 256
+}
