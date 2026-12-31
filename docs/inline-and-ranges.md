@@ -72,6 +72,8 @@ test "complete inline and format two selections" {
 
 ## Inline completion
 
+For a suggestion that depends on the current document alone, put `inline_completion` in [`Reads`](parallel.md#choosing-a-provider). An immutable project index can supply more context through [`SnapshotReads<I>`](indexed-reads.md). Both take `ReadContext` and `InlineCompletionParams`. See [the call-site example](assists.md#show-the-active-argument). Use `Handlers.inline_completion` for streaming or access to mutable state.
+
 [Inline completion](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_inlineCompletion) is separate from the completion menu. Registering `completion` does not enable it, or the reverse. Heme advertises `inlineCompletionProvider` only when the handler is present.
 
 `input.trigger` is `.Invoked` for an explicit request and `.Automatic` while the user types. `input.selected` describes the highlighted entry when the completion menu is open. Accepting that entry would replace `selected.range` with `selected.text`, which is not in the document yet. A suggestion should normally extend that text and use the same range. Heme does not require this.

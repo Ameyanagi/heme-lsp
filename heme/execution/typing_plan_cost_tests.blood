@@ -1,0 +1,84 @@
+namespace heme
+
+// Plan the parsed envelope without running a provider or measuring stdio.
+priv fn typing_request(signature: bool, size: u64) -> jsonrpc.Request {
+    let method = if signature { "textDocument/signatureHelp" } else { "textDocument/inlineCompletion" }
+    let params = if signature {
+        if size == 0 { ASSIST_POINT.clone() } else { signature_payload(size) }
+    } else if size == 0 {
+        r#"{"textDocument":{"uri":"file:///a"},"context":{"triggerKind":2},"position":{"line":0,"character":1}}"#
+    } else { inline_payload(size) }
+    jsonrpc.Request { id: .Int(4), method, params: .Some(move params) }
+}
+
+priv fn typing_plan_bytes(call: ReadCall) -> u64 {
+    if call is .InlineCompletion { at, menu, .. } {
+        let .Some(params) = menu else { return at.offset }
+        let input: view InlineCompletionParams = params.view()
+        if input.selected is .Some(item) { return item.text.len() }
+        return at.offset
+    }
+    if call is .SignatureHelp { at, context } {
+        let .Some(full) = context else { return at.offset }
+        let input: view SignatureHelpContext = full.view()
+        if input.active_signature_help is .Some(help) && help.signatures.len() == 1 &&
+            help.signatures[0].documentation is .Some(.Text(value)) { return value.len() }
+        return at.offset
+    }
+    0
+}
+
+@tag("native")
+test "typing reads move selected text and signature documentation from the decoder into a worker plan" {
+    let doc = Document.new("file:///a", "demo", 1, "hello", .Utf16)
+    let client = Client {}
+    let reads = read_methods(typing_table())
+    let size = 32768u64
+    for signature in [true, false] {
+        let req = typing_request(signature, size)
+        let before = std.perf.heap_bytes()
+        let .Some(plan) = worker_plan(.Single(doc), client, reads, req) else { assert false; return }
+        assert typing_plan_bytes(plan.call) == size
+        let bytes = std.perf.heap_bytes() - before
+        assert bytes < size + 4096
+        let ctx = ReadContext { document: doc }
+        let out = std.bytes.Bytes.new()
+        let start = std.perf.heap_bytes()
+        answer_read(typing_table(), plan.call, req.id, ctx, mut out)
+        let used = std.perf.heap_bytes() - start
+        assert std.json.Cursor.new(out).field("result")?.kind()? is .Object
+        assert used < 4096
+    }
+}
+
+priv fn time_typing_plan(mut b: std.perf.Bencher, signature: bool, size: u64) -> u64 {
+    let doc = Document.new("file:///a", "demo", 1, "hello", .Utf16)
+    let client = Client {}
+    let reads = read_methods(typing_table())
+    let req = typing_request(signature, size)
+    let total = 0u64
+    while b.step() {
+        let .Some(plan) = worker_plan(.Single(doc), client, reads, req) else { return 0 }
+        total += typing_plan_bytes(plan.call)
+    }
+    total
+}
+
+pub fn bench_typing_plan_signature(mut b: std.perf.Bencher) -> u64 { time_typing_plan(mut b, true, 0) }
+pub fn bench_typing_plan_inline(mut b: std.perf.Bencher) -> u64 { time_typing_plan(mut b, false, 0) }
+pub fn bench_typing_plan_previous_32k(mut b: std.perf.Bencher) -> u64 { time_typing_plan(mut b, true, 32768) }
+pub fn bench_typing_plan_selected_32k(mut b: std.perf.Bencher) -> u64 { time_typing_plan(mut b, false, 32768) }
+
+@budget(max_heap_allocs: 0)
+priv fn plain_typing_plan(doc: Document, client: Client, reads: ReadMethods, req: jsonrpc.Request) -> u64 {
+    let .Some(plan) = worker_plan(.Single(doc), client, reads, req) else { return 0 }
+    typing_plan_bytes(plan.call)
+}
+
+test "planning simple typing requests avoids heap storage for unselected inputs" {
+    let doc = Document.new("file:///a", "demo", 1, "hello", .Utf16)
+    let reads = read_methods(typing_table())
+    let client = Client {}
+    assert plain_typing_plan(doc, client, reads, typing_request(false, 0)) == 1
+    assert plain_typing_plan(doc, client, reads, typing_request(true, 0)) == 3
+}

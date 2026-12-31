@@ -146,6 +146,8 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | --- | --- | --- | --- |
 | `hover` | `textDocument/hover` | `Position` | `Answer<Hover>` |
 | `completion` | `textDocument/completion` | `Position`, `CompletionTrigger` | `Answer<CompletionList>` |
+| `inline_completion` | `textDocument/inlineCompletion` | `InlineCompletionParams` | `Answer<InlineCompletionList>` |
+| `signature_help` | `textDocument/signatureHelp` | `Position`, `SignatureHelpContext` | `Answer<SignatureHelp>` |
 | `document_symbols` | `textDocument/documentSymbol` | *(none)* | `Answer<Vec<DocumentSymbol>>` |
 | `definition` | `textDocument/definition` | `Position` | `Answer<GotoResult>` |
 | `references` | `textDocument/references` | `ReferenceParams` | `Answer<Vec<Location>>` |
@@ -172,7 +174,9 @@ A worker sends one answer. To show the first matches of a long search, register 
 
 [Link and lens discovery](assists.md#discover-links-and-lenses-on-workers) can run on workers while resolvers stay in `Handlers.assists`. Use `ctx.support.document_link_tooltips` to skip computing a tooltip the editor would discard. Attach a revision-specific key with `item.set_snapshot_data(ctx.document, key)` when resolution depends on the exact source text.
 
-Selection reads receive normalized carets in editor order, including duplicates. Return one chain per caret in that order. Use `SelectionRange.at(point)` for an empty leaf and `widen(parent)` to add distinct parents. Requests with more than 64 KiB of selection parameters run inline so large decoded lists stay out of the worker queue.
+Selection reads receive normalized carets in editor order, including duplicates. Return one chain per caret in that order. Use `SelectionRange.at(point)` for an empty leaf and `widen(parent)` to add distinct parents.
+
+[Signature help and inline completion](assists.md#show-the-active-argument) retain the previous popup or selected menu item with the document version the editor requested. Keep the trigger lists in `Handlers.assists`. Selection range, signature help and inline completion run inline when the encoded parameters exceed 64 KiB. This keeps large lists and strings out of the worker queue.
 
 Folding reads borrow the editor's `FoldingSupport`. Use `line_folding_only` and `range_limit` to prioritize useful regions, check `supports_kind(kind)` for custom kinds and use `collapsed_text` to decide whether to compute a label. Heme validates every returned fold before filtering, applying the limit and removing unsupported fields. The worker pool shares the negotiated kind list across requests on the connection.
 

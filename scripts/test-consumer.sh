@@ -190,7 +190,8 @@ extract_example "$(dirname "$readme")/docs/structure.md" 3 hierarchy_key_tests.b
 assists="$(dirname "$readme")/docs/assists.md"
 extract_example "$assists" 1 assist_key_tests.blood
 extract_example "$assists" 2 "$work/links.blood"
-cat "$work/links.blood" >> assist_key_tests.blood
+extract_example "$assists" 3 "$work/call.blood"
+cat "$work/links.blood" "$work/call.blood" >> assist_key_tests.blood
 extract_example "$(dirname "$readme")/docs/roundtrips.md" 1 preview_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 1 pages_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 3 subtype_tests.blood

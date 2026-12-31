@@ -1,0 +1,228 @@
+namespace heme
+
+@derive(Copy)
+priv struct TypingIndex { offered: bool = false }
+
+priv fn typing_signature(doc: Document, v: i32, at: Position, context: SignatureHelpContext,
+    support: SignatureSupport) -> Answer<SignatureHelp> {
+    if doc.version() != v { return Answer.content_modified("Stale overloads") }
+    if doc.text().is_empty() { return .Empty }
+    if doc.text() == "invalid" { return .Value(SignatureHelp { signatures: [SignatureInformation { label: " " }] }) }
+    let .Some(offset) = doc.offset_at(at) else { return .Empty }
+    let trigger = match context.trigger {
+        .Invoked => "manual",
+        .Character(value) => value.clone(),
+        .ContentChange => "changed",
+    }
+    let previous = if context.active_signature_help is .Some(help) { help.signatures.len() } else { 0u64 }
+    let label = "f(🔬) v$v @$offset $trigger/${context.is_retrigger}/$previous"
+    let .Some(param) = ParameterInformation.from_bytes(label, 2, 6) else { return .Empty }
+    let format = if support.markdown { "rich" } else { "plain" }
+    .Value(SignatureHelp {
+        signatures: [SignatureInformation {
+            label, parameters: [move param], active_parameter: .Index(0)
+            documentation: .Some(.Markdown(format))
+        }]
+    })
+}
+
+priv fn typing_inline(doc: Document, v: i32, input: InlineCompletionParams) -> Answer<InlineCompletionList> {
+    if doc.version() != v { return Answer.content_modified("Stale suggestion") }
+    let .Some(offset) = doc.offset_at(input.position) else { return .Empty }
+    if doc.text().is_empty() { return .Empty }
+    let auto = input.trigger is .Automatic
+    let label = "v$v @$offset auto=$auto"
+    let range: Option<Range> = .None
+    if input.selected is .Some(selected) {
+        let size = selected.text.len()
+        label.push(" selected=$size")
+        range = .Some(selected.range)
+    }
+    let item = InlineCompletionItem.text(move label)
+    item.range = range
+    if doc.text() == "invalid" { item.range = .Some(inline_span(0, 1, 77)) }
+    .Value(InlineCompletionList { items: [move item] })
+}
+
+priv fn read_signature_help(ctx: ReadContext, v: i32, at: Position, input: SignatureHelpContext)
+    -> Answer<SignatureHelp> {
+    let .Some(point) = read_point(ctx) else { return .Empty }
+    if point.position != at || ctx.document.offset_at(at) != .Some(point.offset) { return .Empty }
+    typing_signature(ctx.document, v, at, input, ctx.support.signature_help())
+}
+
+priv fn read_inline_completion(ctx: ReadContext, v: i32, input: InlineCompletionParams)
+    -> Answer<InlineCompletionList> {
+    let .Some(point) = read_point(ctx) else { return .Empty }
+    if point.position != input.position || ctx.document.offset_at(input.position) != .Some(point.offset) { return .Empty }
+    typing_inline(ctx.document, v, input)
+}
+
+priv fn typing_table() -> Reads {
+    Reads {
+        signature_help: .Some({ ctx, at, input => read_signature_help(ctx, ctx.document.version(), at, input) })
+        inline_completion: .Some({ ctx, input => read_inline_completion(ctx, ctx.document.version(), input) })
+    }
+}
+
+impl ReadSnapshot<i32> for TypingIndex {
+    fn snapshot_key(_s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey.for_document(doc, 4))
+    }
+    fn build_snapshot(_s: Self, doc: Document, _w: Workspace) -> Option<i32> { .Some(doc.version()) }
+    fn reads() -> SnapshotReads<i32> {
+        SnapshotReads<i32> {
+            signature_help: .Some({ n, ctx, at, input => read_signature_help(ctx, n, at, input) })
+            inline_completion: .Some({ n, ctx, input => read_inline_completion(ctx, n, input) })
+        }
+    }
+}
+
+priv fn typing_options_handlers() -> Handlers<TypingIndex> {
+    Handlers<TypingIndex> { assists: .{ signature_triggers: ["("], signature_retriggers: [","] } }
+}
+
+priv fn serial_typing() -> Handlers<TypingIndex> {
+    let h = typing_options_handlers()
+    h.assists.signature_help = .Some({ mut _s, ctx, at, context, mut client =>
+        typing_signature(ctx.document, ctx.document.version(), at, context, client.support().reads.signature_help())
+    })
+    h.inline_completion = .Some({ mut _s, ctx, input, mut _c =>
+        typing_inline(ctx.document, ctx.document.version(), input)
+    })
+    h
+}
+
+priv fn typing_workers(indexed: bool) -> Server<TypingIndex> fails { RegistrationError } {
+    if indexed { Server.checked_with_snapshot(move TypingIndex {}, typing_options_handlers())? }
+    else { Server.checked_with_reads(move TypingIndex {}, typing_table, typing_options_handlers())? }
+}
+
+test "typing workers adapt retriggers offsets and selected completions across editor profiles" {
+    let uri = "untitled:a"
+    for indexed in [false, true] {
+        for modern in [false, true] {
+            let profile: TestProfile = if modern { .Modern } else { .Minimal }
+            let options = TestOptions { prefer_markdown: modern, profile }
+            let c = TestClient.with_options(typing_workers(indexed)?, move options)?
+            let caps = c.capabilities()
+            assert caps.inline_completion == .Some(true)
+            let .Some(sig) = caps.signature_help else { assert false; return }
+            assert sig.triggers == ["("] && sig.retriggers == [","]
+            let at = pos(0, 3)
+            assert c.signature_help(uri, at)?.is_none()
+            assert c.inline_completion(uri, InlineCompletionParams { position: at })?.is_none()
+            c.open(uri, "demo", "a🔬水")?
+            let first = c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("(") })?.get()?
+            assert first.signatures[0].label == "f(🔬) v1 @5 (/false/0"
+            let next = SignatureHelpContext {
+                trigger: .Character(","), is_retrigger: true, active_signature_help: .Some(move first)
+            }
+            let help = c.signature_help_with(uri, pos(0, 90), move next)?.get()?
+            let item = help.signatures[0]
+            assert item.label == "f(🔬) v1 @8 ,/true/1"
+            if modern {
+                assert item.documentation == .Some(.Markdown("rich"))
+                assert item.parameters[0].label == .Offsets { start: 2, end: 4 }
+                assert item.active_parameter == .Index(0)
+            } else {
+                assert item.documentation == .Some(.Text("plain"))
+                assert item.parameters[0].label == .Text("🔬")
+                assert item.active_parameter is .Default && help.active_parameter == .Index(0)
+            }
+            let input = InlineCompletionParams {
+                position: at, trigger: .Automatic
+                selected: .Some(SelectedCompletionInfo { range: inline_span(0, 3, 90), text: "水" })
+            }
+            let list = c.inline_completion(uri, input)?.get()?
+            assert list.items.len() == 1 && list.items[0].insert_text == .Text("v1 @5 auto=true selected=3")
+            assert list.items[0].range == .Some(inline_span(0, 3, 4))
+            c.shutdown()?
+        }
+    }
+}
+
+test "typing worker registrations reject duplicate owners and unsupported progress" {
+    for signature in [true, false] {
+        let h = serial_typing()
+        if signature { h.inline_completion = .None } else { h.assists.signature_help = .None }
+        let method = if signature { "textDocument/signatureHelp" } else { "textDocument/inlineCompletion" }
+        let field = if signature { "reads.signature_help" } else { "reads.inline_completion" }
+        assert (try h.validate_with_reads(typing_table())) is .Err(e) && e.field == field
+        let s = Server.new(move TypingIndex {}, move h)
+        assert (try s.register_reads(typing_table)) is .Err(.Duplicate(name)) && name == method
+        assert (try s.register_snapshot_reads()) is .Err(.Duplicate(name)) && name == method
+        let h2 = typing_options_handlers()
+        h2.work_done_progress = [if signature { WorkDoneProvider.SignatureHelp } else { .InlineCompletion }]
+        assert (try h2.validate_with_reads(typing_table())) is .Err(e) &&
+            e.field == "work_done_progress[0]" && e.message.contains(field)
+    }
+    let only = typing_options_handlers()
+    only.partial_batch_size = 1
+    assert (try only.validate_with_reads(typing_table())) is .Err(e) && e.field == "partial_batch_size"
+    only.partial_batch_size = 0
+    only.assists.signature_triggers.push("(")
+    assert (try only.validate_with_reads(typing_table())) is .Err(e) && e.field == "assists.signature_triggers[1]"
+}
+
+test "typing workers reject malformed stale and provider replies with exact ids and stay silent on notifications" {
+    for indexed in [false, true] {
+        let s = typing_workers(indexed)?
+        let off = Server.new(move TypingIndex {})
+        let bad = typing_workers(indexed)?
+        for source in [INIT, READY, assist_open()] {
+            let _ = s.handle(source)?
+            let _ = off.handle(source)?
+            let _ = bad.handle(source.replace(r#"a🔬水x\r\nb"#, "invalid"))?
+        }
+        for (method, params) in [("textDocument/signatureHelp", signature_payload(4)),
+            ("textDocument/inlineCompletion", inline_payload(6).replace(":2}", ":3}"))] {
+            let body = assist_wire(method, params)
+            let id = r#""id":"assist/🔬","#
+            assert s.handle(body.replace(id, ""))?.is_empty()
+            assert assist_reply(off.handle(body)?)?.field("error")?.field("code")?.as_i64()? == -32601
+            assert assist_reply(bad.handle(body)?)?.field("error")?.field("code")?.as_i64()? == -32603
+            for raw in ["{}", params.replace("file:///a", " "), params.replace("triggerKind", "bad"),
+                params.replace(r#""character":1"#, r#""character":2"#), params.replace(r#""position":"#, r#""position":null,"pos\u0069tion":"#)] {
+                let request = assist_wire(method, raw)
+                assert assist_reply(s.handle(request)?)?.field("error")?.field("code")?.as_i64()? == -32602
+                assert s.handle(request.replace(id, ""))?.is_empty()
+                assert assist_reply(off.handle(request)?)?.field("error")?.field("code")?.as_i64()? == -32601
+            }
+        }
+        let _ = s.handle(BAD_CHANGE)?
+        for (method, params) in [("textDocument/signatureHelp", ASSIST_POINT),
+            ("textDocument/inlineCompletion", inline_payload(3))] {
+            let response = s.handle(assist_wire(method, params))?
+            assert assist_reply(response)?.field("error")?.field("code")?.as_i64()? == CONTENT_MODIFIED.to_i64()
+        }
+    }
+}
+
+test "compact typing inputs preserve manual invocations and automatic suggestions without a menu" {
+    let s = typing_workers(false)?
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(assist_open())?
+    for (context, expected) in [
+        ("", "manual/false/0"),
+        (r#"{"triggerKind":1,"isRetrigger":true}"#, "manual/true/0"),
+        (r#"{"triggerKind":3,"isRetrigger":false}"#, "changed/false/0"),
+        (r#"{"triggerKind":1,"isRetrigger":false,"activeSignatureHelp":{"signatures":[{"label":"f()"}]}}"#, "manual/false/1")
+    ] {
+        let params = assist_signature_params(.Utf16, context)
+        let response = s.handle(assist_wire("textDocument/signatureHelp", params))?
+        let label = assist_reply(response)?.field("result")?.field("signatures")?.index(0)?.field("label")?.as_str()?
+        assert label == "f(🔬) v1 @5 $expected"
+    }
+    for auto in [true, false] {
+        let body = if auto { INLINE.clone() } else { INLINE.replace(r#""triggerKind":2"#, r#""triggerKind":1"#) }
+        let response = s.handle(body)?
+        assert response.len() == 1
+        let result = std.json.Cursor.new(response[0])
+        assert result.field("id")?.as_str()? == "i/1"
+        let item = result.field("result")?.field("items")?.index(0)?
+        assert item.field("insertText")?.as_str()? == "v1 @5 auto=$auto"
+        assert item.get_field("range")?.is_none()
+    }
+}

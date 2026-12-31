@@ -1,0 +1,119 @@
+namespace heme
+
+priv fn typing_job(signature: bool, id: str, size: u64) -> str {
+    let method = if signature { "textDocument/signatureHelp" } else { "textDocument/inlineCompletion" }
+    let body = if signature { signature_payload(size) } else { inline_payload(size) }
+    assist_wire(method, body)
+        .replace("file:///a", "untitled:a")
+        .replace("assist/🔬", id)
+        .replace(r#""character":1"#, r#""character":999"#)
+        .replace(r#""character":2"#, r#""character":999"#)
+}
+
+@tag("native")
+test "queued typing workers retain previous help and the highlighted text across edits" {
+    let open = open_msg("untitled:a", "a🔬")
+    let edit = change_body(2, "a🔬水")
+    let before = [typing_job(true, "sig/1", 4096), typing_job(false, "inline/1", 8192)]
+    for signature in [true, false] {
+        let serial = Server.checked(move TypingIndex {}, serial_typing())?
+        let plain = typing_workers(false)?
+        let indexed = typing_workers(true)?
+        let caps = if signature { SIGNATURE_CAPS.replace("ENC", "utf-16") } else { "{}" }
+        let after = typing_job(signature, "last", 33)
+        start_script(mut serial, open, caps)?
+        start_script(mut plain, open, caps)?
+        start_script(mut indexed, open, caps)?
+        let want = read_script(mut serial, before, edit, after)?
+        assert want[0].contains("v1 @5 changed/true/1")
+        assert want[0].contains(r#""kind":"markdown""#) == signature
+        assert want[1].contains("v1 @5 auto=false selected=8192") && want[1].contains(r#""character":3"#)
+        assert want[2].contains("v2 @8")
+        assert worker_script(mut plain, typing_table(), before, edit, after)? == want
+        assert indexed_script(mut indexed, ReadSnapshot.reads<TypingIndex>(), before, edit, after)? == want
+    }
+}
+
+@tag("native")
+test "large previous help and selected text stay off the queue without losing their replies" {
+    for signature in [true, false] {
+        let s = typing_workers(false)?
+        start_script(mut s, open_msg("untitled:a", "abc"))?
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        let large = typing_job(signature, "large", MAX_WORKER_INPUT_BYTES)
+        let small = typing_job(signature, "small", 128)
+        assert accepted(rig.x, large) && accepted(rig.x, small)
+        assert settle_service(mut rig, mut s)? == 2 && rig.x.read_load().waiting == 1
+        let inline = bodies(rig.x)
+        assert inline.len() == 1 && inline[0].contains("large") && inline[0].contains("v1 @3")
+        assert inline[0].contains(if signature { "changed/true/1" } else { "selected=65536" })
+        assert begin(mut rig)
+        finish(mut rig, 0, 0, typing_table())
+        let worker = bodies(rig.x)
+        assert worker.len() == 1 && worker[0] == inline[0].replace("large", "small").replace("65536", "128")
+    }
+}
+
+@tag("native")
+test "analysis can offer typing reads with independent retry promises and a shared snapshot" {
+    let caps = r#"{"general":{"staleRequestSupport":{"cancel":true,"retryOnContentModified":["textDocument/inlineCompletion"]}}}"#
+    let h = typing_options_handlers()
+    h.analyze = .Some({ mut s, ctx, mut _c => s.offered = ctx.offer_reads() })
+    let server = Server.checked_with_reads(move TypingIndex {}, typing_table, move h)?
+    let _ = server.handle(START.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", "a🔬"))
+    assert accepted(rig.x, typing_job(true, "one", 64)) && accepted(rig.x, typing_job(false, "two", 4))
+    assert settle_service(mut rig, mut server)? == 1 && server.service.offered
+    assert rig.x.read_load().waiting == 2 && rig.x.read_load().snapshots == 1
+    for retry in [false, true] {
+        assert begin(mut rig)
+        assert rig.taken[0].job.stale.cancel && rig.taken[0].job.stale.retry_on_content_modified == retry
+        finish(mut rig, 0, 0, typing_table())
+    }
+    let replies = bodies(rig.x)
+    assert replies.len() == 2 && replies[0].contains("changed/true/1") && replies[1].contains("selected=4")
+}
+
+@tag("native")
+test "typing workers respect dynamic registration and preserve trigger options" {
+    for signature in [true, false] {
+        let provider: DynamicProvider = if signature { .SignatureHelp } else { .InlineCompletion }
+        let h = typing_options_handlers()
+        h.dynamic_providers = [provider]
+        let s = Server.checked_with_reads(move TypingIndex {}, typing_table, move h)?
+        let caps = startup_caps(.Modern, 0)
+        let hello = s.handle(START.replace("{}", caps))?
+        let advertised = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        let field = if signature { "signatureHelpProvider" } else { "inlineCompletionProvider" }
+        assert advertised.get_field(field)?.is_none()
+        let _ = s.handle(READY)?
+        let _ = s.handle(open_msg("untitled:a", "a🔬"))?
+        assert s.client.register_provider("typing", provider)? == 1
+        let reg = drain_client(mut s.client)?
+        let entry = std.json.Cursor.new(reg[0]).field("params")?.field("registrations")?.index(0)?
+        assert entry.field("method")?.as_str()? == provider.method()
+        if signature {
+            let options = entry.field("registerOptions")?
+            assert options.field("triggerCharacters")?.index(0)?.as_str()? == "("
+            assert options.field("retriggerCharacters")?.index(0)?.as_str()? == ","
+        }
+        let job = typing_job(signature, "id", 8)
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        assert accepted(rig.x, job) && settle_service(mut rig, mut s)? == 1 && !begin(mut rig)
+        assert bodies(rig.x)[0].contains("-32601")
+        assert accepted(rig.x, ALLOW_FIRST) && accepted(rig.x, job)
+        assert settle_service(mut rig, mut s)? == 2 && begin(mut rig)
+        finish(mut rig, 0, 0, typing_table())
+        assert bodies(rig.x)[0].contains("v1 @5")
+        assert s.client.unregister_provider("typing")? == 2
+        let _ = drain_client(mut s.client)?
+        assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+        assert accepted(rig.x, job) && settle_service(mut rig, mut s)? == 2 && !begin(mut rig)
+        assert bodies(rig.x)[0].contains("-32601")
+    }
+}

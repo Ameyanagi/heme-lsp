@@ -144,13 +144,17 @@ For a key with a lifetime independent of an open document, use `set_data(value)`
 
 `client.support().reads.signature_help()` and `workspace.settings.signature_help_support()` report what the editor can use. Check `context` for trigger information, `markdown` for documentation and `offsets` for numeric parameter labels. With `per_signature`, each overload can highlight a different parameter. With `inactive`, the editor can explicitly clear the highlight. Heme adapts the reply even if you always return the richest form.
 
-Set `signature_triggers: ["("]` and `signature_retriggers: [","]` next to `signature_help`. Triggers also work while help is visible. Each advertised character must be one Unicode scalar. Heme drops duplicates and invalid entries. The callback receives `.Invoked`, `.Character(c)` or `.ContentChange` in `context.trigger`. Use `context.is_retrigger` and `context.active_signature_help` to keep the overload the user selected. Check `signatures` before indexing it, because an editor can send an empty list. Missing context means a manual invocation.
+Set `signature_triggers` and `signature_retriggers` in `Handlers.assists`, including when the provider runs on a worker. Each trigger must be one Unicode scalar. Checked construction rejects duplicates and invalid entries. The callback receives `.Invoked`, `.Character(c)` or `.ContentChange` in `context.trigger`. Use `context.is_retrigger` and `context.active_signature_help` to keep the overload the user selected. Check `signatures` before indexing it, because an editor can send an empty list. Missing context means a manual invocation.
 
 Use `ctx.line_prefix(at)` for the call site. Its position uses the document's negotiated encoding. **Offsets inside a signature label always use UTF-16**, even in a UTF-8 or UTF-32 document. In the label below the bytes at 9 through 11 form 水. The corresponding label offsets are `[7, 8]`.
 
+This example uses the same call site for signature help and an [inline suggestion](inline-and-ranges.md#inline-completion). Add it beside `Lookup` above. A worker can check `ctx.support.signature_help()` before formatting documentation.
+
 ```blood
-priv fn signature(mut _state: Lookup, _ctx: heme.Context, _at: heme.Position,
-    _context: heme.SignatureHelpContext, mut _client: heme.Client) -> heme.Answer<heme.SignatureHelp> {
+priv fn water_signature(ctx: heme.ReadContext, at: heme.Position,
+    _context: heme.SignatureHelpContext) -> heme.Answer<heme.SignatureHelp> {
+    let prefix = ctx.line_prefix(at) ?? ""
+    if !prefix.ends_with("fn(🔬, ") { return .Empty }
     let label = "fn(🔬, 水)"
     let .Some(water) = heme.ParameterInformation.from_bytes(label, 9, 12) else { return .Empty }
     let item = heme.SignatureInformation {
@@ -159,6 +163,32 @@ priv fn signature(mut _state: Lookup, _ctx: heme.Context, _at: heme.Position,
         active_parameter: .Index(1)
     }
     .Value(heme.SignatureHelp { signatures: [move item], active_signature: .Some(0) })
+}
+
+priv fn water_suggestion(ctx: heme.ReadContext, input: heme.InlineCompletionParams)
+    -> heme.Answer<heme.InlineCompletionList> {
+    let prefix = ctx.line_prefix(input.position) ?? ""
+    if input.selected.is_some() || !prefix.ends_with("fn(🔬, ") { return .Empty }
+    .Value(heme.InlineCompletionList { items: [heme.InlineCompletionItem.text("水)")] })
+}
+
+priv fn call_reads() -> heme.Reads {
+    heme.Reads { signature_help: .Some(water_signature), inline_completion: .Some(water_suggestion) }
+}
+
+test "two read providers describe the same call site" {
+    let server = heme.Server.checked_with_reads(move Lookup {}, call_reads, assists: .{
+        signature_triggers: ["("], signature_retriggers: [","]
+    })?
+    let editor = heme.TestClient.new(move server)?
+    let uri = "untitled:call"
+    editor.open(uri, "sample", "fn(🔬, ")?
+    let position = heme.Position { line: 0, character: 7 }
+    let help = editor.signature_help(uri, position)?.get()?
+    assert help.signatures[0].label == "fn(🔬, 水)"
+    let list = editor.inline_completion(uri, heme.InlineCompletionParams { position })?.get()?
+    assert list.items[0].insert_text == .Text("水)")
+    editor.shutdown()?
 }
 ```
 
