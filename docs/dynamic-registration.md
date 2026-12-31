@@ -239,3 +239,62 @@ Use `Handlers.language_ids` to restrict which documents the server accepts.
 For a custom `register_capability` batch, `textDocument/didChange` needs
 a `documentSelector` (which may be `null`) and an active `syncKind`
 (`1` for full text or `2` for incremental changes).
+
+## Subscribe to notebooks after startup
+
+Set `Handlers.dynamic_notebook_sync` when the service should decide when to
+subscribe. Heme sends [one registration for the notebook lifecycle](https://github.com/microsoft/language-server-protocol/blob/f0e04f524315ea1e9d431437c6a566abdc1b59cb/_specifications/lsp/3.18/notebookDocument/notebook.md#L384-L398).
+It uses the same [notebook selectors, cell languages and save preference](notebooks.md)
+as the static capability.
+
+An editor must offer `notebookDocument.synchronization.dynamicRegistration`.
+Otherwise Heme keeps the static capability. If negotiation removes every
+selector, the server has no notebook subscription to send. Both cases return
+`false` from `client.uses_dynamic_notebook_sync()`.
+
+```blood
+priv struct NotebookSubscription {
+    pending: Option<i64> = .None
+    active: bool = false
+    saves: u64 = 0
+}
+
+priv fn subscribe_notebooks(mut s: NotebookSubscription, _w: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_notebook_sync() { return }
+    if (try client.register_notebook_sync("lab-notebooks")) is .Ok(id) {
+        s.pending = .Some(id)
+    }
+}
+
+priv fn notebook_response(mut s: NotebookSubscription, _w: heme.Workspace,
+    reply: heme.ClientResponse, mut _client: heme.Client) {
+    if s.pending != .Some(reply.id) { return }
+    s.pending = .None
+    if reply.is_null() { s.active = reply.method == "client/registerCapability" }
+}
+
+priv fn lab_server() -> heme.Server<NotebookSubscription> fails { heme.RegistrationError } {
+    let handlers = heme.Handlers<NotebookSubscription> {
+        dynamic_notebook_sync: true
+        language_ids: ["python"]
+        notebooks: heme.NotebookHandlers {
+            notebook_types: ["lab"]
+            did_save: .Some({ mut s, _ctx, mut _client => s.saves += 1 })
+        }
+        initialized: .Some(subscribe_notebooks)
+        response: .Some(notebook_response)
+    }
+    heme.Server.checked(move NotebookSubscription {}, move handlers)?
+}
+```
+
+The ID `"lab-notebooks"` names the subscription. The numeric request ID
+identifies the reply. Match it before updating the application's state.
+To stop, call `client.unregister_notebook_sync("lab-notebooks")` and save
+its request ID in `pending`. A failed request leaves the previous active
+state intact. Reserve the subscription ID until the editor accepts removal.
+
+Heme still processes notifications already in flight. A late close releases
+the notebook and its cells. Ordinary text synchronization has an independent
+setting. The [consumer test](../tests/consumer/notebooks_tests.blood) covers
+a successful subscription, a rejected one and the static fallback.

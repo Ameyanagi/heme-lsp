@@ -45,7 +45,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 
 An empty `NotebookHandlers` disables notebook synchronization. Register any hook to enable the whole lifecycle. A nonempty `notebook_types` also enables synchronization on its own, useful for existing text providers. An empty list with a hook, or `["*"]`, matches all notebook types. Other names match exactly. Use [`selectors`](#select-by-scheme-pattern-or-cell-language) for anything more specific.
 
-Heme advertises static `notebookDocumentSync` options with a `notebookSelector` entry per type. Each entry uses the string form of `notebook` and inherits `Handlers.language_ids` as its `cells` filters. An empty language list omits the filter. The `save` flag is true only with `did_save` registered. The example advertises the following options.
+By default, Heme advertises static `notebookDocumentSync` options with a `notebookSelector` entry per type. Each entry uses the string form of `notebook` and inherits `Handlers.language_ids` as its `cells` filters. An empty language list omits the filter. The `save` flag is true only with `did_save` registered. For an opt-in subscription after startup, see [dynamic notebook synchronization](dynamic-registration.md#subscribe-to-notebooks-after-startup). The example above advertises the following options.
 
 ```json
 {

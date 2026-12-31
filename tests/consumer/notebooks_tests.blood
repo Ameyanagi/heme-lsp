@@ -207,3 +207,71 @@ test "downstream notebook selectors keep only the cells each notebook selects" {
     assert c.workspace().notebooks().get("untitled:b").get()?.cells().len() == 2
     c.shutdown()?
 }
+
+priv struct NotebookSubscription {
+    pending: Option<i64> = .None
+    active: bool = false
+    saves: u64 = 0
+}
+
+priv fn subscribe_notebooks(mut s: NotebookSubscription, _w: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_notebook_sync() { return }
+    if (try client.register_notebook_sync("lab-notebooks")) is .Ok(id) {
+        s.pending = .Some(id)
+    }
+}
+
+priv fn notebook_response(mut s: NotebookSubscription, _w: heme.Workspace,
+    reply: heme.ClientResponse, mut _client: heme.Client) {
+    if s.pending != .Some(reply.id) { return }
+    s.pending = .None
+    if reply.is_null() { s.active = reply.method == "client/registerCapability" }
+}
+
+priv fn lab_server() -> heme.Server<NotebookSubscription> fails { heme.RegistrationError } {
+    let handlers = heme.Handlers<NotebookSubscription> {
+        dynamic_notebook_sync: true
+        language_ids: ["python"]
+        notebooks: heme.NotebookHandlers {
+            notebook_types: ["lab"]
+            did_save: .Some({ mut s, _ctx, mut _client => s.saves += 1 })
+        }
+        initialized: .Some(subscribe_notebooks)
+        response: .Some(notebook_response)
+    }
+    heme.Server.checked(move NotebookSubscription {}, move handlers)?
+}
+
+test "a downstream notebook service subscribes after initialization and keeps its static fallback" {
+    let editor = heme.TestClient.with_options(lab_server()?, profile: .Modern)?
+    assert editor.capabilities().notebooks.is_none() && !editor.state().active
+    assert editor.messages().len() == 1
+    let message = editor.messages()[0]
+    assert message.method == "client/registerCapability" && message.id == editor.state().pending
+    let batch = message.params<heme.RegistrationParams>()?
+    assert batch.registrations.len() == 1
+    let opts = batch.registrations[0].options<heme.NotebookSyncOptions>()?.get()?
+    assert opts.save && opts.selector == [heme.NotebookSelector.of_type("lab").with_languages(["python"])]
+    let id = message.id.get()?
+    editor.respond_null(id + 1)?
+    assert !editor.state().active && editor.state().pending == .Some(id)
+    editor.respond_null(id)?
+    assert editor.state().active && editor.state().pending.is_none()
+    editor.open_notebook("file:///x.lab", "lab", move [heme.NotebookCellInput.code("cell:x", "python", "x = 1")])?
+    editor.save_notebook("file:///x.lab")?
+    assert editor.state().saves == 1
+    editor.close_notebook("file:///x.lab")?
+    editor.shutdown()?
+
+    let declined = heme.TestClient.with_options(lab_server()?, profile: .Modern)?
+    let pending = declined.state().pending.get()?
+    declined.respond_error(pending, -32603, "unavailable")?
+    assert !declined.state().active && declined.state().pending.is_none()
+    declined.shutdown()?
+
+    let older = heme.TestClient.with_options(lab_server()?, profile: .Minimal)?
+    let options = older.capabilities().notebooks.clone().get()?
+    assert options.selector == opts.selector && options.save == opts.save
+    assert older.messages().is_empty() && older.state().pending.is_none()
+    older.shutdown()?
+}
