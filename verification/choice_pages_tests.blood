@@ -1,0 +1,181 @@
+namespace conformance
+
+// Compare the wire directly with independently written menu rows. A decoder
+// that applies list defaults would hide a missing field on a page.
+@derive(Copy)
+priv struct MenuCase {
+    count: u64 = 0
+    incomplete: bool = false
+}
+
+priv const CHOICE_BATCHES: [u64; 4] = [0, 1, 2, 4]
+priv const CHOICE_TOKENS: [str; 3] = ["", "-7", r#""words""#]
+
+priv fn choice_server(input: MenuCase, move handlers: heme.Handlers<MenuCase>, caps: str)
+    -> heme.Server<MenuCase> from {} needs { std.test.Asserts } fails { heme.RegistrationError, heme.ProtocolError } {
+    let server = heme.Server.checked(move input, move handlers)?
+    assert server.handle(s2c_init_payload(caps))?.len() == 1
+    assert server.handle(s2c_initialized_payload())?.is_empty()
+    assert server.handle(s2c_open_payload("file:///p.txt", 1, "water"))?.is_empty()
+    server
+}
+
+priv fn menu_matrix(goals: [str]) -> heme_verify.Matrix {
+    let matrix = heme_verify.Matrix.new()
+    for goal in ["integer token", "string token", "no token", "disabled by default", "at the exact batch size",
+        "last page shorter", "no visible choices"] { matrix.expect(.Reachable, goal) }
+    for goal in goals { matrix.expect(.Reachable, goal) }
+    matrix.expect_each("notification produces no traffic")
+    matrix.expect_each("exact ordered pages with the offered token")
+    matrix.expect_each("one final response with the original id")
+    matrix
+}
+
+priv fn check_menu(mut matrix: heme_verify.Matrix, mut server: heme.Server<MenuCase>,
+    method: str, fields: str, batch: u64, token: str, items: Vec<str>, whole: str, incomplete: bool = false)
+    needs { std.test.Asserts } fails { heme.ProtocolError, std.json.Bad } {
+    let progress = if token.is_empty() { "" } else { ",\"partialResultToken\":$token" }
+    let params = "{\"textDocument\":{\"uri\":\"file:///p.txt\"},$fields$progress}"
+    let request = symbol_call(method, params)
+    let note = request.replace(r#""id":9,"#, "")
+    assert matrix.always("notification produces no traffic", server.handle(note)?.is_empty())
+    let reply = shelf_reply(server.handle(request)?, token)?
+    let paged = !incomplete && !token.is_empty() && batch > 0 && items.len() > batch
+    let parts: Vec<str> = []
+    if paged { shelf_split(items, batch, mut parts) }
+    let result = if paged { "[]" } else { symbol_sorted(std.json.Value.parse(whole)?) }
+    if !matrix.always("exact ordered pages with the offered token", reply.parts == parts) {
+        std.test.fail_msg("Unexpected pages for $method batch $batch token $token. Expected $parts, got ${reply.parts}")
+    }
+    if !matrix.always("one final response with the original id", reply.result == result) {
+        std.test.fail_msg("Unexpected result for $method batch $batch token $token. Expected $result, got ${reply.result}")
+    }
+    if paged {
+        matrix.reachable(if token == "-7" { "integer token" } else { "string token" })
+        if items.len() % batch > 0 { matrix.reachable("last page shorter") }
+    }
+    if token.is_empty() { matrix.reachable("no token") }
+    else if batch == 0 { matrix.reachable("disabled by default") }
+    else if items.len() == batch && !incomplete { matrix.reachable("at the exact batch size") }
+    if items.is_empty() { matrix.reachable("no visible choices") }
+}
+
+priv fn menu_words(mut state: MenuCase, _ctx: heme.Context, _pos: heme.Position, _trigger: heme.CompletionTrigger,
+    mut _client: heme.Client) -> heme.Answer<heme.CompletionList> {
+    let items: Vec<heme.CompletionItem> = []
+    for i in 0..state.count {
+        items.push(heme.CompletionItem { label: "n$i", snippet: .Some("n$i($$0)") })
+    }
+    .Value(heme.CompletionList { items, is_incomplete: state.incomplete })
+}
+
+priv fn completion_menu_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.RegistrationError, heme.ProtocolError, std.json.Bad } {
+    let matrix = menu_matrix(["standalone snippets", "plain text fallback", "shared format", "incomplete list with a token"])
+    for batch in CHOICE_BATCHES { for snippets in [false, true] { for share in [false, true] {
+        let names = if share { r#"["insertTextFormat"]"# } else { "[]" }
+        let caps = r#"{"textDocument":{"completion":{"completionItem":{"snippetSupport":SNIP},"completionList":{"itemDefaults":FIELDS}}}}"#
+            .replace("SNIP", "$snippets").replace("FIELDS", names)
+        for incomplete in [false, true] { for count in [0u64, 1, 2, 5] {
+            let server = choice_server(MenuCase { count, incomplete }, move heme.Handlers<MenuCase> {
+                completion: .Some(menu_words), partial_batch_size: batch
+            }, caps)?
+            let shared = share && snippets && count > 1
+            let items: Vec<str> = []
+            let rows: Vec<str> = []
+            for i in 0..count {
+                let label = "\"label\":\"n$i\",\"kind\":1"
+                let text = if snippets { ",\"insertText\":\"n$i($$0)\"" } else { "" }
+                let format = if snippets { r#","insertTextFormat":2"# } else { "" }
+                items.push(symbol_sorted(std.json.Value.parse("{$label$text$format}")?))
+                rows.push(if shared { "{$label$text}" } else { "{$label$text$format}" })
+            }
+            let defaults = if shared { r#","itemDefaults":{"insertTextFormat":2}"# } else { "" }
+            let whole = "{\"items\":[${std.text.join(rows, ",")}],\"isIncomplete\":$incomplete$defaults}"
+            for token in CHOICE_TOKENS {
+                let fields = r#""position":{"line":0,"character":0}"#
+                check_menu(mut matrix, mut server, "textDocument/completion", fields, batch, token, items, whole, incomplete)?
+                let large = !token.is_empty() && batch > 0 && count > batch
+                if large && incomplete { matrix.reachable("incomplete list with a token") }
+                else if large { matrix.reachable(if snippets { "standalone snippets" } else { "plain text fallback" }) }
+                if shared && (incomplete || !large) { matrix.reachable("shared format") }
+                matrix.case_checked()
+            }
+        } }
+    } } }
+    matrix.finish("Completion pages and list defaults", 384)
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "completion menus in parts use standalone items and preserve the incomplete flag" {
+    let _ = completion_menu_matrix()?
+}
+
+priv fn menu_fixes(mut _state: MenuCase, _ctx: heme.Context, _range: heme.Range, _why: heme.CodeActionContext,
+    mut _client: heme.Client) -> heme.Answer<Vec<heme.CodeAction>> {
+    let items: Vec<heme.CodeAction> = []
+    for i in 0..5u64 {
+        let command = heme.Command { title: "Choice $i", command: "task.$i" }
+        let kind = if i == 1 || i == 3 { "source.fixAll" } else { "quickfix" }
+        let choice = heme.CodeAction.command_for(move kind, move command)
+        if i == 2 { choice.disabled_reason = .Some("Read only") }
+        items.push(move choice)
+    }
+    .Value(move items)
+}
+
+priv fn action_menu_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.RegistrationError, heme.ProtocolError, std.json.Bad } {
+    let matrix = menu_matrix(["command pages", "literal pages", "source actions only on request",
+        "disabled choice without a command", "filter before splitting"])
+    for batch in CHOICE_BATCHES { for profile in ["commands", "literals", "disabled"] {
+        let legacy = profile == "commands"
+        let disabled = profile == "disabled"
+        let caps = if legacy { "{}" } else {
+            r#"{"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","source"]}},"disabledSupport":D}}}"#
+                .replace(":D", ":$disabled")
+        }
+        let server = choice_server(MenuCase {}, move heme.Handlers<MenuCase> {
+            code_actions: .Some(menu_fixes), partial_batch_size: batch
+            code_action_kinds: ["quickfix", "source"], legacy_code_actions: true
+        }, caps)?
+        for (only, visible) in [
+            ("", [0u64, 2, 4].to_vec()), ("[]", Vec.new<u64>()),
+            (r#"["source"]"#, [1u64, 3].to_vec()),
+            (r#"["quickfix","source"]"#, [0u64, 1, 2, 3, 4].to_vec())
+        ] {
+            let filter = if only.is_empty() { "" } else { ",\"only\":$only" }
+            let fields = "\"range\":${shelf_span_json(0)},\"context\":{\"diagnostics\":[]$filter}"
+            let items: Vec<str> = []
+            for i in visible {
+                if i == 2 && !disabled { continue }
+                let command = "{\"title\":\"Choice $i\",\"command\":\"task.$i\"}"
+                let kind = if i == 0 || i == 2 || i == 4 { "quickfix" } else { "source.fixAll" }
+                let row = if legacy { command.clone() }
+                    else if i == 2 { r#"{"title":"Choice 2","kind":"quickfix","edit":{},"disabled":{"reason":"Read only"}}"# }
+                    else { "{\"title\":\"Choice $i\",\"kind\":\"$kind\",\"command\":$command}" }
+                items.push(symbol_sorted(std.json.Value.parse(row)?))
+            }
+            let whole = "[${std.text.join(items, ",")}]"
+            for token in CHOICE_TOKENS {
+                check_menu(mut matrix, mut server, "textDocument/codeAction", fields, batch, token, items, whole)?
+                if !token.is_empty() && batch > 0 {
+                    if items.len() > batch {
+                        matrix.reachable(if legacy { "command pages" } else { "literal pages" })
+                        if only == r#"["source"]"# { matrix.reachable("source actions only on request") }
+                        if disabled && visible.contains(2) { matrix.reachable("disabled choice without a command") }
+                    } else if !items.is_empty() { matrix.reachable("filter before splitting") }
+                }
+                matrix.case_checked()
+            }
+        }
+    } }
+    matrix.finish("Code action pages after filtering", 144)
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "code action menus in parts filter kinds before counting commands and disabled choices" {
+    let _ = action_menu_matrix()?
+}

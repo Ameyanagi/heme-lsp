@@ -61,12 +61,13 @@ Three independent checks cover [lists that arrive in parts](partial-results.md).
 
 ```sh
 blood test --frozen -k 'in parts match every' -k 'streamed decorations match' -k 'random parts'
+blood test --frozen -k 'hierarchy parts preserve' -k 'menus in parts'
 blood test --frozen verification/partial_stream_tests.blood
 ```
 
 ### Every method and editor
 
-The [matrices](../verification/partial_lists_tests.blood) compare every message of 2,100 requests with the exact JSON that the editor should get. Each row crosses its editors with seven searches, two batch sizes and a request with and without a token. The searches include an empty page, a page that is the whole list and an item on a line that does not exist.
+The [search matrices](../verification/partial_lists_tests.blood) compare every message of 2,212 requests with the exact JSON that the editor should get. Each row crosses its editors with seven searches, two batch sizes and a request with and without a token. The searches include an empty page, a page that is the whole list and an item on a line that does not exist.
 
 | Matrix | Requests | Editors and servers |
 | --- | ---: | --- |
@@ -75,10 +76,16 @@ The [matrices](../verification/partial_lists_tests.blood) compare every message 
 | References, highlights, links and lenses | 336 | Four forms of `tooltipSupport`, with and without a resolver |
 | Folds | 672 | Whole lines, `rangeLimit`, labels and listed kinds |
 | Hints, inline values and completions, colors, monikers and selections | 196 | Seven methods, including one selection per caret, array-only empty results and the inline completion wrapper |
+| Hierarchy follow-ups | 112 | Call direction, call sites, parents, children and lookup data |
+
+The [menu matrices](../verification/choice_pages_tests.blood) check 528 more requests. Both use four batch sizes and an absent, integer or string token. Each case checks notification silence, every progress message and the final response.
+
+- The 384 completion cases vary the number of items, snippet support, shared format and the incomplete flag. Each page must stand on its own without list defaults.
+- The 144 action cases vary the kind filter, legacy command support and disabled choices. Only visible choices count toward the page size.
 
 ### Random searches
 
-A seeded property draws pages, batch sizes, editors and mistakes for all 16 methods. The parts, appended in order, must equal the reply without a token. Blood's `verify.check_compare` then repeats this with 512 fixed draws and with six broken references. It must find a difference for each one.
+A seeded property draws pages, batch sizes, editors and mistakes for all 20 search methods. The parts, appended in order, must equal the reply without a token. Blood's `verify.check_compare` then repeats this with 512 fixed draws and with six broken references. It must find a difference for each one.
 
 | Broken rule | What the reference expects |
 | --- | --- |
