@@ -1,0 +1,151 @@
+namespace heme
+
+priv struct CallList {
+    docs: Documents
+    items: Vec<HierarchyItem>
+    callers: Vec<IncomingCall>
+    callees: Vec<OutgoingCall>
+}
+
+priv fn call_list(n: u64, reverse: bool) -> CallList {
+    let docs = Documents.new()
+    let doc = fixture("🔬水".repeat(n), .Utf16)
+    let peer = Document.new("file:///peer", "test", 8, "水🔬".repeat(n), .Utf16)
+    let items = Vec.with_capacity<HierarchyItem>(n)
+    let callers = Vec.with_capacity<IncomingCall>(n)
+    let callees = Vec.with_capacity<OutgoingCall>(n)
+    for i in 0..n {
+        let at = 3 * i
+        let range = Range { start: pos(0, at), end: pos(0, at + 3) }
+        let site = Range { start: range.start, end: pos(0, at + 2) }
+        let other = Range { start: range.start, end: pos(0, at + 1) }
+        let caller = doc.hierarchy_item("🔬", .Function, range, site)
+        let callee = peer.hierarchy_item("水", .Function, range, other)
+        items.push(caller.clone())
+        callers.push(IncomingCall { caller, from_ranges: [site] })
+        callees.push(OutgoingCall { callee, from_ranges: [site] })
+    }
+    if reverse { items.reverse(); callers.reverse(); callees.reverse() }
+    let _ = overlay_commit(mut docs, move doc)
+    let _ = overlay_commit(mut docs, move peer)
+    CallList { docs, items, callers, callees }
+}
+
+@budget(max_steps: 4_000_000, max_heap_allocs: 0)
+priv fn check_call_list(batch: CallList) -> bool {
+    hierarchy_items(batch.docs, batch.items) && hierarchy_incoming(batch.docs, batch.callers) &&
+        hierarchy_outgoing(batch.docs, "untitled:α", batch.callees)
+}
+
+test "ordered hierarchy lists share column scans across symbols and call sites" {
+    for reverse in [false, true] {
+        let batch = call_list(256, reverse)
+        assert check_call_list(batch)
+        let index = if reverse { 1u64 } else { 254u64 }
+        let bad = pos(0, 3 * 254 + 1)
+        batch.callers[index].from_ranges[0].end = bad
+        assert !hierarchy_incoming(batch.docs, batch.callers)
+        batch.callees[index].from_ranges[0].end = bad
+        assert !hierarchy_outgoing(batch.docs, "untitled:α", batch.callees)
+        batch.items[index].selection_range.end = bad
+        assert !hierarchy_items(batch.docs, batch.items)
+    }
+}
+
+// The reference checks each scalar boundary independently. Generate runs
+// that switch files, overlap and repeat, then disturb one endpoint.
+priv fn site_matches(docs: Documents, uri: str, span: Range) -> bool {
+    if docs.get(uri) is .Some(doc) { return simple_span(doc, span) }
+    span.valid()
+}
+
+@tag("property")
+test "mixed hierarchy lists check each edge in the caller's coordinate system" (seed: u64, mut t: std.Tape) {
+    for enc in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let docs = Documents.new()
+        let _ = overlay_commit(mut docs, Document.new("file:a", "test", 1, "🧬日ab\r\n水", enc))
+        let _ = overlay_commit(mut docs, Document.new("file:b", "test", 1, "水🔬🥔a\nxyz", enc))
+        let uris = ["file:a", "file:b", "lib:external"]
+        let source = uris[t.pick(3)]
+        let callers: Vec<IncomingCall> = []
+        let callees: Vec<OutgoingCall> = []
+        let items: Vec<HierarchyItem> = []
+        let nodes_ok = true
+        let incoming_ok = true
+        let outgoing_ok = true
+        let n = t.pick(17) + 1
+        let changed = t.pick(n)
+        let uri = uris[t.pick(3)]
+        for i in 0..n {
+            if t.pick(4) == 0 { uri = uris[t.pick(3)] }
+            let line = t.pick(2)
+            let span = if docs.get(uri) is .Some(doc) { doc.full_line_range(line).get()? }
+                else { Range { start: pos(line, 0), end: pos(line, 10) } }
+            let selection = span
+            let sites: Vec<Range> = []
+            for _ in 0..t.pick(4) {
+                let edge = if t.pick(2) == 0 { span } else { Range { start: span.start, end: span.start } }
+                sites.push(edge)
+            }
+            if i == changed {
+                let p = pos(line, t.pick(14))
+                match t.pick(4) {
+                    0 => span.end = p,
+                    1 => selection.end = p,
+                    2 => sites.push(Range { start: span.start, end: p }),
+                    _ => sites.push(Range { start: p, end: span.end }),
+                }
+            }
+            nodes_ok = nodes_ok && span.contains_range(selection) && site_matches(docs, uri, span) &&
+                site_matches(docs, uri, selection)
+            for site in sites {
+                incoming_ok = incoming_ok && site_matches(docs, uri, site)
+                outgoing_ok = outgoing_ok && site_matches(docs, source, site)
+            }
+            let item = HierarchyItem.new("node", .Function, move Location { uri: uri.clone(), range: span }, selection)
+            items.push(item.clone())
+            callers.push(IncomingCall { caller: item.clone(), from_ranges: sites.clone() })
+            callees.push(OutgoingCall { callee: move item, from_ranges: move sites })
+        }
+        assert hierarchy_items(docs, items) == nodes_ok
+        assert hierarchy_incoming(docs, callers) == (nodes_ok && incoming_ok)
+        assert hierarchy_outgoing(docs, source, callees) == (nodes_ok && outgoing_ok)
+    }
+}
+
+@derive(Copy)
+priv enum CallListKind { Symbols, Callers, Callees }
+
+priv fn measure_hierarchy(mut b: std.perf.Bencher, kind: CallListKind, reverse: bool, n: u64 = 1024) -> u64 {
+    let batch = call_list(n, reverse)
+    let seen = 0u64
+    while b.step() {
+        let accepted = match kind {
+            .Symbols => hierarchy_items(batch.docs, batch.items),
+            .Callers => hierarchy_incoming(batch.docs, batch.callers),
+            .Callees => hierarchy_outgoing(batch.docs, "untitled:α", batch.callees),
+        }
+        if accepted { seen += batch.items.len() }
+    }
+    seen
+}
+
+pub fn bench_hierarchy_symbols(mut b: std.perf.Bencher) -> u64 {
+    measure_hierarchy(mut b, .Symbols, false)
+}
+
+pub fn bench_hierarchy_callers(mut b: std.perf.Bencher) -> u64 {
+    measure_hierarchy(mut b, .Callers, false)
+}
+
+pub fn bench_hierarchy_callees(mut b: std.perf.Bencher) -> u64 {
+    measure_hierarchy(mut b, .Callees, false)
+}
+
+pub fn bench_hierarchy_reverse(mut b: std.perf.Bencher) -> u64 {
+    measure_hierarchy(mut b, .Callees, true)
+}
+
+pub fn bench_hierarchy_one(mut b: std.perf.Bencher) -> u64 {
+    measure_hierarchy(mut b, .Callees, false, 1)
+}
