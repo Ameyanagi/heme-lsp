@@ -96,6 +96,8 @@ As in [gopls call hierarchy](https://github.com/golang/tools/blob/master/gopls/i
 
 Attach a typed lookup key with `item.set_data(key)`. A follow-up can recover it with `item.data<MyKey>()`. Missing data yields `.None`. To distinguish an explicit null use `item.data<Option<MyKey>>()`. Heme retains the opaque value across decoding and re-encoding. Treat every field as client input. Check any version, project identity or cache key against live state before using it. A valid item alone cannot identify a document revision.
 
+The editor can send an old item after the document shrinks. Heme checks the item's shape and that the selected name fits inside its extent. Check the key before using either range in the current document. Return `Answer.content_modified("Refresh the hierarchy")` for a stale lookup. Heme checks the ranges you return against the current text in open documents.
+
 ### Keep a lookup key valid for one open revision
 
 An editor can close a file and reopen it at version 1. Use `item.set_snapshot_data(doc, key)` when your index belongs to the current open document. It stores a typed key with the document revision and a check over the URI, symbol name, kind and both ranges. It reads no document text. A different URI or a detached `Document.new` returns false and leaves the item unchanged.
