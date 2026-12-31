@@ -30,9 +30,10 @@ Notifications have no `reply`. The test re-encodes the
 JSON values on one line, so whitespace and string escaping can differ from the
 original frames.
 
-The message file uses schema version 3. The checker also reads archived
-version 1 files with server replies and version 2 files with replies in both
-directions. The method inventory keeps its original version 1 schema.
+The message file uses schema version 4. The checker also reads archived
+version 1 files with server replies, version 2 files with replies in both
+directions and version 3 files that add registrations. The method inventory
+keeps its original version 1 schema.
 
 ## Inspect a subscription
 
@@ -64,6 +65,30 @@ shares the document color provider. [Multiple ranges](https://github.com/microso
 share the range formatting provider. Declarations that share a registration
 must agree on its type. Workspace folder changes have no registration type
 in the pinned model. The checker requires Heme's empty options object there.
+
+## Inspect partial results
+
+The `streams` array records requests with a `partialResultToken` and all the
+messages Heme sent in order. A semantic token delta request can return edits
+or fall back to a full set of tokens. To see both exchanges, run
+
+```sh
+jq '.streams[] | select(.request.method == "textDocument/semanticTokens/full/delta")' dist/protocol-samples.json
+```
+
+The [stream checker](../checks/protocol_streams.blood) reads the request's
+`partialResult` type from the model. It checks the token and payload of
+each `$/progress` notification, then checks the final result against the
+request ID and result type. The generic progress notification alone would
+accept any JSON value.
+
+The [recordings](../verification/protocol_streams_tests.blood) exercise
+**29 methods** in **37 exchanges** with **74 progress pages**. For 28 methods
+we require at least two nonempty pages and a separate example for each
+alternative, including commands and code actions. These are coverage
+requirements for the examples. A provider can still return a single page or
+an empty result. Heme sends [document diagnostics](pull.md) in one complete
+reply even with a token, since a final empty report could clear the findings.
 
 ## Compare the report with LSP 3.18
 

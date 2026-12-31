@@ -1,0 +1,114 @@
+namespace checks
+
+priv const STREAM_ARRAY: str = r#"{"kind":"array","element":{"kind":"reference","name":"Child"}}"#
+priv const STREAM_ROW: str = r#"{"request":{"jsonrpc":"2.0","id":"9","method":"test/thing",
+    "params":{"name":"request","version":1,"ready":true,"partialResultToken":"7"}},"messages":[
+    {"jsonrpc":"2.0","method":"$/progress","params":{"token":"7","value":[{"version":1,"name":"first","ready":true}]}},
+    {"jsonrpc":"2.0","method":"$/progress","params":{"token":"7","value":[{"version":2,"name":"last","ready":false}]}},
+    {"jsonrpc":"2.0","id":"9","result":null}]}"#
+
+priv fn stream_model(spec: str) -> str {
+    TYPE_FIXTURE.replace(r#""result":{"#, "\"partialResult\":$spec,\"result\":{")
+}
+
+priv fn stream_samples(entries: str) -> str {
+    shared_samples("").replace(r#""schema_version":3"#, "\"schema_version\":4,\"streams\":[$entries]")
+}
+
+priv fn stream_issue(spec: str, entries: str) -> str {
+    try { let _ = compare_samples(stream_model(spec), sample_report(), stream_samples(entries))?; "" } catch {
+        Failure { message } => message
+    }
+}
+
+test "partial result samples require the versioned evidence together with registration options" {
+    let summary = compare_samples(stream_model(STREAM_ARRAY), sample_report(), stream_samples(STREAM_ROW))?
+    assert summary.contains("registrations=0, requests offering a partial token=1, exchanges=1, pages=2")
+    assert sample_error(stream_samples(STREAM_ROW)).contains("missing partial result type")
+    assert sample_error(stream_samples("").replace(r#""schema_version":4"#, r#""schema_version":3"#)).contains("streams require sample schema 4")
+    let missing = shared_samples("").replace(r#""schema_version":3"#, r#""schema_version":4"#)
+    assert sample_error(missing).contains("Malformed partial result samples")
+    assert sample_error(stream_samples("{}")).contains("Malformed partial result samples")
+    assert sample_error(stream_samples("").replace(r#","registrations":[]"#, "")).contains("Malformed registration samples")
+    assert stream_issue(STREAM_ARRAY, "").contains(r#"missing stream: "test/thing" alternative 1"#)
+    assert stream_issue(STREAM_ARRAY, "$STREAM_ROW,$STREAM_ROW").contains("repeated stream")
+}
+
+test "partial result samples bind each progress token exactly including its JSON type" {
+    let numeric = STREAM_ROW.replace(r#""7""#, "-7")
+    assert stream_issue(STREAM_ARRAY, numeric) == ""
+    let swapped = STREAM_ROW.replace(r#""token":"7""#, r#""token":7"#)
+    assert stream_issue(STREAM_ARRAY, swapped).contains("misdirected progress page 0")
+    let mixed = STREAM_ROW.replace(r#""token":"7","value":[{"version":2"#, r#""token":"8","value":[{"version":2"#)
+    assert stream_issue(STREAM_ARRAY, mixed).contains("misdirected progress page 1")
+    let missing = STREAM_ROW.replace(r#","partialResultToken":"7""#, "")
+    assert stream_issue(STREAM_ARRAY, missing).contains("missing partialResultToken")
+    for token in ["null", "true", "0.5", "2147483648", "-2147483649"] {
+        assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace(r#""7""#, token)).contains("invalid partialResultToken")
+    }
+}
+
+test "partial result samples require progress notifications with no extra or duplicate members" {
+    for bad in [
+        STREAM_ROW.replace("$/progress", "test/progress"),
+        STREAM_ROW.replace(r#""method":"$/progress""#, r#""method":"$/progress","id":1"#),
+        STREAM_ROW.replace(r#""token":"7""#, r#""token":"7","extra":0"#),
+        STREAM_ROW.replace(r#""name":"last""#, r#""name":"x","na\u006de":"last""#),
+        STREAM_ROW.replace(r#""jsonrpc":"2.0","method""#, r#""jsonrpc":"1.0","method""#)
+    ] {
+        assert stream_issue(STREAM_ARRAY, bad).contains("misdirected progress page")
+    }
+}
+
+test "partial result samples validate real elements on every page against the originating request type" {
+    let bad = STREAM_ROW.replace(r#""name":"last""#, r#""name":0"#)
+    assert stream_issue(STREAM_ARRAY, bad).contains("messages[1].params.value[0].name: expected string")
+    let empty = STREAM_ROW.replace(r#"{"version":1,"name":"first","ready":true}"#, "")
+    assert stream_issue(STREAM_ARRAY, empty).contains("malformed, empty or misdirected progress page 0")
+    let object = r#"{"kind":"reference","name":"Child"}"#
+    let pages = STREAM_ROW.replace(r#""value":[{"#, r#""value":{"#).replace(r#"}]}}"#, r#"}}}"#)
+    assert stream_issue(object, pages).contains("misdirected progress page 0")
+    let data = pages.replace(r#""name":"#, r#""data":[1],"name":"#)
+    assert stream_issue(object, data) == ""
+    assert stream_issue(object, data.replace("[1]", "[]")).contains("misdirected progress page 0")
+}
+
+test "partial result samples require a request and its own terminal success after at least two pages" {
+    assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace(r#""id":"9","method""#, r#""method""#)).contains("expected a request")
+    assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace("test/thing", "unknown")).contains("unknown method")
+    assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace(r#""name":"request""#, r#""name":4"#)).contains("params.name")
+    let reply = r#"{"jsonrpc":"2.0","id":"9","result":null}"#
+    assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace(reply, r#"{"jsonrpc":"2.0","id":9,"result":null}"#)).contains("mismatched ID")
+    assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace(r#""result":null"#, r#""error":{}"#)).contains("missing result")
+    assert stream_issue(STREAM_ARRAY, STREAM_ROW.replace(r#""result":null"#, r#""result":false"#)).contains("result: expected null")
+    let head = STREAM_ROW.split("\"messages\":[")[0]
+    let single = "$head\"messages\":[$reply]}"
+    assert stream_issue(STREAM_ARRAY, single).contains("expected at least two pages")
+    let one = decode_input<WireStream>("stream", STREAM_ROW)?
+    let _ = one.messages.remove(0)?
+    assert stream_issue(STREAM_ARRAY, std.json.encode(one)).contains("expected at least two pages")
+    assert stream_issue(STREAM_ARRAY, single.replace(reply, "")).contains("missing final reply")
+    let types = lsp_types(stream_model(STREAM_ARRAY).replace("test/thing", "textDocument/diagnostic"))?
+    let rows = decode_input<Vec<WireStream>>("diagnostic", "[$single,$STREAM_ROW]".replace("test/thing", "textDocument/diagnostic"))?
+    let problems: Vec<str> = []
+    let summary = check_streams(types, rows, mut problems)
+    assert summary.methods == 1 && summary.pages == 0
+    assert problems.len() == 1 && problems[0].contains("expected one complete document report")
+}
+
+test "partial result samples require separate consistent alternatives for list and element unions" {
+    let strings = r#"{"kind":"base","name":"string"}"#
+    let integers = r#"{"kind":"base","name":"integer"}"#
+    let lists = "{\"kind\":\"or\",\"items\":[{\"kind\":\"array\",\"element\":$strings},{\"kind\":\"array\",\"element\":$integers}]}"
+    let elements = "{\"kind\":\"array\",\"element\":{\"kind\":\"or\",\"items\":[$strings,$integers]}}"
+    let words = STREAM_ROW.replace(r#"{"version":1,"name":"first","ready":true}"#, r#""one""#)
+        .replace(r#"{"version":2,"name":"last","ready":false}"#, r#""two""#)
+    let both = words.replace(r#""one""#, "1")
+    let digits = both.replace(r#""two""#, "2")
+    for spec in [lists, elements] {
+        assert stream_issue(spec, "$digits,$words") == ""
+        assert stream_issue(spec, words).contains(r#"missing stream: "test/thing" alternative 2"#)
+        assert stream_issue(spec, "$digits,$digits").contains(r#"repeated stream: "test/thing" alternative 2"#)
+        assert stream_issue(spec, both).contains("no consistent partial result alternative")
+    }
+}

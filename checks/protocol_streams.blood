@@ -1,0 +1,139 @@
+namespace checks
+
+// $/progress accepts arbitrary JSON. Only the request associated with
+// params.token supplies the actual partialResult type for params.value.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WireStream {
+    request: std.json.Value
+    messages: Vec<std.json.Value>
+}
+
+@derive(Copy)
+priv struct StreamSummary {
+    methods: u64 = 0
+    pages: u64 = 0
+}
+
+// Require a separate example for each alternative. For code actions, the
+// union is inside the array. Mixed arrays are legal, but one homogeneous
+// example per alternative makes it possible to spot a missing fallback.
+priv fn partial_shapes(spec: std.json.Value) -> Vec<std.json.Value> from {} {
+    if spec.get_view("kind") == .Some(.Str("or")) && spec.get_view("items") is .Some(.List(types)) {
+        let variants: Vec<std.json.Value> = []
+        for i in 0..types.len() { variants.push(types[i].clone()) }
+        return variants
+    }
+    if spec.get_view("kind") == .Some(.Str("array")) && spec.get_view("element") is .Some(element) &&
+        element.get_view("kind") == .Some(.Str("or")) && element.get_view("items") is .Some(.List(types)) {
+        let shapes: Vec<std.json.Value> = []
+        for i in 0..types.len() {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            keys.push("kind")
+            values.push(.Str("array"))
+            keys.push("element")
+            values.push(types[i].clone())
+            shapes.push(.Object { keys: move keys, values: move values })
+        }
+        return shapes
+    }
+    [spec.clone()]
+}
+
+// These are evidence requirements for Heme's examples. An empty page
+// would satisfy any array alternative without exercising the element type.
+priv fn page_payload(message: std.json.Value, token: std.json.Value) -> Option<view std.json.Value> from { message } {
+    if message.len() != 3 || message.get_view("jsonrpc") != .Some(.Str("2.0")) ||
+        message.get_view("method") != .Some(.Str("$$/progress")) || !distinct_members(message) { return .None }
+    let params = message.get_view("params")?
+    if params.len() != 2 || params.get_view("token")? != token { return .None }
+    let value = params.get_view("value")?
+    if value is .List(items) && items.len() > 0 { return .Some(value) }
+    for key in ["data", "edits", "items"] {
+        if value.get_view(key) is .Some(.List(items)) && items.len() > 0 { return .Some(value) }
+    }
+    .None
+}
+
+priv fn stream_label(method: str, index: u64) -> str {
+    "${std.json.encode(method)} alternative ${index + 1}"
+}
+
+priv fn check_stream(types: LspTypes, row: WireStream, index: u64, mut summary: StreamSummary,
+    mut seen: Set<str>, mut problems: Vec<str>) from {} {
+    if row.messages.is_empty() { problems.push("stream $index missing final reply"); return }
+    let last = row.messages.len() - 1
+    let sample = WireSample { direction: "incoming", message: row.request.clone(), reply: row.messages[last].encode() }
+    let .Some(triple) = sample_triple(sample) else { problems.push("stream $index malformed request"); return }
+    let method = triple.method
+    let label = "stream $index ${std.json.encode(method)}"
+    if triple.kind != "request" { problems.push("$label expected a request"); return }
+    let .Some(signature) = types.methods.get_view(method) else { problems.push("$label unknown method"); return }
+    let .Some(spec) = signature.partial_result else { problems.push("$label missing partial result type"); return }
+    let checked = SampleResult {}
+    sample_params(types, signature, row.request, label, mut checked)
+    sample_reply(types, signature, sample, label, 4, mut checked)
+    if !checked.problems.is_empty() {
+        for problem in move checked.problems { problems.push(move problem) }
+        return
+    }
+    let .Some(params) = row.request.get_view("params") else { problems.push("$label missing params"); return }
+    let .Some(token) = params.get_view("partialResultToken") else { problems.push("$label missing partialResultToken"); return }
+    if !(token is .Str(_)) && !lsp_base_value("integer", token) {
+        problems.push("$label invalid partialResultToken")
+        return
+    }
+    // Document diagnostics have no neutral final report, so Heme keeps
+    // them whole. The other recordings must demonstrate multiple pages.
+    if method == "textDocument/diagnostic" {
+        if last != 0 { problems.push("$label expected one complete document report"); return }
+    } else if last < 2 { problems.push("$label expected at least two pages"); return }
+
+    let shapes = partial_shapes(spec)
+    let possible = Vec.filled<bool>(shapes.len(), true)
+    for i in 0..last {
+        let .Some(value) = page_payload(row.messages[i], token) else {
+            problems.push("$label malformed, empty or misdirected progress page $i")
+            return
+        }
+        let path = "messages[$i].params.value"
+        if lsp_problem(types, spec, value, path) is .Some(issue) {
+            problems.push("$label ${issue.path}: ${issue.reason}")
+            return
+        }
+        if shapes.len() > 1 {
+            for k in 0..shapes.len() {
+                if possible[k] && lsp_problem(types, shapes[k], value, path).is_some() { possible[k] = false }
+            }
+        }
+    }
+    // A located WorkspaceSymbol can also satisfy SymbolInformation. Prefer
+    // the first matching model alternative across the entire exchange.
+    for i in 0..possible.len() {
+        if !possible[i] { continue }
+        let key = stream_label(method, i)
+        if !seen.insert(key.clone()) { problems.push("repeated stream: $key") }
+        summary.pages += last
+        return
+    }
+    problems.push("$label no consistent partial result alternative across pages")
+}
+
+priv fn check_streams(types: LspTypes, rows: [WireStream], mut problems: Vec<str>) -> StreamSummary from {} {
+    let seen = Set.new<str>()
+    let summary = StreamSummary {}
+    for i in 0..rows.len() { check_stream(types, rows[i], i, mut summary, mut seen, mut problems) }
+    for method in types.methods.keys() {
+        let .Some(signature) = types.methods.get_view(method) else { continue }
+        let .Some(spec) = signature.partial_result else { continue }
+        summary.methods += 1
+        let shapes = partial_shapes(spec)
+        if shapes.is_empty() { problems.push("empty partial result type: $method") }
+        for i in 0..shapes.len() {
+            let key = stream_label(method, i)
+            if !seen.contains(key) { problems.push("missing stream: $key") }
+        }
+    }
+    summary
+}

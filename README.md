@@ -285,7 +285,7 @@ blood lint
 scripts/verify.sh
 ```
 
-Run `scripts/verify.sh models` to [check the finite models and editor capabilities](docs/verification.md#measure-model-coverage). Both commands write `dist/model-coverage.json` and `dist/capability-coverage.json` with hit counts for each required behavior. The [wire report](docs/protocol-coverage.md) in `dist/protocol-coverage.json` records the evidence for each method and direction. Run `scripts/check-protocol.sh` to compare the inventory, the messages in `dist/protocol-samples.json` and replies in both directions with the pinned LSP 3.18 model.
+Run `scripts/verify.sh models` to [check the finite models and editor capabilities](docs/verification.md#measure-model-coverage). Both commands write `dist/model-coverage.json` and `dist/capability-coverage.json` with hit counts for each required behavior. The [wire report](docs/protocol-coverage.md) in `dist/protocol-coverage.json` records the evidence for each method and direction. Run `scripts/check-protocol.sh` to compare the inventory and the examples in `dist/protocol-samples.json` with the pinned LSP 3.18 model. This checks messages and replies in both directions, registration options and [partial results](docs/protocol-coverage.md#inspect-partial-results).
 
 For a one-off check, `scripts/verify.sh --temporary-store` keeps the reports and [removes its temporary compiler store](docs/verification.md#temporary-build-storage) when it exits.
 
