@@ -76,6 +76,7 @@ Set `document_symbol_batch_size` or `project.workspace_symbol_batch_size` to spl
 
 - A batch counts top-level trees, flat entries or workspace symbols. A tree is never split.
 - Heme checks and adapts the whole answer first. An invalid symbol or a failed range produces only an error.
+- If a workspace symbol's lookup data fits the reply but exceeds the JSON nesting limit in a progress message, Heme keeps all the symbols in the reply. Editors without lazy range support receive eager locations and no lookup data.
 - The reply after the batches is an empty array. A null or empty answer produces no batches.
 - Batches grow to fit the remaining message slots. Heme counts the bytes of each page, including its escaped progress token. If only a single page fits, Heme joins the pages. If that page is also too large for the outgoing queue, the entire list stays in the ordinary reply.
 

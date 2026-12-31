@@ -10,6 +10,11 @@ others or risk publishing stale findings after an edit or reopen.
 service state `S`. It adds no state to `Server` or `Client` and preserves
 `Client.publish_diagnostics` unchanged for single-pass services.
 
+Use `Diagnostic.set_data` for an optional lookup key. Editors without data
+support receive only the finding. If the key is invalid JSON or too deeply
+nested for publication, Heme sends `null` for the key and keeps the message,
+range and other supported fields. The stored finding stays unchanged.
+
 ## Usage
 
 Store a `heme.DiagnosticSet` field in `S`, pass the document's `SnapshotId`

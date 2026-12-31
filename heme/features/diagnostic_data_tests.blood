@@ -1,0 +1,94 @@
+namespace heme
+
+priv fn note_with_data(data: str) -> Diagnostic from {} {
+    Diagnostic { range: page_span(0), message: "Missing name", data_json: data.clone() }
+}
+
+priv fn notes_with_data(data: str) -> DiagnosticReport from {} {
+    .Full { result_id: .Some("v1"), items: [note_with_data(data)] }
+}
+
+priv fn check_note(notes: std.json.Cursor, data: str, available: bool = true)
+    needs { std.r#test.Asserts } fails { std.json.Bad, std.Malformed } {
+    let note = notes.index(0)?
+    assert note.field("message")?.as_str()? == "Missing name"
+    assert note.field("range")?.decode<Range>()? == page_span(0)
+    if available { assert page_text(note.field("data")?)? == data }
+    else { assert note.get_field("data")?.is_none() }
+}
+
+test "published and pulled diagnostics keep the message when lookup data cannot fit" {
+    let docs = Documents.new()
+    let settings = Settings {}
+    let workspace = workspace_view(docs, settings, .Utf16)
+    for enabled in [true, false] {
+        let support = DiagnosticSupport { data: enabled }
+        let c = Client { phase: .Ready, diagnostics: support }
+        for (raw, depth) in [
+            (nested_array(std.json.MAX_DEPTH - 6), 6u64), (nested_array(std.json.MAX_DEPTH - 4), 4),
+            (nested_array(std.json.MAX_DEPTH - 3), 3), (r#""\ud800""#, 0), ("true false", 0)
+        ] {
+            let plain = if depth >= 4 { raw } else { "null" }
+            let related = if depth >= 6 { raw } else { "null" }
+            c.publish_unversioned("mem:a", move [note_with_data(raw)])
+            let notices = drain_client(mut c)?
+            assert notices.len() == 1
+            let pubmsg = std.json.Cursor.new(notices[0])
+            assert pubmsg.field("method")?.as_str()? == "textDocument/publishDiagnostics"
+            check_note(pubmsg.field("params")?.field("diagnostics")?, plain, enabled)?
+
+            let input = DocumentDiagnosticParams { request: PullParams { support, related_documents: true } }
+            let result = DocumentDiagnosticReport {
+                report: notes_with_data(raw)
+                related_documents: [DocumentDiagnostics.unversioned("mem:b", notes_with_data(raw))]
+            }
+            let answer: Answer<DocumentDiagnosticReport> = .Value(move result)
+            let out = std.bytes.Bytes.new()
+            pull_document(mut answer, workspace, "mem:a", input, 1, .Str("03/水"), mut out, mut c)
+            let reply = std.json.Cursor.new(out)
+            assert reply.field("id")?.as_str()? == "03/水"
+            let report = reply.field("result")?
+            assert report.field("resultId")?.as_str()? == "v1"
+            check_note(report.field("items")?, plain, enabled)?
+            check_note(report.field("relatedDocuments")?.field("mem:b")?.field("items")?, related, enabled)?
+        }
+    }
+}
+
+test "workspace diagnostics preserve nested data by keeping all pages in the reply" {
+    let docs = Documents.new()
+    let settings = Settings {}
+    let workspace = workspace_view(docs, settings, .Utf16)
+    let token = ProgressToken.Integer(-2)
+    for enabled in [true, false] {
+        let params = WorkspaceDiagnosticParams { request: PullParams {
+            support: DiagnosticSupport { data: enabled }, partial_result_token: .Some(token.clone())
+        } }
+        for depth in [7u64, 6, 5] {
+            let c = Client { phase: .Ready, partial_token: .Some(token.clone()) }
+            let raw = nested_array(std.json.MAX_DEPTH - depth)
+            let entries = WorkspaceDiagnosticReport { items: [
+                DocumentDiagnostics.unversioned("mem:a", notes_with_data("42")),
+                DocumentDiagnostics.unversioned("mem:b", notes_with_data(raw))
+            ] }
+            let answer: Answer<WorkspaceDiagnosticReport> = .Value(move entries)
+            let out = std.bytes.Bytes.new()
+            pull_workspace(mut answer, workspace, params, 1, .Int(81), mut out, mut c)
+            let reply = std.json.Cursor.new(out)
+            assert reply.field("id")?.as_i64()? == 81
+            let items = reply.field("result")?.field("items")?
+            if enabled && depth == 6 {
+                assert c.messages.is_empty() && c.queued_bytes == 0 && c.request_progress.is_empty()
+                check_note(items.index(0)?.field("items")?, "42")?
+                check_note(items.index(1)?.field("items")?, raw)?
+            } else {
+                assert c.messages.len() == 2 && c.request_progress == [0u64, 1] && items.raw()?.to_str()? == "[]"
+                let second = std.json.Cursor.new(c.messages[1]).field("params")?
+                assert second.field("token")?.as_i64()? == -2
+                let item = second.field("value")?.field("items")?.index(0)?
+                assert item.field("uri")?.as_str()? == "mem:b"
+                check_note(item.field("items")?, if depth < 6 { "null" } else { raw }, enabled)?
+            }
+        }
+    }
+}

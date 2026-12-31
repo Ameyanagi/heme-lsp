@@ -123,7 +123,10 @@ Heme checks the available message slots and the byte cost of each page,
 including its escaped token, before sending any of them. If separate pages
 would exceed the byte budget, Heme tries a single page. If there is no room
 for progress, the ordinary reply contains the last report for each URI in
-the order of those final occurrences.
+the order of those final occurrences. Heme also uses this fallback when a
+diagnostic lookup key fits an ordinary reply but exceeds the JSON nesting
+limit in a progress message. A malformed key or one too deeply nested even
+for the reply becomes `null`. The finding itself stays in the report.
 
 Heme does not automatically stream `textDocument/diagnostic` via `$/progress`,
 even when `partial_batch_size` is positive and the client supplies a
