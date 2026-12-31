@@ -72,26 +72,26 @@ priv fn missing_field(at: u64, name: str) -> std.json.Bad from {} {
 }
 
 // Like derived JSON records, reject a duplicate of any field we consume.
-// Look up the validated field on the original cursor to keep its offsets
-// into the source, including when Unicode recovery has to splice the input.
-priv fn unique_member(object: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { object }
+// Reuse the bounded, validated value returned by next_field. Looking it up
+// again would reparse everything that precedes it in the object.
+priv fn unique_member(move object: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { object }
     fails { std.json.Bad } {
-    let fields = object
-    let seen = false
-    while fields.next_field()? is .Some(member) {
+    while object.next_field()? is .Some(member) {
         if !member.key_eq(name) { continue }
-        if seen {
-            fail std.json.Bad { at: fields.offset(), field: .Some(name.clone()), expected: "a unique field", found: .Str }
+        let rest = object
+        while rest.next_field()? is .Some(later) {
+            if later.key_eq(name) {
+                fail std.json.Bad { at: rest.offset(), field: .Some(name.clone()), expected: "a unique field", found: .Str }
+            }
         }
-        seen = true
+        return .Some(member.value)
     }
-    if !seen { return .None }
-    object.get_field(name)?
+    .None
 }
 
-priv fn required_member(object: std.json.Cursor, name: str) -> std.json.Cursor from { object }
+priv fn required_member(move object: std.json.Cursor, name: str) -> std.json.Cursor from { object }
     fails { std.json.Bad } {
-    let .Some(value) = unique_member(object, name)? else {
+    let .Some(value) = unique_member(move object, name)? else {
         fail missing_field(object.offset(), name)
     }
     value
@@ -129,6 +129,22 @@ priv fn normalize_null(body: [u8]) -> jsonrpc.Message fails { std.json.Bad, json
     parse_empty_params(body, params)?
 }
 
+// Unicode recovery splices bytes into the original input. Only that path
+// needs source-relative offsets instead of a cursor bounded to the value.
+priv fn source_field(object: std.json.Cursor, name: str) -> Option<std.json.Cursor> from { object }
+    fails { std.json.Bad } {
+    if unique_member(object, name)?.is_none() { return .None }
+    object.get_field(name)?
+}
+
+priv fn source_member(object: std.json.Cursor, name: str) -> std.json.Cursor from { object }
+    fails { std.json.Bad } {
+    let .Some(value) = source_field(object, name)? else {
+        fail missing_field(object.offset(), name)
+    }
+    value
+}
+
 // JavaScript permits unpaired UTF-16 units in editor text. The JSON-RPC
 // package rejects them throughout an envelope, while std.json replaces each
 // lone unit with U+FFFD. Recover only editor text and diagnostic messages.
@@ -149,8 +165,8 @@ priv fn append_editor_text(raw: [u8], field: std.json.Cursor, mut out: std.bytes
 priv fn append_diagnostic(item: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
     let start = out.len()
     let raw = item.raw()?
-    let message = required_member(std.json.Cursor.new(raw), "message")?
-    let text = if message.kind()? is .Object { required_member(message, "value")? } else { message }
+    let message = source_member(std.json.Cursor.new(raw), "message")?
+    let text = if message.kind()? is .Object { source_member(message, "value")? } else { message }
     append_editor_text(raw, text, mut out)?
     let check = std.json.Pull.with_surrogates(out.view_range(start, out.len()), .Reject)
     check.skip_value()?
@@ -164,7 +180,7 @@ priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad
     let notebook = method == "notebookDocument/didOpen" || method == "notebookDocument/didChange"
     if !diagnostic && !notebook && method != "textDocument/didOpen" && method != "textDocument/didChange" { return .None }
     if root.get_field("id")?.is_some() != diagnostic { return .None }
-    let params = required_member(root, "params")?
+    let params = source_member(root, "params")?
     if notebook {
         let repaired = notebook_recover_text(body, method, params)?
         if (try jsonrpc.parse_message_bytes(repaired)) is .Ok(restored) { return .Some(restored) }
@@ -172,12 +188,12 @@ priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad
     }
     let fixed = std.bytes.Bytes.with_capacity(body.len())
     if method == "textDocument/didOpen" {
-        let text = required_member(required_member(params, "textDocument")?, "text")?
+        let text = source_member(source_member(params, "textDocument")?, "text")?
         append_editor_text(body, text, mut fixed)?
     } else {
         let changes = if diagnostic {
-            required_member(required_member(params, "context")?, "diagnostics")?
-        } else { required_member(params, "contentChanges")? }
+            source_member(source_member(params, "context")?, "diagnostics")?
+        } else { source_member(params, "contentChanges")? }
         let start = changes.offset()
         let end = start + changes.raw()?.len()
         fixed.push_bytes(body[..start])
@@ -192,7 +208,7 @@ priv fn recover_text(body: [u8]) -> Option<jsonrpc.Message> fails { std.json.Bad
                     continue
                 }
             } else {
-                append_editor_text(item.raw()?, required_member(item, "text")?, mut fixed)?
+                append_editor_text(item.raw()?, source_member(item, "text")?, mut fixed)?
             }
             first = false
         }
