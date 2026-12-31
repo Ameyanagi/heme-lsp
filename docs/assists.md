@@ -146,6 +146,8 @@ For a key with a lifetime independent of an open document, use `set_data(value)`
 
 Set `signature_triggers` and `signature_retriggers` in `Handlers.assists`, including when the provider runs on a worker. Each trigger must be one Unicode scalar. Checked construction rejects duplicates and invalid entries. The callback receives `.Invoked`, `.Character(c)` or `.ContentChange` in `context.trigger`. Use `context.is_retrigger` and `context.active_signature_help` to keep the overload the user selected. Check `signatures` before indexing it, because an editor can send an empty list. Missing context means a manual invocation.
 
+In the previous popup, an omitted `activeParameter` means `.Default`. An explicit `null` means `.Inactive`. Heme also recognizes the `-1` that VS Code can send back for an inactive popup. That exception applies only to `activeSignatureHelp.activeParameter`. Return `.Inactive` to clear the highlight in supporting editors.
+
 Use `ctx.line_prefix(at)` for the call site. Its position uses the document's negotiated encoding. **Offsets inside a signature label always use UTF-16**, even in a UTF-8 or UTF-32 document. In the label below the bytes at 9 through 11 form 水. The corresponding label offsets are `[7, 8]`.
 
 This example uses the same call site for signature help and an [inline suggestion](inline-and-ranges.md#inline-completion). Add it beside `Lookup` above. A worker can check `ctx.support.signature_help()` before formatting documentation.
