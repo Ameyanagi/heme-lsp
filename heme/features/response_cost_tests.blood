@@ -1,0 +1,108 @@
+namespace heme
+
+@tag("native")
+test "ordinary virtual documents and custom results allocate just the final frame" {
+    let id = jsonrpc.Id.Int(-2147483648)
+    let content = TextDocumentContentResult { text: "let text = \"水\"\n".repeat(8192) }
+    let expected = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, content, mut expected)
+    let custom = CustomReply.value(content)
+    let answer: Answer<TextDocumentContentResult> = .Value(move content)
+    for virtual in [true, false] {
+        let out = std.bytes.Bytes.new()
+        let before = std.perf.heap_allocs()
+        if virtual { encode_text_document_content(id, mut answer, mut out) }
+        else { encode_custom_reply(id, mut custom, mut out) }
+        let allocated = std.perf.heap_allocs() - before
+        assert allocated == 1
+        assert out.to_str()? == expected.to_str()?
+    }
+}
+
+// Costs include handing off each answer, validating it against the session,
+// adapting it for the editor and writing a fresh JSON-RPC response.
+priv fn virtual_cost(mut b: std.perf.Bencher, move text: str) -> u64 {
+    let total = 0u64
+    while b.step() {
+        let answer: Answer<TextDocumentContentResult> = .Value(TextDocumentContentResult { text: text.clone() })
+        let out = std.bytes.Bytes.new()
+        encode_text_document_content(.Int(1), mut answer, mut out)
+        total += out.len()
+    }
+    total
+}
+
+pub fn bench_response_virtual_small(mut b: std.perf.Bencher) -> u64 {
+    virtual_cost(mut b, "virtual content 水")
+}
+
+pub fn bench_response_virtual_plain(mut b: std.perf.Bencher) -> u64 {
+    virtual_cost(mut b, "0123456789abcdef".repeat(16384))
+}
+
+pub fn bench_response_virtual_lines(mut b: std.perf.Bencher) -> u64 {
+    virtual_cost(mut b, "let text = \"水\"\n".repeat(16384))
+}
+
+priv fn pull_cost(mut b: std.perf.Bencher, files: u64, count: u64) -> u64 {
+    let documents = Documents.new()
+    let settings = Settings {}
+    let workspace = workspace_view(documents, settings, .Utf16)
+    let client = Client {}
+    let rows = Vec.with_capacity<Diagnostic>(count)
+    for i in 0..count { rows.push(perf_plain_diagnostic(i, "linter")) }
+    let report = DiagnosticReport.Full { items: move rows, result_id: .Some("v2") }
+    let total = 0u64
+    if files == 0 {
+        let input = DocumentDiagnosticParams { request: PullParams {} }
+        while b.step() {
+            let answer: Answer<DocumentDiagnosticReport> = .Value(DocumentDiagnosticReport { report: report.clone() })
+            let out = std.bytes.Bytes.new()
+            pull_document(mut answer, workspace, "file:///current", input, 0, .Int(1), mut out, mut client)
+            total += out.len()
+        }
+    } else {
+        let input = WorkspaceDiagnosticParams { request: PullParams {} }
+        let reports = WorkspaceDiagnosticReport {}
+        for i in 0..files {
+            reports.items.push(DocumentDiagnostics.unversioned("file:///workspace/dir/$i.bl", report.clone()))
+        }
+        while b.step() {
+            let answer: Answer<WorkspaceDiagnosticReport> = .Value(reports.clone())
+            let out = std.bytes.Bytes.new()
+            pull_workspace(mut answer, workspace, input, 0, .Int(1), mut out, mut client)
+            total += out.len()
+        }
+    }
+    total
+}
+
+pub fn bench_response_pull_small(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b, 0, 1) }
+pub fn bench_response_pull_512(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b, 0, 512) }
+pub fn bench_response_workspace_one(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b, 1, 512) }
+pub fn bench_response_workspace_many(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b, 128, 4) }
+
+priv fn rename_cost(mut b: std.perf.Bencher, count: u64, versioned: bool) -> u64 {
+    let uri = "file:///workspace/source.bl"
+    let documents = Documents.new()
+    let _ = overlay_commit(mut documents, Document.new(uri.clone(), "blood", 1, "old\n".repeat(count), .Utf16))
+    let settings = Settings {}
+    let workspace = workspace_view(documents, settings, .Utf16)
+    let .Some(doc) = documents.get(uri) else { return 0 }
+    let edits = Vec.with_capacity<TextEdit>(count)
+    for i in 0..count {
+        edits.push(TextEdit { range: Range { start: pos(i, 0), end: pos(i, 3) }, new_text: "longer_name" })
+    }
+    let total = 0u64
+    while b.step() {
+        let answer: Answer<WorkspaceEdit> = .Value(doc.edits(edits.clone()))
+        let out = std.bytes.Bytes.new()
+        encode_rename(.Int(1), mut answer, workspace, uri, versioned, mut out)
+        total += out.len()
+    }
+    total
+}
+
+pub fn bench_response_rename_small(mut b: std.perf.Bencher) -> u64 { rename_cost(mut b, 2, true) }
+pub fn bench_response_rename_1024(mut b: std.perf.Bencher) -> u64 { rename_cost(mut b, 1024, true) }
+pub fn bench_response_rename_local(mut b: std.perf.Bencher) -> u64 { rename_cost(mut b, 1024, false) }
