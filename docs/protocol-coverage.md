@@ -24,11 +24,15 @@ jq '.samples[] | select(.message.method == "textDocument/hover")' dist/protocol-
 ```
 
 These messages come from the test sessions. No editor logs are collected.
-Each entry has a `direction` relative to Heme and a `message` object. An incoming
-request also has a `reply` with the same ID, even when its `result` is `null`.
-Notifications and outgoing messages have no `reply`. The test re-encodes the
+Each entry has a `direction` relative to Heme and a `message` object. Every
+request has a `reply` with the same ID, even when its `result` is `null`.
+Notifications have no `reply`. The test re-encodes the
 JSON values on one line, so whitespace and string escaping can differ from the
 original frames.
+
+The message file uses schema version 2. The checker also accepts archived
+version 1 files, which recorded only server replies. The method inventory
+continues to use its original version 1 schema.
 
 ## Compare the report with LSP 3.18
 
@@ -78,12 +82,13 @@ updating the pinned URL and digest.
 The [independent checker](../checks/protocol_samples.blood) matches each example
 to exactly one inventory row by method, direction and kind. It checks the
 request ID against the inventory and the reply, preserving the distinction
-between the number `7` and the string `"7"`. Each incoming request must end in
+between the number `7` and the string `"7"`. Each request must end in
 a successful reply. A duplicate object member anywhere in a message or reply
 fails the check.
 
 For the current inventory it checks **88 parameter values**, **9 messages
-without parameters** and **54 server results**. The [type checker](../checks/protocol_types.blood)
+without parameters**, **54 server results** and **15 editor results**.
+The [type checker](../checks/protocol_types.blood)
 follows the model's aliases, base structures, mixins, enumerations, unions,
 arrays, tuples, maps and literal types. It permits extra properties inside
 extensible objects and checks declared optional properties when present.
@@ -106,7 +111,8 @@ The report repeats the conversations of the wire tests and builds each row from 
 | --- | --- |
 | Incoming request | The last message Heme returned is a strict result for exactly the ID that was sent. The original test also checks the callback and the result. |
 | Incoming notification | The body had no ID, and the test read back an effect: a callback's log entry, the exit code, the trace level, or the cancelled reply for `$/cancelRequest`. |
-| Outgoing message | Heme emitted the body. The method and kind come from parsing it. The census checks its strict envelope and, for requests, the next consecutive ID. |
+| Outgoing request | Heme sent the next consecutive ID. The editor answered in reverse request order. The callback received the original ID, method and result exactly once. |
+| Outgoing notification | Heme emitted the expected method and parameters without an ID. A separate cancellation exchange checks that a late reply is ignored. |
 
 The [Tower](../verification/tower_inventory_tests.blood), [incoming](../verification/lsp_incoming_tests.blood) and [outgoing](../verification/server_to_client_inventory_tests.blood) inventories only state what to expect. An inventory entry without evidence is a gap.
 
@@ -141,7 +147,7 @@ Add it to its inventory and exercise it in the matching wire test. For an incomi
 
 - A row means one successful conversation. It does not cover every optional field, capability combination or error.
 - `capability` is inventory metadata. The wire tests check advertisement and negotiation separately.
-- Outgoing rows prove emission. The [request tests](../verification/server_to_client_requests_tests.blood) check the editor's replies.
+- The editor replies come from a simulated client. The [request tests](../verification/server_to_client_requests_tests.blood) also exercise typed decoders, remote errors and unsupported capabilities.
 - The test calls `Server.handle` directly, and `Execution` for `$/cancelRequest`. The [native peer](../checks/protocol.blood) covers stdio.
 - Type checks cover the recorded values. They do not prove that every possible value is accepted or rejected correctly. URI fields are checked as strings. Rules about document state, relationships between fields, error responses and method-specific registration options need separate tests.
 - The four extra details and nine paths missing from the model depend on reviewed rules. If a future model supplies a missing path, the model takes precedence.

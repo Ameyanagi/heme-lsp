@@ -308,6 +308,12 @@ priv fn s2c_cancel_reply(mut log: S2cNoteLog, _w: heme.Workspace, reply: heme.Cl
 }
 
 test "server-to-client cancelRequest emits strict notification, frees workDone token and ignores late reply" {
+    let row = s2c_cancel_evidence()?
+    assert row.method == "$$/cancelRequest" && row.direction is .Outgoing && row.kind is .Notification
+}
+
+priv fn s2c_cancel_evidence() -> WireEvidence from {} needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
     let handlers = heme.Handlers<S2cNoteLog> {
         initialized: .Some(s2c_cancel_init)
         response: .Some(s2c_cancel_reply)
@@ -341,6 +347,7 @@ test "server-to-client cancelRequest emits strict notification, frees workDone t
     assert server.handle(r#"{"jsonrpc":"2.0","method":"$/cancelRequest","params":{"id":70}}"#)?.is_empty()
     let bad_cancel_req = server.handle(r#"{"jsonrpc":"2.0","id":72,"method":"$/cancelRequest","params":{"id":70}}"#)?
     assert s2c_error_code(bad_cancel_req[0])? == .Some(-32601)
+    wire_message(out[0], .Outgoing).get()?
 }
 
 priv fn s2c_cancellable_req(mut log: S2cNoteLog, workspace: heme.Workspace, _p: heme.CustomParams,
@@ -430,7 +437,7 @@ test "client-to-server cancelRequest cancels queued and direct requests while ke
 priv fn s2c_census_emit_all(mut _log: S2cNoteLog, workspace: heme.Workspace, _p: heme.CustomParams,
     mut client: heme.Client) -> heme.CustomReply {
     // 15 Server -> Client Requests
-    let cancel_target = client.workspace_folders() ?? 0
+    let _ = try client.workspace_folders()
     let _ = try client.configuration(move [heme.ConfigurationItem { section: .Some("x") }])
     if workspace.documents.get(S2C_DOC_URI) is .Some(doc) {
         let span = heme.Range { start: heme.Position { line: 0, character: 0 }, end: heme.Position { line: 0, character: 1 } }
@@ -445,7 +452,7 @@ priv fn s2c_census_emit_all(mut _log: S2cNoteLog, workspace: heme.Workspace, _p:
     let _ = try client.folding_range_refresh()
     let _ = try client.text_document_content_refresh("virtual:census")
     let _ = try client.show_document(heme.ShowDocumentParams { uri: "file:///a" })
-    let _ = try client.show_message_request(.Info, "ask", move [])
+    let _ = try client.show_message_request(.Info, "ask", move [heme.MessageActionItem.new("Open")])
     let _ = try client.create_work_done_progress(.String("census"))
     let reg = heme.Registration.new("c1", "textDocument/hover")
     let unreg = reg.unregistration()
@@ -456,29 +463,48 @@ priv fn s2c_census_emit_all(mut _log: S2cNoteLog, workspace: heme.Workspace, _p:
     client.log_message(.Info, "log")
     let _ = try client.telemetry_event(S2cProbe { n: 0 })
     let _ = try client.log_trace("trace")
-    // 2 Bidirectional Notifications (server -> client emission)
-    let _ = try client.cancel_request(cancel_target)
+    // Record cancellation in its own exchange so every request here can finish.
     let _ = try client.send_partial_result(move "chunk")
     heme.CustomReply.null()
+}
+
+priv fn s2c_editor_result(method: str) -> str {
+    match method {
+        "workspace/workspaceFolders" => r#"[{"uri":"file:///census","name":"Fixture"}]"#,
+        "workspace/configuration" => r#"[{"enabled":true}]"#,
+        "workspace/applyEdit" => r#"{"applied":true}"#,
+        "window/showDocument" => r#"{"success":true}"#,
+        "window/showMessageRequest" => r#"{"title":"Open"}"#,
+        _ => "null",
+    }
+}
+
+priv fn s2c_census_reply(mut log: S2cNoteLog, _w: heme.Workspace, reply: heme.ClientResponse, mut _c: heme.Client) {
+    let .Ok(value) = try reply.decode<std.json.Value>() else {
+        log.events.push("unexpected error for ${reply.method}")
+        return
+    }
+    log.events.push("${reply.id}:${reply.method}:${value.encode()}")
 }
 
 // Return a row per message Heme emitted, read back from its bytes.
 priv fn s2c_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
     fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad, std.NotFound } {
-    let handlers = heme.Handlers<S2cNoteLog> {}
+    let handlers = heme.Handlers<S2cNoteLog> { response: .Some(s2c_census_reply) }
     handlers.custom_request("s2c/census", s2c_census_emit_all)?
+    handlers.custom_request("s2c/events", s2c_note_drain)?
     let server = heme.Server.new(move S2cNoteLog {}, move handlers)
     let _ = server.handle(s2c_init_payload(S2C_FULL_CAPS, "messages"))?
     let _ = server.handle(s2c_initialized_payload())?
     let _ = server.handle(s2c_open_payload(S2C_DOC_URI, 1, "word"))?
 
     let out = server.handle(s2c_custom_req(100, "s2c/census", r#"{"partialResultToken":"c-part"}"#))?
-    // 22 distinct operations + 1 final custom response = 23 wire messages.
-    assert out.len() == 23
+    // All operations except cancellation, followed by the custom response.
+    assert out.len() == 22 && server.pending_client_requests() == 15
     let observed = Set.new<str>()
     let evidence: Vec<WireEvidence> = []
     let requests: i64 = 0
-    for i in 0..22u64 {
+    for i in 0..21u64 {
         let row = wire_message(out[i], .Outgoing).get()?
         assert observed.insert(row.method.clone())
         // Every envelope is strict, and requests take consecutive IDs.
@@ -493,7 +519,29 @@ priv fn s2c_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
         }
         evidence.push(row)
     }
-    assert s2c_expect_response(out[22], 100)?.is_null()
+    assert requests == 15 && s2c_expect_response(out[21], 100)?.is_null()
+
+    // Reply in reverse order. The observer must see each original method
+    // and ID exactly once, including when two results have the same shape.
+    let events: Vec<str> = []
+    for step in 0..evidence.len() {
+        let index = evidence.len() - 1 - step
+        if evidence[index].kind is .Notification { continue }
+        let row = evidence[index]
+        let id = std.json.Cursor.new(row.message).field("id")?.as_i64()?
+        let result = s2c_editor_result(row.method)
+        let response = s2c_reply_ok(id, result)
+        assert server.handle(response)?.is_empty()
+        events.push("$id:${row.method}:$result")
+        evidence[index].reply = move response
+    }
+    assert server.pending_client_requests() == 0 && events.len() == 15
+    assert s2c_read_note_events(mut server, 101)? == events
+
+    let cancelled = s2c_cancel_evidence()?
+    assert observed.insert(cancelled.method.clone())
+    // Preserve the version 1 inventory order, with progress last.
+    evidence.insert(evidence.len() - 1, move cancelled)?
 
     let expected = Set.new<str>()
     for op in s2c_inventory() { let _ = expected.insert(op.method.clone()) }
@@ -506,4 +554,20 @@ priv fn s2c_evidence() -> Vec<WireEvidence> from {} needs { std.test.Asserts }
 
 test "wire census exercises every single one of the 22 LSP 3.18 server-to-client operations" {
     assert s2c_evidence()?.len() == 22
+}
+
+test "all outgoing requests record matching editor results and notifications stay silent" {
+    let replies = 0u64
+    for row in s2c_evidence()? {
+        if row.kind is .Notification {
+            assert row.reply.is_empty()
+            continue
+        }
+        let request = std.json.Value.parse(row.message)?
+        let reply = std.json.Value.parse(row.reply)?
+        assert reply.len() == 3 && reply.get_view("jsonrpc") == .Some(.Str("2.0"))
+        assert reply.get_view("id") == request.get_view("id") && reply.get_view("result").is_some()
+        replies += 1
+    }
+    assert replies == 15
 }
