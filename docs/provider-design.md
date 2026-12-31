@@ -39,8 +39,8 @@ priv fn forget_text(mut index: ScalarIndex, _ws: heme.Workspace, uri: str,
 
 priv fn count_hover(mut index: ScalarIndex, ctx: heme.Context, _at: heme.Position, mut _client: heme.Client)
     -> heme.Answer<heme.Hover> {
-    let .Some(n) = index.counts.lookup(ctx.document.uri()) else { return .Empty }
-    .Value(heme.Hover { text: "$n scalars" })
+    let count = heme.Answer.from_option(index.counts.lookup(ctx.document.uri()))
+    count.map { move n => heme.Hover { text: "$n scalars" } }
 }
 
 priv fn count_editor() -> heme.TestClient<ScalarIndex> fails { heme.TestError } {
@@ -78,6 +78,12 @@ test "the incremental count agrees with a clean open and forgets closed files" {
 - The edit removes an emoji that occupies two UTF-16 units and replaces it with two scalars. The test checks an independent expected answer as well as agreement with a fresh server. A shared bug can otherwise make both paths agree.
 
 If you have only two snapshots, `doc.byte_change_since(old)` gives one replacement covering all the differences. It can scan the entire file. [Measure both approaches](verification.md#benchmarks) when a fresh computation is cheap. See [document events](document-events.md) for exact sequences and [Blood verification](verify-provider.md#use-bloods-model-interface) for checking a policy over every transition in a finite model.
+
+## Compose provider results
+
+In `count_hover`, `Answer.from_option` turns a missing index entry into a successful null reply. An empty list inside `Some` stays a list. Use `map` when a value always produces another value. Use `and_then` when the next step can return its own `Answer`, such as a lookup that can detect a stale version.
+
+Both operations move the value into the callback. They skip the callback for `.Empty` and `.Error` and retain the error code, message and optional JSON data. A Blood failure raised by the callback propagates to the caller through `?`.
 
 ## Find a token at the caret
 
