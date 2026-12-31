@@ -65,13 +65,13 @@ priv linear struct Snapshot { revision: u64, bytes: u64, readers: u64, document:
 // Part of Traffic. Every field is protected by the traffic lock.
 priv linear struct ReadPool {
     limits: ReadLimits
-    waiting: Vec<ReadJob> = []
+    waiting: std.VecDeque<ReadJob> = std.VecDeque.new()
     slots: Vec<ReadSlot> = []
     snapshots: Vec<Snapshot>
     indexes: Vec<IndexSlot> = []
     // Handles evicted or retired from `indexes` waiting for SnapshotStore.reap.
     retired: Vec<u64> = []
-    completions: Vec<CompletedRead> = []
+    completions: std.VecDeque<CompletedRead> = std.VecDeque.new()
     // Reads started so far. Orders the running ones without a clock.
     started: u64 = 0
     // Monotonic LRU order for idle cached index snapshots.
@@ -321,7 +321,13 @@ priv fn ReadPool.settled(pool: ReadPool) -> bool {
 
 priv fn read_outstanding(pool: ReadPool, target: jsonrpc.Id) -> bool {
     for slot in pool.slots { if same_id(slot.id, target) { return true } }
-    for job in pool.waiting { if job.id == target { return true } }
+    waiting_for_id(pool, target)
+}
+
+priv fn waiting_for_id(pool: ReadPool, target: jsonrpc.Id) -> bool {
+    for i in 0..pool.waiting.len() {
+        if pool.waiting.get(i) is .Some(job) && job.id == target { return true }
+    }
     false
 }
 
@@ -337,16 +343,20 @@ priv fn settle_reads(mut t: Traffic, flags: Vec<Cancellation>, target: Option<js
         }
         flags[i].cancel()
     }
-    let i: u64 = 0
-    while i < t.reads.waiting.len() {
-        let hit = if target is .Some(id) { t.reads.waiting[i].id == id } else { true }
-        if !hit { i += 1; continue }
-        if (try t.reads.waiting.remove(i)) is .Ok(job) {
-            t.reads.release(job.revision)
-            release_index_opt(mut t.reads, job.index_handle)
-            queue_output(mut t, cancelled_reply(job.id))
-            record_read_outcome(mut t, job.observe, read_call_method(job.call), .Cancelled)
+    if target is .Some(id) && !waiting_for_id(t.reads, id) { return }
+    // Inspect each originally waiting read once. Put unrelated reads back
+    // in arrival order, including when the same ID appears more than once.
+    let count = t.reads.waiting.len()
+    for _ in 0..count {
+        let .Some(job) = t.reads.waiting.pop_front() else { break }
+        if target is .Some(id) && job.id != id {
+            t.reads.waiting.push_back(move job)
+            continue
         }
+        t.reads.release(job.revision)
+        release_index_opt(mut t.reads, job.index_handle)
+        queue_output(mut t, cancelled_reply(job.id))
+        record_read_outcome(mut t, job.observe, read_call_method(job.call), .Cancelled)
     }
 }
 
@@ -561,7 +571,7 @@ priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shar
         t.running = .None
         if !owned { return false }
         pin_read_document(mut t.reads, job.revision, bytes, document)
-        t.reads.waiting.push(move job)
+        t.reads.waiting.push_back(move job)
         true
     } }
     Shared.release(move document)
@@ -579,7 +589,7 @@ priv fn take_read(execution: Execution) -> ReadStep {
         let slot: u64 = 0
         while slot < t.reads.slots.len() && t.reads.slots[slot].busy { slot += 1 }
         if slot == t.reads.slots.len() { return (ReadStep.Idle, false) }
-        let .Ok(job) = try t.reads.waiting.remove(0) else { return (ReadStep.Idle, false) }
+        let .Some(job) = t.reads.waiting.pop_front() else { return (ReadStep.Idle, false) }
         let document = t.reads.snapshots[find_read_snapshot(t.reads, job.revision)].document.share()
         t.reads.started += 1
         t.reads.slots[slot] = ReadSlot {
