@@ -94,6 +94,46 @@ As in [gopls call hierarchy](https://github.com/golang/tools/blob/master/gopls/i
 
 Attach a typed lookup key with `item.set_data(key)`. A follow-up can recover it with `item.data<MyKey>()`. Missing data yields `.None`. To distinguish an explicit null use `item.data<Option<MyKey>>()`. Heme retains the opaque value across decoding and re-encoding. Treat every field as client input. Check any version, project identity or cache key against live state before using it. A valid item alone cannot identify a document revision.
 
+### Keep a lookup key valid for one open revision
+
+An editor can close a file and reopen it at version 1. Use `item.set_snapshot_data(doc, key)` when your index belongs to the current open document. It stores a typed key with the document revision and a check over the URI, symbol name, kind and both ranges. It reads no document text. A different URI or a detached `Document.new` returns false and leaves the item unchanged.
+
+In a follow-up, `item.snapshot_data<MyKey>(workspace.documents)` returns `.None` after an edit, a lost update or a close and reopen. It also returns `.None` for missing, malformed or mismatched data. The editor can omit presentation fields such as `detail` and `tags`. The check catches mixed-up fields. A client can still supply arbitrary data, so validate the key against your index. Keep these keys within one server connection.
+
+This example indexes one declaration per line. The same technique works for type hierarchies. Save it as `hierarchy_key_tests.blood` in the [greeting package](../README.md#build-your-first-server) and run `blood test --frozen -k 'hierarchy keys expire'`.
+
+```blood
+namespace greeting
+
+priv fn line_symbol(doc: heme.Document, line: u64) -> Option<heme.HierarchyItem> from {} {
+    let name = doc.line(line)?
+    let span = doc.full_line_range(line)?
+    let item = doc.hierarchy_item(name, .Function, span, span)
+    if !item.set_snapshot_data(doc, line) { return .None }
+    .Some(move item)
+}
+
+priv fn current_line(workspace: heme.Workspace, item: heme.HierarchyItem) -> Option<u64> {
+    let line = item.snapshot_data<u64>(workspace.documents)?
+    let doc = workspace.documents.get(item.uri)?
+    if doc.line(line)? != item.name { return .None }
+    .Some(line)
+}
+
+test "hierarchy keys expire when the same file reopens" {
+    let c = heme.TestClient.new(heme.Server.new(move Greeting {}))?
+    let uri = "untitled:example"
+    c.open(uri, "text", "parse\nemit")?
+    let doc = c.workspace().documents.get(uri).get()?
+    let item = line_symbol(doc, 1).get()?
+    assert current_line(c.workspace(), item) == .Some(1)
+    c.close(uri)?
+    c.open(uri, "text", "parse\nemit")?
+    assert current_line(c.workspace(), item).is_none()
+    c.shutdown()?
+}
+```
+
 Document requests use the open overlay. Unopened and excluded targets return null. Hierarchy follow-ups may name external items, so the callback receives the workspace and no file is implicitly opened. A target awaiting a full update yields `CONTENT_MODIFIED`. Numeric bounds and range ordering apply everywhere. Heme also checks actual encoded boundaries when the document is open.
 
 Malformed parameters yield `INVALID_PARAMS`. Invalid provider output yields an internal error before any result is sent. Disabled requests yield `MethodNotFound` before parameter decoding. Notifications for these request methods are ignored.

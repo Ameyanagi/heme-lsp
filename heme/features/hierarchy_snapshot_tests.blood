@@ -1,0 +1,173 @@
+namespace heme
+
+@derive(Eq, std.Json)
+priv struct SymbolKey { slot: u64, path: Vec<str> }
+
+priv fn sample_symbol_key() -> SymbolKey {
+    SymbolKey { slot: std.u64.MAX, path: ["mod", "水\"\n🔬"] }
+}
+
+priv fn stamped_symbol(doc: Document) -> Option<HierarchyItem> from {} {
+    let name = doc.line(0)?
+    let selection = doc.full_line_range(0)?
+    let item = doc.hierarchy_item(name, .Function, doc.full_range(), selection)
+    if !item.set_snapshot_data(doc, sample_symbol_key()) { return .None }
+    .Some(move item)
+}
+
+test "snapshot hierarchy keys survive JSON conversion, optional presentation fields and explicit null" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:φ"
+    c.open(uri, "test", "水🔬\r\nbody")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let original = stamped_symbol(doc).get()?
+    let wire = std.json.encode(original)
+    let item = std.json.decode<HierarchyItem>(wire)?
+    item.tags = [.Deprecated]
+    item.detail = .Some("editor label")
+    assert item.name == "水🔬"
+    assert item.snapshot_data<SymbolKey>(docs) == .Some(sample_symbol_key())
+    assert item.snapshot_data<str>(docs).is_none()
+    let absent: Option<u64> = .None
+    assert item.set_snapshot_data(doc, absent)
+    assert item.snapshot_data<Option<u64>>(docs) == .Some(.None)
+    item.set_data(sample_symbol_key())
+    assert item.snapshot_data<SymbolKey>(docs).is_none()
+    assert item.data<SymbolKey>()? == .Some(sample_symbol_key())
+    item.data_json = ""
+    assert item.snapshot_data<SymbolKey>(docs).is_none()
+}
+
+test "snapshot hierarchy keys bind the document, symbol identity, ranges and lookup value" {
+    let c = TestClient.new(index_server())?
+    for uri in ["untitled:a", "untitled:b"] { c.open(uri, "test", "abc\nbody")? }
+    let docs = c.workspace().documents
+    let doc = docs.get("untitled:a").get()?
+    let other = docs.get("untitled:b").get()?
+    let original = stamped_symbol(doc).get()?
+    let changed = original.clone()
+    assert !changed.set_snapshot_data(other, 7u64)
+    assert !changed.set_snapshot_data(Document.new("untitled:a", "test", 1, "abc\nbody", .Utf16), 8u64)
+    assert changed.snapshot_data<SymbolKey>(docs) == .Some(sample_symbol_key())
+    changed.uri = "untitled:b"
+    assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    changed = original.clone()
+    changed.name = "ABC"
+    assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    changed = original.clone()
+    changed.kind = .Method
+    assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    changed = original.clone()
+    changed.range.end.character -= 1
+    assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    changed = original.clone()
+    changed.selection_range.start.character += 1
+    assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    changed = original.clone()
+    changed.data_json = original.data_json.replace("mod", "lib")
+    assert changed.data_json != original.data_json && changed.snapshot_data<SymbolKey>(docs).is_none()
+    let stamp = original.data<HierarchyStamp>()?.get()?
+    stamp.revision = "0"
+    changed.set_data(stamp)
+    assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    for data in ["null", "true", "[]", "{}", r#"{"check":"1","value":"x","revision":1}"#,
+        original.data_json.replace(r#""check":"#, r#""ch\u0065ck":"","check":"#)] {
+        changed.data_json = data.clone()
+        assert changed.snapshot_data<SymbolKey>(docs).is_none()
+    }
+}
+
+@budget(max_steps: 90_000)
+priv fn current_hierarchy_key(docs: Documents, mut item: HierarchyItem) -> Option<u64> {
+    let doc = docs.get(item.uri)?
+    if !item.set_snapshot_data(doc, 271u64) { return .None }
+    item.snapshot_data<u64>(docs)
+}
+
+@tag("native")
+test "binding and checking a hierarchy key keeps large document contents out of the key" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:large"
+    c.open(uri, "test", "name\n${"水".repeat(262144)}")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let span = doc.full_line_range(0).get()?
+    let item = doc.hierarchy_item("name", .Function, span, span)
+    let before = std.perf.heap_bytes()
+    assert current_hierarchy_key(docs, mut item) == .Some(271)
+    let bytes = std.perf.heap_bytes() - before
+    assert bytes < 4096 && item.data_json.len() < 128
+}
+
+test "snapshot hierarchy keys expire after a version bump, a lost edit and a full recovery" {
+    let server = index_server()
+    let _ = server.handle(INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    let uri = "file:///a"
+    let first = server.documents().get(uri).get()?
+    let original = stamped_symbol(first).get()?
+    let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///a","version":2},"contentChanges":[]}}"#
+    let _ = server.handle(change)?
+    assert original.snapshot_data<SymbolKey>(server.documents()).is_none()
+    let next = server.documents().get(uri).get()?
+    let current = stamped_symbol(next).get()?
+    let _ = server.handle(change)?
+    assert current.snapshot_data<SymbolKey>(server.documents()).is_some()
+    let _ = server.handle(change.replace(":2", ":3").replace("[]", "false"))?
+    assert server.documents().needs_refresh(uri)
+    assert current.snapshot_data<SymbolKey>(server.documents()).is_none()
+    let _ = server.handle(change.replace(":2", ":4").replace("[]", r#"[{"text":"hello"}]"#))?
+    assert server.documents().get(uri).get()?.version() == 4
+    assert current.snapshot_data<SymbolKey>(server.documents()).is_none()
+}
+
+priv fn stamped_prepare(mut _state: StructureService, ctx: Context, _point: Position, mut _client: Client)
+    -> Answer<Vec<HierarchyItem>> {
+    let .Some(item) = stamped_symbol(ctx.document) else { return .Empty }
+    .Value([move item])
+}
+
+priv fn stamped_hierarchy() -> Server<StructureService> {
+    let providers = structure_providers()
+    providers.prepare_call_hierarchy = .Some(stamped_prepare)
+    providers.prepare_type_hierarchy = .Some(stamped_prepare)
+    providers.incoming_calls = .Some({ mut _s, ws, item, mut _c =>
+        if item.snapshot_data<SymbolKey>(ws.documents).is_some() { Answer.Value([]) } else { .Empty }
+    })
+    providers.outgoing_calls = .Some({ mut _s, ws, item, mut _c =>
+        if item.snapshot_data<SymbolKey>(ws.documents).is_some() { Answer.Value([]) } else { .Empty }
+    })
+    providers.supertypes = .Some({ mut _s, ws, item, mut _c =>
+        if item.snapshot_data<SymbolKey>(ws.documents).is_some() { Answer.Value([]) } else { .Empty }
+    })
+    providers.subtypes = providers.supertypes
+    structure_server(move providers)
+}
+
+test "hierarchy follow-ups distinguish reopened files with identical URIs, versions and contents" {
+    let uri = "untitled:call"
+    let text = "水🔬\r\nbody"
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let c = TestClient.with_options(stamped_hierarchy(), move TestOptions { encoding })?
+        c.open(uri, "test", text)?
+        let calls = c.prepare_call_hierarchy(uri, pos(0, 0))?.get()?
+        let types = c.prepare_type_hierarchy(uri, pos(0, 0))?.get()?
+        c.open("untitled:peer", "test", text)?
+        c.replace("untitled:peer", "x")?
+        assert c.incoming_calls(calls[0])?.is_some() && c.outgoing_calls(calls[0])?.is_some()
+        assert c.supertypes(types[0])?.is_some() && c.subtypes(types[0])?.is_some()
+        c.close(uri)?
+        assert c.incoming_calls(calls[0])?.is_none() && c.supertypes(types[0])?.is_none()
+        c.open(uri, "test", text)?
+        assert c.workspace().documents.version(uri) == .Some(1)
+        assert c.incoming_calls(calls[0])?.is_none() && c.outgoing_calls(calls[0])?.is_none()
+        assert c.supertypes(types[0])?.is_none() && c.subtypes(types[0])?.is_none()
+        let fresh = c.prepare_call_hierarchy(uri, pos(0, 0))?.get()?
+        assert c.outgoing_calls(fresh[0])?.is_some()
+        c.replace(uri, text)?
+        assert c.outgoing_calls(fresh[0])?.is_none()
+        c.shutdown()?
+    }
+}
