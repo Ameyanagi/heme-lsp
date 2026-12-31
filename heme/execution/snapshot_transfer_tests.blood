@@ -1,0 +1,113 @@
+namespace heme
+
+// Isolate the service-to-worker transfer. No provider, transport, JSON
+// decoding or thread scheduling is included. The first transfer installs
+// handle 7, then each read reuses the same immutable slot.
+priv fn transfer_job(count: u64) -> ReadJob {
+    let points = Vec.filled(count, pos(0, 1))
+    points[count - 1] = pos(0, 2)
+    ReadJob {
+        id: .Int(7), revision: 1, call: .SelectionRange(move points), support: ReadSupport {}
+        stale: StaleRequestSupport { cancel: true }, observe: true
+    }
+}
+
+priv fn transfer_submit(x: Execution, doc: Shared<Document>, move job: ReadJob, staged: Option<u64>) -> bool {
+    let key = SnapshotKey { revision: 1, bytes: 16 }
+    let (submitted, drops) = submit_snapshot_read(x, move job, doc, 100, key, staged)
+    submitted is .Submitted && drops.is_empty()
+}
+
+priv fn transfer_receive(x: Execution) -> Option<ReadJob> {
+    match take_read(x) {
+        .Run(claim) => {
+            let TakenRead { slot, job, lease } = move claim
+            finish_read(x, slot, move lease, std.bytes.Bytes.new(), 0, false)
+            x.traffic.with { mut t => t.output.clear() }
+            .Some(move job)
+        },
+        .Idle | .Done => .None,
+    }
+}
+
+@tag("native")
+test "indexed submission transfers owned parameters and string ids without copying under the traffic lock" {
+    let x = Execution.with_reads(ExecutionLimits {}, ReadLimits { workers: 1 })
+    defer Execution.close(move x)
+    let doc = Shared.new(Document.new("untitled:a", "test", 1, "hello", .Utf16))
+    defer Shared.release(move doc)
+    for i in 0..3 {
+        let job = transfer_job(1536)
+        let label = "水".repeat(4096)
+        job.id = .Str(label.clone())
+        x.traffic.with { mut t => { t.running = .Some(job.id.clone()) } }
+        let before = std.perf.heap_bytes()
+        if i == 0 {
+            let key = SnapshotKey { revision: 1, bytes: 16 }
+            let (outcome, retired) = submit_snapshot_read(x, move job, doc, 100, key, .None)
+            let .NeedBuild(pending) = move outcome else { assert false; return }
+            assert retired.is_empty()
+            assert transfer_submit(x, doc, move pending, .Some(7))
+        } else {
+            assert transfer_submit(x, doc, move job, .None)
+        }
+        let used = std.perf.heap_bytes() - before
+        let taken = transfer_receive(x).get()?
+        assert taken.id == jsonrpc.Id.Str(move label) && taken.index_handle == .Some(7)
+        assert taken.stale.cancel && taken.observe && taken.revision == 1
+        assert taken.call is .SelectionRange(points) && points.len() == 1536 && points[1535] == pos(0, 2)
+        assert used < 8192
+    }
+    assert x.read_load().snapshots == 0
+}
+
+priv fn transfer_cost(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let x = Execution.with_reads(ExecutionLimits {}, ReadLimits { workers: 1 })
+    defer Execution.close(move x)
+    let doc = Shared.new(Document.new("untitled:a", "test", 1, "hello", .Utf16))
+    defer Shared.release(move doc)
+    x.traffic.with { mut t => { t.running = .Some(.Int(7)) } }
+    if !transfer_submit(x, doc, transfer_job(count), .Some(7)) { return 0 }
+    let .Some(next) = transfer_receive(x) else { return 0 }
+    let total = 0u64
+    while b.step() {
+        x.traffic.with { mut t => { t.running = .Some(.Int(7)) } }
+        next.index_handle = .None
+        if !transfer_submit(x, doc, move next, .None) { return 0 }
+        let .Some(taken) = transfer_receive(x) else { return 0 }
+        if taken.call is .SelectionRange(points) && points.len() == count && points[count - 1] == pos(0, 2) {
+            total += points.len()
+        } else { return 0 }
+        next = move taken
+    }
+    total
+}
+
+pub fn bench_index_transfer_one(mut b: std.perf.Bencher) -> u64 { transfer_cost(mut b, 1) }
+pub fn bench_index_transfer_1536(mut b: std.perf.Bencher) -> u64 { transfer_cost(mut b, 1536) }
+
+@tag("native")
+test "indexed handoff of an integer ID reuses a prepared request and queue" {
+    let x = Execution.with_reads(ExecutionLimits {}, ReadLimits { workers: 1 })
+    defer Execution.close(move x)
+    let doc = Shared.new(Document.new("untitled:a", "test", 1, "hello", .Utf16))
+    defer Shared.release(move doc)
+    x.traffic.with { mut t => { t.running = .Some(.Int(7)) } }
+    assert transfer_submit(x, doc, transfer_job(1536), .Some(7))
+    let .Some(next) = transfer_receive(x) else { assert false; return }
+    for _ in 0..2 {
+        x.traffic.with { mut t => { t.running = .Some(.Int(7)) } }
+        next.index_handle = .None
+        let before = std.perf.heap_bytes()
+        assert transfer_submit(x, doc, move next, .None)
+        let posted = std.perf.heap_bytes()
+        let .Some(taken) = transfer_receive(x) else { assert false; return }
+        let received = std.perf.heap_bytes()
+        assert taken.call is .SelectionRange(points) && points.len() == 1536 && points[1535] == pos(0, 2)
+        next = move taken
+        let after = std.perf.heap_bytes()
+        assert posted - before < 1024
+        assert received - posted < 1024
+        assert after - received < 1024
+    }
+}

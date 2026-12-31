@@ -127,13 +127,12 @@ priv fn reap_read_indexes<I: std.Portable + std.Shareable>(x: SnapshotExecution<
     x.store.reap(retired)
 }
 
-@derive(Copy)
-priv enum SubmitOutcome { Submitted, Cancelled, NeedBuild }
+priv enum SubmitOutcome { Submitted, Cancelled, NeedBuild { job: ReadJob } }
 
-// The traffic lock transfers the reply to the worker queue. Keep the ID on
-// the service while building an index so a cancellation can still claim it.
-// Return retired handles to release after leaving the lock.
-priv fn submit_snapshot_read(execution: Execution, job: ReadJob, document: Shared<Document>, doc_bytes: u64,
+// Move the decoded request into the queue once. On a cache miss, give
+// it back to the service and leave the ID cancellable during the build.
+// Retired handles are released after leaving the traffic lock.
+priv fn submit_snapshot_read(execution: Execution, move job: ReadJob, document: Shared<Document>, doc_bytes: u64,
     key: SnapshotKey, staged: Option<u64>) -> (SubmitOutcome, Vec<u64>) {
     let (outcome, drops): (SubmitOutcome, Vec<u64>) = execution.traffic.with { mut t => {
         if t.closed || t.running.is_none() {
@@ -143,19 +142,17 @@ priv fn submit_snapshot_read(execution: Execution, job: ReadJob, document: Share
             return (SubmitOutcome.Cancelled, take_retired_indexes(mut t.reads))
         }
         let .Some(handle) = pin_read_index(mut t.reads, key, job.revision, doc_bytes, staged) else {
-            return (SubmitOutcome.NeedBuild, take_retired_indexes(mut t.reads))
+            return (SubmitOutcome.NeedBuild(move job), take_retired_indexes(mut t.reads))
         }
         leave_service(mut t)
         t.running = .None
         pin_read_document(mut t.reads, job.revision, doc_bytes, document)
-        t.reads.waiting.push_back(ReadJob {
-            id: job.id.clone(), call: job.call.clone(), revision: job.revision, index_handle: .Some(handle)
-            support: job.support, observe: job.observe, stale: job.stale
-        })
+        job.index_handle = .Some(handle)
+        t.reads.waiting.push_back(move job)
         (SubmitOutcome.Submitted, take_retired_indexes(mut t.reads))
     } }
     if outcome is .Submitted { wake(execution.reads) }
-    (outcome, move drops)
+    (move outcome, move drops)
 }
 
 // A cooperative builder can stop without producing a value. A cancellation
@@ -237,21 +234,25 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
                 support: server.presentation.reads, stale: plan.stale
                 observe: server.handlers.observer.after_handoff.is_some()
             }
-            let (outcome, retired) = submit_snapshot_read(execution, next, document, doc_bytes, key, .None)
+            let (outcome, retired) = submit_snapshot_read(execution, move next, document, doc_bytes, key, .None)
             x.store.reap(retired)
-            if outcome is .NeedBuild {
-                let built = ReadSnapshot.build_snapshot<S>(server.service, doc, ws)
-                let .Some(snap) = move built else {
-                    Shared.release(move document)
-                    return empty_snapshot_reply(mut server.service, server.handlers, ws, info, req.id, move trace)
-                }
-                let handle = x.store.stage(Shared.new(move snap))
-                let (second, drops) = submit_snapshot_read(execution, next, document, doc_bytes, key, .Some(handle))
-                x.store.reap(drops)
-                outcome = second
+            let submitted = match move outcome {
+                .Cancelled => false,
+                .Submitted => true,
+                .NeedBuild(pending) => {
+                    let built = ReadSnapshot.build_snapshot<S>(server.service, doc, ws)
+                    let .Some(snap) = move built else {
+                        Shared.release(move document)
+                        return empty_snapshot_reply(mut server.service, server.handlers, ws, info, req.id, move trace)
+                    }
+                    let handle = x.store.stage(Shared.new(move snap))
+                    let (second, drops) = submit_snapshot_read(execution, move pending, document, doc_bytes, key, .Some(handle))
+                    x.store.reap(drops)
+                    second is .Submitted
+                },
             }
             Shared.release(move document)
-            note_handoff(execution, mut server.service, server.handlers, ws, info, outcome is .Submitted, move trace)
+            note_handoff(execution, mut server.service, server.handlers, ws, info, submitted, move trace)
         },
     }
 }
@@ -297,7 +298,8 @@ pub fn SnapshotExecution.run_reads<S: std.Storable + ReadSnapshot<I>, I: std.Por
                 reap_read_indexes(x)
                 if (try x.execution.reads.recv()).is_err() { return }
             },
-            .Run { slot, job, lease } => {
+            .Run(claim) => {
+                let TakenRead { slot, job, lease } = move claim
                 let snapshot: Option<Shared<I>> = if job.index_handle is .Some(handle) {
                     share_snapshot_handle(x.store, handle)
                 } else { .None }
