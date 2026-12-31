@@ -246,3 +246,57 @@ test "unfiltered configuration changes refresh one section and ignore late repli
     assert editor.state().width == 108 && editor.messages().is_empty()
     editor.shutdown()?
 }
+
+// Use only the public API and install a new pair of settings atomically.
+priv struct BatchFormat {
+    pending: Option<i64> = .None
+    format: Format = Format { width: 80 }
+    on_save: bool = false
+}
+
+priv fn load_batch(mut state: BatchFormat, _w: heme.Workspace, mut client: heme.Client) {
+    let items: Vec<heme.ConfigurationItem> = [
+        heme.ConfigurationItem { section: .Some("example.format") },
+        heme.ConfigurationItem { section: .Some("example.formatOnSave") },
+    ]
+    if (try client.configuration(move items)) is .Ok(id) { state.pending = .Some(id) }
+}
+
+priv fn read_format(reply: heme.ClientResponse) -> (Format, bool) fails { std.json.Bad } {
+    let settings = reply.configuration_cursor()
+    let format = settings.read<Format>()? ?? Format { width: 80 }
+    let on_save = settings.read<bool>()? ?? false
+    settings.finish()?
+    (format, on_save)
+}
+
+priv fn receive_batch(mut state: BatchFormat, _w: heme.Workspace, reply: heme.ClientResponse, mut _c: heme.Client) {
+    if state.pending != .Some(reply.id) { return }
+    state.pending = .None
+    if reply.error.is_some() { return }
+    let .Ok((format, on_save)) = try read_format(reply) else { return }
+    state.format = format
+    state.on_save = on_save
+}
+
+test "a downstream server reads mixed configuration settings as one checked batch" {
+    for (raw, width, on_save) in [
+        (r#"[{"width":122},true]"#, 122u32, true),
+        ("[null,true]", 80, true),
+        (r#"[{"width":110}]"#, 80, false),
+        (r#"[{"width":111},42]"#, 80, false),
+        (r#"[{"width":112},true,null]"#, 80, false),
+    ] {
+        let handlers = heme.Handlers<BatchFormat> { initialized: .Some(load_batch), response: .Some(receive_batch) }
+        let server = heme.Server.new(move BatchFormat {}, move handlers)
+        let options = heme.TestOptions {}
+        options.set_capabilities(EditorFeatures { workspace: WorkspaceFeatures {} })
+        let editor = heme.TestClient.with_options(move server, move options)?
+        let id = editor.state().pending.get()?
+        assert editor.messages().len() == 1 && editor.messages()[0].id == .Some(id)
+        editor.respond(id, std.json.Value.parse(raw)?)?
+        assert editor.state().pending.is_none()
+        assert editor.state().format.width == width && editor.state().on_save == on_save
+        editor.shutdown()?
+    }
+}

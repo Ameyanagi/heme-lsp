@@ -70,6 +70,39 @@ For a document, use `client.configuration_section("example.format", .Some(ctx.do
 
 A response carries the original `method`, the exact `id` and either a result or `error`. A remote or local protocol error has a signed `code`, a `message` and optional `error.data<T>()`. The callback sees the **current** workspace. Recheck the relevant snapshot before acting on a late answer. Heme releases the pending slot before invoking the callback, so it can send a follow-up request.
 
+## Read several settings together
+
+Use `reply.configuration<Format>(index)?` for a single lookup. Each indexed
+lookup scans from the beginning of the array. For a batch of settings, request
+them in the order you want to read them.
+
+```blood
+let items: Vec<heme.ConfigurationItem> = [
+    heme.ConfigurationItem { section: .Some("example.format") },
+    heme.ConfigurationItem { section: .Some("example.formatOnSave") },
+]
+let id = client.configuration(move items)?
+```
+
+In the response callback, match that ID and check `reply.error` before reading.
+The cursor borrows the reply. Each read can use a different type.
+
+```blood
+priv fn read_format(reply: heme.ClientResponse) -> (Format, bool) fails { std.json.Bad } {
+    let settings = reply.configuration_cursor()
+    let format = settings.read<Format>()? ?? Format { width: 80 }
+    let on_save = settings.read<bool>()? ?? false
+    settings.finish()?
+    (format, on_save)
+}
+```
+
+A JSON `null` returns `.None` and consumes one item. A missing item or a type
+mismatch fails. After a type mismatch, retry the same item with a different
+type or use `settings.skip()?` to move past it. Call `finish()?` to reject
+extra items before updating service state. The [consumer example](../tests/consumer/client_tests.blood)
+keeps both previous settings if either value is invalid.
+
 ## Send a message from a provider
 
 A provider queues its messages and then returns its answer. It cannot wait for the editor's reply, which arrives later in `Handlers.response`. See the [downstream test](../tests/consumer/client_tests.blood) for common, grouped and inline providers.
@@ -111,7 +144,7 @@ For [signature help](assists.md#show-the-active-argument), `client.support().rea
 
 | Request on `client` | Editor capability | Success on `reply` |
 | --- | --- | --- |
-| `configuration_section(section)` or `configuration(move items)` | `workspace.configuration` | `configuration<T>()?` decodes the first setting. Supply an index for another item. A null item returns `.None` |
+| `configuration_section(section)` or `configuration(move items)` | `workspace.configuration` | `configuration<T>(index)?` reads one item. Use [`configuration_cursor()`](#read-several-settings-together) to read a batch in order |
 | `workspace_folders()` | `workspace.workspaceFolders` | `workspace_folders()?` distinguishes null from an empty folder list |
 | `apply_edit(workspace, move edit)` | `workspace.applyEdit` and `workspace.workspaceEdit.documentChanges` | `edit_result()?` has `applied`, optional `failure_reason` and optional `failed_change` |
 | `show_message_request(level, message, move actions)` | Basic prompts are always available | `selected_action()?` returns the selected `MessageActionItem` or `.None` for dismissal |

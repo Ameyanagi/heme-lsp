@@ -1,0 +1,149 @@
+namespace heme
+
+priv fn settings_reply(move result: str) -> ClientResponse {
+    ClientResponse { id: 3, method: "workspace/configuration", result }
+}
+
+priv fn settings_numbers(count: u64) -> ClientResponse {
+    let numbers = "["
+    for i in 0..count {
+        if i > 0 { numbers.push(",") }
+        if i % 5 == 4 { numbers.push("null") } else { numbers.push("${i + 1}") }
+    }
+    numbers.push("]")
+    settings_reply(move numbers)
+}
+
+priv fn read_indexed_settings(reply: ClientResponse, count: u64) -> u64 fails { std.json.Bad } {
+    let sum = 0u64
+    for i in 0..count { sum += reply.configuration<u64>(i)? ?? 0 }
+    sum
+}
+
+priv fn read_settings_in_order(reply: ClientResponse, count: u64) -> u64 fails { std.json.Bad } {
+    let settings = reply.configuration_cursor()
+    let sum = 0u64
+    for _ in 0..count { sum += settings.read<u64>()? ?? 0 }
+    settings.finish()?
+    sum
+}
+
+priv fn settings_read_cost(mut b: std.perf.Bencher, count: u64, indexed: bool = false) -> u64 {
+    let reply = settings_numbers(count)
+    let total = 0u64
+    while b.step() {
+        if indexed { total += read_indexed_settings(reply, count) ?? 0 }
+        else { total += read_settings_in_order(reply, count) ?? 0 }
+    }
+    total
+}
+
+pub fn bench_settings_read_single(mut b: std.perf.Bencher) -> u64 { settings_read_cost(mut b, 1) }
+pub fn bench_settings_read_batch(mut b: std.perf.Bencher) -> u64 { settings_read_cost(mut b, 32) }
+pub fn bench_settings_read_many(mut b: std.perf.Bencher) -> u64 { settings_read_cost(mut b, 512) }
+
+pub fn bench_settings_read_indexed_single(mut b: std.perf.Bencher) -> u64 { settings_read_cost(mut b, 1, true) }
+pub fn bench_settings_read_indexed_batch(mut b: std.perf.Bencher) -> u64 { settings_read_cost(mut b, 32, true) }
+pub fn bench_settings_read_indexed_many(mut b: std.perf.Bencher) -> u64 { settings_read_cost(mut b, 512, true) }
+
+test "configuration cursors preserve null and the original index after a failed read" {
+    let reply = settings_reply(move r#"[true, null, {"item": [1,2]}, "水\n色", 2]"#)
+    let settings = reply.configuration_cursor()
+    assert (try settings.finish()).is_err()
+    assert (try settings.read<u64>()).is_err()
+    assert settings.read<bool>()? == .Some(true)
+    assert settings.read<str>()? == .None
+    settings.skip()?
+    let copy = settings
+    assert settings.read<str>()? == .Some("水\n色")
+    assert (try settings.finish()).is_err()
+    assert settings.read<u64>()? == .Some(2)
+    settings.finish()?
+    settings.finish()?
+    assert (try settings.read<u64>()).is_err()
+    assert (try settings.skip()).is_err()
+    settings.finish()?
+    assert copy.read<str>()? == reply.configuration<str>(3)?
+    copy.skip()?
+    copy.finish()?
+}
+
+test "configuration cursors distinguish empty arrays and invalid or absent replies" {
+    let reply = settings_reply(move "[]")
+    let empty = reply.configuration_cursor()
+    empty.finish()?
+    assert (try empty.read<str>()).is_err()
+    assert (try empty.skip()).is_err()
+    for raw in ["null", "true", "23", "{}", "", "[1", "[0,]"] {
+        let other = settings_reply(move raw.clone())
+        let items = other.configuration_cursor()
+        assert (try items.finish()).is_err()
+        assert (try read_settings_in_order(other, 1)).is_err()
+    }
+}
+
+test "configuration cursors and indexed reads agree for numeric and absent settings" {
+    for count in [0u64, 1, 4, 5, 19, 32, 75] {
+        let reply = settings_numbers(count)
+        assert read_settings_in_order(reply, count)? == read_indexed_settings(reply, count)?
+        assert (try read_settings_in_order(reply, count + 1)).is_err()
+        if count > 0 { assert (try read_settings_in_order(reply, count - 1)).is_err() }
+    }
+}
+
+test "configuration cursors retry only the current value across escapes, nesting and whitespace" {
+    let reply = settings_reply(move r#"[
+        [ {"n":2} ], true, "x\u3042\n",  {"n":19}
+    ]"#)
+    let settings = reply.configuration_cursor()
+    assert (try settings.read<u64>()).is_err()
+    assert (try settings.read<str>()).is_err()
+    let copy = settings
+    settings.skip()?
+    assert settings.read<bool>()? == .Some(true)
+    assert copy.read<Vec<ClientProbe>>()?.get()?[0].n == 2
+    copy.skip()?
+    assert (try settings.read<u64>()).is_err()
+    assert settings.read<str>()? == .Some("xあ\n")
+    assert copy.read<str>()? == .Some("xあ\n")
+    assert (try settings.read<bool>()).is_err()
+    assert (try settings.finish()).is_err()
+    assert settings.read<ClientProbe>()?.get()?.n == 19
+    settings.finish()?
+}
+
+test "a configuration cursor consumes typed replies and refuses editor errors" {
+    let s = editor_server(CLIENT_CAPS)?
+    for i in 1i64..=2 {
+        assert s.client.configuration(move [ConfigurationItem {}, ConfigurationItem {}])? == i
+    }
+    let _ = drain_client(mut s.client)?
+    let _ = s.handle(client_result(2, r#"[{"n":12},null]"#))?
+    let _ = s.handle(r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"unavailable"}}"#)?
+    let good = s.service.replies[0].configuration_cursor()
+    assert good.read<ClientProbe>()?.get()?.n == 12
+    assert good.read<str>()?.is_none()
+    good.finish()?
+    let bad = s.service.replies[1].configuration_cursor()
+    assert (try bad.read<u64>()).is_err() && (try bad.finish()).is_err()
+    assert s.pending_client_requests() == 0
+}
+
+@tag("native")
+test "configuration cursors read a large numeric reply with no heap allocations" {
+    let reply = settings_numbers(512)
+    let start = std.perf.heap_allocs()
+    let sum = read_settings_in_order(reply, 512)?
+    let allocations = std.perf.heap_allocs() - start
+    assert sum == 105063 && allocations == 0
+}
+
+@budget(max_steps: 150_000, max_heap_allocs: 0)
+priv fn checked_setting_batch(reply: ClientResponse) -> u64 fails { std.json.Bad } {
+    read_settings_in_order(reply, 64)?
+}
+
+test "configuration cursors stay within a linear budget on a batch of 64 items" {
+    let reply = settings_numbers(64)
+    assert checked_setting_batch(reply)? == 1690
+}
