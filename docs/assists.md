@@ -142,6 +142,8 @@ For a key with a lifetime independent of an open document, use `set_data(value)`
 
 ## Show the active argument
 
+`client.support().reads.signature_help()` and `workspace.settings.signature_help_support()` report what the editor can use. Check `context` for trigger information, `markdown` for documentation and `offsets` for numeric parameter labels. With `per_signature`, each overload can highlight a different parameter. With `inactive`, the editor can explicitly clear the highlight. Heme adapts the reply even if you always return the richest form.
+
 Set `signature_triggers: ["("]` and `signature_retriggers: [","]` next to `signature_help`. Triggers also work while help is visible. Each advertised character must be one Unicode scalar. Heme drops duplicates and invalid entries. The callback receives `.Invoked`, `.Character(c)` or `.ContentChange` in `context.trigger`. Use `context.is_retrigger` and `context.active_signature_help` to keep the overload the user selected. Check `signatures` before indexing it, because an editor can send an empty list. Missing context means a manual invocation.
 
 Use `ctx.line_prefix(at)` for the call site. Its position uses the document's negotiated encoding. **Offsets inside a signature label always use UTF-16**, even in a UTF-8 or UTF-32 document. In the label below the bytes at 9 through 11 form 水. The corresponding label offsets are `[7, 8]`.

@@ -107,6 +107,8 @@ Duplicate keys count even when one spelling uses JSON escapes. Heme ignores the 
 
 For presentation choices, check `client.support().reads`. Its `hover_markdown` flag follows the editor's preferred hover format. The four location methods use separate `definition_links`, `declaration_links`, `type_definition_links` and `implementation_links` flags. Outlines expose `hierarchical_symbols`, `symbol_tags`, `symbol_label` and `symbol_kind(kind)`. [Read providers](parallel.md#choosing-a-provider) get the same choices through `ctx.support`. Completion documentation and snippet insertion have independent `client.support().completion_markdown` and `client.support().completion_snippets` flags.
 
+For [signature help](assists.md#show-the-active-argument), `client.support().reads.signature_help()` returns a `SignatureSupport` value. It describes the editor's preferences even if the service has no signature provider.
+
 | Request on `client` | Editor capability | Success on `reply` |
 | --- | --- | --- |
 | `configuration_section(section)` or `configuration(move items)` | `workspace.configuration` | `configuration<T>()?` decodes the first setting. Supply an index for another item. A null item returns `.None` |
