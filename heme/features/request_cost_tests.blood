@@ -1,0 +1,116 @@
+namespace heme
+
+// Documentation can be much larger than every other property combined.
+// Leave it first to catch a decoder that walks back through it for each key.
+@budget(max_steps: 210_000)
+priv fn returned_label(body: str) -> str from {} fails { std.json.Bad } {
+    let (item, _) = returned_item(body)?
+    item.label
+}
+
+test "completion resolve reads long documentation once regardless of field order" {
+    let docs = "x".repeat(4096)
+    let raw = r#"{"documentation":"DOCS","insertTextFormat":2,"textEdit":{"newText":"f($1)","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}},"l\u0061bel":"f"}"#
+    assert returned_label(raw.replace("DOCS", docs))? == "f"
+}
+
+test "late escaped keys in an action are checked before repeating any editor fields" {
+    let s = markup_server(markup_caps(""))?
+    let names = [
+        ("title", r#"titl\u0065"#), ("kind", r#"\u006bind"#), ("tags", r#"t\u0061gs"#)
+        ("diagnostics", r#"diagno\u0073tics"#), ("command", r#"\u0063ommand"#)
+        ("isPreferred", r#"isPre\u0066erred"#), ("disabled", r#"\u0064isabled"#), ("data", r#"dat\u0061"#)
+    ]
+    for (name, alias) in names {
+        let action = r#"{"title":"Fix","X":null,"padding":[1,2,3],"Y":null}"#.replace("X", name).replace("Y", alias)
+        let reply = s.handle(resolve_call("codeAction", action))?
+        assert reply.len() == 1 && error_code(reply)? == -32602
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    }
+    let action = r#"{"diagnostics":null,"title":"Fix","tags":null,"data":null,"future":{"x":5}}"#
+    assert result_text(s.handle(resolve_call("codeAction", action))?)? == action
+    assert s.service.resolved == 0
+}
+
+test "an action context checks duplicate filters even when an earlier value is null" {
+    let raw = r#"{"diagnostics":[],"only":null,"o\u006ely":["quickfix"]}"#
+    assert (try action_context(raw)).is_err()
+    let valid = r#"{"diagnostics":[],"triggerKind":2,"only":["quickfix"],"other":false}"#
+    let .Some(ctx) = action_context(valid)? else { assert false; return }
+    assert ctx.trigger is .Automatic && ctx.allows("quickfix") && !ctx.allows("refactor")
+}
+
+@tag("native")
+test "checking duplicate keys in ordinary completion edits needs no heap allocation" {
+    let edit = std.json.Cursor.new(r#"{"newText":"Foo","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}}}"#)
+    let before = std.perf.heap_allocs()
+    check_unique_keys(edit)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "completion resolve detects duplicate keys on both sides of the inline key limit" {
+    let raw = r#"{"a":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"":null,"m":13,"n":14,"KEY":15}"#
+    check_unique_keys(std.json.Cursor.new(raw))?
+    for key in ["", "a", "h", r#"\u0069"#, r#"\u006e"#] {
+        assert (try check_unique_keys(std.json.Cursor.new(raw.replace("KEY", key)))).is_err()
+    }
+}
+
+// Time a complete editor request on an initialized server. Build the input
+// once and check the response before measuring, so errors cannot look fast.
+priv fn time_query<S: std.Storable>(mut b: std.perf.Bencher, mut server: Server<S>, body: str) -> u64 {
+    let .Ok(first) = try server.handle(body) else { return 0 }
+    if first.len() != 1 || (try std.json.Cursor.new(first[0]).field("result")).is_err() { return 0 }
+    let total = 0u64
+    while b.step() {
+        let .Ok(reply) = try server.handle(body) else { return 0 }
+        total += reply[0].len()
+    }
+    total
+}
+
+priv fn many_hints() -> str {
+    let hints: Vec<ReportedDiagnostic> = []
+    let range = Range { start: pos(0, 0), end: pos(0, 1) }
+    for i in 0..100 {
+        hints.push(ReportedDiagnostic { range, message: "Token $i is unused", code: .Some(.Integer(17)) })
+    }
+    std.json.encode(hints)
+}
+
+pub fn bench_request_actions_100(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(server) = try markup_server(markup_caps("")) else { return 0 }
+    let .Ok(_) = try server.handle(OPEN) else { return 0 }
+    time_query(mut b, mut server, ACTION_REQUEST.replace("[]", many_hints()))
+}
+
+pub fn bench_request_resolve_action_100(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(server) = try markup_server(markup_caps("")) else { return 0 }
+    let action = r#"{"title":"Remove unused","kind":"quickfix","diagnostics":[]}"#.replace("[]", many_hints())
+    time_query(mut b, mut server, resolve_call("codeAction", action))
+}
+
+// Editors also send already resolved items. No data means Heme must validate
+// and return the item unchanged without invoking the provider again.
+pub fn bench_request_resolve_item(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(server) = try completion_fixture(1, true) else { return 0 }
+    let item = CompletionItem {
+        label: "warn", detail: .Some("Log a warning"), documentation: .Some("user guide ".repeat(384))
+        filter_text: .Some("warning"), sort_text: .Some("001")
+        command: .Some(Command { title: "Inspect warning", command: "log.inspect" })
+    }
+    for i in 0..20 { item.additional_edits.push(replacement(i, i, "use name_$i\n")) }
+    time_query(mut b, mut server, resolve_call("completionItem", std.json.encode(item)))
+}
+
+pub fn bench_request_completion_rich(mut b: std.perf.Bencher) -> u64 {
+    let items = fixture_items(256, false)
+    let span = Range { start: pos(1, 0), end: pos(1, 3) }
+    for i in 0..items.len() {
+        items[i].detail = .Some("function name_$i(text: str) -> str")
+        items[i].documentation = .Some("Look up a name in the current scope. ".repeat(4))
+        items[i].text_edit = .Some(TextEdit { range: span, new_text: "name_$i" })
+    }
+    let .Ok(server) = try later_server("[]", move items) else { return 0 }
+    time_query(mut b, mut server, ITEMS)
+}

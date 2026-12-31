@@ -582,19 +582,32 @@ priv fn optional_text(object: std.json.Cursor, name: str) -> Option<str> fails {
     .Some(value.as_str()?)
 }
 
-priv fn optional_value<T: std.Json>(object: std.json.Cursor, name: str) -> Option<T> fails { std.json.Bad } {
-    let .Some(value) = optional_member(object, name)? else { return .None }
-    .Some(value.decode<T>()?)
+// Text edits have two keys and commands normally have two or three.
+// Keep short objects on the stack, and bound the linear search even when
+// an editor adds many extra fields to an item.
+priv struct ReturnedKeys {
+    names: [str; 8] = ["", "", "", "", "", "", "", ""]
+    count: u64 = 0
+    extra: Set<str> = Set.new<str>()
+}
+
+priv fn record_key(mut seen: ReturnedKeys, member: std.json.Field, at: u64) -> str from {} fails { std.json.Bad } {
+    let key = member.key_str()?
+    for i in 0..seen.count {
+        if seen.names[i] == key { fail repeated_field(at) }
+    }
+    if seen.count < seen.names.len() {
+        seen.names[seen.count] = key.clone()
+        seen.count += 1
+    } else if !seen.extra.insert(key.clone()) { fail repeated_field(at) }
+    move key
 }
 
 priv fn check_unique_keys(object: std.json.Cursor) fails { std.json.Bad } {
     let fields = object
-    let seen = Set.new<str>()
+    let seen = ReturnedKeys {}
     while fields.next_field()? is .Some(member) {
-        let key = member.key_str()?
-        if !seen.insert(key.clone()) {
-            fail std.json.Bad { at: fields.offset(), field: .Some(move key), expected: "a unique field", found: .Str }
-        }
+        let _ = record_key(mut seen, member, fields.offset())?
     }
 }
 
@@ -620,45 +633,60 @@ priv fn decode_completion_seal(data: std.json.Cursor) -> (SealedData, DeferredCo
 // and a different representation must not prevent resolution. Edits change
 // the document and commands run, so a damaged one is an error and never
 // looks absent. The reply would otherwise repeat it.
-priv fn returned_item(params: std.json.Cursor) -> CompletionItem fails { std.json.Bad } {
-    check_unique_keys(params)?
-    let item = CompletionItem { label: required_member(params, "label")?.as_str()? }
-    if optional_member(params, "kind")? is .Some(kind) { item.kind = kind.decode<CompletionKind>()? }
-    item.filter_text = optional_text(params, "filterText")?
-    item.sort_text = optional_text(params, "sortText")?
-    item.insert_text = optional_text(params, "insertText")?
-    let edit: Option<IncomingEdit> = if optional_member(params, "textEdit")? is .Some(value) {
-        if value.kind()? is .Object { check_unique_keys(value)? }
-        .Some(value.decode<IncomingEdit>()?)
-    } else { .None }
-    let format: Option<u64> = if optional_member(params, "insertTextFormat")? is .Some(value) {
-        .Some(value.as_u64()?)
-    } else { .None }
+priv fn returned_item(raw: [u8]) -> (CompletionItem, Option<std.json.Cursor>) from { raw } fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(raw)
+    let seen = ReturnedKeys {}
+    let labeled = false
+    let item = CompletionItem { label: "" }
+    let edit: Option<IncomingEdit> = .None
+    let format: Option<u64> = .None
+    let data = FieldSpan {}
+    while fields.next_field()? is .Some(member) {
+        // Even ignored extension fields will be echoed. Check their keys
+        // before skipping nulls and decode the remaining fields in wire order.
+        let key = record_key(mut seen, member, fields.offset())?
+        let value = member.value
+        if key == "label" { item.label = value.as_str()?; labeled = true; continue }
+        if value.kind()? is .Null { continue }
+        match key {
+            "kind" => { item.kind = value.decode<CompletionKind>()? },
+            "filterText" => { item.filter_text = .Some(value.as_str()?) },
+            "sortText" => { item.sort_text = .Some(value.as_str()?) },
+            "insertText" => { item.insert_text = .Some(value.as_str()?) },
+            "textEdit" => {
+                check_unique_keys(value)?
+                edit = .Some(value.decode<IncomingEdit>()?)
+            },
+            "insertTextFormat" => { format = .Some(value.as_u64()?) },
+            "detail" => { item.detail = (try value.as_str()).ok() },
+            "documentation" => {
+                if value.kind()? is .Object { check_unique_keys(value)? }
+                receive_documentation(mut item, (try value.decode<SignatureDocumentation>()).ok())
+            },
+            "command" => {
+                check_unique_keys(value)?
+                item.command = .Some(value.decode<Command>()?)
+            },
+            "labelDetails" => {
+                if value.kind()? is .Object { check_unique_keys(value)? }
+                item.label_details = (try value.decode<CompletionLabelDetails>()).ok()
+            },
+            "insertTextMode" => { item.insert_text_mode = (try value.decode<InsertTextMode>()).ok() },
+            "additionalTextEdits" => {
+                let entries = value
+                while entries.next_elem()? is .Some(entry) {
+                    check_unique_keys(entry)?
+                    item.additional_edits.push(entry.decode<TextEdit>()?)
+                }
+            },
+            "data" => note_field(mut data, member, fields.offset())?,
+            _ => (),
+        }
+    }
+    if !labeled { fail missing_field(fields.offset(), "label") }
+    // Snippet text can depend on any of label, insertText and textEdit.
     receive_primary(mut item, move edit, format)?
-    item.detail = optional_text(params, "detail") ?? .None
-    if optional_member(params, "documentation")? is .Some(docs) {
-        if docs.kind()? is .Object { check_unique_keys(docs)? }
-        if (try docs.decode<SignatureDocumentation>()) is .Ok(value) {
-            receive_documentation(mut item, .Some(move value))
-        }
-    }
-    item.command = optional_value<Command>(params, "command")?
-    if optional_member(params, "command")? is .Some(cmd) && cmd.kind()? is .Object {
-        check_unique_keys(cmd)?
-    }
-    if optional_member(params, "labelDetails")? is .Some(details) {
-        if details.kind()? is .Object { check_unique_keys(details)? }
-        if (try details.decode<CompletionLabelDetails>()) is .Ok(value) {
-            item.label_details = .Some(move value)
-        }
-    }
-    item.insert_text_mode = optional_value<InsertTextMode>(params, "insertTextMode") ?? .None
-    if optional_member(params, "additionalTextEdits")? is .Some(raw_edits) {
-        item.additional_edits = raw_edits.decode<Vec<TextEdit>>()?
-        let entries = raw_edits
-        while entries.next_elem()? is .Some(entry) { check_unique_keys(entry)? }
-    }
-    item
+    (move item, span_value(data, raw)?)
 }
 
 @derive(std.Json)
@@ -712,14 +740,13 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
     fails { std.json.Bad } {
     let .Some(run) = handlers.resolve_completion else { return false }
     let raw: view str = raw_params(req.params)
-    let params = std.json.Cursor.new(raw)
-    let item = returned_item(params)?
+    let (item, seal) = returned_item(raw)?
     // Items without data are repeated too, so check this before their return.
     if !runnable(item.command) {
         reject(req.id, INVALID_PARAMS, "Invalid completion command", mut out)
         return true
     }
-    let .Some(data) = optional_member(params, "data")? else {
+    let .Some(data) = seal else {
         encode_resolved(req.id, raw, mut out)
         return true
     }
@@ -843,9 +870,36 @@ priv struct ActionPatch {
     @std.Json(omit_empty: true) command: Option<Command> = .None
 }
 
-priv fn optional_action_command(params: std.json.Cursor) -> Option<Command> fails { std.json.Bad } {
-    let .Some(value) = optional_member(params, "command")? else { return .None }
-    .Some(value.decode<Command>()?)
+// Action resolve echoes the original object, including editor extensions.
+// The diagnostics array can dominate the request. Walk past it only once.
+priv struct ActionFields {
+    title: FieldSpan = FieldSpan {}
+    kind: FieldSpan = FieldSpan {}
+    diagnostics: FieldSpan = FieldSpan {}
+    tags: FieldSpan = FieldSpan {}
+    disabled: FieldSpan = FieldSpan {}
+    command: FieldSpan = FieldSpan {}
+    preferred: FieldSpan = FieldSpan {}
+    data: FieldSpan = FieldSpan {}
+    edit: FieldSpan = FieldSpan {}
+}
+
+priv fn action_fields(raw: [u8]) -> ActionFields fails { std.json.Bad } {
+    let result = ActionFields {}
+    let fields = std.json.Cursor.new(raw)
+    while fields.next_field()? is .Some(member) {
+        let end = fields.offset()
+        if member.key_eq("title") { note_field(mut result.title, member, end)? }
+        else if member.key_eq("kind") { note_field(mut result.kind, member, end)? }
+        else if member.key_eq("diagnostics") { note_field(mut result.diagnostics, member, end)? }
+        else if member.key_eq("tags") { note_field(mut result.tags, member, end)? }
+        else if member.key_eq("disabled") { note_field(mut result.disabled, member, end)? }
+        else if member.key_eq("command") { note_field(mut result.command, member, end)? }
+        else if member.key_eq("isPreferred") { note_field(mut result.preferred, member, end)? }
+        else if member.key_eq("data") { note_field(mut result.data, member, end)? }
+        else if member.key_eq("edit") { note_field(mut result.edit, member, end)? }
+    }
+    result
 }
 
 // Both the immediate and the lazy path use these checks. Return only what
@@ -877,29 +931,29 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     fails { std.json.Bad } {
     let .Some(run) = handlers.resolve_code_action else { return false }
     let raw: view str = raw_params(req.params)
-    let params = std.json.Cursor.new(raw)
-    let title = required_member(params, "title")?.as_str()?
-    let kind = optional_text(params, "kind")? ?? ""
-    if !returned_messages_valid(params, client.diagnostic_support().markdown)? {
+    let fields = action_fields(raw)?
+    let title = span_required(fields.title, raw, "title")?.as_str()?
+    let kind = if span_optional(fields.kind, raw)? is .Some(value) { value.as_str()? } else { "" }
+    if !returned_messages_valid(span_optional(fields.diagnostics, raw)?, client.diagnostic_support().markdown)? {
         reject(req.id, INVALID_PARAMS, "Unsupported diagnostic message", mut out)
         return true
     }
-    if !returned_tags_valid(params, action_reach(client_actions))? {
+    if !returned_tags_valid(span_optional(fields.tags, raw)?, action_reach(client_actions))? {
         reject(req.id, INVALID_PARAMS, "Unsupported action tag", mut out)
         return true
     }
-    let disabled = optional_member(params, "disabled")?.is_some()
-    let command = optional_action_command(params)?
+    let disabled = span_optional(fields.disabled, raw)?.is_some()
+    let command: Option<Command> = if span_optional(fields.command, raw)? is .Some(value) { .Some(value.decode<Command>()?) } else { .None }
     if command is .Some(cmd) && (try validate_action_command(cmd)).is_err() {
         reject(req.id, INVALID_PARAMS, "Invalid action command", mut out)
         return true
     }
-    let preferred = if optional_member(params, "isPreferred")? is .Some(flag) { flag.as_bool()? } else { false }
+    let preferred = if span_optional(fields.preferred, raw)? is .Some(flag) { flag.as_bool()? } else { false }
     if preferred && command.is_some() {
         reject(req.id, INVALID_PARAMS, "A command action cannot be preferred", mut out)
         return true
     }
-    let .Some(data) = optional_member(params, "data")? else {
+    let .Some(data) = span_optional(fields.data, raw)? else {
         encode_resolved(req.id, raw, mut out)
         return true
     }
@@ -921,7 +975,7 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     }
     // A resolved edit is replaced on every request. An edit next to a deferred
     // command was not offered, and the editor would apply it first.
-    if defers_command(parts) && optional_member(params, "edit")?.is_some() {
+    if defers_command(parts) && span_optional(fields.edit, raw)?.is_some() {
         reject(req.id, INVALID_PARAMS, "The offered action had no edit", mut out)
         return true
     }
