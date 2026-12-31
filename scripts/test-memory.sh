@@ -17,6 +17,7 @@ if [[ $suite != asan ]]; then
     # Guard pages make allocation-heavy replays much slower on hosted runners.
     # Both streaming tests exercise search_coverage with different batch limits.
     blood test --frozen --guard=underflow --slowest 10 --timeout="$report_timeout" \
+        --timeout='conformance.report checked editor configurations and their observed conditions=240' \
         --timeout='conformance.folds stream in batches under one limit, and each request starts clean=240' \
         --timeout='conformance.references stream while a search runs, and each request starts clean=240' \
         --timeout='heme.parallel indexed navigation preserves dynamic gating, linkSupport, includeDeclaration and revisions=120'
