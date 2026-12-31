@@ -89,7 +89,18 @@ Every callback below receives `mut S`, the current `Workspace` and a final `mut 
 | `did_change_workspace_folders` | `WorkspaceFoldersChangeEvent` | With client support for `workspace.workspaceFolders`, Heme advertises `supported` and `changeNotifications` and updates the roots before the callback. |
 | `did_change_watched_files` | `DidChangeWatchedFilesParams` | Iterate `changes` in order. Each `FileEvent` has a URI and a `.Created`, `.Changed` or `.Deleted` kind. |
 
-Use `settings.workspace_folders()` to borrow the current roots. Removals match the exact URI. Additions follow in input order and update the name for a repeated URI. The original `root_uri` remains available. Folder removals and file events leave open documents alone.
+Use `settings.workspace_folders()` to borrow the current folders. Removals match the exact URI. Additions follow in input order and update the name for a repeated URI. Folder removals and file events leave open documents alone.
+
+### Find the current root URIs
+
+Call `workspace.settings.root_uris(.Posix)?` or `root_uris(.Windows)?` for an owned list of URIs. Use the editor's path format, which can differ from the server's.
+
+1. When the editor supplies workspace folders, Heme preserves their order and exact URIs, including virtual schemes. Removing the last folder leaves an empty list.
+2. Otherwise Heme uses the original `root_uri` when present.
+3. Older clients may send only `rootPath`. Heme keeps the path in `settings.root_path` and converts it with [`file_uri`](file-uris.md) on demand. A relative or invalid path returns `FileUriError` from `root_uris`.
+4. With no folder, URI or path, the list is empty.
+
+The original `root_uri` and `root_path` stay available after folder changes. Enable folder tracking below to keep the list current.
 
 ## Keep settings and folders current
 

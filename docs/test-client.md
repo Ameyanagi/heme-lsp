@@ -4,6 +4,8 @@
 
 For the usual handshake, call `TestClient.new`. Use [two-phase initialization](lifecycle.md#messages-during-initialize) when a test needs to answer an early prompt or retry a rejected configuration on the same server.
 
+Use `TestClient.with_options` to supply `TestOptions.folders`, `root_uri` or a legacy `root_path` during initialization. [Check the current roots](project.md#find-the-current-root-uris) with `client.workspace().settings.root_uris(.Posix)?`. Call `did_change_workspace_folders` to exercise later additions and removals.
+
 ## Replace two occurrences in one edit
 
 Add `edit_tests.blood` beside the [README hover server](../README.md#build-your-first-server). Run `blood test --frozen` or `blood test --frozen --engine vm`.

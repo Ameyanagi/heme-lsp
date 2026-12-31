@@ -1,0 +1,75 @@
+namespace heme
+
+priv fn root_init(fragment: str) -> str {
+    INIT.replace(r#""capabilities":{}"#, r#""capabilities":{},ROOT"#.replace("ROOT", fragment))
+}
+
+test "malformed legacy paths fail with the initialize ID and allow a retry" {
+    let s = Server.new(move Index {}, move Handlers<Index> {})
+    for bad in [
+        r#""rootPath":42"#, r#""rootPath":["/a"]"#, r#""root\u0050ath":false"#,
+        r#""rootPath":"/a","root\u0050ath":"/b""#
+    ] {
+        let request = root_init(bad)
+        let response = s.handle(request)?
+        assert response.len() == 1 && error_code(response)? == -32602
+        assert std.json.Cursor.new(response[0]).field("id")?.as_str()? == "1"
+        assert s.handle(request.replace(r#""id":"1","#, ""))?.is_empty()
+    }
+    let reply = s.handle(root_init(r#""rootPath":"/ok""#))?
+    assert reply.len() == 1 && std.json.Cursor.new(reply[0]).get_field("result")?.is_some()
+}
+
+test "initialize handles a legacy path without guessing a client platform" {
+    let cases: Vec<(str, Option<str>, Vec<str>)> = [
+        (r#""rootPath":null"#, .None, []),
+        (r#""rootUri":null"#, .None, []),
+        (r#""rootPath":"/水 a""#, .Some("/水 a"), ["file:///%E6%B0%B4%20a"]),
+        (r#""rootUri":null,"root\u0050ath":"/水 a""#, .Some("/水 a"), ["file:///%E6%B0%B4%20a"]),
+        (r#""rootPath":"relative","rootUri":"mem:project""#, .Some("relative"), ["mem:project"])
+    ]
+    for (params, path, roots) in cases {
+        let s = Server.new(move Index {}, move Handlers<Index> {})
+        let init = s.handle(root_init(params))?
+        assert init.len() == 1 && std.json.Cursor.new(init[0]).field("id")?.as_str()? == "1"
+        assert s.handle(READY)?.is_empty()
+        let settings = s.workspace().settings
+        assert settings.root_path == path && settings.workspace_folders().is_none()
+        assert settings.root_uris(.Posix)? == roots
+        let copy = std.json.Cursor.new(std.json.encode(settings)).decode<Settings>()?
+        assert copy.root_path == path && copy.root_uris(.Posix)? == roots
+    }
+}
+
+test "legacy path TestOptions carry only the supplied client path" {
+    let win = TestClient.with_options(Server.new(move Index {}, move Handlers<Index> {}),
+        root_path: .Some("C:\\Code\\x y"))?
+    assert win.workspace().settings.root_uri.is_none()
+    assert win.workspace().settings.root_uris(.Windows)? == ["file:///C:/Code/x%20y"]
+    assert (try win.workspace().settings.root_uris(.Posix)) is .Err(.NotAbsolute)
+    let invalid = TestClient.with_options(Server.new(move Index {}, move Handlers<Index> {}),
+        root_path: .Some("../a"))?
+    assert (try invalid.workspace().settings.root_uris(.Posix)) is .Err(.NotAbsolute)
+    let single = TestClient.with_options(Server.new(move Index {}, move Handlers<Index> {}),
+        root_path: .Some("../a"), root_uri: .Some("file:///Main%20Project"))?
+    assert single.workspace().settings.root_uris(.Windows)? == ["file:///Main%20Project"]
+}
+
+test "current folders win even when the last live root is removed" {
+    let c = TestClient.with_options(Server.new(move Index {}, tracking_handlers(false, true)), profile: .Modern,
+        root_path: .Some("/legacy"), root_uri: .Some("file:///before"), folders: .Some([
+            WorkspaceFolder { uri: "mem:one", name: "First" },
+            WorkspaceFolder { uri: "file:///A%2Bb", name: "Second" }
+        ]))?
+    assert c.workspace().settings.root_uris(.Posix)? == ["mem:one", "file:///A%2Bb"]
+    c.did_change_workspace_folders(move WorkspaceFoldersChangeEvent {
+        added: [], removed: [WorkspaceFolder { uri: "mem:one", name: "First" }]
+    })?
+    assert c.workspace().settings.root_uris(.Posix)? == ["file:///A%2Bb"]
+    c.did_change_workspace_folders(move WorkspaceFoldersChangeEvent {
+        added: [], removed: [WorkspaceFolder { uri: "file:///A%2Bb", name: "Second" }]
+    })?
+    assert c.workspace().settings.root_uris(.Posix)?.is_empty()
+    assert c.workspace().settings.root_uri == .Some("file:///before")
+    assert c.workspace().settings.root_path == .Some("/legacy")
+}
