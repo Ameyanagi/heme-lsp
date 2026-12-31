@@ -1,5 +1,7 @@
 namespace heme
 
+priv const LINEAR_SNIPPET_PARTS: u64 = 16
+
 priv enum SnippetPart {
     Text { value: str }
     Stop { index: u64 }
@@ -34,32 +36,54 @@ pub fn Snippet.choice(mut snippet: Snippet, index: u64, values: [str]) {
     snippet.parts.push(.Choice { index, values: values.to_vec() })
 }
 
-priv fn escape_snippet(mut out: std.bytes.Bytes, value: str, special: str) {
+// In a choice only commas, pipes and backslashes take escapes. In all
+// other literal positions the special characters are $, } and backslash.
+priv fn escape_snippet(mut out: std.bytes.Bytes, value: str, choice: bool = false) {
     let raw: [u8] = value
-    for byte in raw {
-        if std.bytes.find_byte(special, 0, special.len(), byte) < special.len() { out.push_byte('\\') }
-        out.push_byte(byte)
+    let first: u8 = if choice { ',' } else { '$' }
+    let second: u8 = if choice { '|' } else { '}' }
+    let start = std.bytes.find_byte3(raw, 0, raw.len(), '\\', first, second)
+    if start == raw.len() { out.push_bytes(raw); return }
+    // Every remaining byte might need a backslash. Fill that region in
+    // place, then return the unused tail to the next part of the snippet.
+    out.reserve(raw.len() + raw.len() - start)
+    out.push_bytes(raw[..start])
+    let base = out.len()
+    let end = base + 2 * (raw.len() - start)
+    out.resize(end, 0u8)
+    let at = 0u64
+    {
+        let dst = out.slice_mut(base, end)
+        for byte in raw[start..] {
+            if byte == '\\' || byte == first || byte == second {
+                dst[at] = '\\'
+                at += 1
+            }
+            dst[at] = byte
+            at += 1
+        }
     }
+    out.truncate(base + at)
 }
 
 priv fn open_stop(mut out: std.bytes.Bytes, index: u64, next: u8) {
     out.push_str(r#"${"#)
-    out.push_str("$index")
+    out.push_u64(index)
     out.push_byte(next)
 }
 
 /// The LSP snippet syntax. Indices always have braces, so digits in the text
 /// that follows cannot become part of one.
 pub fn Snippet.source(snippet: Snippet) -> str from {} {
-    let special = r#"\$}"#
     let out = std.bytes.Bytes.new()
+    if snippet.parts.len() > LINEAR_SNIPPET_PARTS { out.reserve(snippet.parts.len() * 6) }
     for part in snippet.parts {
         match part {
-            .Text(value) => escape_snippet(mut out, value, special),
+            .Text(value) => escape_snippet(mut out, value),
             .Stop(index) => open_stop(mut out, index, '}'),
             .Placeholder { index, value } => {
                 open_stop(mut out, index, ':')
-                escape_snippet(mut out, value, special)
+                escape_snippet(mut out, value)
                 out.push_byte('}')
             },
             .Choice { index, values } => {
@@ -71,7 +95,7 @@ pub fn Snippet.source(snippet: Snippet) -> str from {} {
                     open_stop(mut out, index, '|')
                     for i in 0..values.len() {
                         if i > 0 { out.push_byte(',') }
-                        escape_snippet(mut out, values[i], r#"\,|"#)
+                        escape_snippet(mut out, values[i], true)
                     }
                     out.push_str("|}")
                 }
@@ -81,28 +105,53 @@ pub fn Snippet.source(snippet: Snippet) -> str from {} {
     out.into_str_lossy()
 }
 
-priv fn stop_default(snippet: Snippet, wanted: u64) -> view str from { snippet } {
+// A mirror can precede the first definition. Only a placeholder or a
+// nonempty choice supplies a value, even if that value is the empty string.
+priv fn defined_stop(part: SnippetPart) -> Option<u64> {
+    match part {
+        .Placeholder { index, .. } => .Some(index),
+        .Choice { index, values } if !values.is_empty() => .Some(index),
+        _ => .None,
+    }
+}
+
+priv fn render_plain_snippet(snippet: Snippet, resolve: u64 -> Option<u64>) -> str from {} {
+    let out = std.bytes.Bytes.new()
+    if snippet.parts.len() > LINEAR_SNIPPET_PARTS { out.reserve(snippet.parts.len() * 5) }
     for part in snippet.parts {
         match part {
-            .Placeholder { index, value } => if index == wanted { return value },
-            .Choice { index, values } => if index == wanted && !values.is_empty() { return values[0] },
-            _ => (),
+            .Text(value) => out.push_str(value),
+            .Stop(index) | .Placeholder { index, .. } | .Choice { index, .. } => {
+                let .Some(i) = resolve(index) else { continue }
+                match snippet.parts[i] {
+                    .Placeholder { value, .. } => out.push_str(value),
+                    .Choice { values, .. } => out.push_str(values[0]),
+                    _ => (),
+                }
+            },
         }
     }
-    ""
+    out.into_str_lossy()
 }
 
 /// The text an editor would leave if the user accepted every default.
 pub fn Snippet.plain(snippet: Snippet) -> str from {} {
-    let out = std.bytes.Bytes.new()
-    for part in snippet.parts {
-        match part {
-            .Text(value) => out.push_str(value),
-            .Stop(index) | .Placeholder { index, .. } | .Choice { index, .. } =>
-                out.push_str(stop_default(snippet, index)),
+    if snippet.parts.len() <= LINEAR_SNIPPET_PARTS {
+        return render_plain_snippet(snippet) { wanted =>
+            for i in 0..snippet.parts.len() {
+                if defined_stop(snippet.parts[i]) == .Some(wanted) { return .Some(i) }
+            }
+            .None
         }
     }
-    out.into_str_lossy()
+    // Retain only part numbers. A sparse stop index costs no extra space.
+    let entries = Map.new<u64, u64>()
+    for i in 0..snippet.parts.len() {
+        let .Some(key) = defined_stop(snippet.parts[i]) else { continue }
+        if entries.is_empty() { entries.reserve(snippet.parts.len() / 4) }
+        if !entries.contains(key) { entries.insert(key, i) }
+    }
+    render_plain_snippet(snippet) { wanted => entries.lookup(wanted) }
 }
 
 /// Offer this snippet and use its plain form as the fallback. Set text_edit
