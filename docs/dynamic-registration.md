@@ -156,15 +156,66 @@ All three options accept `document_selector`. For completion and signature help,
 
 ## Submit several changes together
 
-Build items with `Registration.new(id, provider.method())` and pass the
-vector to `client.register_capability`. For managed methods you can omit
-the options or supply the selector, typing characters, commands or schemes.
-The typed constructors are `Registration.completion`, `Registration.signature_help`
-and `Registration.on_type_formatting`. Heme fills in the remaining options. Keep `item.unregistration()` for a later
-`client.unregister_capability` batch. Each batch is checked before
-queueing and its managed changes take effect together on a null result.
+Pass several `Registration` values to `client.register_capability`. Heme
+checks the whole batch before queueing it. The managed changes take effect
+together when the editor returns `null`. Keep `item.unregistration()` for
+a later `client.unregister_capability` batch.
 
-For methods outside `dynamic_providers`, the generic helpers leave
+| To register | Use |
+| --- | --- |
+| A managed provider with its negotiated options | `Registration.provider(id, provider)` |
+| A text provider for specific documents | `Registration.provider(id, provider, move selector)` |
+| A set of commands | `Registration.commands(id, move commands)` |
+| Virtual document URI schemes | `Registration.content_schemes(id, move schemes)` |
+| Custom trigger characters | `Registration.completion`, `Registration.signature_help` or `Registration.on_type_formatting` |
+
+For example, this server exposes a preview command and the virtual documents
+it produces together. Editors must support dynamic registration for both.
+
+```blood
+namespace greeting
+
+priv fn install_preview(mut _s: (), _ws: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_registration(.ExecuteCommand) ||
+        !client.uses_dynamic_registration(.TextDocumentContent) { return }
+    let sent = try client.register_capability(move [
+        heme.Registration.commands("preview.run", move ["example.preview"])
+        heme.Registration.content_schemes("preview.read", move ["preview"])
+    ])
+    if sent.is_err() { client.log_message(.Warning, "Could not request the preview tools") }
+}
+
+test "the preview command and its document scheme become available together" {
+    let handlers = heme.Handlers<()> {
+        dynamic_providers: [.ExecuteCommand, .TextDocumentContent]
+        initialized: .Some(install_preview)
+        project: heme.ProjectHandlers {
+            execute_command: .Some({ mut _s, _ws, _p, mut _c =>
+                .Value(heme.JsonValue.new("preview:/result"))
+            })
+            text_document_content: .Some(heme.TextDocumentContentProvider {
+                schemes: []
+                run: { mut _s, _ws, _p, mut _c =>
+                    .Value(heme.TextDocumentContentResult { text: "Hello" })
+                }
+            })
+        }
+    }
+    let server = heme.Server.checked(move (), move handlers)?
+    let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+    assert editor.messages().len() == 1
+    let request = editor.messages()[0].id.get()?
+    let action = heme.ExecuteCommandParams { command: "example.preview" }
+    assert (try editor.execute_command(action)) is .Err(.Rejected { code: -32601, .. })
+    editor.respond_null(request)?
+    let uri = editor.execute_command(action)?.decode<str>()?
+    assert editor.text_document_content(uri)?.text == "Hello"
+    editor.shutdown()?
+}
+```
+
+For extension methods, use `Registration.new(id, method)` and
+`item.set_options(options)`. For methods outside `dynamic_providers`, the generic helpers leave
 tracking to your application. A raw `send_request` also bypasses this
 tracking. Keep their IDs distinct from managed IDs and avoid advertising
 the same method twice for the same selector.

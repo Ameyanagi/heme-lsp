@@ -94,10 +94,8 @@ test "dynamic providers reject duplicate names atomically and release reservatio
     let server = Server.checked(move Switches {}, discovered_commands(true))?
     let _ = server.handle(INIT.replace("{}", NAMED_CAPS))?
     let _ = server.handle(READY)?
-    let one = Registration.new("one", "workspace/executeCommand")
-    one.set_options(ExecuteCommandOptions { commands: ["tool", "tool.run"] })
-    let two = Registration.new("two", "workspace/executeCommand")
-    two.set_options(ExecuteCommandOptions { commands: ["tool.run"] })
+    let one = Registration.commands("one", move ["tool", "tool.run"])
+    let two = Registration.commands("two", move ["tool.run"])
     assert (try server.client.register_capability(move [one.clone(), two.clone()])) is .Err(.InvalidParams)
     assert (try server.client.register_commands("tool", move [])) is .Err(.InvalidParams)
     assert (try server.client.register_commands("tool", move ["tool", "tool"])) is .Err(.InvalidParams)
@@ -120,4 +118,65 @@ test "dynamic providers reject duplicate names atomically and release reservatio
     let _ = drain_client(mut server.client)?
     let _ = server.handle(r#"{"jsonrpc":"2.0","id":5,"result":null}"#)?
     assert server.client.register_commands("new", move ["tool"])? == 6
+}
+
+test "typed provider batches apply names and document scopes together only on a null reply" {
+    let handlers = discovered_commands(false)
+    handlers.hover = .Some(switched_hover)
+    handlers.dynamic_providers.push(.Hover)
+    let server = Server.checked(move Switches {}, move handlers)?
+    let caps = profile_capabilities(.Modern, .Utf16, true)
+    let _ = server.handle(INIT.replace("{}", caps))?
+    assert server.handle(READY)?.is_empty() && server.handle(OPEN)?.is_empty()
+    let scope: Vec<DocumentFilter> = [DocumentFilter { language: .Some("試験") }]
+    let batch: Vec<Registration> = [
+        Registration.provider("mode", .Hover, move .Some(move scope))
+        Registration.commands("run", move ["project.clean"])
+        Registration.content_schemes("docs", move ["generated"])
+    ]
+    let remove = [item.unregistration() for item in batch]
+    let bad = Registration.provider("invalid", .ExecuteCommand, .Some([DocumentFilter { scheme: .Some("file") }]))
+    assert (try server.client.register_capability(move [batch[1].clone(), move bad])) is .Err(.InvalidParams)
+    assert server.client.messages.is_empty() && server.pending_client_requests() == 0
+    assert server.client.register_capability(move batch.clone())? == 1
+    let sent = drain_client(mut server.client)?
+    assert sent.len() == 1 && server.pending_client_requests() == 1
+    let entries = std.json.Cursor.new(sent[0]).field("params")?.decode<RegistrationParams>()?.registrations
+    assert entries.len() == 3
+    for i in 0..3 { assert entries[i].unregistration() == remove[i] }
+    let filter = entries[0].options<TextDocumentRegistrationOptions>()?.get()?.document_selector.get()?
+    assert filter.len() == 1 && filter[0].language == .Some("試験")
+    assert entries[1].options<ExecuteCommandOptions>()?.get()?.commands == ["project.clean"]
+    assert std.json.Cursor.new(entries[1].options).field("workDoneProgress")?.as_bool()?
+    assert entries[2].options<TextDocumentContentOptions>()?.get()?.schemes == ["generated"]
+    for request in [HOVER, NEW_COMMAND, NEW_SCHEME] { assert error_code(server.handle(request)?)? == -32601 }
+    assert server.handle(client_result(1, "false"))?.is_empty()
+    for item in remove { assert !server.client.registration_active(item.id) }
+    assert server.client.register_capability(move batch)? == 2
+    let _ = drain_client(mut server.client)?
+    assert server.handle(client_result(2, "null"))?.is_empty()
+    for item in remove { assert server.client.registration_active(item.id) }
+    for request in [HOVER, NEW_COMMAND, NEW_SCHEME] {
+        let reply = server.handle(request)?
+        assert std.json.Cursor.new(reply[0]).get_field("result")?.is_some()
+    }
+    assert server.client.unregister_capability(move remove)? == 3
+    let _ = drain_client(mut server.client)?
+    assert server.handle(client_result(3, "null"))?.is_empty()
+    for request in [HOVER, NEW_COMMAND, NEW_SCHEME] { assert error_code(server.handle(request)?)? == -32601 }
+}
+
+test "typed provider batches inherit the full negotiated options without a selector" {
+    let server = typing_server()?
+    let scoped = Registration.provider("format", .OnTypeFormatting,
+        .Some([DocumentFilter { language: .Some("blood") }]))
+    let defaults = Registration.provider("call", .SignatureHelp)
+    assert server.client.register_capability(move [move scoped, move defaults])? == 1
+    let sent = drain_client(mut server.client)?
+    let entries = std.json.Cursor.new(sent[0]).field("params")?.decode<RegistrationParams>()?.registrations
+    let format = entries[0].options<OnTypeFormattingRegistrationOptions>()?.get()?
+    assert format.document_selector.get()?[0].language == .Some("blood")
+    assert format.first == "}" && format.more == [";", "\n"]
+    let call = entries[1].options<SignatureHelpRegistrationOptions>()?.get()?
+    assert call.document_selector.is_none() && call.triggers.get()? == ["("] && call.retriggers.get()? == [","]
 }
