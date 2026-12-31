@@ -132,6 +132,60 @@ The two flags are independent. `cancel` means the editor actively cancels reques
 
 A server can still signal an invalid answer when the editor cannot retry. Prefer a usable snapshot whenever one is available. Heme never resends the request on behalf of the editor. The [installed-package example](../tests/consumer/stale_requests_tests.blood) tests retry and fallback behavior with `TestOptions.patch_capability_group(.General, ...)`.
 
+## Refresh editor results
+
+When a setting changes several features, use `client.refresh(target)` for
+each affected cache. Check `client.support().supports_refresh(target)` to
+skip the requests the editor did not offer. For example, a theme change
+can affect syntax highlighting and hints.
+
+```blood
+namespace greeting
+
+@derive(Copy)
+priv struct Theme {}
+
+priv fn refresh_theme(mut _s: Theme, _ws: heme.Workspace, mut client: heme.Client) {
+    for target in [heme.Refresh.SemanticTokens, .InlayHint] {
+        if !client.support().supports_refresh(target) { continue }
+        if (try client.refresh(target)) is .Err(_) {
+            client.log_message(.Warning, "Could not refresh ${target.method()}")
+        }
+    }
+}
+
+test "theme changes refresh tokens and hints in order" {
+    let server = heme.Server.checked(move Theme {},
+        project: .{ did_change_configuration: .Some(refresh_theme) })?
+    let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+    editor.did_change_configuration("night")?
+    let sent = editor.refreshes()?
+    assert sent.len() == 2 && sent[0].target == .SemanticTokens && sent[1].target == .InlayHint
+    for request in sent { editor.respond_null(request.id)? }
+    assert editor.pending_client_requests() == 0
+    editor.shutdown()?
+}
+```
+
+Save `editor.refreshes()?` before replying. Every reply starts a new exchange
+and replaces the list of messages. The server receives the same ID in
+`Handlers.response`. The editor can reply in any order.
+
+| Refresh target | Equivalent method on `client` |
+| --- | --- |
+| `.CodeLenses` | `code_lens_refresh()` |
+| `.SemanticTokens` | `semantic_tokens_refresh()` |
+| `.InlineValue` | `inline_value_refresh()` |
+| `.InlayHint` | `inlay_hint_refresh()` |
+| `.Diagnostics` | `workspace_diagnostic_refresh()` |
+| `.FoldingRange` | `folding_range_refresh()` |
+| `.TextDocumentContent("preview:guide")` | `text_document_content_refresh("preview:guide")` |
+
+Only the [virtual document](virtual-documents.md) request takes a URI. The
+other six refresh results across the workspace. Each successful reply is
+JSON `null`. The client keeps a separate pending ID for every request,
+including a repeated request for the same feature.
+
 ## Choose a method
 
 `client.support()` returns the negotiated [ClientFeatures](../heme/session/client_support.blood). The named helpers also check support when called. Missing, malformed and ambiguous flags grant no support. Each request returns `i64 fails { heme.ClientError }`.
@@ -157,7 +211,8 @@ For [signature help](assists.md#show-the-active-argument), `client.support().rea
 | [`register_commands(id, move commands)` and `register_content_schemes(id, move schemes)`](dynamic-registration.md#choose-what-to-register) | `uses_dynamic_registration(.ExecuteCommand)` or `uses_dynamic_registration(.TextDocumentContent)` | `is_null()` |
 | `register_capability(move registrations)` and `unregister_capability(move unregistrations)` | `supports_registration(method)` for each item | `is_null()` |
 | `create_work_done_progress(token)` | `window.workDoneProgress` | `is_null()` and `progress_token` |
-| `code_lens_refresh()`, `semantic_tokens_refresh()`, `inline_value_refresh()`, `inlay_hint_refresh()`, `workspace_diagnostic_refresh()` | `refreshSupport` under `workspace.codeLens`, `semanticTokens`, `inlineValue`, `inlayHint` or `diagnostics` respectively | `is_null()` |
+| [`refresh(target)` and named workspace refreshes](#refresh-editor-results) | `refreshSupport` under `workspace.codeLens`, `semanticTokens`, `inlineValue`, `inlayHint`, `diagnostics` or `foldingRange` | `is_null()` |
+| `refresh(.TextDocumentContent(uri))` | `workspace.textDocumentContent` | `is_null()` |
 
 - A `ConfigurationItem` can specify a `section`, a `scope_uri`, both or neither. Item order is preserved. A folder reply leaves initialization settings unchanged.
 - Build a [checked workspace edit](actions.md) with `doc.edit` or `doc.edits`. Use `client.apply_edit(workspace, move edit, label: "Rename", is_refactoring: true)?` to name the undo step and mark a refactoring. Heme omits the metadata if the editor lacks `workspace.workspaceEdit.metadataSupport`. The edit still runs through the same checks. Heme checks open document versions, revisions, ranges and overlap before sending. The overlay changes when the editor sends `didChange`. A successful RPC can still return `applied: false`.

@@ -202,6 +202,7 @@ extract_example "$assists" 2 "$work/links.blood"
 extract_example "$assists" 3 "$work/call.blood"
 cat "$work/links.blood" "$work/call.blood" >> assist_key_tests.blood
 extract_example "$(dirname "$readme")/docs/roundtrips.md" 1 preview_tests.blood
+extract_example "$(dirname "$readme")/docs/client.md" 5 refresh_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 1 pages_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 3 subtype_tests.blood
 timeouts="$(dirname "$readme")/docs/editor-timeouts.md"

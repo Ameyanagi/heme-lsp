@@ -1,0 +1,107 @@
+namespace heme
+
+priv fn all_refresh_targets() -> Vec<Refresh> {
+    [.CodeLenses, .SemanticTokens, .InlineValue, .InlayHint, .Diagnostics, .FoldingRange,
+        .TextDocumentContent("virtual:日本語/🔬")]
+}
+
+priv fn send_refreshes(mut _s: EditorReplies, _ws: Workspace, mut client: Client) {
+    for target in all_refresh_targets() {
+        if !client.support().supports_refresh(target) { continue }
+        let _ = try client.refresh(target)
+        client.log_message(.Info, "queued")
+    }
+    let _ = try client.refresh(.Diagnostics)
+}
+
+priv fn refresh_server() -> Server<EditorReplies> {
+    Server.new(move EditorReplies {}, response: .Some(collect_reply),
+        project: .{ did_change_configuration: .Some(send_refreshes) })
+}
+
+test "typed refresh requests follow their own capability and carry an ID but no spurious params" {
+    let targets = all_refresh_targets()
+    let fields = ["codeLens", "semanticTokens", "inlineValue", "inlayHint", "diagnostics", "foldingRange", "textDocumentContent"]
+    let methods = ["codeLens", "semanticTokens", "inlineValue", "inlayHint", "diagnostic", "foldingRange", "textDocumentContent"]
+    for i in 0..fields.len() {
+        let options = if i == 6 { "{}" } else { r#"{"refreshSupport":true}"# }
+        let s = editor_server("{\"workspace\":{\"${fields[i]}\":$options}}")?
+        for j in 0..targets.len() {
+            let target = targets[j]
+            assert s.client.support().supports_refresh(target) == (i == j)
+            if i != j {
+                assert (try s.client.refresh(target)) is .Err(.Unsupported)
+                continue
+            }
+            assert s.client.refresh(target)? == 1
+        }
+        let wire = drain_client(mut s.client)?
+        assert wire.len() == 1 && s.pending_client_requests() == 1
+        let request = std.json.Cursor.new(wire[0])
+        let method = "workspace/${methods[i]}/refresh"
+        assert request.field("method")?.as_str()? == method && targets[i].method() == method
+        assert request.field("id")?.as_i64()? == 1
+        if i == 6 { assert request.field("params")?.field("uri")?.as_str()? == "virtual:日本語/🔬" }
+        else { assert request.get_field("params")?.is_none() }
+        assert s.handle(client_result(1, "null"))?.is_empty()
+        assert s.pending_client_requests() == 0
+        assert s.service.replies.len() == 1 && s.service.replies[0].method == method && s.service.replies[0].is_null()
+    }
+}
+
+test "typed refresh collection preserves wire order, repeated methods, URI payloads and out of order replies" {
+    let c = TestClient.with_options(refresh_server(), TestOptions { profile: .Modern })?
+    assert c.refreshes()?.is_empty()
+    c.did_change_configuration(2u64)?
+    let all = c.refreshes()?
+    let targets = all_refresh_targets()
+    assert all.len() == 8 && c.pending_client_requests() == 8
+    for i in 0..targets.len() {
+        assert all[i].id == (i + 1).to_i64() && all[i].target == targets[i]
+    }
+    assert all[7] == (RefreshRequest { id: 8, target: .Diagnostics })
+    assert c.folding_range_refreshes()? == [6i64]
+    let virtuals = c.text_document_content_refreshes()?
+    assert virtuals.len() == 1 && virtuals[0].id == 7 && virtuals[0].uri == "virtual:日本語/🔬"
+    for i in 0..all.len() {
+        let request = all[all.len() - i - 1]
+        c.respond_null(request.id)?
+        assert c.refreshes()?.is_empty()
+        let reply = c.state().replies[i]
+        assert reply.method == request.target.method() && reply.id == request.id && reply.is_null()
+    }
+    assert c.pending_client_requests() == 0
+    c.shutdown()?
+    let minimal = TestClient.with_options(refresh_server(), TestOptions { profile: .Minimal })?
+    minimal.did_change_configuration(3u64)?
+    assert minimal.refreshes()?.is_empty() && minimal.pending_client_requests() == 0
+    minimal.shutdown()?
+}
+
+test "typed refresh requests check session state before support and support before URI validity" {
+    let client = Client { phase: .Closed }
+    let bad = Refresh.TextDocumentContent("has spaces")
+    for target in all_refresh_targets() { assert (try client.refresh(target)) is .Err(.NotReady) }
+    client.phase = .Ready
+    assert (try client.refresh(bad)) is .Err(.Unsupported)
+    client.support.text_document_content_refresh = true
+    assert client.support().supports_refresh(bad)
+    assert (try client.refresh(bad)) is .Err(.InvalidParams)
+    assert client.messages.is_empty() && client.pending_count() == 0
+    assert client.refresh(.TextDocumentContent("untitled:hello"))? == 1
+}
+
+test "typed refresh collection rejects malformed known requests and ignores extension methods" {
+    let c = TestClient.new(refresh_server())?
+    for target in all_refresh_targets() {
+        c.messages = [TestMessage { method: target.method().to_owned(), params: "null" }]
+        assert (try c.refreshes()) is .Err(.Unexpected)
+        c.messages[0].id = .Some(1)
+        c.messages[0].params = "{}"
+        assert (try c.refreshes()) is .Err(.Unexpected)
+    }
+    c.messages = [TestMessage { id: .Some(2), method: "workspace/textDocumentContent/refresh", params: r#"{"uri":"not a URI"}"# }]
+    assert (try c.refreshes()) is .Err(.Unexpected)
+    c.messages = [TestMessage { method: "custom/refresh", params: "{}" }]
+    assert c.refreshes()?.is_empty()
+}

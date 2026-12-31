@@ -49,6 +49,7 @@ test "changing two words after an emoji uses the original positions" {
 ## Read the result
 
 - `messages()` contains the last exchange's notifications and server requests. Read it before the next operation. Use `message.params<T>()?` to decode a payload. A request has an `id` you can pass to `respond`.
+- `refreshes()` returns each standard [refresh request](client.md#refresh-editor-results) in send order. Save the list before replying with `respond_null(request.id)`. The `target` field includes the URI for a virtual document.
 - `partial_results(token)` decodes partial-result `$/progress` payloads for `token`. Work-done notifications, even on a shared token, remain available through `messages()`.
 - `collect_items(token, move final_items)` joins matching list pages and the final list, in order. Use it to [compare a streamed search with an ordinary search](partial-results.md). Pass the list from the successful reply, including an empty list if everything was streamed. A matching page of the wrong type fails with `TestError.Unexpected`.
 - `capabilities()` holds the static `initialize` capabilities. `complete_with`, `signature_help_with`, `pull_diagnostics`, `pull_workspace_diagnostics`, and `reports_work_done` also reflect active managed dynamic registrations once acknowledged and until the last registration for that provider retires.
@@ -96,6 +97,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | [Simulate file operations](project.md) | `will_create_files`, `did_create_files`, `will_rename_files`, `did_rename_files`, `will_delete_files`, `did_delete_files` |
 | [Change the workspace](project.md) | `did_change_configuration`, `did_change_workspace_folders`, `did_change_watched_files` |
 | [Read virtual documents](virtual-documents.md) | `text_document_content`, `text_document_content_refreshes` |
+| [Inspect editor refresh requests](client.md#refresh-editor-results) | `refreshes` |
 | [Open and close notebooks](testing-notebooks.md) | `open_notebook`, `open_notebook_with`, `save_notebook`, `close_notebook`, `close_notebook_with` |
 | [Edit notebooks](testing-notebooks.md) | `change_notebook`, `set_notebook_metadata`, `splice_notebook`, `change_notebook_cell`, `replace_notebook_cell` |
 | [Drive requests that wait for the editor](roundtrips.md) | `start_execute_command`, `start_request`, `has_response`, `take_response`, `cancel_request`, `waiting_requests` |
