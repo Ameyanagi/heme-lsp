@@ -94,3 +94,115 @@ test "checking ordered parameter offsets visits each Unicode prefix once" {
     let help = parameter_example(parameter_fixture(192), false).get()?
     assert ordered_signature_labels(mut help)
 }
+
+// A retrigger can repeat a label, reference overlapping spans or list
+// parameters in an order unrelated to the declaration.
+@derive(Copy)
+priv enum LabelOrder { Repeated, Descending, Overlap, SameName, BackwardsNames, Scrambled, Interleaved }
+
+priv fn disordered_signature(order: LabelOrder, count: u64) -> SignatureHelp {
+    let label = "水".repeat(8192)
+    let parameters = Vec.with_capacity<ParameterInformation>(count)
+    match order {
+        .SameName => {
+            label = "${"a".repeat(32768)}z"
+            for _ in 0..count { parameters.push(ParameterInformation.named("z")) }
+        },
+        .BackwardsNames | .Scrambled => {
+            label = "x".repeat(16384)
+            for i in 0..count {
+                let name = " p${i}水 "
+                label.push(name)
+                let key = if order is .Scrambled { " p${(241 * i) % count}水 " } else { move name }
+                parameters.push(ParameterInformation.named(move key))
+            }
+            parameters.reverse()
+        },
+        .Interleaved => {
+            label.push(" z y x")
+            for i in 0..count {
+                let key = if i % 2 == 0 { "z" } else { "y" }
+                parameters.push(ParameterInformation.named(key))
+                parameters.push(ParameterInformation { label: .Offsets { start: 8191 - i, end: 8192 - i } })
+            }
+        },
+        _ => for i in 0..count {
+            let span = match order {
+                .Repeated => (8191u64, 8192u64),
+                .Descending => (8191 - i, 8192 - i),
+                _ => (7000 + i, 8192 - i)
+            }
+            parameters.push(ParameterInformation { label: .Offsets { start: span.0, end: span.1 } })
+        },
+    }
+    SignatureHelp { signatures: [SignatureInformation { label, parameters }] }
+}
+
+priv fn measure_parameter_order(mut b: std.perf.Bencher, order: LabelOrder) -> u64 {
+    let help = disordered_signature(order, 512)
+    let total = 0u64
+    while b.step() {
+        if !prepare_signatures(mut help) { return 0 }
+        total += help.signatures[0].parameters.len()
+    }
+    total
+}
+
+pub fn bench_parameter_repeat(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .Repeated) }
+pub fn bench_parameter_descend(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .Descending) }
+pub fn bench_parameter_overlap(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .Overlap) }
+pub fn bench_parameter_same_name(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .SameName) }
+pub fn bench_parameter_reverse_names(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .BackwardsNames) }
+pub fn bench_parameter_mixed_names(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .Scrambled) }
+pub fn bench_parameter_interleaved(mut b: std.perf.Bencher) -> u64 { measure_parameter_order(mut b, .Interleaved) }
+
+@budget(max_steps: 3_000_000, max_heap_allocs: 16)
+priv fn check_mixed_offsets(mut help: SignatureHelp) -> bool { prepare_signatures(mut help) }
+
+test "repeated descending and overlapping parameter offsets have bounded UTF-16 work" {
+    for order in [LabelOrder.Repeated, .Descending, .Overlap] {
+        let help = disordered_signature(order, 512)
+        assert check_mixed_offsets(mut help)
+    }
+}
+
+@budget(max_steps: 2_000_000, max_heap_allocs: 0)
+priv fn check_repeated_name(mut help: SignatureHelp) -> bool { prepare_signatures(mut help) }
+
+test "a repeated name at the end of a long signature has bounded search work" {
+    let help = disordered_signature(.SameName, 512)
+    assert check_repeated_name(mut help)
+}
+
+@budget(max_steps: 5_000_000, max_heap_allocs: 64)
+priv fn check_mixed_names(mut help: SignatureHelp) -> bool { prepare_signatures(mut help) }
+
+test "search work stays bounded with reversed names and interleaved offset and text labels" {
+    for order in [LabelOrder.BackwardsNames, .Scrambled, .Interleaved] {
+        let help = disordered_signature(order, 512)
+        assert check_mixed_names(mut help)
+    }
+}
+
+@budget(max_steps: 1_500_000, max_heap_allocs: 0)
+priv fn repeated_cursor_name(label: view str, count: u64) -> bool {
+    let cursor = ParameterCursor.new(label)
+    let key = ParameterLabel.Text("tail")
+    for _ in 0..count {
+        if cursor.span(key) != .Some((label.len() - 4, label.len())) { return false }
+    }
+    true
+}
+
+test "the public parameter cursor reuses the only matching name after wrapping" {
+    assert repeated_cursor_name("${"x".repeat(32768)}tail", 512)
+}
+
+@tag("native")
+test "checking a list of names in reverse order needs no heap index" {
+    let help = disordered_signature(.BackwardsNames, 512)
+    let before = std.perf.heap_bytes()
+    let valid = prepare_signatures(mut help)
+    let used = std.perf.heap_bytes() - before
+    assert valid && used == 0
+}

@@ -1,0 +1,182 @@
+namespace heme
+
+// A text parameter must occur somewhere in its signature. Only the public
+// cursor has to choose a particular occurrence. Keep the common ordered
+// case to one forward scan, independent of any intervening numeric labels.
+priv fn parameter_names(label: [u8], parameters: [ParameterInformation]) -> bool {
+    let at = 0u64
+    for i in 0..parameters.len() {
+        let .Text(name) = parameters[i].label else { continue }
+        if name.is_empty() { continue }
+        let found = std.bytes.find(label, at, label.len(), name)
+        if found == label.len() {
+            if at == 0 { return false }
+            return unordered_names(label, parameters[i..])
+        }
+        at = found + name.len()
+    }
+    true
+}
+
+// Providers can build their lists from the innermost argument out. Try
+// reading the remaining names backwards before indexing a mixed order.
+priv fn reversed_names(label: [u8], parameters: [ParameterInformation]) -> bool {
+    let at = 0u64
+    let i = parameters.len()
+    while i > 0 {
+        i -= 1
+        let .Text(name) = parameters[i].label else { continue }
+        if name.is_empty() { continue }
+        let found = std.bytes.find(label, at, label.len(), name)
+        if found == label.len() { return false }
+        at = found + name.len()
+    }
+    true
+}
+
+// A few repeated names can share the same occurrence. Cache their byte
+// spans without copying the text. Short signatures have bounded search cost.
+priv fn unordered_names(label: [u8], parameters: [ParameterInformation]) -> bool {
+    let hits: [(u64, u64); 4] = [(0u64, 0u64); 4]
+    if parameters.len() > hits.len() && label.len() > 128 && reversed_names(label, parameters) { return true }
+    let count = 0u64
+    for i in 0..parameters.len() {
+        let .Text(name) = parameters[i].label else { continue }
+        if name.is_empty() { continue }
+        let seen = for j in 0..count {
+            let (a, b) = hits[j]
+            if b - a == name.len() && std.bytes.cmp(label[a..b], name) == .Equal { break true }
+        } else { false }
+        if seen { continue }
+        if count == hits.len() && label.len() > 128 { return grouped_names(label, parameters[i..]) }
+        let start = std.bytes.find(label, 0, label.len(), name)
+        if start == label.len() { return false }
+        if count < hits.len() {
+            hits[count] = (start, start + name.len())
+            count += 1
+        }
+    }
+    true
+}
+
+// Bound the temporary index even for an editor's full 16 MiB retrigger.
+// A single longer name is cheaper to look up directly. At most one index
+// is live at a time, with at most one node per byte plus the root.
+priv const NAME_GROUP_BYTES: u64 = 256 * 1024
+
+priv fn grouped_names(label: [u8], parameters: [ParameterInformation]) -> bool {
+    let start = 0u64
+    let bytes = 0u64
+    for i in 0..parameters.len() {
+        let .Text(name) = parameters[i].label else { continue }
+        if name.len() > label.len() { return false }
+        if bytes + name.len() > NAME_GROUP_BYTES {
+            if bytes > 0 && !match_names(label, parameters[start..i], bytes) { return false }
+            start = i
+            bytes = 0
+        }
+        if name.len() > NAME_GROUP_BYTES {
+            if std.bytes.find(label, 0, label.len(), name) == label.len() { return false }
+            start = i + 1
+        } else { bytes += name.len() }
+    }
+    bytes == 0 || match_names(label, parameters[start..], bytes)
+}
+
+// Sparse Aho-Corasick trie. Zero denotes the root and an absent edge.
+// Direct root transitions keep long runs of unrelated bytes inexpensive.
+@derive(Copy)
+priv struct NameNode {
+    child: u32 = 0
+    sibling: u32 = 0
+    suffix: u32 = 0
+    byte: u8 = 0
+    wanted: bool = false
+    seen: bool = false
+}
+
+priv fn name_child(nodes: [NameNode], roots: [u32], parent: u64, byte: u8) -> u64 {
+    if parent == 0 { return roots[byte.to_u64()].to_u64() }
+    let at = nodes[parent].child.to_u64()
+    while at != 0 && nodes[at].byte != byte { at = nodes[at].sibling.to_u64() }
+    at
+}
+
+priv fn name_transition(nodes: [NameNode], roots: [u32], state: u64, byte: u8) -> u64 {
+    let at = state
+    loop {
+        let child = name_child(nodes, roots, at, byte)
+        if child != 0 || at == 0 { return child }
+        at = nodes[at].suffix.to_u64()
+    }
+}
+
+// Build suffix links breadth first. A node's children link to a shorter
+// path already processed, so neither building nor searching needs recursion.
+priv fn name_suffixes(mut nodes: Vec<NameNode>, roots: [u32]) -> Option<u8> {
+    let queue = Vec.with_capacity<u32>(nodes.len())
+    for root in roots { if root != 0 { queue.push(root) } }
+    let first: Option<u8> = if queue.len() == 1 { .Some(nodes[queue[0].to_u64()].byte) } else { .None }
+    let i = 0u64
+    while i < queue.len() {
+        let parent = queue[i].to_u64()
+        let suffix = nodes[parent].suffix.to_u64()
+        let child = nodes[parent].child.to_u64()
+        while child != 0 {
+            let next = name_transition(nodes, roots, suffix, nodes[child].byte)
+            nodes[child].suffix = next.to_u32()
+            queue.push(child.to_u32())
+            child = nodes[child].sibling.to_u64()
+        }
+        i += 1
+    }
+    first
+}
+
+priv fn match_names(label: [u8], parameters: [ParameterInformation], bytes: u64) -> bool {
+    let roots = [0u32; 256]
+    let nodes = Vec.with_capacity<NameNode>(bytes + 1)
+    nodes.push(NameNode {})
+    let remaining = 0u64
+    for item in parameters {
+        let .Text(name) = item.label else { continue }
+        if name.is_empty() { continue }
+        let key: [u8] = name
+        let at = 0u64
+        for byte in key {
+            let child = name_child(nodes, roots, at, byte)
+            if child == 0 {
+                child = nodes.len()
+                let sibling = nodes[at].child
+                nodes.push(NameNode { byte, sibling })
+                if at == 0 { roots[byte.to_u64()] = child.to_u32() }
+                else { nodes[at].child = child.to_u32() }
+            }
+            at = child
+        }
+        if !nodes[at].wanted { nodes[at].wanted = true; remaining += 1 }
+    }
+    let first = name_suffixes(mut nodes, roots)
+    let state = 0u64
+    let i = 0u64
+    while i < label.len() {
+        // A shared initial byte lets us skip unrelated text in blocks.
+        if state == 0 && first is .Some(byte) && label[i] != byte {
+            i = std.bytes.find_byte(label, i + 1, label.len(), byte)
+            if i == label.len() { break }
+        }
+        state = name_transition(nodes, roots, state, label[i])
+        i += 1
+        // Once a suffix has been seen, all its own suffixes have too.
+        let at = state
+        while at != 0 && !nodes[at].seen {
+            nodes[at].seen = true
+            if nodes[at].wanted {
+                remaining -= 1
+                if remaining == 0 { return true }
+            }
+            at = nodes[at].suffix.to_u64()
+        }
+    }
+    remaining == 0
+}

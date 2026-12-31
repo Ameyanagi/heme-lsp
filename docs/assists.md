@@ -202,6 +202,10 @@ Use `.Index(i)` for a zero-based parameter, `.Default` to omit the field and `.I
 
 Heme reads these preferences once at initialization. A repeated `signatureInformation` group disables all four options. A repeated leaf such as `activeParameterSupport` disables only that option.
 
+Parameter order determines what an active index selects. You can supply overlapping spans, repeat a name, or list arguments in a different order from the declaration. Heme validates these cases in both provider replies and the previous popup supplied on a retrigger. It preserves the list order when it converts offsets to text.
+
+Ordered spans share one scan. For earlier offsets into Unicode text, Heme records a byte position roughly every 128 UTF-16 units. A position inside a surrogate pair is always invalid. Text parameters can share the same occurrence. Heme checks forward and reversed lists without an index and groups mixed names for a single search per group.
+
 The 16 MiB reply limit includes the request ID, JSON escapes and the labels each client receives. If the same long span appears many times, sending text in place of offsets can put the reply over the limit. Heme returns `-32603` with the request ID in that case.
 
 ## Offer colors and replacements
