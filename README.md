@@ -285,6 +285,8 @@ scripts/verify.sh
 
 Run `scripts/verify.sh models` to [check the finite models and editor capabilities](docs/verification.md#measure-model-coverage). Both commands write `dist/model-coverage.json` and `dist/capability-coverage.json` with hit counts for each required behavior. The [wire report](docs/protocol-coverage.md) in `dist/protocol-coverage.json` records the evidence for each method and direction.
 
+For a one-off check, `scripts/verify.sh --temporary-store` keeps the reports and [removes its temporary compiler store](docs/verification.md#temporary-build-storage) when it exits.
+
 To see which regressions the suite catches, run `scripts/verify.sh mutations`. The [mutation report](docs/verification.md#check-that-a-test-catches-a-regression) pairs each deliberate source change with its passing and failing test runs.
 
 Read the [workflow study](docs/workflows.md) before designing editor interactions. See the [architecture](docs/architecture.md), [verification guide](docs/verification.md) and [contributor instructions](AGENTS.md) for invariants, model bounds, sanitizer and mutation checks, clean consumers, editor tests, benchmarks and CI.

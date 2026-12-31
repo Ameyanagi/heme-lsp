@@ -38,10 +38,11 @@ if (( $# == 1 )); then
     repo=$(cd "$1" && pwd)
 fi
 cd "$(dirname "$0")/.."
-cache=${XDG_CACHE_HOME:-$HOME/.cache}
-mkdir -p "$cache"
-work=$(mktemp -d "$cache/heme-workload.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+source scripts/scratch.sh
+scratch=$(heme_scratch_dir workload "${XDG_CACHE_HOME:-$HOME/.cache}")
+trap 'rm -rf -- "$scratch"' EXIT
+work="$scratch/work"
+mkdir "$work"
 {
     if (( $# == 0 )); then
         repo="$work/upstream"
@@ -63,6 +64,8 @@ BLOOD
     blood build --frozen --release checks.main -o "$work/checks"
     blood build --frozen --release cancellation_fixture.main -o "$work/cancel"
     cd "$work"
+    # Reuse the temporary Python store for both PGO stages, then discard it.
+    export BLOOD_DB="$scratch/store"
     blood pkg fetch --frozen
     if [[ $profile == true ]]; then
         echo "Training the Python server on a separate 128-function module"

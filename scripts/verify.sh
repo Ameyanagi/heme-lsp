@@ -2,6 +2,7 @@
 # Run the correctness suite locally, or select the same groups as CI.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/scratch.sh
 export BLOOD_NO_VERDICT_CACHE=1
 
 verify_dev() {
@@ -90,11 +91,15 @@ verify_concurrency() {
 
 verify_mutations() (
     blood build --frozen --release checks.main -o heme-checks
-    local part
-    part=$(mktemp dist/mutations.XXXXXX)
-    trap 'rm -f "$part"' EXIT
-    ./heme-checks mutations >"$part"
-    ./heme-checks merge-mutations dist/mutation-coverage.json "$part"
+    # Run the CI shards in sequence. Each worker releases its compiler store
+    # before the next starts. Only the small JSON reports need to coexist.
+    local shard shards=6 parts
+    parts=$(heme_scratch_dir mutations)
+    trap 'rm -rf -- "$parts"' EXIT
+    for ((shard = 1; shard <= shards; ++shard)); do
+        TMPDIR="$parts" ./heme-checks mutations "$shard" "$shards" >"$parts/$shard.json"
+    done
+    ./heme-checks merge-mutations dist/mutation-coverage.json "$parts"/*.json
 )
 
 verify_protocol() {
@@ -113,10 +118,29 @@ verify_protocol() {
 }
 
 groups='all|native|dev|release|vm|vm-tests|vm-fuzz|models|concurrency|protocol|mutations'
+usage="Usage: $0 [--temporary-store] [$groups]"
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    echo "$usage"
+    echo "The default suite is all. Run mutations separately."
+    echo "--temporary-store uses a fresh Blood compiler store and removes it on exit."
+    echo "Reports, executables and shared package and object caches remain available."
+    exit 0
+fi
+temporary_store=false
+if [[ ${1:-} == --temporary-store ]]; then
+    temporary_store=true
+    shift
+fi
 suite=${1-all}
 if (( $# > 1 )) || [[ ! $suite =~ ^($groups)$ ]]; then
-    echo "Usage: $0 [$groups]" >&2
+    echo "$usage" >&2
     exit 2
+fi
+
+if [[ $temporary_store == true ]]; then
+    store=$(heme_scratch_dir verify)
+    trap 'rm -rf -- "$store"' EXIT
+    export BLOOD_DB="$store"
 fi
 
 if [[ $suite == all || $suite == models ]]; then

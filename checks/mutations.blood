@@ -52,19 +52,39 @@ priv fn stale_sites(dir: str, cases: [Mutation], tests: [ListedTest], shard: u64
     problems
 }
 
-priv fn check_sites(dir: str, cases: [Mutation], shard: u64, count: u64)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+priv struct MutationWorkspace {
+    dir: str
+    store: Option<str> = .None
+}
+
+// The inventory, baseline and changed source share a compiler store. Never
+// reuse a verdict, even when two different faults select the same test.
+priv fn mutation_command(work: MutationWorkspace, selector: Option<str> = .None) -> std.sys.Command from {} {
     let cmd = std.sys.command("blood")
-    cmd.cwd = dir.clone()
-    cmd.args = ["test", "--frozen", "--list", "--json"]
+    cmd.cwd = work.dir.clone()
     cmd.timeout_ns = 120_000_000_000
-    let report = std.sys.Process.run_status(cmd)?
+    if selector is .Some(name) {
+        cmd.program = "env"
+        cmd.args = ["BLOOD_NO_VERDICT_CACHE=1", "blood", "test", "--json", "--frozen", "-k", name.clone()]
+    } else {
+        cmd.args = ["test", "--frozen", "--list", "--json"]
+    }
+    if work.store is .Some(db) {
+        cmd.args.push("--db")
+        cmd.args.push(db.clone())
+    }
+    cmd
+}
+
+priv fn check_sites(work: MutationWorkspace, cases: [Mutation], shard: u64, count: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, std.sys.IoError, std.Malformed } {
+    let report = std.sys.Process.run_status(mutation_command(work))?
     let .Ok(tests) = try std.json.Cursor.new(report.stdout).decode<TestListing>() else {
         fail Failure { message: "Cannot list tests. ${report.stderr} ${report.stdout}" }
     }
     expect(report.status == .Code(0) && tests.ok && tests.listing && tests.choices.len() == tests.listed &&
         tests.listed > 0, "Expected a complete Blood test inventory")?
-    let stale = stale_sites(dir, cases, tests.choices, shard, count)?
+    let stale = stale_sites(work.dir, cases, tests.choices, shard, count)?
     if !stale.is_empty() {
         for site in stale { std.sys.Stdio.eprintln(site) }
         fail Failure { message: "Review ${stale.len()} mutation catalog problems before running this shard" }
@@ -85,14 +105,9 @@ priv fn copy_sources(source: str, destination: str) needs { std.sys.Fs } fails {
     }
 }
 
-priv fn run_test(dir: str, m: Mutation, mutant: bool) -> Counts needs { std.sys.Process }
+priv fn run_test(work: MutationWorkspace, m: Mutation, mutant: bool) -> Counts needs { std.sys.Process }
     fails { Failure, std.sys.IoError } {
-    // Several independent mutations target the same test. Require a fresh
-    // baseline and a real failure every time, even with a warm Blood store.
-    let cmd = std.sys.command("env")
-    cmd.cwd = dir.clone()
-    cmd.args = ["BLOOD_NO_VERDICT_CACHE=1", "blood", "test", "--json", "--frozen", "-k", m.test_name.clone()]
-    cmd.timeout_ns = 120_000_000_000
+    let cmd = mutation_command(work, .Some(m.test_name.clone()))
     let report = std.sys.Process.run_status(cmd)?
     let .Ok(counts) = try std.json.Cursor.new(report.stdout).decode<Counts>() else {
         fail Failure { message: "No valid test report for ${m.name}. ${report.stderr} ${report.stdout}" }
@@ -107,7 +122,10 @@ priv fn mutations(shard: u64, count: u64) needs { std.sys.Env, std.sys.Fs, std.s
     fails { Failure, std.sys.IoError, std.Malformed } {
     let scratch = std.r#test.TempDir.with_prefix("heme-check-")?
     defer scratch.close_quiet()
-    let dir = scratch.path()
+    let root = scratch.path()
+    let work = MutationWorkspace { dir: "$root/src", store: .Some("$root/store") }
+    let dir = work.dir
+    std.sys.Fs.create_dir(dir)?
     std.sys.Fs.create_dir("$dir/tests")?
     for pkg in ["heme", "heme_verify", "runner", "example", "checks", "verification", "tests/cancellation", "tests/completion"] {
         copy_sources(pkg, "$dir/$pkg")?
@@ -122,15 +140,15 @@ priv fn mutations(shard: u64, count: u64) needs { std.sys.Env, std.sys.Fs, std.s
     expect(shard > 0 && shard <= count && count <= cases.len(), "Expected 1 <= shard <= count <= ${cases.len()}")?
     // Find every stale replacement before starting any uncached test.
     // Only this process changes the sources in the scratch workspace.
-    check_sites(dir, cases, shard, count)?
+    check_sites(work, cases, shard, count)?
     for i in 0..cases.len() {
         if (i % count) + 1 != shard { continue }
         let m = cases[i]
         let file = "$dir/${m.file}"
         let original = std.sys.Fs.read_text(file)?
-        let baseline = run_test(dir, m, false)?
+        let baseline = run_test(work, m, false)?
         std.sys.Fs.write_atomic(file, original.replace(m.original, m.replacement))?
-        let altered = run_test(dir, m, true)?
+        let altered = run_test(work, m, true)?
         std.sys.Fs.write_atomic(file, original)?
         expect(same_test(baseline, altered), "Mutation selected a different test for ${m.name}")?
         report.detections.push(Detection { fault: m.clone(), baseline, altered })

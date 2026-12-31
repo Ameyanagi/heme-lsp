@@ -13,6 +13,8 @@ blood test --release
 
 For quick feedback, run a single test with `blood test -k 'changed-line detection'`. The native, VM and model groups in `scripts/verify.sh` disable the verdict cache and print their ten slowest tests. To time only the portable VM tests, run `BLOOD_NO_VERDICT_CACHE=1 blood test --engine vm --skip-tag native --slowest 10`. Test durations include fixture setup. Use the [benchmarks](#benchmarks) to measure a single operation.
 
+For a one-off run, use `scripts/verify.sh --temporary-store` to discard the checkout's verification build data on exit. You can select a suite, for example `scripts/verify.sh --temporary-store models`. See [temporary build storage](#temporary-build-storage) for what stays on disk.
+
 ## Measure model coverage
 
 ```sh
@@ -322,6 +324,14 @@ The independent Blood peer sends seeded changes over actual pipes. It stores tex
 
 The consumer script also builds the [socket entry point](transports.md#serve-a-socket) from the guide as an application of its own. The [editor in its tests](../tests/sockets/editor_tests.blood) connects by path, by port and through an inherited socket, reads a reply of more than 1 MiB and disappears in the middle of another.
 
+### Temporary build storage
+
+Blood normally keeps an incremental compiler store for each checkout in its user cache. With `--temporary-store`, the verification script starts with an empty store for this checkout and removes that store on exit. Your existing checkout store stays intact. The next run will need to rebuild any work that only existed in the temporary store. Blood can still reuse downloaded packages and shared objects. Reports in `dist/` and executables built by the scripts stay available.
+
+The [consumer tests](../scripts/test-consumer.sh), [Python workload](../scripts/bench-workload.sh) and [mutation checks](../checks/mutations.blood) always give their temporary projects separate stores and remove them with the sources. The verification and consumer scripts choose `TMPDIR` when set, then `XDG_CACHE_HOME`, then `$HOME/.cache`. Use a directory outside your checkout. If its path contains spaces or other characters that can break Git URLs, the consumer tests put only the fixture repository in the system temporary directory.
+
+Run `blood cache prune --dry-run` to preview what Blood would reclaim from previous runs. The preview includes other projects that use the same cache.
+
 ## Benchmarks
 
 Run `blood bench --frozen --json --samples 7 --warmup-ms 50 --min-ms 50` to collect all of the in-process measurements in one build. CI partitions the results by name into `snapshots.json`, `provider-edits.json`, `closed-files.json`, `columns.json` and `providers.json`. The commands below select one group at a time. The stdio and downstream workloads run separately.
@@ -410,7 +420,9 @@ jq '.detections[] | select(.fault.file == "heme/execution/execution.blood") |
 
 Choose a regression, such as accepting a reply after its deadline. Find a small test that observes the consequence and add a unique replacement and test selector to the [catalog](../checks/mutations.blood). Heme runs the selected test twice with verdict caching disabled. The [report validator](../checks/mutation_report.blood) requires a completed baseline and a failure in the same test on the changed source. A surviving fault, compiler error, stale replacement, cached result, timeout, crash or skipped test fails the check. The report includes the actual source replacements and both observations. Detection applies only to the faults in the catalog.
 
-CI divides the catalog among six workers. After building `heme-checks`, use `./heme-checks mutations 2 6 > shard-2.json` to replay worker two. Worker numbers start at one. Each worker first checks that every source fragment in its shard occurs exactly once and reports any stale sites together. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
+CI divides the catalog among six workers. Locally, `scripts/verify.sh mutations` runs the same six groups in sequence. Each group releases its compiler store before the next starts. The script keeps the six reports until it can validate and merge them into `dist/mutation-coverage.json`.
+
+After building `heme-checks`, use `./heme-checks mutations 2 6 > shard-2.json` to replay worker two. Worker numbers start at one. Each worker first checks that every source fragment in its shard occurs exactly once and reports any stale sites together. The packaging job runs `./heme-checks merge-mutations mutation-coverage.json shard-*.json` on the complete set. It compares the ordered entries with the catalog, rejects missing or repeated shards and publishes the **mutation-coverage** artifact.
 
 ## CI and releases
 
