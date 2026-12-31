@@ -153,6 +153,7 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `declaration` | `textDocument/declaration` | `Position` | `Answer<GotoResult>` |
 | `type_definition` | `textDocument/typeDefinition` | `Position` | `Answer<GotoResult>` |
 | `implementation` | `textDocument/implementation` | `Position` | `Answer<GotoResult>` |
+| `folding_range` | `textDocument/foldingRange` | `FoldingSupport` | `Answer<Vec<FoldingRange>>` |
 | `selection_range` | `textDocument/selectionRange` | `[Position]` | `Answer<Vec<SelectionRange>>` |
 | `linked_editing_range` | `textDocument/linkedEditingRange` | `Position` | `Answer<LinkedEditingRanges>` |
 | `moniker` | `textDocument/moniker` | `Position` | `Answer<Vec<Moniker>>` |
@@ -160,6 +161,8 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
 
 Selection reads receive normalized carets in editor order, including duplicates. Return one chain per caret in that order. Use `SelectionRange.at(point)` for an empty leaf and `widen(parent)` to add distinct parents. Requests with more than 64 KiB of selection parameters run inline so large decoded lists stay out of the worker queue.
+
+Folding reads borrow the editor's `FoldingSupport`. Use `line_folding_only` and `range_limit` to prioritize useful regions, check `supports_kind(kind)` for custom kinds and use `collapsed_text` to decide whether to compute a label. Heme validates every returned fold before filtering, applying the limit and removing unsupported fields. The worker pool shares the negotiated kind list across requests on the connection.
 
 For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics, edits and handlers that change service state stay on the service thread.
 

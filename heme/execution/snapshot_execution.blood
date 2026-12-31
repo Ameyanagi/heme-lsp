@@ -188,7 +188,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
     match move room {
         .Gone => .Handled,
         .Full => .Full,
-        .Ready(shared_doc) => {
+        .Ready { shared: shared_doc, missing_preferences } => {
             let runtime = callback_runtime(execution.current, .Some(execution))
             let info = RequestInfo { method: req.method }
             let ws = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
@@ -214,7 +214,7 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
             }) {
                 if move shared_doc is .Some(held) { Shared.release(move held) }
                 let reply = std.bytes.Bytes.new()
-                let ctx = inline_context(plan, server.presentation.reads, .Some(runtime))
+                let ctx = inline_context(plan, server.presentation.reads, .Some(runtime), .Some(server.read_preferences))
                 dispatch_inline_snapshot<S, I>(server.service, ws, plan.call, req.id, ctx, mut reply)
                 if server.handlers.requests.after.is_some() || server.handlers.observer.after_request.is_some() {
                     let result = response_outcome(reply, false)
@@ -223,6 +223,9 @@ priv fn route_snapshot_read<S: std.Storable + ReadSnapshot<I>, I: std.Portable +
                 return .Inline { reply: move reply, traces: move trace.messages }
             }
             flush_read_trace(execution, mut trace)
+            if missing_preferences && needs_read_preferences(plan.call) {
+                share_read_preferences(execution, server.read_preferences)
+            }
             let document: Shared<Document> = match move shared_doc {
                 .Some(held) => move held,
                 .None => Shared.new(doc.to_owned()),
@@ -260,25 +263,23 @@ pub fn SnapshotExecution.run<S: std.Storable + ReadSnapshot<I>, I: std.Portable 
 }
 
 priv fn compute_snapshot_read<I: std.Portable + std.Shareable>(execution: Execution, table: SnapshotReads<I>,
-    slot: u64, job: ReadJob, document: Shared<Document>, snapshot: Option<Shared<I>>) -> std.bytes.Bytes from {} {
+    slot: u64, job: ReadJob, lease: ReadLease, snapshot: Option<Shared<I>>) -> std.bytes.Bytes from {} {
     let out = std.bytes.Bytes.new()
     let .Some(index) = snapshot else {
         reject(job.id, jsonrpc.ERR_INTERNAL_ERROR, "Read snapshot is missing", mut out)
         return out
     }
-    let runtime = callback_runtime(execution.read_flags[slot], .None)
-    document.with { doc => index.with { snap => {
-        let ctx = ReadContext { document: doc, runtime: .Some(runtime), support: job.support, stale_requests: job.stale }
+    with_worker_context(execution, slot, job, lease) { ctx => index.with { snap =>
         answer_snapshot_read(table, snap, job.call, job.id, ctx, mut out)
-    } } }
+    } }
     out
 }
 
 priv fn finish_snapshot_read<I: std.Portable + std.Shareable>(x: SnapshotExecution<I>, slot: u64,
-    move document: Shared<Document>, move snapshot: Option<Shared<I>>, move out: std.bytes.Bytes, now: u64,
+    move lease: ReadLease, move snapshot: Option<Shared<I>>, move out: std.bytes.Bytes, now: u64,
     observe: bool) {
     if move snapshot is .Some(held) { Shared.release(move held) }
-    finish_read(x.execution, slot, move document, move out, now, observe)
+    finish_read(x.execution, slot, move lease, move out, now, observe)
     reap_read_indexes(x)
 }
 
@@ -294,12 +295,12 @@ pub fn SnapshotExecution.run_reads<S: std.Storable + ReadSnapshot<I>, I: std.Por
                 reap_read_indexes(x)
                 if (try x.execution.reads.recv()).is_err() { return }
             },
-            .Run { slot, job, document } => {
+            .Run { slot, job, lease } => {
                 let snapshot: Option<Shared<I>> = if job.index_handle is .Some(handle) {
                     share_snapshot_handle(x.store, handle)
                 } else { .None }
-                let out = compute_snapshot_read(x.execution, table, slot, job, document, snapshot)
-                finish_snapshot_read(x, slot, move document, move snapshot, move out, std.perf.now_ns(), job.observe)
+                let out = compute_snapshot_read(x.execution, table, slot, job, lease, snapshot)
+                finish_snapshot_read(x, slot, move lease, move snapshot, move out, std.perf.now_ns(), job.observe)
             },
         }
     }

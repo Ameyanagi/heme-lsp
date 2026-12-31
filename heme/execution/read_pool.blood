@@ -68,6 +68,7 @@ priv linear struct ReadPool {
     waiting: std.VecDeque<ReadJob> = std.VecDeque.new()
     slots: Vec<ReadSlot> = []
     snapshots: Vec<Snapshot>
+    preferences: Option<Shared<ReadPreferences>> = .None
     indexes: Vec<IndexSlot> = []
     // Handles evicted or retired from `indexes` waiting for SnapshotStore.reap.
     retired: Vec<u64> = []
@@ -102,7 +103,8 @@ priv fn release_snapshot(move snapshot: Snapshot) {
 }
 
 priv fn close_read_pool(move pool: ReadPool) {
-    let ReadPool { snapshots, .. } = move pool
+    let ReadPool { snapshots, preferences, .. } = move pool
+    if move preferences is .Some(held) { Shared.release(move held) }
     Vec.drain_with(move snapshots) { move snapshot => release_snapshot(move snapshot) }
 }
 
@@ -410,7 +412,7 @@ priv enum ReadRoute {
     Aborted
 }
 
-priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>> } }
+priv enum ReadRoom { Gone, Full, Ready { shared: Option<Shared<Document>>, missing_preferences: bool } }
 
 // The service is the only producer. Once it finds room, the other threads
 // can only release space. A request hook may still select a different index.
@@ -431,7 +433,9 @@ priv fn read_room(execution: Execution, revision: u64, bytes: u64, index: Option
         }
         if callback { resume_parked(mut t, execution, now) }
         let i = find_read_snapshot(t.reads, revision)
-        ReadRoom.Ready(if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None })
+        let shared: Option<Shared<Document>> =
+            if i < t.reads.snapshots.len() { .Some(t.reads.snapshots[i].document.share()) } else { .None }
+        ReadRoom.Ready { shared: move shared, missing_preferences: t.reads.preferences.is_none() }
     } }
 }
 
@@ -507,7 +511,7 @@ priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>,
     match move room {
         .Gone => .Handled,
         .Full => .Full,
-        .Ready(shared) => {
+        .Ready { shared, missing_preferences } => {
             let runtime = callback_runtime(execution.current, .Some(execution))
             let info = RequestInfo { method: req.method }
             let workspace = workspace_view(server.documents, server.settings, server.encoding, .Some(runtime))
@@ -517,6 +521,9 @@ priv fn route_read<S: std.Storable>(execution: Execution, mut server: Server<S>,
                 return .Inline { reply: move reply, traces: move trace.messages }
             }
             flush_read_trace(execution, mut trace)
+            if missing_preferences && needs_read_preferences(plan.call) {
+                share_read_preferences(execution, server.read_preferences)
+            }
             let document: Shared<Document> = match move shared {
                 .Some(held) => move held,
                 .None => Shared.new(doc.to_owned()),
@@ -584,7 +591,7 @@ priv fn submit_read(execution: Execution, move job: ReadJob, move document: Shar
     submitted
 }
 
-priv enum ReadStep { Run { slot: u64, job: ReadJob, document: Shared<Document> }, Idle, Done }
+priv enum ReadStep { Run { slot: u64, job: ReadJob, lease: ReadLease }, Idle, Done }
 
 priv fn take_read(execution: Execution) -> ReadStep {
     let (step, more): (ReadStep, bool) = execution.traffic.with { mut t => {
@@ -603,7 +610,11 @@ priv fn take_read(execution: Execution) -> ReadStep {
             method: read_call_method(job.call), observe: job.observe
         }
         reset_flag(execution.read_flags[slot], t.expired)
-        (ReadStep.Run { slot, job: move job, document: move document }, !t.reads.waiting.is_empty())
+        let preferences: Option<Shared<ReadPreferences>> =
+            if needs_read_preferences(job.call) && t.reads.preferences is .Some(prefs) { .Some(prefs.share()) }
+            else { .None }
+        let lease = ReadLease { document: move document, preferences: move preferences }
+        (ReadStep.Run { slot, job: move job, lease: move lease }, !t.reads.waiting.is_empty())
     } }
     // One signal can stand for several reads, so pass it on.
     if more { wake(execution.reads) }
@@ -611,20 +622,16 @@ priv fn take_read(execution: Execution) -> ReadStep {
     move step
 }
 
-priv fn compute_read(execution: Execution, table: Reads, slot: u64, job: ReadJob, document: Shared<Document>)
+priv fn compute_read(execution: Execution, table: Reads, slot: u64, job: ReadJob, lease: ReadLease)
     -> std.bytes.Bytes from {} {
-    let runtime = callback_runtime(execution.read_flags[slot], .None)
     let out = std.bytes.Bytes.new()
-    document.with { doc => {
-        let ctx = ReadContext { document: doc, runtime: .Some(runtime), support: job.support, stale_requests: job.stale }
-        answer_read(table, job.call, job.id, ctx, mut out)
-    } }
+    with_worker_context(execution, slot, job, lease) { ctx => answer_read(table, job.call, job.id, ctx, mut out) }
     out
 }
 
 // Claim the reply under the same lock as a cancellation, then free the slot.
 // The caller's own share of the document keeps a large free out of the lock.
-priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Document>, move out: std.bytes.Bytes,
+priv fn finish_read(execution: Execution, slot: u64, move lease: ReadLease, move out: std.bytes.Bytes,
     now: u64, observe: bool) {
     let outcome = if observe { wire_outcome(out) } else { ReplyOutcome.Answered }
     execution.traffic.with { mut t => {
@@ -640,7 +647,7 @@ priv fn finish_read(execution: Execution, slot: u64, move document: Shared<Docum
         }
         track_output(mut t, now)
     } }
-    Shared.release(move document)
+    release_read_lease(move lease)
     wake(execution.output)
     wake(execution.work)
 }
@@ -653,9 +660,9 @@ pub fn Execution.run_reads(execution: Execution, reads: fn() -> Reads) {
         match take_read(execution) {
             .Done => return,
             .Idle => if (try execution.reads.recv()).is_err() { return },
-            .Run { slot, job, document } => {
-                let out = compute_read(execution, table, slot, job, document)
-                finish_read(execution, slot, move document, move out, std.perf.now_ns(), job.observe)
+            .Run { slot, job, lease } => {
+                let out = compute_read(execution, table, slot, job, lease)
+                finish_read(execution, slot, move lease, move out, std.perf.now_ns(), job.observe)
             },
         }
     }

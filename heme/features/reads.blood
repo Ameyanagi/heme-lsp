@@ -1,5 +1,12 @@
 namespace heme
 
+// Negotiated once during initialization. The variable-length lists live
+// outside ReadSupport so the queue and provider contexts stay small.
+priv struct ReadPreferences {
+    folding: FoldingSupport = FoldingSupport {}
+    vocabulary: SemanticVocabulary = SemanticVocabulary {}
+}
+
 /// One immutable document snapshot. A read has no service state and no Client,
 /// so it can run on any thread while the editor keeps typing.
 @derive(Copy)
@@ -10,6 +17,7 @@ pub struct ReadContext {
     /// How the editor handles stale results for this request's method.
     pub stale_requests: StaleRequestSupport = StaleRequestSupport {}
     priv runtime: Option<view CallbackRuntime> = .None
+    priv preferences: Option<view ReadPreferences> = .None
     priv resolved: Option<view ResolvedPoint> = .None
     priv resolution: ResolutionSupport = ResolutionSupport {}
 }
@@ -54,6 +62,7 @@ pub struct Reads {
     pub declaration: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
     pub type_definition: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
     pub implementation: Option<fn(ReadContext, Position) -> Answer<GotoResult>> = .None
+    pub folding_range: Option<fn(ReadContext, FoldingSupport) -> Answer<Vec<FoldingRange>>> = .None
     pub selection_range: Option<fn(ReadContext, [Position]) -> Answer<Vec<SelectionRange>>> = .None
     pub linked_editing_range: Option<fn(ReadContext, Position) -> Answer<LinkedEditingRanges>> = .None
     pub moniker: Option<fn(ReadContext, Position) -> Answer<Vec<Moniker>>> = .None
@@ -72,6 +81,7 @@ priv struct ReadMethods {
     declaration: bool = false
     type_definition: bool = false
     implementation: bool = false
+    folding_range: bool = false
     selection_range: bool = false
     linked_editing_range: bool = false
     moniker: bool = false
@@ -92,6 +102,7 @@ priv fn read_methods(reads: Reads) -> ReadMethods {
         declaration: reads.declaration.is_some()
         type_definition: reads.type_definition.is_some()
         implementation: reads.implementation.is_some()
+        folding_range: reads.folding_range.is_some()
         selection_range: reads.selection_range.is_some()
         linked_editing_range: reads.linked_editing_range.is_some()
         moniker: reads.moniker.is_some()
@@ -160,6 +171,7 @@ priv enum ReadMethod {
     Declaration
     TypeDefinition
     Implementation
+    FoldingRange
     SelectionRange
     LinkedEditingRange
     Moniker
@@ -176,6 +188,7 @@ priv enum ReadCall {
     Declaration { at: ResolvedPoint }
     TypeDefinition { at: ResolvedPoint }
     Implementation { at: ResolvedPoint }
+    FoldingRange
     SelectionRange { positions: Vec<Position> }
     LinkedEditingRange { at: ResolvedPoint }
     Moniker { at: ResolvedPoint }
@@ -187,9 +200,9 @@ priv struct ReadPlan {
     stale: StaleRequestSupport
 }
 
-priv fn inline_context(plan: ReadPlan, support: ReadSupport, runtime: Option<view CallbackRuntime>)
-    -> ReadContext from { plan, runtime } {
-    ReadContext { document: plan.document, support, stale_requests: plan.stale, runtime }
+priv fn inline_context(plan: ReadPlan, support: ReadSupport, runtime: Option<view CallbackRuntime>,
+    preferences: Option<view ReadPreferences> = .None) -> ReadContext from { plan, runtime, preferences } {
+    ReadContext { document: plan.document, support, stale_requests: plan.stale, runtime, preferences }
 }
 
 priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
@@ -203,6 +216,7 @@ priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
         "textDocument/declaration" => if reads.declaration { .Some(.Declaration) } else { .None },
         "textDocument/typeDefinition" => if reads.type_definition { .Some(.TypeDefinition) } else { .None },
         "textDocument/implementation" => if reads.implementation { .Some(.Implementation) } else { .None },
+        "textDocument/foldingRange" => if reads.folding_range { .Some(.FoldingRange) } else { .None },
         "textDocument/selectionRange" => if reads.selection_range { .Some(.SelectionRange) } else { .None },
         "textDocument/linkedEditingRange" => if reads.linked_editing_range { .Some(.LinkedEditingRange) } else { .None },
         "textDocument/moniker" => if reads.moniker { .Some(.Moniker) } else { .None },
@@ -227,9 +241,10 @@ priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Reque
         let SelectionInput { document, positions } = move input
         return .Some(ReadPlan { document, call: .SelectionRange(move positions), stale })
     }
-    if method is .Symbols {
+    if method is .Symbols || method is .FoldingRange {
         let .Some(document) = query_target_in(targets, uri, req.id, mut out) else { return .None }
-        return .Some(ReadPlan { document, call: .Symbols, stale })
+        let call: ReadCall = if method is .Symbols { .Symbols } else { .FoldingRange }
+        return .Some(ReadPlan { document, call: move call, stale })
     }
     let at = required_member(params, "position")?.decode<Position>()?
     let .Some(trigger) = query_trigger(method is .Completion, params, req.id, mut out)? else { return .None }
@@ -249,7 +264,7 @@ priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Reque
         .Implementation => .Implementation(point),
         .LinkedEditingRange => .LinkedEditingRange(point),
         .Moniker => .Moniker(point),
-        .Symbols | .SelectionRange => return .None,
+        .Symbols | .FoldingRange | .SelectionRange => return .None,
     }
     .Some(ReadPlan { document: target.document, call: move call, stale })
 }
@@ -304,6 +319,12 @@ priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadConte
             encode_goto(id, mut answer, ctx.document, targets, ctx.support.implementation_links, mut out)
             return
         },
+        .FoldingRange => if reads.folding_range is .Some(run) && ctx.preferences is .Some(prefs) {
+            let answer = run(ctx, prefs.folding)
+            let folds = std.mem.replace(mut answer, .Empty)
+            structure_folds(id, mut folds, ctx.document, prefs.folding, mut out)
+            return
+        },
         .SelectionRange(positions) => if reads.selection_range is .Some(run) {
             let reply = run(ctx, positions)
             structure_answer(id, reply, mut out) { values => structure_selections(ctx.document, positions, values) }
@@ -328,7 +349,7 @@ priv fn inline_read<S: std.Storable>(mut server: Server<S>, mut client: Client, 
     mut out: std.bytes.Bytes, runtime: Option<view CallbackRuntime>) fails { std.json.Bad } {
     let targets = TargetDocs.Workspace(server.documents)
     let .Some(plan) = plan_read(targets, client, method, req, mut out)? else { return }
-    let ctx = inline_context(plan, server.presentation.reads, runtime)
+    let ctx = inline_context(plan, server.presentation.reads, runtime, .Some(server.read_preferences))
     if plan.call is .Completion(input) && completion_needs_service(input.prefs) {
         let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
         let prepared = ContextInput.Point(input.at)

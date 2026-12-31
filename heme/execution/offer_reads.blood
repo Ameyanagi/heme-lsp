@@ -22,7 +22,7 @@ priv struct HeadCandidate {
 priv enum OfferPrep {
     Decline
     AlreadyOpen { limit: u64 }
-    Ready { existing: Option<Shared<Document>>, head: Option<HeadCandidate>, limit: u64 }
+    Ready { existing: Option<Shared<Document>>, head: Option<HeadCandidate>, limit: u64, needs_preferences: bool }
 }
 
 priv enum IntakeCandidate {
@@ -55,8 +55,9 @@ priv enum PrefixStep {
 /// path.
 pub fn Context.offer_reads(ctx: Context) -> bool {
     if ctx.workspace.runtime is .Some(host) && host.execution is .Some(x) &&
-        host.offer_reads is .Some(offer) && host.read_offer is .Some(policy) {
-        return offer(x, ctx.document, policy)
+        host.offer_reads is .Some(offer) && host.read_offer is .Some(policy) &&
+        host.read_preferences is .Some(prefs) {
+        return offer(x, ctx.document, policy, prefs)
     }
     false
 }
@@ -72,6 +73,7 @@ priv fn select_reads(base: ReadMethods, keep: |str| -> bool) -> ReadMethods {
         declaration: base.declaration && keep("textDocument/declaration")
         type_definition: base.type_definition && keep("textDocument/typeDefinition")
         implementation: base.implementation && keep("textDocument/implementation")
+        folding_range: base.folding_range && keep("textDocument/foldingRange")
         selection_range: base.selection_range && keep("textDocument/selectionRange")
         linked_editing_range: base.linked_editing_range && keep("textDocument/linkedEditingRange")
         moniker: base.moniker && keep("textDocument/moniker")
@@ -101,13 +103,14 @@ priv fn read_offer_policy<S: std.Storable>(server: Server<S>, client: Client, do
     })
 }
 
-priv fn with_read_offer(host: CallbackRuntime, policy: ReadOfferPolicy) -> CallbackRuntime from { host, policy } {
+priv fn with_read_offer(host: CallbackRuntime, policy: ReadOfferPolicy, prefs: ReadPreferences)
+    -> CallbackRuntime from { host, policy, prefs } {
     CallbackRuntime {
         flag: host.flag, stopped: host.stopped, execution: host.execution
         write: host.write, progress_stopped: host.progress_stopped
         pending_change: host.pending_change
         offer_reads: host.offer_reads, revoke_reads: host.revoke_reads
-        read_offer: .Some(policy)
+        read_offer: .Some(policy), read_preferences: .Some(prefs)
         suspend: host.suspend, resume: host.resume
     }
 }
@@ -281,7 +284,7 @@ priv fn drain_and_open_reads(execution: Execution, doc: Document, move doc_share
     opened || admitted > 0
 }
 
-priv fn activate_read_offer(execution: Execution, doc: Document, policy: ReadOfferPolicy) -> bool {
+priv fn activate_read_offer(execution: Execution, doc: Document, policy: ReadOfferPolicy, prefs: ReadPreferences) -> bool {
     if doc.revision != policy.revision { return false }
     let bytes = snapshot_size(doc)
     let prep: OfferPrep = execution.traffic.with { mut t => {
@@ -301,7 +304,8 @@ priv fn activate_read_offer(execution: Execution, doc: Document, policy: ReadOff
         let existing: Option<Shared<Document>> = if idx < t.reads.snapshots.len() {
             .Some(t.reads.snapshots[idx].document.share())
         } else { .None }
-        OfferPrep.Ready { existing: move existing, head: move head, limit }
+        let needs_preferences = t.reads.preferences.is_none() && policy.methods.folding_range
+        OfferPrep.Ready { existing: move existing, head: move head, limit, needs_preferences }
     } }
     match move prep {
         .Decline => false,
@@ -314,7 +318,7 @@ priv fn activate_read_offer(execution: Execution, doc: Document, policy: ReadOff
             let .Some(doc_share) = move share else { return false }
             drain_and_open_reads(execution, doc, move doc_share, policy, bytes, limit, .None)
         },
-        .Ready { existing, head, limit } => {
+        .Ready { existing, head, limit, needs_preferences } => {
             let initial: Option<PrevalidatedRead> = if move head is .Some(cand) {
                 let .Some(job) = validate_offered_read(doc, policy, cand.method, cand.request) else {
                     if move existing is .Some(held) { Shared.release(move held) }
@@ -322,6 +326,7 @@ priv fn activate_read_offer(execution: Execution, doc: Document, policy: ReadOff
                 }
                 .Some(PrevalidatedRead { seq: cand.seq, job: move job })
             } else { .None }
+            if needs_preferences { share_read_preferences(execution, prefs) }
             let doc_share: Shared<Document> = match move existing {
                 .Some(held) => move held,
                 .None => Shared.new(doc.clone()),

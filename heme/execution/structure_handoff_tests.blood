@@ -113,3 +113,58 @@ test "an analyzer can admit structure reads and cancellation settles a running a
     assert drain_workers_once(rig.x, structure_table()) == 1
     assert sent(rig.x)? == ["3 ok"] && rig.x.read_load().snapshots == 0
 }
+
+priv fn folding_caps(kinds: str) -> str {
+    r#"{"textDocument":{"foldingRange":{"lineFoldingOnly":true,"rangeLimit":1,"foldingRangeKind":{"valueSet":KINDS},"foldingRange":{"collapsedText":true}}}}"#
+        .replace("KINDS", kinds)
+}
+
+priv fn folding_request(id: str) -> str {
+    OUTLINE_READ.replace("documentSymbol", "foldingRange").replace("outline", id)
+}
+
+@tag("native")
+test "folding workers share the negotiated kinds and line limit across versions" {
+    for kinds in [r#"["region","test"]"#, r#"["region"]"#, "[]"] {
+        let caps = folding_caps(kinds)
+        let open = open_msg("untitled:a", r#"水🔬\r\n水🔬"#)
+        let serial = Server.new(move StructureIndex {}, serial_structure())
+        let plain = structure_workers(false)?
+        let indexed = structure_workers(true)?
+        start_script(mut serial, open, caps)?
+        start_script(mut plain, open, caps)?
+        start_script(mut indexed, open, caps)?
+        let before = [folding_request("first"), folding_request("second")]
+        let edit = change_body(2, r#"a\nb\nc"#)
+        let after = folding_request("new")
+        let want = read_script(mut serial, before, edit, after)?
+        let name = if kinds.contains("test") { "custom" } else { "default" }
+        assert want[0].contains("$name-v1") && !want[0].contains("Character")
+        assert want[0].contains(r#""kind":"test""#) == kinds.contains("test")
+        assert want[2].contains("$name-v2") && want[2].contains(r#""endLine":2"#)
+        assert worker_script(mut plain, structure_table(), before, edit, after)? == want
+        assert indexed_script(mut indexed, ReadSnapshot.reads<StructureIndex>(), before, edit, after)? == want
+    }
+}
+
+@tag("native")
+test "folding offers publish preferences before the first worker can take an analyzer request" {
+    let server = Server.checked_with_reads(move false, structure_table,
+        analyze: .Some({ mut offered, ctx, mut _c => offered = ctx.offer_reads() }))?
+    let _ = server.handle(START.replace("{}", folding_caps(r#"["test"]"#)))?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", r#"one\ntwo"#))
+    assert accepted(rig.x, folding_request("early"))
+    assert settle_service(mut rig, mut server)? == 1 && server.service && begin(mut rig)
+    assert rig.taken[0].lease.preferences.is_some()
+    finish(mut rig, 0, 0, structure_table())
+    let replies = bodies(rig.x)
+    assert replies.len() == 1 && replies[0].contains("custom-v1")
+    assert accepted(rig.x, nav_req("5", "textDocument/moniker"))
+    assert settle_service(mut rig, mut server)? == 1 && begin(mut rig)
+    assert rig.taken[0].lease.preferences.is_none()
+    finish(mut rig, 0, 0, structure_table())
+    assert sent(rig.x)? == ["5 ok"]
+}

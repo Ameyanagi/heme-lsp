@@ -24,8 +24,21 @@ priv fn version_name(doc: Document, version: i32, at: Position) -> Answer<Vec<Mo
     .Value([Moniker { scheme: "test", identifier: "v$version/${at.line}/${at.character}", unique: .Document }])
 }
 
+priv fn fold_read(doc: Document, support: FoldingSupport) -> Answer<Vec<FoldingRange>> {
+    let .Some(first) = doc.full_line_range(0) else { return .Empty }
+    let short = FoldingRange.from_range(first)
+    short.kind = .Some(.Region)
+    let all = FoldingRange.from_range(doc.full_range())
+    let custom = FoldingRangeKind.Other("test")
+    let name = if support.supports_kind(custom) { "custom" } else { "default" }
+    all.kind = .Some(move custom)
+    all.collapsed_text = .Some("$name-v${doc.version()}")
+    .Value([move short, move all])
+}
+
 priv fn structure_table() -> Reads {
     Reads {
+        folding_range: .Some({ ctx, support => fold_read(ctx.document, support) })
         selection_range: .Some({ ctx, points => expand_read(ctx.document, points) })
         linked_editing_range: .Some({ ctx, _ => linked_read(ctx.document) })
         moniker: .Some({ ctx, at => version_name(ctx.document, ctx.document.version(), at) })
@@ -39,6 +52,7 @@ impl ReadSnapshot<i32> for StructureIndex {
     fn build_snapshot(_s: Self, doc: Document, _w: Workspace) -> Option<i32> { .Some(doc.version()) }
     fn reads() -> SnapshotReads<i32> {
         SnapshotReads {
+            folding_range: .Some({ _v, ctx, support => fold_read(ctx.document, support) })
             selection_range: .Some({ _v, ctx, points => expand_read(ctx.document, points) })
             linked_editing_range: .Some({ _v, ctx, _ => linked_read(ctx.document) })
             moniker: .Some({ version, ctx, at => version_name(ctx.document, version, at) })
@@ -48,6 +62,7 @@ impl ReadSnapshot<i32> for StructureIndex {
 
 priv fn serial_structure() -> Handlers<StructureIndex> {
     Handlers<StructureIndex> { structure: .{
+        folding_range: .Some({ mut _s, ctx, support, mut _c => fold_read(ctx.document, support) })
         selection_range: .Some({ mut _s, ctx, points, mut _c => expand_read(ctx.document, points) })
         linked_editing_range: .Some({ mut _s, ctx, _p, mut _c => linked_read(ctx.document) })
         moniker: .Some({ mut _s, ctx, at, mut _c => version_name(ctx.document, ctx.document.version(), at) })
@@ -66,7 +81,7 @@ test "portable structure reads use the ordered clamped positions in each negotia
             let c = TestClient.with_options(structure_workers(indexed)?, move TestOptions { encoding })?
             let caps = c.capabilities()
             assert caps.selection_range == .Some(true) && caps.linked_editing_range == .Some(true)
-            assert caps.moniker == .Some(true) && caps.folding_range.is_none()
+            assert caps.moniker == .Some(true) && caps.folding_range == .Some(true)
             c.open(uri, "test", STRUCTURE_TEXT)?
             let end = encoding.units("水🔬")
             let inputs = [pos(1, 999), pos(0, 0), pos(1, 0), pos(1, 0)]
@@ -92,6 +107,7 @@ test "portable structure reads use the ordered clamped positions in each negotia
 
 priv fn broken_structure() -> Reads {
     Reads {
+        folding_range: .Some({ _ctx, _ => .Value([FoldingRange.lines(0, 2)]) })
         selection_range: .Some({ _ctx, _ => .Value([]) })
         linked_editing_range: .Some({ ctx, _ =>
             .Value(LinkedEditingRanges { ranges: [ctx.document.full_range(), ctx.document.full_range()] })
@@ -100,10 +116,11 @@ priv fn broken_structure() -> Reads {
     }
 }
 
-test "structure reads reject misaligned selections, overlapping linked ranges and invalid monikers" {
+test "structure reads reject out-of-bounds folds, misaligned selections, overlaps and invalid monikers" {
     let uri = "untitled:invalid"
     let c = TestClient.new(Server.checked_with_reads(move StructureIndex {}, broken_structure)?)?
     c.open(uri, "test", "word")?
+    assert (try c.folding_range(uri)) is .Err(.Rejected { code: -32603, .. })
     assert (try c.selection_range(uri, [pos(0, 1)])) is .Err(.Rejected { code: -32603, .. })
     assert (try c.linked_editing_range(uri, pos(0, 1))) is .Err(.Rejected { code: -32603, .. })
     assert (try c.moniker(uri, pos(0, 1))) is .Err(.Rejected { code: -32603, .. })
@@ -111,16 +128,18 @@ test "structure reads reject misaligned selections, overlapping linked ranges an
 }
 
 test "structure read registration checks each owner and rejects progress with an actionable field" {
-    for kind in [WorkDoneProvider.SelectionRange, .LinkedEditingRange, .Moniker] {
+    for kind in [WorkDoneProvider.FoldingRange, .SelectionRange, .LinkedEditingRange, .Moniker] {
         let serial = serial_structure()
         let name = match kind {
-            .SelectionRange => "selection_range", .LinkedEditingRange => "linked_editing_range", _ => "moniker"
+            .FoldingRange => "folding_range", .SelectionRange => "selection_range", .LinkedEditingRange => "linked_editing_range", _ => "moniker"
         }
         let method = match kind {
+            .FoldingRange => "textDocument/foldingRange",
             .SelectionRange => "textDocument/selectionRange",
             .LinkedEditingRange => "textDocument/linkedEditingRange",
             _ => "textDocument/moniker"
         }
+        if !(kind is .FoldingRange) { serial.structure.folding_range = .None }
         if !(kind is .SelectionRange) { serial.structure.selection_range = .None }
         if !(kind is .LinkedEditingRange) { serial.structure.linked_editing_range = .None }
         if !(kind is .Moniker) { serial.structure.moniker = .None }
@@ -135,7 +154,7 @@ test "structure read registration checks each owner and rejects progress with an
         let .Err(progress) = try h.validate_with_reads(structure_table()) else { assert false; return }
         assert progress.field == "work_done_progress[0]" && progress.message.contains("reads.$name")
     }
-    let dynamic = Handlers<StructureIndex> { dynamic_providers: [.SelectionRange, .LinkedEditingRange, .Moniker] }
+    let dynamic = Handlers<StructureIndex> { dynamic_providers: [.FoldingRange, .SelectionRange, .LinkedEditingRange, .Moniker] }
     dynamic.validate_with_reads(structure_table())?
     dynamic.validate_with_snapshot_reads(ReadSnapshot.reads<StructureIndex>())?
 }
