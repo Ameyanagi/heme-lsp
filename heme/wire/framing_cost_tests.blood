@@ -1,0 +1,89 @@
+namespace heme
+
+priv const WIRE_HEADER: str = "Content-Length: 128"
+priv const WIRE_EXTENSIONS: str = "Content-Type: application/vscode-jsonrpc; title=\"a;b\"; Charset = \"Utf-8\"\r\nX-Frame-No: 42\r\ncontent-length: 000128"
+
+@budget(max_heap_allocs: 0)
+priv fn header_without_copies(header: str) -> u64 fails { FrameError } { content_length(header)? }
+
+test "the decoder can validate a complete ASCII header without copying it" {
+    assert header_without_copies(WIRE_HEADER)? == 128
+    assert header_without_copies(WIRE_EXTENSIONS)? == 128
+}
+
+priv fn header_cost(mut b: std.perf.Bencher, header: str) -> u64 {
+    let total = 0u64
+    while b.step() {
+        total += content_length(header) ?? 0
+    }
+    total
+}
+
+pub fn bench_transport_header(mut b: std.perf.Bencher) -> u64 { header_cost(mut b, WIRE_HEADER) }
+pub fn bench_transport_header_extended(mut b: std.perf.Bencher) -> u64 { header_cost(mut b, WIRE_EXTENSIONS) }
+
+pub fn bench_transport_decode_burst(mut b: std.perf.Bencher) -> u64 {
+    let body = r#"{"jsonrpc":"2.0","id":7,"method":"shutdown"}"#
+    let data = std.bytes.Bytes.new()
+    for _ in 0..10000 { frame_into(body, mut data) }
+    let d = Decoder.new()
+    let total = 0u64
+    while b.step() {
+        d.push(data)
+        let count = 0u64
+        while (d.next() ?? .None) is .Some(payload) {
+            if payload.len() != body.len() { return 0 }
+            count += 1
+        }
+        if count != 10000 || (try d.finish()).is_err() { return 0 }
+        total += count
+    }
+    total
+}
+
+// Time framing at the transport boundary. The sink consumes the byte count
+// and one byte per write. No filesystem or editor scheduling is included.
+priv fn transport_output_cost(mut b: std.perf.Bencher, n: u64, size: u64) -> u64 {
+    let batch: Vec<std.bytes.Bytes> = []
+    let bytes = "x".repeat(size)
+    for _ in 0..n {
+        let entry = std.bytes.Bytes.with_capacity(size)
+        entry.push_str(bytes)
+        batch.push(move entry)
+    }
+    let writer = FrameWriter.new()
+    let total = 0u64
+    let length = frame(bytes).len() * n
+    while b.step() {
+        let sent = 0u64
+        let last = 0u8
+        writer.write(batch) { chunk =>
+            sent += chunk.len()
+            last = chunk[chunk.len() - 1]
+        }
+        if sent != length || last != 'x' { return 0 }
+        total += sent
+    }
+    total
+}
+
+pub fn bench_transport_reply(mut b: std.perf.Bencher) -> u64 { transport_output_cost(mut b, 1, 128) }
+pub fn bench_transport_notifications(mut b: std.perf.Bencher) -> u64 { transport_output_cost(mut b, 16, 256) }
+pub fn bench_transport_large_reply(mut b: std.perf.Bencher) -> u64 { transport_output_cost(mut b, 1, 524288) }
+
+@budget(max_heap_allocs: 0)
+priv fn warmed_frames(mut writer: FrameWriter, batch: [std.bytes.Bytes]) -> u64 {
+    let n = 0u64
+    writer.write(batch) { chunk => n += chunk.len() }
+    n
+}
+
+test "a warmed frame writer needs no allocations even for a large reply" {
+    let writer = FrameWriter.new()
+    let batch: Vec<std.bytes.Bytes> = [frame_payload(2, 'a'), frame_payload(300, 'b'),
+        frame_payload(524288, 'z'), frame_payload(4, 'c')]
+    let sent = 0u64
+    writer.write(batch) { chunk => sent += chunk.len() }
+    assert sent > 524288
+    assert warmed_frames(mut writer, batch) == sent
+}

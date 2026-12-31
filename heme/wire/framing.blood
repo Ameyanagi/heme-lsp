@@ -9,11 +9,11 @@ pub enum FrameError { BadHeader, TooLarge, Truncated, UnsupportedCharset }
 
 // Semicolons inside quoted extension values are data, even when followed
 // by what looks like a second charset parameter.
-priv fn parameter_end(value: str, start: u64) -> u64 fails { FrameError } {
+priv fn parameter_end(value: [u8], start: u64) -> u64 fails { FrameError } {
     let quoted = false
     let escaped = false
     for i in start..value.len() {
-        let c = value.byte(i)
+        let c = value[i]
         if escaped {
             escaped = false
         } else if quoted && c == '\\' {
@@ -26,56 +26,87 @@ priv fn parameter_end(value: str, start: u64) -> u64 fails { FrameError } {
     value.len()
 }
 
-priv fn check_content_type(value: str) fails { FrameError } {
+priv fn header_equals(value: [u8], expected: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(value, 0, value.len(), expected)
+}
+
+priv fn check_content_type(value: [u8]) fails { FrameError } {
     let seen = false
     let end = parameter_end(value, 0)?
-    if value[..end].trim().is_empty() { fail .BadHeader }
+    if std.bytes.trim_ascii(value[..end]).is_empty() { fail .BadHeader }
     while end < value.len() {
         let start = end + 1
         end = parameter_end(value, start)?
-        let part = value[start..end].trim()
-        let eq = part.find("=") ?? part.len()
-        if !std.text.eq_ignore_ascii_case(part[..eq].trim(), "charset") { continue }
-        if seen || eq == part.len() { fail .BadHeader }
+        let eq = std.bytes.find_byte(value, start, end, '=')
+        if !header_equals(std.bytes.trim_ascii(value[start..eq]), "charset") { continue }
+        if seen || eq == end { fail .BadHeader }
         seen = true
-        let encoding = std.text.ascii_lower_str(part[eq + 1..].trim())
-        if encoding != "utf-8" && encoding != "utf8" && encoding != "\"utf-8\"" && encoding != "\"utf8\"" {
+        let encoding = std.bytes.trim_ascii(value[eq + 1..end])
+        if !header_equals(encoding, "utf-8") && !header_equals(encoding, "utf8") &&
+            !header_equals(encoding, "\"utf-8\"") && !header_equals(encoding, "\"utf8\"") {
             fail .UnsupportedCharset
         }
     }
 }
 
-priv fn content_length(header: str) -> u64 fails { FrameError } {
-    if !header.is_ascii() { fail .BadHeader }
-    let size: u64 = 0
-    let content_type: Option<str> = .None
-    for line in header.split("\r\n") {
-        let colon = line.find(":") ?? 0u64
-        if colon == 0 { fail .BadHeader }
-        for i in 0..colon {
-            let b = line.byte(i)
-            if !std.text.is_ascii_alnum(b) && !"!#$$%&'*+-.^_`|~".contains(line[i..i+1]) {
+priv const LENGTH_PREFIX: str = "Content-Length: "
+priv const HEADER_TOKENS: str = "!#$$%&'*+-.^_`|~"
+
+// The usual single-field header is exactly what frame_header writes.
+// Return zero for every other spelling or error so the full parser can
+// handle whitespace, extensions and the precise error classification.
+@inline
+priv fn simple_length(header: [u8]) -> u64 {
+    if header.len() <= LENGTH_PREFIX.len() || header.len() > LENGTH_PREFIX.len() + 9 ||
+        !std.bytes.eq(header[..LENGTH_PREFIX.len()], LENGTH_PREFIX) { return 0 }
+    let n = 0u64
+    for b in header[LENGTH_PREFIX.len()..] {
+        if !std.text.is_ascii_digit(b) { return 0 }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    if n > MAX_DRAIN { 0 } else { n }
+}
+
+// Read the original bytes, including any extensions. Validate the entire
+// header before reporting a charset problem so a malformed frame is never
+// treated as a message with a trustworthy length.
+priv fn content_length(header: [u8]) -> u64 fails { FrameError } {
+    let simple = simple_length(header)
+    if simple != 0 { return simple }
+    if std.bytes.find_non_ascii(header, 0, header.len()) != header.len() { fail .BadHeader }
+    let size = 0u64
+    let content_type: Option<[u8]> = .None
+    let at = 0u64
+    loop {
+        let end = std.bytes.find(header, at, header.len(), "\r\n")
+        let colon = std.bytes.find_byte(header, at, end, ':')
+        if colon == at || colon == end { fail .BadHeader }
+        for i in at..colon {
+            let b = header[i]
+            if !std.text.is_ascii_alnum(b) &&
+                std.bytes.find_byte(HEADER_TOKENS, 0, HEADER_TOKENS.len(), b) == HEADER_TOKENS.len() {
                 fail .BadHeader
             }
         }
-        for i in colon + 1..line.len() {
-            let b = line.byte(i)
+        for i in colon + 1..end {
+            let b = header[i]
             if (b < 32 && b != '\t') || b == 127 { fail .BadHeader }
         }
-        let value = line[colon + 1..].trim()
-        if std.text.eq_ignore_ascii_case(line[..colon], "Content-Length") {
+        let value = std.bytes.trim_ascii(header[colon + 1..end])
+        if std.bytes.eq_ignore_ascii_case(header, at, colon, "Content-Length") {
             if size != 0 || value.is_empty() { fail .BadHeader }
-            for i in 0..value.len() {
-                let b = value.byte(i)
+            for b in value {
                 if !std.text.is_ascii_digit(b) { fail .BadHeader }
                 size = size * 10 + (b - '0').to_u64()
                 if size > MAX_DRAIN { fail .TooLarge }
             }
             if size == 0 { fail .BadHeader }
-        } else if std.text.eq_ignore_ascii_case(line[..colon], "Content-Type") {
+        } else if std.bytes.eq_ignore_ascii_case(header, at, colon, "Content-Type") {
             if content_type.is_some() { fail .BadHeader }
             content_type = .Some(value)
         }
+        if end == header.len() { break }
+        at = end + 2
     }
     if size == 0 { fail .BadHeader }
     if content_type is .Some(value) { check_content_type(value)? }
@@ -127,7 +158,7 @@ priv fn next_frame(mut decoder: Decoder, drain: bool) -> Option<Inbound> fails {
             return .None
         }
         if end - decoder.start > MAX_HEADER { fail .TooLarge }
-        let header = decoder.buffer.to_str_range(decoder.start, end) ?? ""
+        let header = decoder.buffer.view_range(decoder.start, end)
         decoder.remaining = content_length(header)?
         decoder.start = end + 4
         if decoder.remaining > MAX_MESSAGE_BYTES {
@@ -198,18 +229,64 @@ pub fn Decoder.finish(decoder: Decoder) fails { FrameError } {
     if decoder.remaining != 0 || decoder.start != decoder.buffer.len() { fail .Truncated }
 }
 
+// Longest decimal u64 plus the fixed envelope.
+priv const FRAME_OVERHEAD: u64 = 40
+priv const FRAME_BUFFER: u64 = 65536
+
 pub fn frame(payload: [u8]) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(payload.len() + 40)
+    let out = std.bytes.Bytes.with_capacity(payload.len() + FRAME_OVERHEAD)
     frame_into(payload, mut out)
     out
 }
 
 /// Append a framed payload, so several small messages can share one write.
 pub fn frame_into(payload: [u8], mut out: std.bytes.Bytes) {
-    out.push_str("Content-Length: ")
-    out.push_u64(payload.len())
-    out.push_str("\r\n\r\n")
+    frame_header(payload.len(), mut out)
     out.push_bytes(payload)
+}
+
+priv fn frame_header(length: u64, mut out: std.bytes.Bytes) {
+    out.push_str(LENGTH_PREFIX)
+    out.push_u64(length)
+    out.push_str("\r\n\r\n")
+}
+
+/// Reusable output buffer for one connection. Small frames share a write.
+/// Large message bodies go straight to the sink without a second copy.
+pub struct FrameWriter {
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn FrameWriter.new() -> FrameWriter { FrameWriter {} }
+
+/// Frame the entire batch in order. Consume each chunk in full before
+/// returning. A chunk can contain parts of several frames. A sink error
+/// stops the batch immediately and may leave a partial frame on the wire.
+pub fn FrameWriter.write(mut writer: FrameWriter, messages: [std.bytes.Bytes], send: |[u8]| fails E) fails E {
+    defer writer.buffer.clear()
+    for message in messages {
+        let direct = message.len() > FRAME_BUFFER - FRAME_OVERHEAD
+        let room = if direct { FRAME_OVERHEAD } else { FRAME_OVERHEAD + message.len() }
+        if writer.buffer.len() + room > FRAME_BUFFER {
+            send(writer.buffer)?
+            writer.buffer.clear()
+        }
+        writer.buffer.reserve(room)
+        frame_header(message.len(), mut writer.buffer)
+        if direct {
+            send(writer.buffer)?
+            writer.buffer.clear()
+            send(message)?
+        } else {
+            writer.buffer.push_bytes(message)
+        }
+    }
+    if !writer.buffer.is_empty() { send(writer.buffer)? }
+}
+
+priv fn write_stdio(mut writer: FrameWriter, messages: [std.bytes.Bytes])
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    writer.write(messages) { chunk => std.sys.Stdio.write_out_no_sigpipe(chunk)? }?
 }
 
 priv fn read_frame(mut decoder: Decoder) -> Option<Inbound>
@@ -233,15 +310,14 @@ pub fn Server.serve_stdio<S: std.Storable>(mut server: Server<S>) -> u8
     defer close_client(mut server.client)
     defer server.waiting.clear()
     let decoder = Decoder.new()
+    let writer = FrameWriter.new()
     loop {
         if std.sys.Stdio.read_in(mut decoder.buffer)? == 0 {
             decoder.finish()?
             if !server.waiting.is_empty() {
                 let client = take_client(mut server)
                 stop_waiting(mut server, mut client, .None)
-                for reply in flush_client(mut server, move client)? {
-                    std.sys.Stdio.write_out_no_sigpipe(frame(reply))?
-                }
+                write_stdio(mut writer, flush_client(mut server, move client)?)?
             }
             return 1
         }
@@ -250,9 +326,7 @@ pub fn Server.serve_stdio<S: std.Storable>(mut server: Server<S>) -> u8
                 .Body(body) => server.handle(body)?,
                 .Skipped(summary) => skipped_message(mut server, summary)?,
             }
-            for reply in replies {
-                std.sys.Stdio.write_out_no_sigpipe(frame(reply))?
-            }
+            write_stdio(mut writer, replies)?
             if server.exit_code() is .Some(code) { return code }
         }
     }

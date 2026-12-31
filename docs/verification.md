@@ -346,6 +346,8 @@ Run `blood cache prune --dry-run` to preview what Blood would reclaim from previ
 
 ## Benchmarks
 
+Run `blood bench --frozen -k bench_transport_` for [framing costs](../heme/wire/framing_cost_tests.blood). This measures two header shapes, a burst of 10,000 frames and a warmed writer handling one small reply, 16 notifications or a 512 KiB body. The sink counts bytes and reads the final byte of each chunk. The large-body case measures the cost of handing off borrowed data. Use the stdio suite for actual I/O.
+
 The [long-line list benchmarks](../heme/features/list_cost_tests.blood) time validation and serialization for 2,048 inlay hints, inline values or document colors on a single 224 KiB UTF-16-indexed line. Run `blood bench --frozen -k bench_list_` to include both provider orders. The VM checks ordered lookups without heap allocation and compares mixed ranges with independent byte round trips.
 
 Run `blood bench --frozen -k bench_request_` for [complete in-memory editor requests](../heme/features/request_cost_tests.blood). The fixtures start with an initialized server and a prebuilt request. They cover code actions and action resolution with 100 diagnostics, resolution of a completion with 20 edits, and a list of 256 documented completions with primary edits. The resolve requests have no deferred data, so they measure validation and the echoed response. Each case checks for a successful result before timing. These measurements exclude transport and editor latency.

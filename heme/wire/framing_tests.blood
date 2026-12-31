@@ -184,3 +184,133 @@ test "a quoted Content-Type extension cannot inject a charset" {
     assert (try content_length("$header; foo=\"bad")) is .Err(.BadHeader)
     assert (try content_length("$header; foo=\"ok\"; charset=latin1")) is .Err(.UnsupportedCharset)
 }
+
+test "every byte in a frame name, value and decimal length follows the ASCII grammar" {
+    let allowed = "!#$$%&'*+-.0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ^_\x60abcdefghijklmnopqrstuvwxyz|~"
+    for n in 0..256 {
+        let b = n.to_u8()
+        let header = std.bytes.Bytes.new()
+        header.push_str("Content-Length: 2\r\nA")
+        header.push_byte(b)
+        header.push_str(": abc")
+        // A colon in this slot starts the value one byte earlier.
+        let token = b == ':' || std.bytes.find_byte(allowed, 0, allowed.len(), b) < allowed.len()
+        assert (try content_length(header)).is_ok() == token
+        header.clear()
+        header.push_str("Content-Length: 2\r\nX: ")
+        header.push_byte(b)
+        header.push_str("abc")
+        assert (try content_length(header)).is_ok() == (b == 9 || (b >= 32 && b <= 126))
+        header.clear()
+        header.push_str("Content-Length: 1")
+        header.push_byte(b)
+        header.push_str("2")
+        if n >= 48 && n <= 57 {
+            assert content_length(header)? == 102 + (n - 48) * 10
+        } else {
+            assert (try content_length(header)) is .Err(.BadHeader)
+        }
+    }
+}
+
+test "an invalid UTF-8 header stays terminal even if its body looks like a frame" {
+    let d = Decoder.new()
+    d.push("Content-Length: 1\r\nOther: ")
+    d.push(b"\xff")
+    d.push("\r\n\r\nX")
+    d.push(frame("{}"))
+    assert (try d.next()) is .Err(.BadHeader)
+}
+
+priv fn frame_payload(size: u64, fill: u8) -> std.bytes.Bytes {
+    let item = std.bytes.Bytes.with_capacity(size)
+    item.resize(size, fill)
+    item
+}
+
+test "a frame writer coalesces ordered small replies and borrows large bodies" {
+    let writer = FrameWriter.new()
+    let calls = 0u64
+    writer.write([]) { _ => calls += 1 }
+    assert calls == 0
+    let batch: Vec<std.bytes.Bytes> = [frame_payload(2, 'a'), frame_payload(3, 'b'),
+        frame_payload(524288, 'c'), frame_payload(1, 'd')]
+    writer.write(batch) { chunk =>
+        match calls {
+            0 => assert std.bytes.eq(chunk, "Content-Length: 2\r\n\r\naaContent-Length: 3\r\n\r\nbbbContent-Length: 524288\r\n\r\n"),
+            1 => assert std.bytes.eq(chunk, batch[2]),
+            2 => assert std.bytes.eq(chunk, "Content-Length: 1\r\n\r\nd"),
+            _ => assert false,
+        }
+        calls += 1
+    }
+    assert calls == 3
+    assert writer.buffer.is_empty() && writer.buffer.cap() < FRAME_BUFFER
+}
+
+@derive(Copy, Show)
+priv enum FrameSinkError { Stop }
+
+test "a frame writer stops on any sink failure and drops all pending bytes" {
+    let batch: Vec<std.bytes.Bytes> = [frame_payload(40000, 'a'), frame_payload(40000, 'b'),
+        frame_payload(65536, 'c'), frame_payload(1, 'd')]
+    let writer = FrameWriter.new()
+    for fail_at in 1..5 {
+        let calls = 0u64
+        let sent = try writer.write(batch) { _ =>
+            calls += 1
+            if calls == fail_at { fail FrameSinkError.Stop }
+        }
+        assert sent is .Err(.Stop) && calls == fail_at
+        assert writer.buffer.is_empty()
+        writer.write([frame_payload(1, 'e')]) { chunk =>
+            assert std.bytes.eq(chunk, "Content-Length: 1\r\n\r\ne")
+            calls += 1
+        }
+        assert calls == fail_at + 1
+    }
+}
+
+@tag("property")
+test "reusing a frame writer preserves every byte across flush boundaries" (seed: u64, mut t: std.Tape) {
+    let writer = FrameWriter.new()
+    for _ in 0..3 {
+        let expected = std.bytes.Bytes.new()
+        let messages: Vec<std.bytes.Bytes> = []
+        for _ in 0..t.pick(7) {
+            let n = match t.pick(5) {
+                0 => 0,
+                1 => 65494 + t.pick(6),
+                2 => 65535 + t.pick(4),
+                _ => t.pick(8192),
+            }
+            let body = frame_payload(n, t.pick(256).to_u8())
+            expected.push_str("Content-Length: $n\r\n\r\n")
+            expected.push_bytes(body)
+            messages.push(move body)
+        }
+        let received = std.bytes.Bytes.new()
+        writer.write(messages) { chunk =>
+            assert !chunk.is_empty()
+            if chunk.len() > 65536 { assert chunk.len() <= 65538 }
+            received.push_bytes(chunk)
+        }
+        assert std.bytes.eq(received, expected)
+        assert writer.buffer.is_empty() && writer.buffer.cap() <= 131072
+    }
+}
+
+test "canonical frame lengths respect both limits and reject trailing junk" {
+    for value in [1u64, 12, 123, 1234, 99999, 100000, 1234567,
+                  MAX_MESSAGE_BYTES, MAX_MESSAGE_BYTES + 1, MAX_DRAIN] {
+        assert content_length("Content-Length: $value")? == value
+        assert content_length("Content-Length: 0000000000$value")? == value
+        assert content_length("content-length:\t$value\t ")? == value
+    }
+    for value in ["268435457", "999999999", "1000000000", "18446744073709551616"] {
+        assert (try content_length("Content-Length: $value")) is .Err(.TooLarge)
+    }
+    for value in ["", "0", "00", "000000000", "12x", "1 2", "1\n", "1\r", "1\r\n", " 1\x0b"] {
+        assert (try content_length("Content-Length: $value")) is .Err(.BadHeader)
+    }
+}

@@ -13,6 +13,14 @@ To [post events from your own threads](background-work.md#serve-with-your-own-ex
 
 The standard I/O entry points supply `Transport.Stdio()`. Each pair accepts the same arguments and returns the same exit code or error. A host supplying its own transport provides `std.tasks.Tasks` and `heme_concurrent.Transport`. Each connection needs its own server.
 
+## Frame replies in a host loop
+
+When a host owns the read and write loop, feed incoming bytes to `heme.Decoder` and drain `decoder.next()?` after each read. At EOF, `decoder.finish()?` checks for a truncated frame. Pass each complete body to `server.handle(body)?`.
+
+Create one `let writer = heme.FrameWriter.new()` per connection. Pass each returned batch to `writer.write(replies) { chunk => write_all(chunk)? }?`. The callback must consume the whole borrowed slice before returning. One chunk can contain several small frames, or just the body of a large reply. An empty batch makes no calls. Heme flushes the last bytes before `write` returns and keeps only a bounded scratch buffer for reuse.
+
+On a sink error, stop using that stream. Some bytes may already have reached the peer. The [host example](../tests/consumer/frame_writer_tests.blood) shows how the callback propagates the host's own error type. For a single owned frame use `heme.frame(payload)`. To append to a buffer you already own use `heme.frame_into(payload, mut bytes)`.
+
 ## Connect an in-process editor
 
 This test queues a short conversation before starting the server. A peer task reads replies while the server runs. After `exit`, closing the server's write end lets the peer drain the last reply and finish. The editor can keep its write end open the entire time.
