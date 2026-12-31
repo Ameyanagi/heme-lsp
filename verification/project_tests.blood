@@ -110,20 +110,26 @@ priv fn project_start(mut server: heme.Server<Empty>) -> bool fails { heme.Proto
 priv struct ProjectSession {
     server: heme.Server<Empty>
     started: bool
-    drop_clear: bool
+    tracking: bool
+    fault: ProjectFault
 }
 
-priv fn project_session(drop_clear: bool) -> ProjectSession {
+@derive(Copy)
+priv enum ProjectFault { None, LoseClear, LoseRemoval }
+
+priv fn project_session(tracking: bool, fault: ProjectFault = .None) -> ProjectSession {
     let handlers = heme.Handlers<Empty> { project: heme.ProjectHandlers {
         will_save: .Some(project_save), will_save_wait_until: .Some(project_wait)
         did_save: .Some(project_saved), save_include_text: true
-        did_change_configuration: .Some(project_config)
-        did_change_workspace_folders: .Some(project_roots)
+        track_configuration: tracking
+        track_workspace_folders: tracking
+        did_change_configuration: if tracking { .None } else { .Some(project_config) }
+        did_change_workspace_folders: if tracking { .None } else { .Some(project_roots) }
         did_change_watched_files: .Some(project_watch)
     } }
     let server = heme.Server.new(move Empty {}, move handlers)
     let started = project_start(mut server) ?? false
-    ProjectSession { server, started, drop_clear }
+    ProjectSession { server, started, tracking, fault }
 }
 
 priv fn project_observe(w: heme.Workspace) -> Option<ProjectState> {
@@ -142,7 +148,8 @@ priv fn project_observe(w: heme.Workspace) -> Option<ProjectState> {
     .Some(ProjectState { root, configured: config.is_some(), changed })
 }
 
-priv fn project_outputs(event: ProjectEvent, messages: Vec<std.bytes.Bytes>) -> bool fails { std.json.Bad } {
+priv fn project_outputs(tracking: bool, event: ProjectEvent, messages: Vec<std.bytes.Bytes>) -> bool fails { std.json.Bad } {
+    if tracking && event is .Configure | .Clear | .Add | .Rename | .Remove { return messages.is_empty() }
     if event is .BadConfig || event is .BadRoots || event is .Change { return messages.is_empty() }
     if messages.len() != 1 { return false }
     let response = std.json.Cursor.new(messages[0])
@@ -160,12 +167,13 @@ priv fn project_outputs(event: ProjectEvent, messages: Vec<std.bytes.Bytes>) -> 
 }
 
 impl verify.Sut<ProjectState, ProjectEvent> for ProjectSession {
-    fn reset(mut s: Self) { s = project_session(s.drop_clear) }
+    fn reset(mut s: Self) { s = project_session(s.tracking, s.fault) }
 
     fn apply(mut s: Self, event: ProjectEvent) fails { verify.Refused } {
-        if s.drop_clear && event is .Clear { return }
+        if s.fault is .LoseClear && event is .Clear { return }
+        if s.fault is .LoseRemoval && event is .Remove { return }
         let .Ok(messages) = try s.server.handle(project_input(event)) else { fail verify.Refused {} }
-        if !(project_outputs(event, messages) ?? false) { fail verify.Refused {} }
+        if !(project_outputs(s.tracking, event, messages) ?? false) { fail verify.Refused {} }
     }
 
     fn observe(s: Self) -> ProjectState {
@@ -174,24 +182,33 @@ impl verify.Sut<ProjectState, ProjectEvent> for ProjectSession {
     }
 }
 
-priv fn project_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
+priv fn project_coverage(tracking: bool) -> heme_verify.ReplayCoverage needs { std.test.Asserts } {
     let spec = verify.spec<ProjectModel, ProjectState, ProjectEvent>(ProjectModel {})
     let space = spec.explore(.{ name: "project", deadlock: true })
     assert space.is_exhausted()
     assert space.states_len() == 12
     assert space.generated_edges() == 144
-    let session = project_session(false)
+    let session = project_session(tracking)
     let report = heme_verify.replay_graph("project", spec, space, mut session, [
         ("remove configuration", { s, e, t => s.configured && e is .Clear && !t.configured }),
         ("ignore ambiguous folders", { s, e, t => s.root is .B && e is .BadRoots && t.root is .B }),
+        ("rename a root", { s, e, t => s.root is .A && e is .Rename && t.root is .B }),
+        ("remove a root", { s, e, t => s.root is .B && e is .Remove && t.root is .Empty }),
         ("save after change", { s, e, t => s.changed && e is .DidSave && t.changed }),
     ])
-    let mutant = project_session(true)
+    let mutant = project_session(tracking, .LoseClear)
     assert spec.try_conform(space, mut mutant, .{ name: "lost configuration reset" }) is .Violated
+    let stale = project_session(tracking, .LoseRemoval)
+    assert spec.try_conform(space, mut stale, .{ name: "stale workspace root" }) is .Violated
     report
 }
 
 @tag("model")
 test "project configuration, roots and saves conform over all bounded transitions" {
-    let _ = project_coverage()
+    let _ = project_coverage(false)
+}
+
+@tag("model")
+test "project tracking replays the same inputs silently without configuration or root callbacks" {
+    let _ = project_coverage(true)
 }

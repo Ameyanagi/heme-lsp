@@ -78,7 +78,37 @@ Every callback below receives `mut S`, the current `Workspace` and a final `mut 
 
 Use `settings.workspace_folders()` to borrow the current roots. Removals match the exact URI. Additions follow in input order and update the name for a repeated URI. The original `root_uri` remains available. Folder removals and file events leave open documents alone.
 
-The [configuration](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_didChangeConfiguration) and [watched-file](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_didChangeWatchedFiles) notifications have no static server capability. These callbacks receive events sent by the editor. This group does not start a filesystem watcher or issue dynamic registrations. Arrange subscriptions with the editor or embedding host where needed.
+## Keep settings and folders current
+
+If providers only need the latest values, opt in to tracking without adding event callbacks. Both switches default to `false`. Installing either callback already enables its corresponding update. Whichever path you choose, Heme applies only complete, valid events.
+
+```blood
+priv struct State { subscription: Option<i64> = .None }
+
+priv fn ready(mut state: State, _workspace: heme.Workspace, mut client: heme.Client) {
+    if (try client.register_configuration("format", ["example.format"])) is .Ok(id) {
+        state.subscription = .Some(id)
+    }
+}
+
+priv fn handlers() -> heme.Handlers<State> {
+    heme.Handlers<State> {
+        initialized: .Some(ready)
+        project: heme.ProjectHandlers { track_configuration: true, track_workspace_folders: true }
+    }
+}
+```
+
+The two kinds of updates have different negotiation rules.
+
+- **Folders.** With `workspace.workspaceFolders`, Heme requests change notifications during initialization. If you opt into [dynamic registration](dynamic-registration.md) for `.DidChangeWorkspaceFolders`, tracking starts when the editor accepts the registration. Otherwise the initial roots remain available even when the editor cannot send changes.
+- **Settings.** Tracking records the [configuration notifications](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_didChangeConfiguration) the editor sends. The example also asks for notifications once the client is ready. This requires `workspace.didChangeConfiguration.dynamicRegistration`. An editor that sends changes on its own can still update the cache. To request values immediately, use [`client.configuration`](client.md). That operation requires the separate `workspace.configuration` flag.
+
+The registration ID `"format"` names the subscription. The returned integer identifies the pending request. Check its reply in `Handlers.response` before treating the subscription as accepted. A successful registration returns JSON null. Call `client.unregister_configuration("format")` to stop it.
+
+Omit the sections argument for all settings. A single name becomes `section: "example.format"` on the wire. Several names become an array. Names must be distinct, nonblank and free of control characters. To combine requests, pass `Registration.configuration(id, sections)` and other registrations to `client.register_capability`. Keep `reg.unregistration()` or construct `Unregistration.configuration(id)` to remove it later. The typed options are `DidChangeConfigurationRegistrationOptions`.
+
+See the [downstream example](../tests/consumer/client_tests.blood) for the request and the following changes. Use [watched files](watched-files.md) to subscribe to file events separately.
 
 ## Respond to file operations
 

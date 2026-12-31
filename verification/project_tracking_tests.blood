@@ -1,0 +1,104 @@
+namespace conformance
+
+// An editor can offer queries, change notifications and folder events
+// independently. Ask for each at initialization and inspect every message.
+priv fn subscribe_at_start(mut _s: Empty, _w: heme.Workspace, mut client: heme.Client) {
+    let _ = try client.register_configuration("bad", ["", "heme"])
+    let _ = try client.register_configuration("all")
+    let _ = try client.register_configuration("one", ["heme"])
+    let _ = try client.register_configuration("many", ["heme", "水"])
+    let _ = try client.unregister_configuration("one")
+    let _ = try client.configuration(move [heme.ConfigurationItem { section: .Some("heme") }])
+}
+
+priv fn tracking_caps(changes: WatchFlag, roots: WatchFlag, query: bool) -> str {
+    let flag = watch_flag_entry("dynamicRegistration", changes)
+    let folder = watch_flag_entry("workspaceFolders", roots)
+    let extra = if folder.is_empty() { "" } else { ",$folder" }
+    "{\"workspace\":{\"configuration\":$query,\"didChangeConfiguration\":{$flag}$extra}}"
+}
+
+priv fn subscription_requests(frames: Vec<std.bytes.Bytes>, changes: bool, query: bool) needs { std.test.Asserts }
+    fails { std.json.Bad, std.NotFound } {
+    let count = if changes { 4u64 } else { 0u64 }
+    assert frames.len() == count + (if query { 1 } else { 0 })
+    if changes {
+        let ids = ["all", "one", "many"]
+        let options = ["{}", r#"{"section":"heme"}"#, r#"{"section":["heme","水"]}"#]
+        for i in 0..3 {
+            let request = s2c_expect_request(frames[i], i.to_i64() + 1, "client/registerCapability", true)?
+            let group = s2c_at(request, "registrations").get()?
+            assert request.len() == 1 && group.len() == 1
+            let item = s2c_at(group, "0").get()?
+            assert item.len() == 3 && s2c_str(item, "id") == .Some(ids[i].clone())
+            assert s2c_str(item, "method") == .Some("workspace/didChangeConfiguration")
+            assert s2c_at(item, "registerOptions").get()?.encode() == options[i]
+        }
+        let stop = s2c_expect_request(frames[3], 4, "client/unregisterCapability", true)?
+        let group = s2c_at(stop, "unregisterations").get()?
+        assert stop.len() == 1 && group.len() == 1 && s2c_at(group, "0").get()?.len() == 2
+        assert s2c_str(group, "0.id") == .Some("one") && s2c_str(group, "0.method") == .Some("workspace/didChangeConfiguration")
+    }
+    if query {
+        let read = s2c_expect_request(frames[count], count.to_i64() + 1, "workspace/configuration", true)?
+        assert read.encode() == r#"{"items":[{"section":"heme"}]}"#
+    }
+}
+
+priv fn tracking_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, std.json.Bad, std.NotFound } {
+    let matrix = heme_verify.Matrix.new()
+    for goal in ["can query without subscribing", "can subscribe without querying", "track only folders",
+        "track only configuration", "ignore repeated flags"] { matrix.expect(.Reachable, goal) }
+    matrix.expect_each("only supported roots are advertised")
+    matrix.expect_each("exact request sequence with contiguous IDs")
+    matrix.expect_each("delivered changes require independent opt-ins")
+    for changes in WATCH_FLAGS { for roots in WATCH_FLAGS { for query in [false, true] {
+        for config in [false, true] { for folders in [false, true] {
+            let handlers = heme.Handlers<Empty> {
+                initialized: .Some(subscribe_at_start)
+                project: heme.ProjectHandlers { track_workspace_folders: folders, track_configuration: config }
+            }
+            let server = heme.Server.new(move Empty {}, move handlers)
+            let init = server.handle(s2c_init_payload(tracking_caps(changes, roots, query)))?
+            assert init.len() == 1
+            let result = s2c_expect_response(init[0], 1)?
+            let enabled = folders && roots is .Yes
+            let offered = s2c_at(result, "capabilities.workspace.workspaceFolders")
+            if offered is .Some(options) {
+                assert options.len() == 2 && s2c_bool(options, "supported") == .Some(true)
+                assert s2c_bool(options, "changeNotifications") == .Some(true)
+            }
+            assert !s2c_has(result, "capabilities.workspace.didChangeConfiguration")
+            let _ = matrix.always("only supported roots are advertised", offered.is_some() == enabled)
+            let frames = server.handle(s2c_initialized_payload())?
+            subscription_requests(frames, changes is .Yes, query)?
+            let _ = matrix.always("exact request sequence with contiguous IDs", server.pending_client_requests() == frames.len())
+            for i in 0..frames.len() {
+                let answer = if query && i == 0 { "[true]" } else { "null" }
+                assert server.handle(s2c_reply_ok((frames.len() - i).to_i64(), answer))?.is_empty()
+            }
+            assert server.pending_client_requests() == 0
+            assert server.handle(project_input(.Configure))?.is_empty()
+            assert server.handle(project_input(.Add))?.is_empty()
+            let settings = server.workspace().settings
+            let actual = settings.configuration<bool>()?
+            let received = settings.workspace_folders()
+            if received is .Some(list) { assert list.len() == 1 && list[0].uri == "mem:root" && list[0].name == "A" }
+            let _ = matrix.always("delivered changes require independent opt-ins",
+                actual == (if config { .Some(true) } else { .None }) && received.is_some() == enabled)
+            if query && !(changes is .Yes) { matrix.reachable("can query without subscribing") }
+            if !query && changes is .Yes { matrix.reachable("can subscribe without querying") }
+            if !config && enabled { matrix.reachable("track only folders") }
+            if config && !folders { matrix.reachable("track only configuration") }
+            if changes is .Repeated && roots is .Repeated { matrix.reachable("ignore repeated flags") }
+            matrix.case_checked()
+        } }
+    } } }
+    matrix.finish("Configuration subscriptions and workspace tracking", 200)
+}
+
+@tag("model")
+test "workspace tracking, settings queries and configuration subscriptions negotiate independently" {
+    let _ = tracking_matrix()?
+}

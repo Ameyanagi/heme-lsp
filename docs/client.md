@@ -98,6 +98,7 @@ For presentation choices, check `client.support().reads`. Its `hover_markdown` f
 | `show_message_request(level, message, move actions)` | Basic prompts are always available | `selected_action()?` returns the selected `MessageActionItem` or `.None` for dismissal |
 | `show_document(params)` | `window.showDocument.support` | `document_shown()?` returns a boolean |
 | [`register_watched_files(id, move watchers)` and `unregister_watched_files(id)`](watched-files.md) | `watched_files_support()` | `is_null()` |
+| [`register_configuration(id, sections)` and `unregister_configuration(id)`](project.md#keep-settings-and-folders-current) | `supports_registration("workspace/didChangeConfiguration")` | `is_null()` |
 | [`register_provider(id, provider)` and `unregister_provider(id)`](dynamic-registration.md) | `uses_dynamic_registration(provider)` | `is_null()` and the updated `registration_active(id)` |
 | [`register_commands(id, move commands)` and `register_content_schemes(id, move schemes)`](dynamic-registration.md#choose-what-to-register) | `uses_dynamic_registration(.ExecuteCommand)` or `uses_dynamic_registration(.TextDocumentContent)` | `is_null()` |
 | `register_capability(move registrations)` and `unregister_capability(move unregistrations)` | `supports_registration(method)` for each item | `is_null()` |

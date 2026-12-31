@@ -1,0 +1,89 @@
+namespace heme
+
+priv const CFG_CAPS: str = r#"{"workspace":{"didChangeConfiguration":{"dynamicRegistration":true}}}"#
+
+test "configuration subscriptions encode all settings, one section and several sections" {
+    let s = editor_server(CFG_CAPS)?
+    assert !s.client.support().configuration
+    assert s.client.register_configuration("all")? == 1
+    assert s.client.register_configuration("one", ["heme.language"])? == 2
+    let keys: Vec<str> = ["heme", "水.色", "a\"b"]
+    assert s.client.register_configuration("some", keys)? == 3
+    assert s.client.unregister_configuration("one")? == 4
+    let out = drain_client(mut s.client)?
+    assert out.len() == 4 && s.pending_client_requests() == 4
+    let expected = ["{}", r#"{"section":"heme.language"}"#, r#"{"section":["heme","水.色","a\"b"]}"#]
+    let ids = ["all", "one", "some"]
+    for i in 0..3 {
+        let call = std.json.Cursor.new(out[i])
+        assert call.field("method")?.as_str()? == "client/registerCapability"
+        assert call.field("id")?.as_u64()? == i + 1
+        let registration = call.field("params")?.field("registrations")?.index(0)?
+        assert registration.field("method")?.as_str()? == "workspace/didChangeConfiguration"
+        assert registration.field("id")?.as_str()? == ids[i]
+        let options = registration.decode<Registration>()?.options<DidChangeConfigurationRegistrationOptions>()?.get()?
+        assert std.json.encode(options) == expected[i]
+        if i == 2 { assert options.sections == keys }
+        assert registration.field("registerOptions")?.raw()?.to_str()? == expected[i]
+    }
+    let stop = std.json.Cursor.new(out[3])
+    assert stop.field("method")?.as_str()? == "client/unregisterCapability" && stop.field("id")?.as_i64()? == 4
+    let undo = stop.field("params")?.field("unregisterations")?.index(0)?
+    assert undo.field("method")?.as_str()? == "workspace/didChangeConfiguration"
+    assert undo.field("id")?.as_str()? == "one"
+    for n in [4i64, 2, 3, 1] { assert s.handle(client_result(n, "null"))?.is_empty() }
+    assert s.pending_client_requests() == 0 && s.service.replies.len() == 4
+    for reply in s.service.replies { assert reply.is_null() }
+}
+
+test "configuration subscriptions require dynamic notification support and a ready client" {
+    for caps in ["{}", r#"{"workspace":{"configuration":true}}"#,
+        r#"{"workspace":{"didChangeConfiguration":{"dynamicRegistration":false}}}"#,
+        r#"{"workspace":{"didChangeConfiguration":{"dynamicRegistration":"true"}}}"#,
+        r#"{"workspace":{"didChangeConfiguration":{"dynamicRegistration":true},"didChangeConfiguration":{"dynamicRegistration":true}}}"#] {
+        let s = editor_server(caps)?
+        assert (try s.client.register_configuration("c", ["heme"])) is .Err(.Unsupported)
+        assert (try s.client.unregister_configuration("c")) is .Err(.Unsupported)
+        assert s.pending_client_requests() == 0 && s.client.messages.is_empty()
+    }
+    let s = Server.new(move EditorReplies {}, move Handlers<EditorReplies> {})
+    assert (try s.client.register_configuration("c")) is .Err(.NotReady)
+    assert (try s.client.unregister_configuration("c")) is .Err(.NotReady)
+    let _ = s.handle(INIT.replace("{}", CFG_CAPS))?
+    let _ = s.handle(READY)?
+    assert s.client.register_configuration("c")? == 1
+}
+
+test "invalid configuration sections reject the entire batch without consuming a request ID" {
+    let s = editor_server(CLIENT_CAPS)?
+    for id in ["", "  ", "new\nline"] {
+        assert (try s.client.register_configuration(id)) is .Err(.InvalidParams)
+        assert (try s.client.unregister_configuration(id)) is .Err(.InvalidParams)
+    }
+    for section in ["", " ", "line\nbreak", "heme"] {
+        assert (try s.client.register_configuration("c", ["heme", section.clone()])) is .Err(.InvalidParams)
+        let item = Registration.configuration("c", ["heme", section.clone()])
+        assert (try s.client.register_capability(move [move item])) is .Err(.InvalidParams)
+    }
+    for json in [r#"{"section":false}"#, r#"{"section":null}"#, r#"{"section":{}}"#,
+        r#"{"section":[]}"#, r#"{"section":[3]}"#, r#"{"section":"a","sectio\u006e":"b"}"#] {
+        let bad = Registration.new("broken", "workspace/didChangeConfiguration")
+        bad.options = json.clone()
+        let ok = Registration.configuration("other", ["other"])
+        assert (try s.client.register_capability(move [move ok, move bad])) is .Err(.InvalidParams)
+    }
+    assert s.pending_client_requests() == 0 && s.client.messages.is_empty()
+    let reg = Registration.configuration("c", ["heme"])
+    let undo = reg.unregistration()
+    assert undo == Unregistration.configuration("c")
+    let watcher = Registration.watched_files("w", move [FileSystemWatcher.glob("**/*.blood")])
+    assert s.client.register_capability(move [move reg, move watcher])? == 1
+    assert s.client.unregister_capability(move [move undo, Unregistration.watched_files("w")])? == 2
+    let out = drain_client(mut s.client)?
+    assert out.len() == 2
+    let requested = std.json.Cursor.new(out[0]).field("params")?.decode<RegistrationParams>()?
+    assert requested.registrations.len() == 2
+    let changes = requested.registrations[0].options<DidChangeConfigurationRegistrationOptions>()?.get()?
+    assert changes.sections == ["heme"]
+    assert requested.registrations[1].options<DidChangeWatchedFilesRegistrationOptions>()?.get()?.watchers.len() == 1
+}

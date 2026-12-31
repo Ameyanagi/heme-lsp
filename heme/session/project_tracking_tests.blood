@@ -1,0 +1,147 @@
+namespace heme
+
+priv fn tracking_handlers(config: bool, folders: bool) -> Handlers<Index> {
+    Handlers<Index> { project: ProjectHandlers { track_configuration: config, track_workspace_folders: folders } }
+}
+
+test "project tracking can maintain roots and settings independently without a callback" {
+    let change = project_test_note("workspace/didChangeConfiguration", PROJECT_CONFIG)
+    let update = project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS)
+    for enabled in [true, false] { for config in [true, false] { for folders in [true, false] {
+        let h = tracking_handlers(config, folders)
+        h.validate()?
+        let s = Server.new(move Index {}, move h)
+        let request = PROJECT_INIT.replace(r#""workspaceFolders":true"#, if enabled { r#""workspaceFolders":true"# }
+            else { r#""workspaceFolders":false"# })
+        let init = s.handle(request)?
+        assert init.len() == 1
+        let reply = std.json.Cursor.new(init[0])
+        assert reply.field("id")?.as_str()? == "init"
+        let caps = reply.field("result")?.field("capabilities")?
+        let tracking = enabled && folders
+        assert caps.get_field("workspace")?.is_some() == tracking
+        if tracking {
+            let roots = caps.field("workspace")?.field("workspaceFolders")?
+            assert roots.field("supported")?.as_bool()? && roots.field("changeNotifications")?.as_bool()?
+        }
+        assert s.handle(change)?.is_empty() && s.handle(update)?.is_empty()
+        assert s.workspace().settings.configuration<Options>()?.is_none()
+        assert s.workspace().settings.workspace_folders().get()?[0].uri == "file:///a"
+        assert s.handle(READY)?.is_empty()
+        assert s.handle(change)?.is_empty() && s.handle(update)?.is_empty()
+        assert s.workspace().settings.configuration<Options>()?.is_some() == config
+        if config { assert s.workspace().settings.configuration<Options>()?.get()?.mode == "live" }
+        assert s.workspace().settings.workspace_folders().get()?.len() == (if tracking { 2 } else { 1 })
+        assert s.workspace().settings.workspace_folders().get()?[0].uri == (if tracking { "mem:one" } else { "file:///a" })
+        assert s.service.visited.is_empty() && s.pending_client_requests() == 0
+        assert s.handle(project_test_note("workspace/didChangeConfiguration", r#"{"settings":null}"#))?.is_empty()
+        assert s.workspace().settings.configuration<Options>()?.is_none()
+        assert s.workspace().settings.options<Options>()?.get()?.mode == "startup"
+    } } }
+}
+
+test "project tracking preserves the last valid event after malformed or ambiguous input" {
+    let s = Server.new(move Index {}, move tracking_handlers(true, true))
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(project_test_note("workspace/didChangeConfiguration", PROJECT_CONFIG))?
+    let _ = s.handle(project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS))?
+    let wrong = r#"{"settings":null,"sett\u0069ngs":true}"#
+    assert s.handle(project_test_note("workspace/didChangeConfiguration", wrong))?.is_empty()
+    let partial = r#"{"event":{"removed":[{"uri":"mem:one","name":"X"}],
+        "added":[{"uri":"lib:ok","name":"new"},{"uri":"bad uri","name":"bad"}]}}"#
+    assert s.handle(project_test_note("workspace/didChangeWorkspaceFolders", partial))?.is_empty()
+    assert s.workspace().settings.configuration<Options>()?.get()?.mode == "live"
+    let roots = s.workspace().settings.workspace_folders().get()?
+    assert roots.len() == 2 && roots[0].uri == "mem:one" && roots[1].uri == "file:///b"
+}
+
+test "dynamic workspace tracking observes folder changes only while the subscription is active" {
+    let h = tracking_handlers(false, true)
+    h.dynamic_providers = [.DidChangeWorkspaceFolders]
+    let s = Server.checked(move Index {}, move h)?
+    let init = s.handle(PROJECT_INIT)?
+    let support = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?.field("workspace")?.field("workspaceFolders")?
+    assert support.field("supported")?.as_bool()? && !support.field("changeNotifications")?.as_bool()?
+    assert s.handle(READY)?.is_empty()
+    let update = project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS)
+    assert s.client.register_provider("roots", .DidChangeWorkspaceFolders)? == 1
+    let sent = drain_client(mut s.client)?
+    assert sent.len() == 1 && sent[0].to_str()?.contains("workspace/didChangeWorkspaceFolders")
+    assert s.handle(update)?.is_empty() && s.workspace().settings.workspace_folders().get()?[0].uri == "file:///a"
+    assert s.handle(client_result(1, "null"))?.is_empty()
+    assert s.handle(update)?.is_empty() && s.workspace().settings.workspace_folders().get()?[0].uri == "mem:one"
+    assert s.client.unregister_provider("roots")? == 2
+    let _ = drain_client(mut s.client)?
+    let renamed = update.replace("One", "Two")
+    assert s.handle(renamed)?.is_empty() && s.workspace().settings.workspace_folders().get()?[0].name == "Two"
+    assert s.handle(client_result(2, "null"))?.is_empty()
+    assert s.handle(update)?.is_empty() && s.workspace().settings.workspace_folders().get()?[0].name == "Two"
+}
+
+@tag("property")
+test "workspace root order and names match a list model after overlapping removals and additions" (seed: u64, mut t: std.Tape) {
+    let settings = root_list(t.pick(9))
+    let count = settings.workspace_folders().get()?.len()
+    let roots = [folder_of(i, "Package $i") for i in 0..count]
+    for step in 0..6 {
+        let added = [folder_of(t.pick(10), "Step $step item $i") for i in 0..t.pick(12)]
+        let removed = [folder_of(t.pick(10), "ignored") for _ in 0..t.pick(8)]
+        let change = WorkspaceFoldersChangeEvent { added, removed }
+        for old in change.removed {
+            for i in 0..roots.len() {
+                if roots[i].uri == old.uri { let _ = roots.remove(i)?; break }
+            }
+        }
+        for fresh in change.added {
+            let found = false
+            for i in 0..roots.len() {
+                if roots[i].uri == fresh.uri {
+                    roots[i].name = fresh.name.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found { roots.push(fresh.clone()) }
+        }
+        project_update_folders(mut settings, change)?
+        assert std.json.encode(settings.folders) == std.json.encode(roots)
+    }
+}
+
+test "workspace updates keep the first startup root and the last added name on either side of the index limit" {
+    for n in [2u64, 3, 4, 16] {
+        let list = [folder_of(i, "initial") for i in 0..n]
+        list.push(folder_of(0, "ignored"))
+        let settings = Settings { folders: .Some(move list) }
+        let change = WorkspaceFoldersChangeEvent {
+            removed: [folder_of(1, "old")]
+            added: [folder_of(1, "early"), folder_of(n, "new"), folder_of(1, "late"), folder_of(n, "last")]
+        }
+        project_update_folders(mut settings, change)?
+        let roots = settings.workspace_folders().get()?
+        assert roots.len() == n + 1 && roots[0].name == "initial"
+        assert roots[n - 1].uri == change.added[0].uri && roots[n - 1].name == "late"
+        assert roots[n].uri == change.added[1].uri && roots[n].name == "last"
+    }
+}
+
+priv fn record_tracked(mut s: Index, w: Workspace, info: NotificationInfo, mut _trace: Trace) {
+    if info.method == "workspace/didChangeConfiguration" {
+        if (w.settings.configuration<Options>() ?? .None) is .Some(value) { s.visited.push(value.mode.clone()) }
+        else { s.visited.push("unset") }
+    } else if info.method == "workspace/didChangeWorkspaceFolders" && w.settings.folders is .Some(roots) {
+        s.visited.push(roots[0].name.clone())
+    }
+}
+
+test "notification observers see both sides of tracking updates without a callback" {
+    let h = tracking_handlers(true, true)
+    h.observer = Observer<Index> { before_notification: .Some(record_tracked), after_notification: .Some(record_tracked) }
+    let s = Server.new(move Index {}, move h)
+    let _ = s.handle(PROJECT_INIT)?
+    let _ = s.handle(READY)?
+    assert s.handle(project_test_note("workspace/didChangeConfiguration", PROJECT_CONFIG))?.is_empty()
+    assert s.handle(project_test_note("workspace/didChangeWorkspaceFolders", PROJECT_FOLDERS))?.is_empty()
+    assert s.service.visited == ["unset", "live", "A", "One"]
+}

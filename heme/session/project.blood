@@ -202,16 +202,18 @@ priv fn project_notification<S: std.Storable>(mut server: Server<S>, note: jsonr
             if workspace.context(uri) is .Some(ctx) { run(mut server.service, ctx, text, mut client) }
         },
         "workspace/didChangeConfiguration" => {
-            let .Some(run) = handlers.did_change_configuration else { return }
+            if !tracks_configuration(handlers) { return }
             let value = required_member(params, "settings")?.decode<JsonValue>()?
             server.settings.configuration = move value.raw
+            let .Some(run) = handlers.did_change_configuration else { return }
             let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
             run(mut server.service, workspace, mut client)
         },
         "workspace/didChangeWorkspaceFolders" => {
-            let .Some(run) = handlers.did_change_workspace_folders else { return }
+            if !tracks_workspace_folders(handlers) { return }
             let event = required_member(params, "event")?.decode<WorkspaceFoldersChangeEvent>()?
             project_update_folders(mut server.settings, event)?
+            let .Some(run) = handlers.did_change_workspace_folders else { return }
             let workspace = workspace_view(server.documents, server.settings, server.encoding, runtime)
             run(mut server.service, workspace, event, mut client)
         },
@@ -247,6 +249,18 @@ priv fn project_notification<S: std.Storable>(mut server: Server<S>, note: jsonr
     }
 }
 
+// Most workspaces have just one or two roots. For a short list a scan
+// avoids building an index and moving all its entries back into a vector.
+priv fn keep_folder(mut roots: Vec<WorkspaceFolder>, move folder: WorkspaceFolder, update: bool) {
+    for i in 0..roots.len() {
+        if roots[i].uri == folder.uri {
+            if update { roots[i].name = move folder.name }
+            return
+        }
+    }
+    roots.push(move folder)
+}
+
 // Apply removals by URI, then additions in input order. Repeated additions
 // update the folder name without introducing duplicate roots.
 priv fn project_update_folders(mut settings: Settings, event: WorkspaceFoldersChangeEvent) fails { std.json.Bad } {
@@ -256,22 +270,31 @@ priv fn project_update_folders(mut settings: Settings, event: WorkspaceFoldersCh
         let _ = removed.insert(folder.uri.clone())
     }
     for folder in event.added { project_check_uri(folder.uri)? }
-    let next: Vec<WorkspaceFolder> = []
-    let index = Map.new<str, u64>()
-    if settings.folders is .Some(folders) {
-        for folder in folders {
-            if removed.contains(folder.uri) || index.contains(folder.uri) { continue }
-            index.insert(folder.uri.clone(), next.len())
-            next.push(folder.clone())
+    // Validation is complete. Move the retained strings through the ordered
+    // map so a single change doesn't copy every URI and name in the workspace.
+    let current = std.mem.replace(mut settings.folders, .None) ?? []
+    let capacity = current.len() + event.added.len()
+    if capacity <= 8 {
+        let roots = Vec.with_capacity<WorkspaceFolder>(capacity)
+        for folder in move current {
+            if !removed.contains(folder.uri) { keep_folder(mut roots, move folder, false) }
         }
+        for folder in event.added { keep_folder(mut roots, folder.clone(), true) }
+        settings.folders = .Some(move roots)
+        return
+    }
+    let index = Map.with_capacity<str, str>(capacity)
+    for folder in move current {
+        if removed.contains(folder.uri) || index.contains(folder.uri) { continue }
+        index.insert(move folder.uri, move folder.name)
     }
     for folder in event.added {
-        if index.lookup(folder.uri) is .Some(i) {
-            next[i].name = folder.name.clone()
-        } else {
-            index.insert(folder.uri.clone(), next.len())
-            next.push(folder.clone())
-        }
+        index.insert(folder.uri.clone(), folder.name.clone())
+    }
+    let next = Vec.with_capacity<WorkspaceFolder>(index.len())
+    for item in move Map.into_entries(move index) {
+        let (uri, name) = move item
+        next.push(WorkspaceFolder { uri, name })
     }
     settings.folders = .Some(move next)
 }

@@ -124,6 +124,13 @@ including malformed and duplicate siblings. Every case compares the
 complete wire payload or refusal against an independent specification
 oracle and checks agreement across all capability getters.
 
+The [workspace tracking matrix](../verification/project_tracking_tests.blood)
+checks 200 combinations of configuration queries, change subscriptions,
+folder support and the two tracking options. It checks the registration
+payloads, request IDs and resulting settings. The [project model](../verification/project_tests.blood)
+replays the same 144 transitions with callbacks and again with tracking
+alone. Negative controls drop a configuration reset or a root removal.
+
 The **Completion promises** matrix checks all 15 nonempty subsets of
 detail, documentation, imports and commands against the 16 subsets an
 editor can resolve. Its 240 cases check what appears on all three offered

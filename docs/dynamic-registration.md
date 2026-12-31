@@ -112,6 +112,7 @@ checks in your application.
 | Commands discovered at runtime | Pick `.ExecuteCommand` and call `register_commands(id, move commands)`. |
 | Virtual document schemes discovered at runtime | Pick `.TextDocumentContent` and call `register_content_schemes(id, move schemes)`. |
 | Files to watch | Use [`register_watched_files`](watched-files.md) and handle the editor's notifications. |
+| Changes to editor settings | Use [`register_configuration`](project.md#keep-settings-and-folders-current) with one or more section names, or omit the names for all settings. |
 
 For commands and content, `register_provider` uses the declared names.
 The specialized helpers supply a different set per registration. Names
