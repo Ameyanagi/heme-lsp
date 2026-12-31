@@ -156,24 +156,23 @@ priv fn semantic_selection(doc: Document, span: Range) -> Option<Range> {
     .Some(Range { start, end })
 }
 
-priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHandlers<S>, vocabulary: SemanticVocabulary,
-    workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
-    let .Some(query) = semantic_query(handlers, req.method) else { return false }
-    let raw: view str = raw_params(req.params)
-    let params = std.json.Cursor.new(raw)
-    if query is .Resolve(run) {
-        let hint = params.decode<InlayHint>()?
-        if !semantic_valid_hint(workspace, hint) {
-            reject(req.id, INVALID_PARAMS, "Invalid inlay hint", mut out)
-        } else {
-            let answer = run(mut service, workspace, hint, mut client)
-            semantic_resolved(req.id, workspace, hint, answer, mut out)
-        }
-        return true
-    }
-    let want_previous = query is .Delta(_)
-    let want_range = query is .Range | .Inline | .Hints
-    let want_context = query is .Inline(_)
+@derive(Copy)
+priv enum SemanticParams { Document, Delta, Range, InlineValue }
+
+priv struct SemanticInput {
+    document: view Document
+    previous: str
+    selection: Option<Range>
+    stopped: Option<InlineValueContext>
+}
+
+// Decode each consumed field exactly once, including before an unopened
+// document returns null. Only a live document can normalize the endpoints.
+priv fn semantic_input(targets: TargetDocs, shape: SemanticParams, params: std.json.Cursor,
+    id: jsonrpc.Id, mut out: std.bytes.Bytes) -> Option<SemanticInput> from { targets } fails { std.json.Bad } {
+    let want_previous = shape is .Delta
+    let want_range = shape is .Range | .InlineValue
+    let want_context = shape is .InlineValue
     let fields = params
     let uri_opt: Option<str> = .None
     let previous_opt: Option<str> = .None
@@ -182,7 +181,8 @@ priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHand
     while fields.next_field()? is .Some(member) {
         if member.key_eq("textDocument") {
             if uri_opt.is_some() { fail repeated_field(fields.offset()) }
-            uri_opt = .Some(required_member(member.value, "uri")?.as_str()?)
+            uri_opt = document_uri(member.value, id, mut out)?
+            if uri_opt.is_none() { return .None }
         } else if want_previous && member.key_eq("previousResultId") {
             if previous_opt.is_some() { fail repeated_field(fields.offset()) }
             previous_opt = .Some(member.value.as_str()?)
@@ -210,38 +210,70 @@ priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHand
         fail missing_field(params.offset(), "context")
     }
     if (selection is .Some(r) && !r.valid()) || (stopped is .Some(c) && !c.stopped_location.valid()) {
-        reject(req.id, INVALID_PARAMS, "Invalid range", mut out)
-        return true
+        reject(id, INVALID_PARAMS, "Invalid range", mut out)
+        return .None
     }
-    let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
+    let .Some(doc) = query_target_in(targets, uri, id, mut out) else { return .None }
+    if selection is .Some(requested) {
+        let .Some(span) = semantic_selection(doc, requested) else {
+            reject(id, INVALID_PARAMS, "Invalid document range", mut out)
+            return .None
+        }
+        selection = .Some(span)
+    }
+    if stopped is .Some(context) {
+        let .Some(location) = semantic_selection(doc, context.stopped_location) else {
+            reject(id, INVALID_PARAMS, "Invalid stopped location", mut out)
+            return .None
+        }
+        stopped = .Some(InlineValueContext { frame_id: context.frame_id, stopped_location: location })
+    }
+    .Some(SemanticInput { document: doc, previous: move previous, selection, stopped })
+}
+
+priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHandlers<S>, vocabulary: SemanticVocabulary,
+    workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
+    let .Some(query) = semantic_query(handlers, req.method) else { return false }
+    let raw: view str = raw_params(req.params)
+    let params = std.json.Cursor.new(raw)
+    let shape: SemanticParams = match query {
+        .Full(_) => .Document,
+        .Delta(_) => .Delta,
+        .Range(_) | .Hints(_) => .Range,
+        .Inline(_) => .InlineValue,
+        .Resolve(run) => {
+            let hint = params.decode<InlayHint>()?
+            if !semantic_valid_hint(workspace, hint) {
+                reject(req.id, INVALID_PARAMS, "Invalid inlay hint", mut out)
+            } else {
+                let answer = run(mut service, workspace, hint, mut client)
+                semantic_resolved(req.id, workspace, hint, answer, mut out)
+            }
+            return true
+        },
+    }
+    let targets = TargetDocs.Workspace(workspace.documents)
+    let .Some(input) = semantic_input(targets, shape, params, req.id, mut out)? else { return true }
+    let SemanticInput { document: doc, previous, selection, stopped } = move input
     let ctx = Context { document: doc, workspace }
     if query is .Full(run) {
         let answer = run(mut service, ctx, mut client)
         // Release the callback borrow before streaming through the same client.
         let result = std.mem.replace(mut answer, .Empty)
-        semantic_encode_tokens(req.id, ctx, vocabulary, mut result, handlers.partial_batch_size,
+        semantic_encode_tokens(req.id, doc, vocabulary, mut result, handlers.partial_batch_size,
             mut out, mut client)
     } else if query is .Delta(run) {
         let answer = run(mut service, ctx, previous, mut client)
         let result = std.mem.replace(mut answer, .Empty)
         semantic_encode_delta(req.id, ctx, vocabulary, previous, mut result, handlers.partial_batch_size,
             mut out, mut client)
-    } else if selection is .Some(requested) {
-        let .Some(span) = semantic_selection(doc, requested) else {
-            reject(req.id, INVALID_PARAMS, "Invalid document range", mut out)
-            return true
-        }
+    } else if selection is .Some(span) {
         if query is .Range(run) {
             let answer = run(mut service, ctx, span, mut client)
             let result = std.mem.replace(mut answer, .Empty)
-            semantic_encode_tokens(req.id, ctx, vocabulary, mut result, handlers.partial_batch_size,
+            semantic_encode_tokens(req.id, doc, vocabulary, mut result, handlers.partial_batch_size,
                 mut out, mut client)
-        } else if query is .Inline(run) && stopped is .Some(context) {
-            let .Some(location) = semantic_selection(doc, context.stopped_location) else {
-                reject(req.id, INVALID_PARAMS, "Invalid stopped location", mut out)
-                return true
-            }
-            let stop = InlineValueContext { frame_id: context.frame_id, stopped_location: location }
+        } else if query is .Inline(run) && stopped is .Some(stop) {
             begin_items(mut client, doc, .InlineValues(span))
             let answer = run(mut service, ctx, span, stop, mut client)
             let values = std.mem.replace(mut answer, .Empty)
@@ -252,7 +284,7 @@ priv fn semantic_request<S: std.Storable>(mut service: S, handlers: SemanticHand
             let answer = run(mut service, ctx, span, mut client)
             let hints = std.mem.replace(mut answer, .Empty)
             if finish_items(req.id, mut hints, ctx, mut out, mut client) { return true }
-            semantic_encode_hints(req.id, ctx, span, hints, mut out)
+            semantic_encode_hints(req.id, doc, targets, span, hints, mut out)
         }
     }
     true
