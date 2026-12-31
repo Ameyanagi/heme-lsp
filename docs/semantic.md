@@ -268,13 +268,26 @@ nonempty labels, locations in open documents and that a command's
 identifier is not blank.
 
 Check `ctx.workspace.settings.inlay_hint_resolve_support()` before deferring
-a tooltip, text edits or label part properties. Attach an application key
-with `hint.set_data(key)`. Read it with `hint.data<T>()`. A missing field
+a tooltip, text edits or label part properties. For a key tied to the current
+document, call `hint.set_snapshot_data(ctx.document, key)`. It returns
+`false` for a detached document, invalid position or unknown line.
+The list encoder checks exact character boundaries in document order.
+
+In the resolver, `hint.resolve_snapshot<Key>(workspace.documents)` returns
+the borrowed source and key together. It checks the open revision, position,
+kind, label form, individual label values and any existing text edits.
+It returns `.None` on a mismatch or if the document changed, closed or
+reopened. See the [glossary example](provider-design.md#resolve-items-on-the-original-document).
+Validate the key against your service and call `ready.fits(key.document)`
+after adding edits.
+
+For a key with its own lifetime, attach it with `hint.set_data(key)`.
+Read it with `hint.data<T>()`. A missing field
 returns `.None`. To distinguish an explicit `null`, use an optional type
 such as `hint.data<Option<str>>()`, which returns `.Some(.None)` for `null`.
 
 The editor can modify the key. A resolve request has no document identifier,
-so look up the key in the service's own state. Keep a `doc.snapshot_id()` there and use
+so if you use `set_data`, keep a `doc.snapshot_id()` in your service and use
 `workspace.documents.lookup(key)` to reject closed, changed or reopened
 sources. Use `hint.fits(doc)` to check the exact source position and edit
 boundaries before and after enrichment. Without that source, Heme can

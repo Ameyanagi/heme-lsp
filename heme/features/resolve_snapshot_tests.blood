@@ -1,0 +1,261 @@
+namespace heme
+
+priv fn snapshot_hint() -> InlayHint {
+    InlayHint {
+        position: pos(0, 2), kind: .Some(.Type)
+        label: .Parts([InlayHintLabelPart { value: ": " }, InlayHintLabelPart { value: "Result" }])
+    }
+}
+
+priv fn snapshot_symbol(uri: str) -> WorkspaceSymbol from {} {
+    let symbol = WorkspaceSymbol.deferred("Result", .Struct, uri.clone())
+    symbol.container = .Some("std")
+    symbol.tags = [.Deprecated]
+    symbol
+}
+
+test "hint and symbol snapshot keys round trip typed data while presentation fields change" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:🖊/\"水"
+    c.open(uri, "test", "🔬abc")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let hint = snapshot_hint()
+    let symbol = snapshot_symbol(uri)
+    assert hint.set_snapshot_data(doc, sample_symbol_key())
+    let absent: Option<str> = .None
+    assert symbol.set_snapshot_data(doc, absent)
+    let fresh = std.json.decode<InlayHint>(std.json.encode(hint))?
+    fresh.padding_right = .Some(true)
+    fresh.tooltip = .Some(.Text("resolved"))
+    fresh.label = .Parts([
+        InlayHintLabelPart { value: ": " }, InlayHintLabelPart { value: "Result", tooltip: .Some(.Text("type")) }
+    ])
+    let .Some(found) = fresh.resolve_snapshot<SymbolKey>(docs) else { assert false; return }
+    assert found.document.uri() == uri && found.document.text() == "🔬abc" && found.value == sample_symbol_key()
+    let adapted = std.json.decode<WorkspaceSymbol>(std.json.encode(symbol))?
+    adapted.kind = .Class
+    adapted.tags.clear()
+    adapted.location.range = .Some(doc.full_range())
+    let .Some(other) = adapted.resolve_snapshot<Option<str>>(docs) else { assert false; return }
+    assert other.document.uri() == uri && other.value.is_none()
+    assert hint.resolve_snapshot<str>(docs).is_none() && symbol.resolve_snapshot<str>(docs).is_none()
+}
+
+test "hint snapshot keys bind the position, label form, individual values and kind" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:hint"
+    c.open(uri, "test", "abcdef")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let hint = snapshot_hint()
+    assert hint.set_snapshot_data(doc, "abc")
+    for i in 0..6 {
+        let altered = hint.clone()
+        match i {
+            0 => { altered.position = pos(0, 1) },
+            1 => { altered.kind = .None },
+            2 => { altered.kind = .Some(.Parameter) },
+            3 => { altered.label = .Text(": Result") },
+            4 => { altered.label = .Parts([InlayHintLabelPart { value: ":" }, InlayHintLabelPart { value: " Result" }]) },
+            _ => { altered.label = .Parts([InlayHintLabelPart { value: ": " }, InlayHintLabelPart { value: "Other" }]) },
+        }
+        assert altered.resolve_snapshot<str>(docs).is_none()
+    }
+    let simple = InlayHint { position: pos(0, 1), label: .Text("item") }
+    assert simple.set_snapshot_data(doc, 40u64)
+    assert simple.resolve_snapshot<u64>(docs).get()?.value == 40
+    simple.label = .Text("other")
+    assert simple.resolve_snapshot<u64>(docs).is_none()
+}
+
+test "workspace symbol snapshot keys bind the name, container, kind family and source" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:symbol"
+    c.open(uri, "test", "🔬abc")?
+    c.open("untitled:b", "test", "🔬abc")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let symbol = snapshot_symbol(uri)
+    assert symbol.set_snapshot_data(doc, SYMBOL_ID)
+    let other = docs.get("untitled:b").get()?
+    assert !symbol.set_snapshot_data(other, 0u64)
+    assert symbol.resolve_snapshot<u64>(docs).get()?.value == SYMBOL_ID
+    for i in 0..5 {
+        let altered = symbol.clone()
+        match i {
+            0 => { altered.location.uri = "untitled:b" },
+            1 => { altered.name = "result" },
+            2 => { altered.container = .None },
+            3 => { altered.kind = .Function },
+            _ => { altered.location.range = .Some(replacement(1, 2, "").range) },
+        }
+        assert altered.resolve_snapshot<u64>(docs).is_none()
+    }
+}
+
+test "snapshot data for hints and symbols reject malformed envelopes, stale documents and reopened versions" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:reused"
+    c.open(uri, "test", "abcdef")?
+    let hint = snapshot_hint()
+    let symbol = snapshot_symbol(uri)
+    let doc = c.workspace().documents.get(uri).get()?
+    assert hint.set_snapshot_data(doc, "old") && symbol.set_snapshot_data(doc, "old")
+    let raw = std.json.encode(hint)
+    let bad = std.json.decode<InlayHint>(raw.replace("old", "new"))?
+    assert bad.resolve_snapshot<str>(c.workspace().documents).is_none()
+    let other = symbol.clone()
+    other.data_json = other.data_json.replace("old", "new")
+    assert other.resolve_snapshot<str>(c.workspace().documents).is_none()
+    for value in ["", "null", "[]", "{}", "{"] {
+        let broken = hint.clone()
+        broken.data = .Set(JsonValue { raw: value.clone() })
+        assert broken.resolve_snapshot<str>(c.workspace().documents).is_none()
+        other.data_json = value.clone()
+        assert other.resolve_snapshot<str>(c.workspace().documents).is_none()
+    }
+    c.close(uri)?
+    assert hint.resolve_snapshot<str>(c.workspace().documents).is_none()
+    assert symbol.resolve_snapshot<str>(c.workspace().documents).is_none()
+    c.open(uri, "test", "abcdef")?
+    let reopened = c.workspace().documents.get(uri).get()?
+    assert hint.resolve_snapshot<str>(c.workspace().documents).is_none()
+    assert symbol.resolve_snapshot<str>(c.workspace().documents).is_none()
+    assert hint.set_snapshot_data(reopened, "next") && symbol.set_snapshot_data(reopened, "next")
+    c.replace(uri, "abcdef")?
+    assert hint.resolve_snapshot<str>(c.workspace().documents).is_none()
+    assert symbol.resolve_snapshot<str>(c.workspace().documents).is_none()
+}
+
+test "snapshot setters leave existing hint and workspace symbol data in place on detached or bad inputs" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:hint"
+    c.open(uri, "test", "🔬abc")?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let detached = Document.new(uri.clone(), "test", 1, "🔬abc", .Utf16)
+    let hint = snapshot_hint()
+    assert hint.resolve_snapshot<u64>(docs).is_none()
+    hint.data = .Clear
+    let symbol = snapshot_symbol(uri)
+    symbol.set_data(2u64)
+    assert !hint.set_snapshot_data(detached, 3u64) && hint.data is .Clear
+    assert !symbol.set_snapshot_data(detached, 4u64) && symbol.data<u64>()? == .Some(2)
+    hint.position = pos(1, 0)
+    assert !hint.set_snapshot_data(doc, 5u64) && hint.data is .Clear
+    hint.position = pos(0, 1)
+    assert hint.set_snapshot_data(doc, 6u64)
+    assert hint.resolve_snapshot<u64>(docs).is_none()
+    hint.position = pos(0, 2)
+    assert hint.set_snapshot_data(doc, 7u64)
+    hint.text_edits = .Some([replacement(0, 1, "x")])
+    assert hint.resolve_snapshot<u64>(docs).is_none()
+}
+
+priv fn snapshot_resolvers() -> Server<Index> {
+    let h = Handlers<Index> {}
+    h.semantic.inlay_hint = .Some({ mut _s, ctx, _span, mut _c =>
+        let hint = snapshot_hint()
+        if !hint.set_snapshot_data(ctx.document, SYMBOL_ID) { return .Empty }
+        .Value([move hint])
+    })
+    h.semantic.inlay_hint_resolve = .Some({ mut _s, workspace, hint, mut _c =>
+        let .Some(key) = hint.resolve_snapshot<u64>(workspace.documents) else {
+            return .Error { code: CONTENT_MODIFIED, message: "Hint is stale" }
+        }
+        if key.value != SYMBOL_ID { return .Empty }
+        let ready = hint.clone()
+        ready.tooltip = .Some(.Text(key.document.text().to_owned()))
+        .Value(move ready)
+    })
+    h.project.workspace_symbols = .Some({ mut _s, workspace, _params, mut _c =>
+        let .Some(doc) = workspace.documents.get("untitled:keys") else { return .Empty }
+        let symbol = snapshot_symbol("untitled:keys")
+        if !symbol.set_snapshot_data(doc, SYMBOL_ID) { return .Empty }
+        .Value([move symbol])
+    })
+    h.project.resolve_workspace_symbol = .Some({ mut _s, workspace, symbol, mut _c =>
+        let .Some(key) = symbol.resolve_snapshot<u64>(workspace.documents) else {
+            return .Error { code: CONTENT_MODIFIED, message: "Symbol is stale" }
+        }
+        if key.value != SYMBOL_ID { return .Empty }
+        .Value(key.document.full_range())
+    })
+    Server.new(move Index {}, move h)
+}
+
+test "typed snapshot resolvers recover current hints and symbols and reject stale editor requests" {
+    let uri = "untitled:keys"
+    let c = TestClient.with_options(move snapshot_resolvers(), move TestOptions { profile: .Modern })?
+    c.open(uri, "test", "xy")?
+    let range = replacement(0, 2, "").range
+    let hints = c.inlay_hint(uri, range)?.get()?
+    let symbols = c.workspace_symbols("Result")?.get()?
+    assert hints.len() == 1 && symbols.len() == 1 && symbols[0].location.range.is_none()
+    let ready = c.inlay_hint_resolve(hints[0])?
+    assert ready.tooltip is .Some(.Text(text)) && text == "xy"
+    let found = c.resolve_workspace_symbol(symbols[0])?
+    assert found.location.range == .Some(range)
+    assert ready.resolve_snapshot<u64>(c.workspace().documents).get()?.value == SYMBOL_ID
+    assert found.resolve_snapshot<u64>(c.workspace().documents).get()?.value == SYMBOL_ID
+    c.replace(uri, "")?
+    assert (try c.inlay_hint_resolve(hints[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    assert (try c.resolve_workspace_symbol(symbols[0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    assert (try c.resolve_workspace_symbol(found)) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    c.shutdown()?
+}
+
+test "workspace snapshot resolvers also supply eager legacy symbol locations without leaking data" {
+    let c = TestClient.with_options(move snapshot_resolvers(), move TestOptions { profile: .Minimal })?
+    c.open("untitled:keys", "test", "xy")?
+    let symbols = c.workspace_symbols("Result")?.get()?
+    assert symbols.len() == 1 && symbols[0].location.range == .Some(replacement(0, 2, "").range)
+    assert symbols[0].kind is .Class && symbols[0].data_json.is_empty()
+    c.shutdown()?
+}
+
+@tag("native")
+test "snapshot keys for hints and symbols borrow large sources and avoid repeating long symbol URIs" {
+    let c = TestClient.new(index_server())?
+    let uri = "untitled:${"abc".repeat(2048)}"
+    c.open(uri, "test", "x".repeat(262144))?
+    let docs = c.workspace().documents
+    let doc = docs.get(uri).get()?
+    let hint = snapshot_hint()
+    let symbol = snapshot_symbol(uri)
+    let before = std.perf.heap_bytes()
+    assert hint.set_snapshot_data(doc, SYMBOL_ID) && symbol.set_snapshot_data(doc, SYMBOL_ID)
+    let .Some(a) = hint.resolve_snapshot<u64>(docs) else { assert false; return }
+    let .Some(b) = symbol.resolve_snapshot<u64>(docs) else { assert false; return }
+    let used = std.perf.heap_bytes() - before
+    assert symbol.data_json.len() < 128 && used < 131072
+    assert a.document.text().len() == 262144 && b.document.text().len() == 262144
+    assert a.value == SYMBOL_ID && b.value == SYMBOL_ID
+}
+
+test "snapshot resolvers keep the source URI in exactly one place and distinguish data domains" {
+    let c = TestClient.new(index_server())?
+    c.open("untitled:K", "test", "abc")?
+    let docs = c.workspace().documents
+    let doc = docs.get("untitled:K").get()?
+    let hint = snapshot_hint()
+    let symbol = snapshot_symbol("untitled:K")
+    let link = DocumentLink { range: doc.full_range() }
+    assert link.set_snapshot_data(doc, "key") && symbol.set_snapshot_data(doc, "key")
+    hint.data = .Set(JsonValue { raw: link.data_json.clone() })
+    assert hint.resolve_snapshot<str>(docs).is_none()
+    let stamp = symbol.data<SourceStamp>()?.get()?
+    stamp.uri = "untitled:K"
+    symbol.set_data(stamp)
+    assert symbol.resolve_snapshot<str>(docs).is_none()
+    hint.data = .Set(JsonValue.new(stamp))
+    assert hint.resolve_snapshot<str>(docs).is_none()
+    let hierarchy = doc.hierarchy_item("Result", .Struct, doc.full_range(), doc.full_range())
+    assert hierarchy.set_snapshot_data(doc, "key")
+    symbol.data_json = hierarchy.data_json.clone()
+    assert symbol.resolve_snapshot<str>(docs).is_none()
+    assert symbol.set_snapshot_data(doc, "key")
+    hierarchy.data_json = symbol.data_json.clone()
+    assert hierarchy.snapshot_data<str>(docs).is_none()
+}

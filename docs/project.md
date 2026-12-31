@@ -69,6 +69,16 @@ label composed of borrowed strings before allocating the final name.
 - Heme advertises `workspaceSymbolProvider.resolveProvider` only when both callbacks exist and `workspace.symbol.resolveSupport.properties` includes `location.range`. For other clients it resolves deferred entries during search and omits private data. A missing range without a resolver is a provider error.
 - Optional progress tokens use `ProgressToken.Integer` or `ProgressToken.String`. Return one complete list. Heme can [send it in batches](symbols.md#partial-results) when the request includes a partial result token.
 
+If the symbol comes from an open document, call `symbol.set_snapshot_data(doc, key)`
+instead of `set_data`. A detached document or mismatched URI leaves existing
+data in place and returns `false`. In either eager or deferred resolution,
+`symbol.resolve_snapshot<Key>(workspace.documents)` checks that the source
+revision, name, container and compatible symbol kind still match. A legacy
+kind such as `Class` for `Struct` is valid. An existing range must fit the
+source. A successful match returns the borrowed document and lookup key.
+Check the key against your index before using it. See the
+[glossary example](provider-design.md#resolve-items-on-the-original-document).
+
 ## Receive workspace events
 
 Every callback below receives `mut S`, the current `Workspace` and a final `mut Client`. Register each event explicitly. Heme validates a whole event before invoking its callback.

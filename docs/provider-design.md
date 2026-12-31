@@ -124,3 +124,70 @@ test "a hover covers only the article number" {
 For a selection across lines, `doc.slice(range)` preserves the original line breaks. `doc.byte_range(range)` returns `(start, end)` with an exclusive end. Both follow `doc.replace` for editor input. Long columns clamp to the line end and `(doc.line_count(), 0)` means EOF. Reversed ranges, invalid lines and split scalars give `None`. Keep a copy with `.to_owned()` only if you need the text after the callback returns.
 
 When a custom request takes a selection, `doc.normalize_selection(range)` gives you the same editor coordinates a formatting or code action provider receives. The selection must start on an existing line. Its end can be `(doc.line_count(), 0)`, which Heme converts to `doc.end_position()`. For example, selecting the last line of `"ab\nxyz"` from `(1, 0)` to `(2, 0)` gives the range from `(1, 0)` to `(1, 3)`.
+
+## Resolve items on the original document
+
+An editor can ask for a tooltip after the underlying text has changed. A version number alone is insufficient because the editor can close and reopen a file at version 1.
+
+For open documents, attach a small lookup key with `item.set_snapshot_data(doc, key)`. In the resolver, `item.resolve_snapshot<Key>(workspace.documents)` returns the borrowed source and the key together. The same pair of methods works on [inlay hints](semantic.md), [workspace symbols](project.md#search-and-resolve-workspace-symbols), [links and code lenses](assists.md). For [hierarchy items](structure.md), use `snapshot_data<Key>` to retrieve the key alone.
+
+This glossary has a term on line 0 and its definition on line 1. The hint looks up the definition only when the editor asks for its tooltip. The workspace symbol defers the location of the term. Neither resolver needs a second table of open documents.
+
+```blood
+namespace greeting
+
+@derive(Copy)
+priv struct Glossary {}
+
+priv fn glossary_server() -> heme.Server<Glossary> {
+    let h = heme.Handlers<Glossary> {}
+    h.semantic.inlay_hint = .Some({ mut _s, ctx, span, mut _c =>
+        let hint = heme.InlayHint { position: span.end, label: .Text(" (definition)") }
+        if !hint.set_snapshot_data(ctx.document, 1u64) { return .Empty }
+        .Value([move hint])
+    })
+    h.semantic.inlay_hint_resolve = .Some({ mut _s, workspace, hint, mut _c =>
+        if !workspace.settings.inlay_hint_resolve_support().tooltip { return .Empty }
+        let .Some(key) = hint.resolve_snapshot<u64>(workspace.documents) else {
+            return .Error { code: heme.CONTENT_MODIFIED, message: "Refresh the glossary" }
+        }
+        let .Some(text) = key.document.line(key.value) else { return .Empty }
+        let ready = hint.clone()
+        ready.tooltip = .Some(.Text(text.to_owned()))
+        .Value(move ready)
+    })
+    h.project.workspace_symbols = .Some({ mut _s, workspace, query, mut _c =>
+        let .Some(doc) = workspace.documents.get("untitled:glossary") else { return .Empty }
+        let .Some(term) = doc.line(0) else { return .Empty }
+        if term.trim_view().is_empty() || !query.matches(term) { return .Value([]) }
+        let symbol = heme.WorkspaceSymbol.deferred(term.to_owned(), .String, doc.uri().to_owned())
+        if !symbol.set_snapshot_data(doc, 0u64) { return .Empty }
+        .Value([move symbol])
+    })
+    h.project.resolve_workspace_symbol = .Some({ mut _s, workspace, symbol, mut _c =>
+        let .Some(key) = symbol.resolve_snapshot<u64>(workspace.documents) else {
+            return .Error { code: heme.CONTENT_MODIFIED, message: "Refresh the glossary" }
+        }
+        heme.Answer.from_option(key.document.full_line_range(key.value))
+    })
+    heme.Server.new(move Glossary {}, move h)
+}
+
+test "a glossary resolves a current definition and rejects a stale location" {
+    let c = heme.TestClient.with_options(move glossary_server(), profile: .Modern)?
+    let uri = "untitled:glossary"
+    c.open(uri, "text", "Cedar\nAn evergreen tree")?
+    let span = c.find(uri, "Cedar")?
+    let hints = c.inlay_hint(uri, span)?.get()?
+    let symbols = c.workspace_symbols("Cedar")?.get()?
+    let ready = c.inlay_hint_resolve(hints[0])?
+    assert ready.tooltip is .Some(.Text(text)) && text == "An evergreen tree"
+    assert c.resolve_workspace_symbol(symbols[0])?.location.range == .Some(span)
+    c.replace(uri, "Pine\nA conifer")?
+    let stale = try c.resolve_workspace_symbol(symbols[0])
+    assert stale is .Err(.Rejected { code, .. }) && code == heme.CONTENT_MODIFIED
+    c.shutdown()?
+}
+```
+
+The key belongs to one connection and one open revision. The editor controls the returned data. Validate the key against the live index and check any coordinates you add. For files that can stay closed, use `set_data` and your index's own revision check.
