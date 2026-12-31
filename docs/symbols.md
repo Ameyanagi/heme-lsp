@@ -54,7 +54,11 @@ An unlisted newer kind gets the same replacement. An unlisted kind from the orig
 
 Always return a tree. An editor without `hierarchicalDocumentSymbolSupport` receives `SymbolInformation[]` in depth-first order. Each location is the symbol's `selection_range`, and `containerName` is the parent's name. The flat form has no `detail`.
 
-Heme validates every `DocumentSymbol` `range` and `selection_range` endpoint at every depth against the immutable document snapshot used by the provider, across serial handlers, inline reads and worker reads, for both hierarchical and flat output, and before emitting any partial result batch. Endpoints must fall on exact scalar boundaries in the negotiated position encoding (`utf-8`, `utf-16` or `utf-32`), stay within each line excluding line terminators such as CRLF and within valid LSP coordinate bounds, and respect `range` containing `selection_range`. Empty ranges at valid positions (including `(0, 0)..(0, 0)` on an empty document) are allowed. Any invalid endpoint rejects the whole request with an internal error and sends no partial results.
+Heme validates every node against the immutable document used by the provider before sending any results. The same checks apply to ordinary handlers and parallel reads, for both tree and flat output.
+
+- Keep `selection_range` inside `range`. Both must use exact scalar boundaries in the negotiated encoding and stop before the line terminator. Empty ranges are allowed, including `(0, 0)..(0, 0)` on an empty document.
+- Count the root as level one. Hierarchical output allows `heme.MAX_DOCUMENT_SYMBOL_LEVELS` levels (62) so the complete JSON response and each progress message fit the decoder’s nesting limit. Flat output accepts trees up to 64 levels deep. Use the hierarchical limit for a provider serving both client types.
+- Heme preserves the order you return. Siblings in document order or reverse order allow efficient range checks. An invalid endpoint or excessive depth rejects the whole request with an internal error.
 
 ## Label
 

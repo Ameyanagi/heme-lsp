@@ -1,5 +1,10 @@
 namespace heme
 
+/// Maximum number of symbol levels that fit in a hierarchical reply or
+/// progress page, counting roots as level one. Each adds an array and an
+/// object. Reserve two objects for progress and two for the deepest position.
+pub const MAX_DOCUMENT_SYMBOL_LEVELS: u64 = (std.json.MAX_DEPTH - 4) / 2
+
 /// A name in the editor's outline. The selection belongs inside the full range.
 @derive(std.Json)
 pub struct DocumentSymbol {
@@ -213,7 +218,7 @@ priv fn adapt_deprecation(mut symbol: DocumentSymbol, supported: bool) {
 
 priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, prefs: ReadSupport, depth: u64) -> bool {
     if symbols.is_empty() { return true }
-    if depth >= 64 { return false }
+    if depth >= 64 || (prefs.hierarchical_symbols && depth >= MAX_DOCUMENT_SYMBOL_LEVELS) { return false }
     for i in 0..symbols.len() {
         let span = symbols[i].range
         let selected = symbols[i].selection_range
@@ -225,70 +230,32 @@ priv fn adapt_symbols(mut symbols: Vec<DocumentSymbol>, prefs: ReadSupport, dept
     true
 }
 
-@derive(Copy)
-priv enum SymbolSweep { Valid, Invalid, Unordered }
-
-priv fn sweep_symbol_point(mut cursor: EditCursor, doc: Document, pos: Position) -> SymbolSweep {
-    if !pos.valid() { return .Invalid }
-    if !cursor.point.at_or_before(pos) { return .Unordered }
-    if advance_endpoint(mut cursor, doc, pos).is_some() { .Valid } else { .Invalid }
-}
-
-priv fn sweep_symbol_tree(doc: Document, symbols: [DocumentSymbol], mut cursor: EditCursor) -> SymbolSweep {
-    for symbol in symbols {
+// Visit the outer start, the selection, the children and then the outer
+// end. Each sibling list chooses a direction without reordering the result.
+// Only endpoints behind the cursor enter the sorted pass.
+priv fn sweep_symbol_tree(doc: Document, symbols: [DocumentSymbol], mut sweep: RangeSweep) -> bool {
+    let count = symbols.len()
+    let reverse = count > 1 && !symbols[0].range.start.at_or_before(symbols[count - 1].range.start)
+    for at in 0..count {
+        let symbol = symbols[if reverse { count - 1 - at } else { at }]
         let span = symbol.range
         let selected = symbol.selection_range
-        if !span.valid() || !selected.valid() { return .Invalid }
-        let step = sweep_symbol_point(mut cursor, doc, span.start)
-        if !(step is .Valid) { return step }
-        if selected.start != span.start {
-            let step = sweep_symbol_point(mut cursor, doc, selected.start)
-            if !(step is .Valid) { return step }
-        }
-        if selected.end != selected.start {
-            let step = sweep_symbol_point(mut cursor, doc, selected.end)
-            if !(step is .Valid) { return step }
-        }
-        if !symbol.children.is_empty() {
-            let step = sweep_symbol_tree(doc, symbol.children, mut cursor)
-            if !(step is .Valid) { return step }
-        }
-        if span.end != selected.end {
-            let step = sweep_symbol_point(mut cursor, doc, span.end)
-            if !(step is .Valid) { return step }
-        }
-    }
-    .Valid
-}
-
-priv fn collect_symbol_endpoints(symbols: [DocumentSymbol], mut endpoints: Vec<Position>) -> bool {
-    for symbol in symbols {
-        let span = symbol.range
-        let selected = symbol.selection_range
-        if !span.valid() || !selected.valid() { return false }
-        endpoints.push(span.start)
-        if selected.start != span.start { endpoints.push(selected.start) }
-        if selected.end != selected.start { endpoints.push(selected.end) }
-        if span.end != selected.end { endpoints.push(span.end) }
-        if !collect_symbol_endpoints(symbol.children, mut endpoints) { return false }
+        if !span.valid() || !selected.valid() ||
+            !sweep_column(doc, mut sweep.starts, mut sweep.pending, span.start) { return false }
+        if selected.start != span.start &&
+            !sweep_column(doc, mut sweep.starts, mut sweep.pending, selected.start) { return false }
+        if selected.end != selected.start &&
+            !sweep_column(doc, mut sweep.starts, mut sweep.pending, selected.end) { return false }
+        if !symbol.children.is_empty() && !sweep_symbol_tree(doc, symbol.children, mut sweep) { return false }
+        if span.end != selected.end &&
+            !sweep_column(doc, mut sweep.starts, mut sweep.pending, span.end) { return false }
     }
     true
 }
 
-// Validate every range and selection endpoint against the immutable snapshot
-// used by the provider. Document-ordered trees sweep each line once without
-// allocating; overlapping or unordered trees sort endpoints and sweep once.
 priv fn valid_symbol_ranges(doc: Document, symbols: [DocumentSymbol]) -> bool {
-    let cursor = EditCursor {}
-    match sweep_symbol_tree(doc, symbols, mut cursor) {
-        .Valid => true,
-        .Invalid => false,
-        .Unordered => {
-            let endpoints = Vec.with_capacity<Position>(symbols.len() * 2)
-            if !collect_symbol_endpoints(symbols, mut endpoints) { return false }
-            structure_endpoints(doc, move endpoints)
-        },
-    }
+    let sweep = RangeSweep {}
+    sweep_symbol_tree(doc, symbols, mut sweep) && finish_sweep(doc, move sweep)
 }
 
 priv fn encode_symbols(id: jsonrpc.Id, move answer: Answer<Vec<DocumentSymbol>>, doc: Document, prefs: ReadSupport,
