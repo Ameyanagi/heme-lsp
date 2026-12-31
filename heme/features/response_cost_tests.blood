@@ -82,6 +82,85 @@ pub fn bench_response_pull_512(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b
 pub fn bench_response_workspace_one(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b, 1, 512) }
 pub fn bench_response_workspace_many(mut b: std.perf.Bencher) -> u64 { pull_cost(mut b, 128, 4) }
 
+@tag("native")
+test "large document and workspace pulls measure the findings inside a single report" {
+    let documents = Documents.new()
+    let settings = Settings {}
+    let workspace = workspace_view(documents, settings, .Utf16)
+    let client = Client {}
+    let id = jsonrpc.Id.Str("p\"水")
+    let uri = "file:///workspace/target.bl"
+    let input = PullParams { support: perf_full_support() }
+    for rich in [false, true] {
+        let rows = Vec.with_capacity<Diagnostic>(512)
+        for i in 0..512u64 {
+            if rich { rows.push(perf_rich_diagnostic(uri, i, "check")) }
+            else { rows.push(perf_plain_diagnostic(i, "lint")) }
+        }
+        let report = DiagnosticReport.Full { items: rows.clone(), result_id: .Some("v2") }
+        let fields = PullFields { kind: "full", items: .Some(move rows), result_id: .Some("v2") }
+        let expected = std.bytes.Bytes.new()
+        jsonrpc.encode_result_into(id, PullDocument { report: fields.clone() }, mut expected)
+        let doc: Answer<DocumentDiagnosticReport> = .Value(DocumentDiagnosticReport { report: report.clone() })
+        let doc_input = DocumentDiagnosticParams { request: input.clone() }
+        let out = std.bytes.Bytes.new()
+        let before = std.perf.heap_allocs()
+        pull_document(mut doc, workspace, uri, doc_input, 0, id, mut out, mut client)
+        let doc_allocs = std.perf.heap_allocs() - before
+        assert out.to_str()? == expected.to_str()?
+        assert doc_allocs == 1 && out.cap() < out.len() + out.len() / 4
+
+        let batch = PullWorkspace { items: [PullItem { uri: uri.clone(), version: .None, report: move fields }] }
+        let all_expected = std.bytes.Bytes.new()
+        jsonrpc.encode_result_into(id, batch, mut all_expected)
+        let entry = DocumentDiagnostics.unversioned(uri.clone(), move report)
+        let all: Answer<WorkspaceDiagnosticReport> = .Value(WorkspaceDiagnosticReport { items: [move entry] })
+        let all_input = WorkspaceDiagnosticParams { request: input.clone() }
+        let reply = std.bytes.Bytes.new()
+        let start = std.perf.heap_allocs()
+        pull_workspace(mut all, workspace, all_input, 0, id, mut reply, mut client)
+        let all_allocs = std.perf.heap_allocs() - start
+        assert reply.to_str()? == all_expected.to_str()?
+        assert all_allocs == 2 && reply.cap() < reply.len() + reply.len() / 4
+    }
+}
+
+priv fn rename_occurrences(count: u64) -> Vec<TextEdit> {
+    let edits = Vec.with_capacity<TextEdit>(count)
+    for i in 0..count {
+        edits.push(TextEdit { range: Range { start: pos(i, 0), end: pos(i, 3) }, new_text: "longer_name" })
+    }
+    edits
+}
+
+@tag("native")
+test "large renames encode both representations with one response buffer and preserve escaped replacements" {
+    let uri = "file:///workspace/source.bl"
+    let documents = Documents.new()
+    let _ = overlay_commit(mut documents, Document.new(uri.clone(), "blood", 1, "old\n".repeat(1024), .Utf16))
+    let settings = Settings {}
+    let workspace = workspace_view(documents, settings, .Utf16)
+    let doc = documents.get(uri).get()?
+    let id = jsonrpc.Id.Str("r\"水")
+    for escaped in [false, true] {
+        let edits = rename_occurrences(1024)
+        if escaped { edits[0].new_text = "\t\n\"\\水".repeat(8192) }
+        for versioned in [true, false] {
+            let prepared = workspace.prepare_edit(doc.edits(edits.clone()), .Rename)?
+            let expected = std.bytes.Bytes.new()
+            if versioned { jsonrpc.encode_result_into(id, prepared, mut expected) }
+            else { jsonrpc.encode_result_into(id, local_change(move prepared, uri).get()?, mut expected) }
+            let answer: Answer<WorkspaceEdit> = .Value(doc.edits(edits.clone()))
+            let out = std.bytes.Bytes.new()
+            let before = std.perf.heap_allocs()
+            encode_rename(id, mut answer, workspace, uri, versioned, mut out)
+            let allocs = std.perf.heap_allocs() - before
+            assert out.to_str()? == expected.to_str()?
+            if !escaped { assert allocs <= 2 && out.cap() < out.len() + out.len() / 4 }
+        }
+    }
+}
+
 priv fn rename_cost(mut b: std.perf.Bencher, count: u64, versioned: bool) -> u64 {
     let uri = "file:///workspace/source.bl"
     let documents = Documents.new()
@@ -89,10 +168,7 @@ priv fn rename_cost(mut b: std.perf.Bencher, count: u64, versioned: bool) -> u64
     let settings = Settings {}
     let workspace = workspace_view(documents, settings, .Utf16)
     let .Some(doc) = documents.get(uri) else { return 0 }
-    let edits = Vec.with_capacity<TextEdit>(count)
-    for i in 0..count {
-        edits.push(TextEdit { range: Range { start: pos(i, 0), end: pos(i, 3) }, new_text: "longer_name" })
-    }
+    let edits = rename_occurrences(count)
     let total = 0u64
     while b.step() {
         let answer: Answer<WorkspaceEdit> = .Value(doc.edits(edits.clone()))

@@ -47,28 +47,46 @@ priv fn pull_fields(move report: DiagnosticReport, support: DiagnosticSupport) -
     }
 }
 
+// A single document can hold most of a workspace reply. Size the findings
+// that survived capability negotiation, including their nested metadata.
+priv fn pull_size(report: PullFields) -> u64 {
+    let size = 48u64
+    if report.result_id is .Some(id) { size += id.len() }
+    if report.items is .Some(rows) {
+        for item in rows { size += diagnostic_estimate(item, all_diagnostic_fields()) }
+    }
+    size
+}
+
 priv fn pull_current(entry: DocumentDiagnostics, workspace: Workspace) -> bool {
     if entry.version.is_some() { return workspace.documents.lookup(entry.target).is_some() }
     workspace.documents.version(entry.target.uri).is_none()
+}
+
+priv fn repeated_target(entries: Vec<DocumentDiagnostics>, at: u64, mut seen: Set<str>) -> bool {
+    let uri: view str = entries[at].target.uri
+    if entries.len() > 8 { return !seen.insert(uri.to_owned()) }
+    for i in 0..at {
+        if entries[i].target.uri == uri { return true }
+    }
+    false
 }
 
 // Check the whole response before sending its first partial result. The
 // client can accept repeated workspace URIs only when receiving a stream.
 priv fn pull_valid(entries: Vec<DocumentDiagnostics>, workspace: Workspace, primary: Option<view str>,
     previous: Map<str, str>, repeats: bool, id: jsonrpc.Id, mut out: std.bytes.Bytes) -> bool {
-    let seen = Map.new<str, bool>()
-    if primary is .Some(uri) { seen.insert(uri.to_owned(), true) }
-    for entry in entries {
+    let seen = Set.new<str>()
+    for i in 0..entries.len() {
+        let entry: view DocumentDiagnostics = entries[i]
         if !pull_current(entry, workspace) {
             reject(id, CONTENT_MODIFIED, "A diagnostic target changed or closed", mut out)
             return false
         }
-        if !repeats {
-            if seen.contains(entry.target.uri) {
-                reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Duplicate diagnostic target", mut out)
-                return false
-            }
-            seen.insert(entry.target.uri.clone(), true)
+        if !repeats && ((primary is .Some(uri) && uri == entry.target.uri) ||
+            repeated_target(entries, i, mut seen)) {
+            reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Duplicate diagnostic target", mut out)
+            return false
         }
         if primary.is_none() && entry.report is .Unchanged(_) && !previous.contains(entry.target.uri) {
             reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Missing previous diagnostic result ID", mut out)
@@ -95,17 +113,19 @@ priv fn pull_document(mut answer: Answer<DocumentDiagnosticReport>, workspace: W
     }
     let request = input.request
     let response = PullDocument { report: pull_fields(move result.report, request.support) }
-    if !request.related_documents || result.related_documents.is_empty() {
-        jsonrpc.encode_result_into(id, response, mut out)
-        return
+    let size = pull_size(response.report)
+    if request.related_documents && !result.related_documents.is_empty() {
+        if !pull_valid(result.related_documents, workspace, .Some(uri), Map.new<str, str>(), false, id, mut out) {
+            return
+        }
+        size += 24
+        for item in move result.related_documents {
+            let fields = pull_fields(move item.report, request.support)
+            size += 4 + item.target.uri.len() + pull_size(fields)
+            response.related.insert(move item.target.uri, move fields)
+        }
     }
-    if !pull_valid(result.related_documents, workspace, .Some(uri), Map.new<str, str>(), false, id, mut out) {
-        return
-    }
-    for item in move result.related_documents {
-        response.related.insert(move item.target.uri, pull_fields(move item.report, request.support))
-    }
-    jsonrpc.encode_result_into(id, response, mut out)
+    sized_result(id, response, size, mut out)
 }
 
 priv fn pull_workspace(mut answer: Answer<WorkspaceDiagnosticReport>, workspace: Workspace,
@@ -137,5 +157,7 @@ priv fn pull_workspace(mut answer: Answer<WorkspaceDiagnosticReport>, workspace:
             batch.items.reverse()
         }
     }
-    jsonrpc.encode_result_into(id, batch, mut out)
+    let size = 16u64
+    for item in batch.items { size += 36 + item.uri.len() + pull_size(item.report) }
+    sized_result(id, batch, size, mut out)
 }
