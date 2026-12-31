@@ -346,3 +346,90 @@ test "an oversized initialization identity is rejected before allocating either 
         assert rejection.field("error")?.field("message")?.as_str()? == "Invalid initialization result"
     }
 }
+
+priv fn launch_capabilities() -> InitializeResult {
+    InitializeResult { capabilities: ServerCapabilities {
+        sync: SyncOptions { change: 2 }, encoding: "utf-16", hover: .Some(true)
+    } }
+}
+
+test "experimental initialization data is strict at its actual nesting depth" {
+    let count = std.json.MAX_DEPTH - 3
+    let full = "${"[".repeat(count)}${"]".repeat(count)}"
+    for negotiate in [false, true] {
+        let dynamic: Vec<DynamicProvider> = if negotiate { [.Hover] } else { [] }
+        let progress: Vec<WorkDoneProvider> = if negotiate { [.Hover] } else { [] }
+        for text in [full.clone(), "[$full]", r#"{"raw":"\ud800"}"#, "[] true", r#"{"raw":"\ud83d\udd2c"}"#] {
+            let client = Client {}
+            let out = std.bytes.Bytes.new()
+            let reply = InitializeReply { experimental: text.clone(), server_info: .Some(ServerInfo { name: "water" }) }
+            let ok = encode_initialize(.Int(11), launch_capabilities(), move reply, progress, dynamic, mut client, mut out)
+            let expected = text == full || text.contains(r#"\udd2c"#)
+            assert ok == expected
+            let root = std.json.Cursor.new(out)
+            assert root.field("id")?.as_i64()? == 11
+            if ok {
+                let result = root.field("result")?
+                let caps = result.field("capabilities")?
+                assert caps.field("experimental")?.raw()?.to_str()? == text
+                assert result.field("serverInfo")?.field("name")?.as_str()? == "water"
+                let hover = caps.field("hoverProvider")?
+                if negotiate { assert hover.field("workDoneProgress")?.as_bool()? }
+                else { assert hover.as_bool()? }
+            } else {
+                assert root.field("error")?.field("code")?.as_i64()? == -32603
+                assert root.get_field("result")?.is_none()
+            }
+        }
+    }
+}
+
+@tag("native")
+test "negotiated capabilities keep large experimental data out of temporary JSON" {
+    for oversized in [false, true] {
+        let count = if oversized { MAX_MESSAGE_BYTES - 8 } else { 1_048_576u64 }
+        let reply = InitializeReply { experimental: "\"${"q".repeat(count)}\"" }
+        let client = Client {}
+        let out = std.bytes.Bytes.new()
+        let start = std.perf.heap_bytes()
+        let ok = encode_initialize(.Int(17), launch_capabilities(), move reply, [.Hover], [.Hover], mut client, mut out)
+        let used = std.perf.heap_bytes() - start
+        assert ok != oversized
+        assert used < out.len() + 32_768
+        let root = std.json.Cursor.new(out)
+        if oversized {
+            assert out.cap() < 4096 && root.field("error")?.field("code")?.as_i64()? == -32603
+        } else {
+            let caps = root.field("result")?.field("capabilities")?
+            assert caps.field("experimental")?.as_str()?.len() == count
+            assert caps.field("hoverProvider")?.field("workDoneProgress")?.as_bool()?
+        }
+    }
+}
+
+test "refusing nested experimental data permits a fresh static or dynamic handshake" {
+    for dynamic in [false, true] {
+        let s = Server.checked(move Gate {}, move Handlers<Gate> {
+            initialize: .Some({ mut gate, _workspace, mut reply, mut _client =>
+                gate.starts += 1
+                if gate.starts == 1 {
+                    let n = std.json.MAX_DEPTH - 2
+                    reply.experimental = "${"[".repeat(n)}${"]".repeat(n)}"
+                } else { reply.set_experimental(["water"].to_vec()) }
+                .Ok(())
+            })
+            hover: .Some({ mut _state, _ctx, _at, mut _c => Answer.Empty })
+            dynamic_providers: [.Hover], work_done_progress: [.Hover]
+        })?
+        let bad = s.handle(INIT.replace("{}", CAN_HOVER))?
+        assert bad.len() == 1 && error_code(bad)? == -32603
+        assert !s.client.uses_dynamic_registration(.Hover)
+        let good = s.handle(if dynamic { INIT.replace("{}", CAN_HOVER) } else { INIT.clone() })?
+        let caps = std.json.Cursor.new(good[0]).field("result")?.field("capabilities")?
+        assert caps.field("experimental")?.decode<Vec<str>>()? == ["water"]
+        assert caps.get_field("hoverProvider")?.is_some() != dynamic
+        assert s.client.uses_dynamic_registration(.Hover) == dynamic
+        assert s.service.starts == 2
+        assert s.handle(READY)?.is_empty()
+    }
+}
