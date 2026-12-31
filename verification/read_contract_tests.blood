@@ -1,0 +1,86 @@
+namespace conformance
+
+// Compare the same editor traffic against serial, document and indexed
+// providers. Expected JSON is specified by each matrix, independently of
+// the framework's wire types and position conversion.
+@derive(Copy, Eq)
+priv enum ReadRoute { Absent, Service, Read, Indexed }
+
+priv const READ_ROUTES: [ReadRoute; 4] = [.Absent, .Service, .Read, .Indexed]
+
+priv struct ReadExample {
+    name: str
+    valid: str
+    invalid: str
+    result: str
+    closed: str = "null"
+}
+
+@derive(Copy)
+priv enum ReadAttempt { Valid, Closed, Invalid, Duplicate, BadToken, WithTokens }
+
+priv const READ_ATTEMPTS: [ReadAttempt; 6] = [.Valid, .Closed, .Invalid, .Duplicate, .BadToken, .WithTokens]
+
+priv fn read_attempt(example: ReadExample, attempt: ReadAttempt) -> str {
+    if attempt is .Invalid && example.invalid.is_empty() { return r#"{"textDocument":false}"# }
+    let fields = match attempt {
+        .Invalid => example.invalid.clone(),
+        .Duplicate => r#","text\u0044ocument":{"uri":"file:///shape"}"#,
+        .BadToken => r#","workDoneToken":false"#,
+        .WithTokens => r#","partialResultToken":4,"workDoneToken":"w""#,
+        _ => "",
+    }
+    let uri = if attempt is .Closed { "closed" } else { "shape" }
+    let rest = if attempt is .Invalid { fields } else { "${example.valid}$fields" }
+    "{\"textDocument\":{\"uri\":\"file:///$uri\"}$rest}"
+}
+
+priv fn begin_read_matrix() -> heme_verify.Matrix {
+    let matrix = heme_verify.Matrix.new()
+    for goal in ["missing method takes precedence", "reject invalid input", "unopened file uses the method default",
+        "service result", "document read result", "indexed result", "tokens allow a single complete result"] {
+        matrix.expect(.Reachable, goal)
+    }
+    matrix.expect_each("advertised exactly when enabled")
+    matrix.expect_each("notification produces no traffic")
+    matrix.expect_each("one response echoes the exact string id")
+    matrix.expect_each("result or error matches the request")
+    matrix
+}
+
+priv fn check_read_attempt<S: std.Storable>(mut matrix: heme_verify.Matrix, mut server: heme.Server<S>,
+    route: ReadRoute, example: ReadExample, advertised: bool, attempt: ReadAttempt)
+    needs { std.test.Asserts } fails { heme.ProtocolError, std.json.Bad, std.NotFound } {
+    let method = "textDocument/${example.name}"
+    let request = s2c_custom_req(42, method, read_attempt(example, attempt))
+    let enabled = route != .Absent
+    assert matrix.always("advertised exactly when enabled", advertised == enabled)
+    let notification = request.replace(r#""id":42,"#, "")
+    assert matrix.always("notification produces no traffic", server.handle(notification)?.is_empty())
+    let replies = server.handle(request.replace(r#""id":42"#, r#""id":"0042/水""#))?
+    assert replies.len() == 1
+    let body = s2c_parse(replies[0])?
+    assert matrix.always("one response echoes the exact string id", body.len() == 3 &&
+        s2c_str(body, "id") == .Some("0042/水") && s2c_str(body, "jsonrpc") == .Some("2.0"))
+    let ok = if !enabled {
+        matrix.reachable("missing method takes precedence")
+        s2c_i64(body, "error.code") == .Some(-32601)
+    } else if attempt is .Closed {
+        matrix.reachable("unopened file uses the method default")
+        s2c_at(body, "result").get()?.encode() == example.closed
+    } else if attempt is .Valid || attempt is .WithTokens {
+        if attempt is .WithTokens { matrix.reachable("tokens allow a single complete result") }
+        match route {
+            .Service => matrix.reachable("service result"),
+            .Read => matrix.reachable("document read result"),
+            .Indexed => matrix.reachable("indexed result"),
+            .Absent => assert false,
+        }
+        s2c_at(body, "result").get()?.encode() == example.result
+    } else {
+        matrix.reachable("reject invalid input")
+        s2c_i64(body, "error.code") == .Some(-32602)
+    }
+    assert matrix.always("result or error matches the request", ok)
+    matrix.case_checked()
+}
