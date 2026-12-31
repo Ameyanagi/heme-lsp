@@ -200,10 +200,12 @@ the following space is at byte five of its line, even though the editor
 sent column three. Ask the caret for the span so the two units stay
 separate.
 
-When a change leaves the entire token on an unchanged line, `shift_range`
-moves it to its new line. If it touches a changed line, recompute the token.
-The two snapshots must use the same position encoding. Recheck any rules
-that depend on earlier lines, such as whether the token is in a comment.
+Store byte offsets if the token can survive an edit on the same line.
+`ByteChange.shift_span` keeps the original bytes together. For whole-line
+updates, `LineChange.shift_range` moves editor positions directly when both
+snapshots use the same position encoding. Recompute the token if either
+mapping you use returns `None`. Recheck rules that depend on earlier text,
+such as whether a token is inside a comment.
 
 ```blood
 namespace greeting
@@ -218,6 +220,14 @@ test "a cached token follows its unchanged line across a multiline edit" {
     assert token.text == "TODO"
     let (start, end) = before.byte_range(token.range).get()?
     assert start == 10 && end == 14
+
+    // An insertion immediately before the token moves its starting byte.
+    let inline = heme.Document.new("untitled:note", "text", 2, "old\r\n🔬 urgent TODO", .Utf16)
+    let delta = inline.byte_change_since(before).get()?
+    let (first, last) = delta.shift_span(start, end).get()?
+    assert delta.shift_offset(start) == .Some(first)
+    assert inline.text()[first..last] == token.text
+    assert inline.range(first, last).get()?.start.character == 10
 
     // An editor can end a whole-line selection one line past the file.
     let line = before.normalize_selection(heme.Range {

@@ -70,6 +70,21 @@ Use `ctx.document.byte_change_since(old)` when the final text matters more than 
 
 The comparison preserves the longest unchanged prefix and then the longest remaining suffix. Each boundary falls between Unicode scalars and outside a CRLF pair. For an editor range use `old.range(change.start, change.previous_end())`. The comparison allocates no heap storage and can read the entire document. Use `doc.changes_since(old)` for whole lines.
 
+### Move a cached byte span within a line
+
+For a token at old byte offsets `start..end`, call
+`change.shift_span(start, end)`. It returns the new offset pair if the
+token lies entirely before or after the replacement. Recompute the token
+if the result is `None`. Even an insertion in the middle splits a token.
+The [provider example](provider-design.md#keep-a-selection-after-an-edit)
+converts the new byte offsets to a range in the current snapshot.
+
+`change.shift_offset(offset)` follows the original byte or EOF. An empty
+span at an insertion moves after the inserted text. A nonempty span ending
+there stays before it. Both helpers run in constant time and reject overflow.
+Use offsets from the original snapshot. These helpers have no document
+index to check byte boundaries or convert editor columns.
+
 ### Move cached ranges after a line change
 
 For a `LineChange` from `doc.changes_since(old)`, use `change.shift_range(old_range)` to move a cached range into the new snapshot. Ranges entirely before the change keep their coordinates. Those entirely after it move by the difference in line counts. A range touching replaced text or spanning newly inserted lines gives `None`, so you can recompute it.
