@@ -131,6 +131,11 @@ payloads, request IDs and resulting settings. The [project model](../verificatio
 replays the same 144 transitions with callbacks and again with tracking
 alone. Negative controls drop a configuration reset or a root removal.
 
+The [dynamic trigger matrix](../verification/provider_trigger_tests.blood)
+checks 144 batches with three providers each. It compares the complete
+registration options with expected JSON, including omitted and empty
+lists, a language selector, progress support and completion resolution.
+
 The **Completion promises** matrix checks all 15 nonempty subsets of
 detail, documentation, imports and commands against the 16 subsets an
 editor can resolve. Its 240 cases check what appears on all three offered

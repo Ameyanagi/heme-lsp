@@ -1,0 +1,101 @@
+namespace heme
+
+priv fn scoped_controls(mut _s: DynClientState, _ws: Workspace, params: CustomParams, mut c: Client) {
+    let .Ok(scope) = try params.decode<DocumentFilter>() else { return }
+    let reg = Registration.completion("c", CompletionRegistrationOptions {
+        document_selector: .Some([scope.clone()]), triggers: .Some([":"])
+    })
+    let sig = Registration.signature_help("s", SignatureHelpRegistrationOptions {
+        document_selector: .Some([scope.clone()]), triggers: .Some(["["]), retriggers: .Some(["]"])
+    })
+    let format = Registration.on_type_formatting("f", OnTypeFormattingRegistrationOptions {
+        document_selector: .Some([move scope]), first: ";"
+    })
+    let _ = try c.register_capability(move [move reg, move sig, move format])
+}
+
+priv fn scoped_editor() -> TestClient<DynClientState> fails { CustomRouteError, RegistrationError, TestError } {
+    let h = dyn_handlers(move DynConfig {})?
+    h.dynamic_providers.push(.OnTypeFormatting)
+    h.notebooks.notebook_types = ["lab", "other"]
+    h.on_type_formatting = .Some({ mut _s, _ctx, _at, _ch, _opts, mut _client => .Value([]) })
+    h.formatting_triggers = ["}", ";"]
+    h.custom_notification("test/scope", scoped_controls)?
+    let server = Server.checked(move DynClientState {}, move h)?
+    let c = TestClient.with_options(move server, move TestOptions { profile: .Modern })?
+    c.open("file:///a", "css", "a")?
+    c.open("file:///b", "python", "b")?
+    c.open("untitled:x", "css", "x")?
+    c
+}
+
+test "typed editor uses acknowledged triggers for matching languages and schemes" {
+    let c = scoped_editor()?
+    let at = pos(0, 1)
+    let uri = "file:///a"
+    let opts = FormattingOptions.new(2, true)
+    c.notify("test/scope", DocumentFilter { language: .Some("css"), scheme: .Some("file") })?
+    let call = c.messages()[0].id.get()?
+    assert (try c.complete_with(uri, at, .Character(":"))) is .Err(.Unexpected)
+    c.respond_null(call)?
+    assert c.complete_with(uri, at, .Character(":"))?.is_some()
+    assert (try c.complete_with(uri, at, .Character("."))) is .Err(.Unexpected)
+    assert c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("[") })?.is_some()
+    assert (try c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("]") })) is .Err(.Unexpected)
+    assert c.signature_help_with(uri, at, move SignatureHelpContext { trigger: .Character("]"), is_retrigger: true })?.is_some()
+    assert c.on_type_formatting(uri, at, ";", opts)?.is_some()
+    assert (try c.on_type_formatting(uri, at, "}", opts)) is .Err(.Unexpected)
+    for other in ["file:///b", "untitled:x"] {
+        assert (try c.complete_with(other, at, .Character(":"))) is .Err(.Unexpected)
+        assert (try c.signature_help_with(other, at, move SignatureHelpContext { trigger: .Character("[") })) is .Err(.Unexpected)
+        assert (try c.on_type_formatting(other, at, ";", opts)) is .Err(.Unexpected)
+    }
+    assert c.state().completion_triggers == [":"] && c.state().signature_triggers == ["[", "]"]
+}
+
+test "typed editor merges active scopes and forgets a rejected, removed or replaced trigger" {
+    let c = scoped_editor()?
+    let uri = "file:///a"
+    let at = pos(0, 1)
+    c.notify("test/scope", DocumentFilter { language: .Some("python"), scheme: .Some("file") })?
+    let call = c.messages()[0].id.get()?
+    c.respond_error(call, -1, "unavailable")?
+    assert (try c.complete_with("file:///b", at, .Character(":"))) is .Err(.Unexpected)
+    c.notify("test/scope", DocumentFilter { language: .Some("css"), scheme: .Some("file") })?
+    let retry = c.messages()[0].id.get()?
+    c.respond_null(retry)?
+    c.notify("test/dyn", DynOp { action: "register", provider: "completion", id: "extra" })?
+    c.respond_null(dyn_reg_id(c, "extra")?)?
+    assert c.complete_with(uri, at, .Character("."))?.is_some()
+    assert c.complete_with(uri, at, .Character(":"))?.is_some()
+    assert (try c.complete_with("file:///b", at, .Character(":"))) is .Err(.Unexpected)
+    c.notify("test/dyn", DynOp { action: "unregister", id: "c" })?
+    assert c.complete_with(uri, at, .Character(":"))?.is_some()
+    c.respond_error(dyn_reg_id(c, "c")?, -1, "refused")?
+    assert c.complete_with(uri, at, .Character(":"))?.is_some()
+    c.notify("test/dyn", DynOp { action: "unregister", id: "c" })?
+    c.respond_null(dyn_reg_id(c, "c")?)?
+    assert (try c.complete_with(uri, at, .Character(":"))) is .Err(.Unexpected)
+    assert c.complete_with(uri, at, .Character("."))?.is_some()
+    c.notify("test/dyn", DynOp { action: "register", provider: "completion", id: "c" })?
+    c.respond_null(dyn_reg_id(c, "c")?)?
+    assert (try c.complete_with(uri, at, .Character(":"))) is .Err(.Unexpected)
+}
+
+test "typed editor scopes notebook triggers by cell language, notebook type and notebook scheme" {
+    let c = scoped_editor()?
+    c.open_notebook("file:///book", "lab", move [
+        NotebookCellInput.code("cell:match", "css", "a"), NotebookCellInput.code("cell:script", "python", "b")
+    ])?
+    c.open_notebook("file:///second", "other", move [NotebookCellInput.code("cell:type", "css", "a")])?
+    c.open_notebook("untitled:third", "lab", move [NotebookCellInput.code("cell:scheme", "css", "a")])?
+    let book = NotebookDocumentFilter { notebook_type: .Some("lab"), scheme: .Some("file") }
+    c.notify("test/scope", DocumentFilter { language: .Some("css"), notebook: .Some(.Document(move book)) })?
+    let call = c.messages()[0].id.get()?
+    c.respond_null(call)?
+    assert c.complete_with("cell:match", pos(0, 1), .Character(":"))?.is_some()
+    for uri in ["cell:script", "cell:type", "cell:scheme", "file:///a"] {
+        assert (try c.complete_with(uri, pos(0, 1), .Character(":"))) is .Err(.Unexpected)
+    }
+    assert c.state().completion_triggers == [":"]
+}

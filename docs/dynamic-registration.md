@@ -122,12 +122,45 @@ With an empty static fallback, editors without dynamic support get no
 commands or schemes. Document ownership, notebook synchronization and
 incremental changes stay connection-wide.
 
+## Choose triggers per language
+
+A server can use different completion and signature triggers for each selector. Keep useful defaults in `Handlers` for clients that only accept static capabilities. This example runs in the `initialized` callback. The Python registration inherits the server's triggers. The CSS registration uses `:` to request suggestions and `;` to accept one.
+
+```blood
+priv fn install_triggers(mut _s: Mirror, _w: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_registration(.Completion) { return }
+    let css = heme.CompletionRegistrationOptions {
+        document_selector: .Some([heme.DocumentFilter { language: .Some("css") }])
+        triggers: .Some([":"]), all_commit_characters: .Some([";"])
+    }
+    let python = heme.CompletionRegistrationOptions {
+        document_selector: .Some([heme.DocumentFilter { language: .Some("python") }])
+    }
+    let _ = try client.register_capability(move [
+        heme.Registration.completion("style", css), heme.Registration.completion("source", python)
+    ])
+}
+```
+
+The [complete example](../tests/consumer/completion_tests.blood) opens a file of each language, acknowledges the batch and checks both accepted and rejected characters. For a single registration, use the corresponding client helper.
+
+| Client helper | Options | Character lists |
+| --- | --- | --- |
+| `register_completion(id, options)` | `CompletionRegistrationOptions` | `triggers`, `all_commit_characters` |
+| `register_signature_help(id, options)` | `SignatureHelpRegistrationOptions` | `triggers`, `retriggers` |
+| `register_on_type_formatting(id, options)` | `OnTypeFormattingRegistrationOptions` | Required `first` and optional `more` |
+
+All three options accept `document_selector`. For completion and signature help, `.None` inherits a list, `.Some([])` clears it and `.Some(["."])` replaces it. Entries must be distinct single Unicode scalars within each list. For formatting, choose a subset of `Handlers.formatting_triggers`. Providing only `first` selects exactly one trigger. Heme keeps the negotiated resolver and work progress options.
+
+`TestClient` checks dynamic characters against all acknowledged registrations, including ones awaiting removal. It uses the open document's language, URI scheme and notebook identity. It leaves glob matching to the editor. On a real connection the editor decides which selector matches. The server still checks request parameters and its own language filters.
+
 ## Submit several changes together
 
 Build items with `Registration.new(id, provider.method())` and pass the
 vector to `client.register_capability`. For managed methods you can omit
-the options or supply just the selector, commands or schemes. Heme fills
-in the remaining options. Keep `item.unregistration()` for a later
+the options or supply the selector, typing characters, commands or schemes.
+The typed constructors are `Registration.completion`, `Registration.signature_help`
+and `Registration.on_type_formatting`. Heme fills in the remaining options. Keep `item.unregistration()` for a later
 `client.unregister_capability` batch. Each batch is checked before
 queueing and its managed changes take effect together on a null result.
 

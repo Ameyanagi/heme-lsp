@@ -59,8 +59,7 @@ pub struct TestClient<S> {
     priv next: Option<TestRequestOptions> = .None
     // Nanoseconds since the start. Only advance changes it.
     priv now: u64 = 0
-    // An empty entry is waiting. A completed reply stays here until taken.
-    priv started: Map<i64, Option<Result<str, TestError>>> = Map.new<i64, Option<Result<str, TestError>>>()
+    priv inbox: TestInbox = TestInbox {}
 }
 
 pub fn TestClient.capabilities<S: std.Storable>(c: TestClient<S>) -> view ServerCapabilities from { c } {
@@ -119,9 +118,12 @@ priv fn active_dynamic_options<S: std.Storable>(c: TestClient<S>, method: str) -
     .Some(offer.options)
 }
 
-priv fn collect_test_replies(mut messages: Vec<TestMessage>, mut started: Map<i64, Option<Result<str, TestError>>>,
+priv fn collect_test_replies(mut messages: Vec<TestMessage>, mut inbox: TestInbox, client: Client,
     replies: Vec<std.bytes.Bytes>, expected: Option<i64>, move work: TestWork) -> TestResult fails { TestError } {
     let result: Option<Result<str, TestError>> = .None
+    if !inbox.typing.is_empty() {
+        inbox.typing.retain(|id, _| { client.registrations.contains(id) })
+    }
     for reply in replies {
         let .Ok(packet) = try jsonrpc.parse_message_bytes(reply) else {
             fail TestError.Unexpected("Server returned invalid JSON-RPC")
@@ -137,15 +139,17 @@ priv fn collect_test_replies(mut messages: Vec<TestMessage>, mut started: Map<i6
             },
             .Request(req) => {
                 let .Int(id) = req.id else { fail TestError.Unexpected("Expected a numeric editor request id") }
-                messages.push(TestMessage { method: move req.method, id: .Some(id), params: req.params ?? "null" })
+                let params = req.params ?? "null"
+                if req.method == "client/registerCapability" { remember_test_triggers(mut inbox, client, id, params)? }
+                messages.push(TestMessage { method: move req.method, id: .Some(id), params })
             },
             .Response(response) => {
                 let .Int(id) = response.id else { fail TestError.Unexpected("Expected a numeric response id") }
                 let reply = test_reply(move response.outcome)
                 if expected == .Some(id) && result.is_none() {
                     result = .Some(move reply)
-                } else if started.get_view(id) is .Some(.None) {
-                    started.insert(id, .Some(move reply))
+                } else if inbox.started.get_view(id) is .Some(.None) {
+                    inbox.started.insert(id, .Some(move reply))
                 } else { fail TestError.Unexpected("Duplicate or unexpected response id") }
             },
         }
@@ -178,7 +182,7 @@ priv fn abandon_test_wait<S: std.Storable>(mut server: Server<S>, id: i64) fails
 }
 
 priv fn test_exchange<S: std.Storable>(mut server: Server<S>, mut messages: Vec<TestMessage>,
-    mut started: Map<i64, Option<Result<str, TestError>>>, wire: [u8], expected: Option<i64>, cancelled: bool = false)
+    mut inbox: TestInbox, wire: [u8], expected: Option<i64>, cancelled: bool = false)
     -> TestResult fails { TestError } {
     messages.clear()
     if server.exit_code().is_some() { fail TestError.Unexpected("The server has already exited") }
@@ -190,22 +194,22 @@ priv fn test_exchange<S: std.Storable>(mut server: Server<S>, mut messages: Vec<
     if expected is .Some(id) && !server.waiting.is_empty() {
         abandon_test_wait(mut server, id)?
     }
-    collect_test_replies(mut messages, mut started, replies, expected, move work)?
+    collect_test_replies(mut messages, mut inbox, server.client, replies, expected, move work)?
 }
 
 priv fn test_call<S: std.Storable, P: std.Json>(mut server: Server<S>, mut messages: Vec<TestMessage>,
     id: i64, method: str, params: P) -> TestResult fails { TestError } {
     messages.clear()
     let wire = test_request_wire(id, method, params, .None)?
-    let started = Map.new<i64, Option<Result<str, TestError>>>()
-    test_exchange(mut server, mut messages, mut started, wire, .Some(id))?
+    let inbox = TestInbox {}
+    test_exchange(mut server, mut messages, mut inbox, wire, .Some(id))?
 }
 
 priv fn next_test_id<S: std.Storable>(mut c: TestClient<S>) -> i64 {
     loop {
         let id = c.next_id
         c.next_id = if id == 2147483647 { 1 } else { id + 1 }
-        if !c.started.contains(id) { return id }
+        if !c.inbox.started.contains(id) { return id }
     }
 }
 
@@ -226,10 +230,10 @@ priv fn test_request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method:
 pub fn TestClient.start_request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
     -> PendingRequest fails { TestError } {
     let (id, wire, cancelled) = test_request(mut c, method, params)?
-    c.started.insert(id, .None)
-    let sent = try test_exchange(mut c.server, mut c.messages, mut c.started, wire, .None, cancelled)
+    c.inbox.started.insert(id, .None)
+    let sent = try test_exchange(mut c.server, mut c.messages, mut c.inbox, wire, .None, cancelled)
     if move sent is .Err(error) {
-        let _ = c.started.remove(id)
+        let _ = c.inbox.started.remove(id)
         fail error
     }
     PendingRequest { id }
@@ -237,14 +241,14 @@ pub fn TestClient.start_request<S: std.Storable, P: std.Json>(mut c: TestClient<
 
 /// True for a result or an error that has not yet been taken.
 pub fn TestClient.has_response<S: std.Storable>(c: TestClient<S>, request: PendingRequest) -> bool {
-    c.started.get_view(request.id) is .Some(.Some(_))
+    c.inbox.started.get_view(request.id) is .Some(.Some(_))
 }
 
 /// Take the response once. A pending request stays pending after a premature read.
 pub fn TestClient.take_response<S: std.Storable>(mut c: TestClient<S>, request: PendingRequest)
     -> TestResult fails { TestError } {
-    if c.started.get_view(request.id) is .Some(.None) { fail TestError.Unexpected("Still waiting for the editor") }
-    let .Some(.Some(reply)) = c.started.remove(request.id) else { fail TestError.Unexpected("Unknown request") }
+    if c.inbox.started.get_view(request.id) is .Some(.None) { fail TestError.Unexpected("Still waiting for the editor") }
+    let .Some(.Some(reply)) = c.inbox.started.remove(request.id) else { fail TestError.Unexpected("Unknown request") }
     TestResult { raw: move reply? }
 }
 
@@ -258,7 +262,7 @@ pub fn TestClient.waiting_requests<S: std.Storable>(c: TestClient<S>) -> u64 { c
 pub fn TestClient.request<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
     -> TestResult fails { TestError } {
     let (id, wire, cancelled) = test_request(mut c, method, params)?
-    test_exchange(mut c.server, mut c.messages, mut c.started, wire, .Some(id), cancelled)?
+    test_exchange(mut c.server, mut c.messages, mut c.inbox, wire, .Some(id), cancelled)?
 }
 
 pub fn TestClient.notify<S: std.Storable, P: std.Json>(mut c: TestClient<S>, method: str, params: P)
@@ -268,7 +272,7 @@ pub fn TestClient.notify<S: std.Storable, P: std.Json>(mut c: TestClient<S>, met
         c.messages.clear()
         fail TestError.Unexpected("Notification parameters must encode an object or array")
     }
-    let _ = test_exchange(mut c.server, mut c.messages, mut c.started, wire, .None)?
+    let _ = test_exchange(mut c.server, mut c.messages, mut c.inbox, wire, .None)?
 }
 
 pub fn TestClient.shutdown<S: std.Storable>(mut c: TestClient<S>) fails { TestError } {
@@ -279,10 +283,10 @@ pub fn TestClient.shutdown<S: std.Storable>(mut c: TestClient<S>) fails { TestEr
     let wire = std.bytes.Bytes.new()
     let id = next_test_id(mut c)
     jsonrpc.encode_request_no_params_into(.Int(id), "shutdown", mut wire)
-    let result = test_exchange(mut c.server, mut c.messages, mut c.started, wire, .Some(id))?
+    let result = test_exchange(mut c.server, mut c.messages, mut c.inbox, wire, .Some(id))?
     if result.raw != "null" { fail TestError.Unexpected("Expected a null shutdown result") }
     wire.clear()
     jsonrpc.encode_notification_no_params_into("exit", mut wire)
-    let _ = test_exchange(mut c.server, mut c.messages, mut c.started, wire, .None)?
+    let _ = test_exchange(mut c.server, mut c.messages, mut c.inbox, wire, .None)?
     if c.exit_code() != .Some(0) { fail TestError.Unexpected("Expected a clean exit") }
 }

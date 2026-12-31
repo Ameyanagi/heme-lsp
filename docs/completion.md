@@ -189,6 +189,6 @@ on synchronous hosts.
 
 ## Test it
 
-`TestClient.complete_with` checks character triggers against the static options or an active managed registration. A dynamic trigger becomes available on acknowledgement and remains available until removal succeeds.
+`TestClient.complete_with` checks character triggers against the static options or an active managed registration. A [dynamic trigger](dynamic-registration.md#choose-triggers-per-language) becomes available on acknowledgement and remains available until removal succeeds. A completion item without its own commit characters can inherit them from that registration. Heme keeps the field absent on those items when compressing lists for a dynamic provider.
 
 `TestClient` supports every property above. It applies list defaults, so received items are always complete. Only the `.Modern` profile declares `completionList` and `insertTextModeSupport`. Set `prefer_markdown: true` in `TestOptions` to receive Markdown, or use `set_capabilities` to model an older editor. A received item with a `snippet` has that same source in `text_edit.new_text` or `insert_text`, because LSP does not send the plain form to an editor that supports snippets. The [consumer test](../tests/consumer/completion_tests.blood) runs one provider with both kinds of editor.

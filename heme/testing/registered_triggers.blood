@@ -1,0 +1,65 @@
+namespace heme
+
+// Save only the fields the editor receives, separately from the server's
+// provider table. The server tracks acknowledgements and rolls back failed
+// batches. No selector or trigger list needs to live on a production binding.
+@derive(std.Json)
+priv struct TestTriggerOptions {
+    @std.Json(rename: "documentSelector") scope: Option<Vec<DocumentFilter>>
+    @std.Json(rename: "triggerCharacters", omit_empty: true) triggers: Vec<str> = []
+    @std.Json(rename: "retriggerCharacters", omit_empty: true) retriggers: Vec<str> = []
+    @std.Json(rename: "firstTriggerCharacter", omit_empty: true) first: Option<str> = .None
+    @std.Json(rename: "moreTriggerCharacter", omit_empty: true) more: Vec<str> = []
+}
+
+priv struct TestInbox {
+    // An empty entry is waiting. A completed reply stays here until taken.
+    started: Map<i64, Option<Result<str, TestError>>> = Map.new<i64, Option<Result<str, TestError>>>()
+    typing: Map<str, TestTriggerOptions> = Map.new<str, TestTriggerOptions>()
+}
+
+priv fn remember_test_triggers(mut inbox: TestInbox, client: Client, id: i64, params: str) fails { TestError } {
+    let .Some(call) = client.pending.get_view(id) else { return }
+    if call.registrations.is_empty() { return }
+    let batch = decode_test<RegistrationParams>(params)?
+    for item in batch.registrations {
+        let .Some(binding) = client.registrations.get_view(item.id) else { continue }
+        if !(binding.provider is .Completion | .SignatureHelp | .OnTypeFormatting) { continue }
+        if binding.provider.method() != item.method || !(binding.state is .Installing) { continue }
+        let fields = decode_test<TestTriggerOptions>(item.options)?
+        inbox.typing.insert(item.id.clone(), move fields)
+    }
+}
+
+// Match the language, scheme and notebook identity known to the test
+// session. As with notebook synchronization, globs belong to the editor.
+priv fn matches_test_filter(workspace: Workspace, uri: str, filter: DocumentFilter) -> bool {
+    if filter.language is .Some(language) && language != "*" {
+        let .Some(doc) = workspace.documents.get(uri) else { return false }
+        if doc.language_id() != language { return false }
+    }
+    if filter.scheme is .Some(scheme) && !uri_has_scheme(uri, scheme) { return false }
+    if filter.notebook is .Some(book) {
+        let .Some(current) = workspace.notebooks().for_cell(uri) else { return false }
+        if !notebook_filter_matches(book, current.notebook_type(), current.uri()) { return false }
+    }
+    true
+}
+
+priv fn registered_trigger<S: std.Storable>(c: TestClient<S>, provider: DynamicProvider, uri: str, ch: str,
+    retrigger: bool = false) -> bool {
+    if active_dynamic_options(c, provider.method()).is_none() { return false }
+    let offered = c.inbox.typing
+    for i in 0..offered.len() {
+        let .Some(binding) = c.server.client.registrations.get_view(offered.keys_view()[i]) else { continue }
+        if binding.provider != provider || binding.state is .Installing { continue }
+        let options = offered.values_view()[i]
+        if !options.triggers.contains(ch) && !(retrigger && options.retriggers.contains(ch)) &&
+            !(options.first is .Some(first) && first == ch) && !options.more.contains(ch) { continue }
+        let .Some(scope) = options.scope else { return true }
+        for filter in scope {
+            if matches_test_filter(c.workspace(), uri, filter) { return true }
+        }
+    }
+    false
+}

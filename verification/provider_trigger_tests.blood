@@ -1,0 +1,143 @@
+namespace conformance
+
+// Check the complete wire options of all three typing providers in one
+// registration. The expected strings below do not use Heme's serializers.
+@derive(Copy, Show)
+priv enum KeyList { Inherit, Clear, Replace }
+
+@derive(Copy, Show)
+priv struct TypingCase {
+    triggers: KeyList
+    secondary: KeyList
+    scoped: bool
+    multiple: bool
+    progress: bool
+    resolve: bool
+}
+
+priv fn typing_characters(mode: KeyList, key: str) -> Option<Vec<str>> {
+    match mode { .Inherit => .None, .Clear => .Some([]), .Replace => .Some([key.clone()]) }
+}
+
+priv fn typing_selector(scoped: bool) -> Option<Vec<heme.DocumentFilter>> {
+    if scoped { .Some([heme.DocumentFilter { language: .Some("css") }]) } else { .None }
+}
+
+priv fn publish_typing(mut t: TypingCase, _w: heme.Workspace, mut client: heme.Client) {
+    let completion = heme.Registration.completion("c", heme.CompletionRegistrationOptions {
+        document_selector: typing_selector(t.scoped)
+        triggers: typing_characters(t.triggers, ":")
+        all_commit_characters: typing_characters(t.secondary, "水")
+    })
+    let signature = heme.Registration.signature_help("s", heme.SignatureHelpRegistrationOptions {
+        document_selector: typing_selector(t.scoped)
+        triggers: typing_characters(t.triggers, "[")
+        retriggers: typing_characters(t.secondary, "]")
+    })
+    let format = heme.Registration.on_type_formatting("f", heme.OnTypeFormattingRegistrationOptions {
+        document_selector: typing_selector(t.scoped), first: "\n", more: if t.multiple { ["}"] } else { [] }
+    })
+    let _ = try client.register_capability(move [move completion, move signature, move format])
+}
+
+priv fn typing_model(t: TypingCase) -> heme.Server<TypingCase> fails { heme.RegistrationError } {
+    let h = heme.Handlers<TypingCase> {
+        initialized: .Some(publish_typing)
+        dynamic_providers: [.Completion, .SignatureHelp, .OnTypeFormatting]
+        completion: .Some({ mut _s, _ctx, _at, _why, mut _c => .Empty })
+        completion_triggers: ["."]
+        completion_commit_characters: [";"]
+        assists: heme.AssistHandlers {
+            signature_help: .Some({ mut _s, _ctx, _at, _why, mut _c => .Empty })
+            signature_triggers: ["("], signature_retriggers: [","]
+        }
+        on_type_formatting: .Some({ mut _s, _ctx, _at, _ch, _opt, mut _c => .Empty })
+        formatting_triggers: [";", "}", "\n"]
+    }
+    if t.progress { h.work_done_progress = [.Completion, .SignatureHelp] }
+    if t.resolve { h.resolve_completion = .Some({ mut _s, _ctx, _item, mut _c => .Empty }) }
+    heme.Server.checked(move t, move h)?
+}
+
+priv fn expected_typing_keys(mode: KeyList, startup: str, replacement: str) -> str {
+    match mode { .Inherit => "[\"$startup\"]", .Clear => "[]", .Replace => "[\"$replacement\"]" }
+}
+
+priv fn typing_wire(t: TypingCase) -> Vec<str> {
+    let selector = if t.scoped { r#"[{"language":"css"}]"# } else { "null" }
+    let progress = if t.progress { r#","workDoneProgress":true"# } else { "" }
+    let resolve = if t.resolve { r#","resolveProvider":true,"completionItem":{"labelDetailsSupport":true}"# } else { "" }
+    let completion = expected_typing_keys(t.triggers, ".", ":")
+    let commit = expected_typing_keys(t.secondary, ";", "水")
+    let signature = expected_typing_keys(t.triggers, "(", "[")
+    let retrigger = expected_typing_keys(t.secondary, ",", "]")
+    let more = if t.multiple { r#","moreTriggerCharacter":["}"]"# } else { "" }
+    [
+        "{\"documentSelector\":$selector,\"triggerCharacters\":$completion,\"allCommitCharacters\":$commit$resolve$progress}",
+        "{\"documentSelector\":$selector,\"triggerCharacters\":$signature,\"retriggerCharacters\":$retrigger$progress}",
+        "{\"documentSelector\":$selector,\"firstTriggerCharacter\":\"\\n\"$more}",
+    ]
+}
+
+priv const TYPING_EDITOR: str = r#"{"window":{"workDoneProgress":true},"textDocument":{
+    "completion":{"dynamicRegistration":true,"completionItem":{"labelDetailsSupport":true,"resolveSupport":{"properties":["detail"]}}},
+    "signatureHelp":{"dynamicRegistration":true},"onTypeFormatting":{"dynamicRegistration":true}}}"#
+
+priv fn typing_case(mut matrix: heme_verify.Matrix, t: TypingCase) needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.RegistrationError, std.json.Bad, std.NotFound } {
+    let server = typing_model(t)?
+    let init = server.handle(s2c_init_payload(TYPING_EDITOR))?
+    assert init.len() == 1
+    let reply = s2c_expect_response(init[0], 1)?
+    let _ = matrix.always("no static duplicate",
+        !s2c_has(reply, "capabilities.completionProvider") && !s2c_has(reply, "capabilities.signatureHelpProvider") &&
+        !s2c_has(reply, "capabilities.documentOnTypeFormattingProvider"))
+    let frames = server.handle(s2c_initialized_payload())?
+    assert frames.len() == 1
+    let call = s2c_expect_request(frames[0], 1, "client/registerCapability", true)?
+    let batch = s2c_at(call, "registrations").get()?
+    assert call.len() == 1 && batch.len() == 3
+    let methods = ["completion", "signatureHelp", "onTypeFormatting"]
+    let ids = ["c", "s", "f"]
+    let expected = typing_wire(t)
+    for i in 0..3 {
+        let entry = s2c_at(batch, "$i").get()?
+        assert entry.len() == 3 && s2c_str(entry, "id") == .Some(ids[i].clone())
+        assert s2c_str(entry, "method") == .Some("textDocument/${methods[i]}")
+        let actual = symbol_sorted(s2c_at(entry, "registerOptions").get()?)
+        std.test.assert_eq("$t", actual, symbol_sorted(std.json.Value.parse(expected[i])?))
+    }
+    assert server.pending_client_requests() == 1
+    assert server.handle(s2c_reply_ok(1, "null"))?.is_empty()
+    let _ = matrix.always("one acknowledged batch", server.pending_client_requests() == 0)
+    if t.triggers is .Inherit { matrix.reachable("inherit triggers") }
+    if t.triggers is .Clear { matrix.reachable("disable triggers") }
+    if t.secondary is .Replace { matrix.reachable("override commits and retriggers") }
+    if t.scoped { matrix.reachable("language selector") }
+    if !t.multiple { matrix.reachable("replace all on-type triggers with one") }
+    if t.progress && t.resolve { matrix.reachable("keep both progress and resolver options") }
+    matrix.case_checked()
+}
+
+priv fn typing_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.RegistrationError, std.json.Bad, std.NotFound } {
+    let matrix = heme_verify.Matrix.new()
+    matrix.expect_each("no static duplicate")
+    matrix.expect_each("one acknowledged batch")
+    for name in ["inherit triggers", "disable triggers", "override commits and retriggers", "language selector",
+        "replace all on-type triggers with one", "keep both progress and resolver options"] { matrix.expect(.Reachable, name) }
+    let modes = [KeyList.Inherit, KeyList.Clear, KeyList.Replace]
+    for triggers in modes { for secondary in modes { for bits in 0..16u64 {
+        typing_case(mut matrix, TypingCase {
+            triggers, secondary, scoped: bits & 1 != 0, multiple: bits & 2 != 0
+            progress: bits & 4 != 0, resolve: bits & 8 != 0
+        })?
+    } } }
+    matrix.finish("Dynamic triggers by document selector", 144)
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "typing registration overrides preserve negotiated options across every selector and character choice" {
+    let _ = typing_matrix()?
+}

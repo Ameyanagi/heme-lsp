@@ -1,0 +1,165 @@
+namespace heme
+
+priv const TYPING_CAPS: str = r#"{"window":{"workDoneProgress":true},"textDocument":{
+    "completion":{"dynamicRegistration":true,"completionItem":ITEM,"completionList":LIST},
+    "signatureHelp":{"dynamicRegistration":true},
+    "onTypeFormatting":{"dynamicRegistration":true}}}"#
+
+priv fn typing_server() -> Server<Shelf> fails { ProtocolError, RegistrationError } {
+    let h = shelf_handlers()
+    h.dynamic_providers = [.Completion, .SignatureHelp, .OnTypeFormatting]
+    h.work_done_progress = [.Completion, .SignatureHelp]
+    h.completion_triggers = ["."]
+    h.assists.signature_help = .Some({ mut _s, _ctx, _point, _why, mut _c => .Empty })
+    h.assists.signature_triggers = ["("]
+    h.assists.signature_retriggers = [","]
+    h.on_type_formatting = .Some({ mut _s, _ctx, _point, _ch, _options, mut _c => .Empty })
+    h.formatting_triggers = ["}", ";", "\n"]
+    let items = shelf(["map", "max", "mars", "match", "maybe"])
+    items[4].commit_characters.clear()
+    let server = Server.checked(move Shelf { items }, move h)?
+    let caps = TYPING_CAPS.replace("ITEM", LIST_ITEM).replace("LIST", ALL_DEFAULTS)
+    let _ = server.handle(INIT.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+    server
+}
+
+test "a completion registration can supply triggers and commits without losing item inheritance" {
+    let s = typing_server()?
+    assert error_code(s.handle(MENU)?)? == -32601
+    let css = Registration.new("css", "textDocument/completion")
+    css.options = r#"{"documentSelector":[{"language":"css"}],"triggerCharacters":[":"],"allCommitCharacters":[";"]}"#
+    assert s.client.register_capability(move [move css])? == 1
+    let pending = drain_client(mut s.client)?
+    let request = std.json.Cursor.new(pending[0])
+    let opts = request.field("params")?.field("registrations")?.index(0)?.field("registerOptions")?
+    assert opts.field("documentSelector")?.index(0)?.field("language")?.as_str()? == "css"
+    assert opts.field("triggerCharacters")?.decode<Vec<str>>()? == [":"]
+    assert opts.field("allCommitCharacters")?.decode<Vec<str>>()? == [";"]
+    assert opts.field("workDoneProgress")?.as_bool()? && opts.field("resolveProvider")?.as_bool()?
+    assert error_code(s.handle(MENU)?)? == -32601
+    assert s.handle(ALLOW_FIRST)?.is_empty()
+    let text = result_text(s.handle(MENU)?)?
+    let result = std.json.Cursor.new(text)
+    if result.get_field("itemDefaults")? is .Some(defaults) { assert defaults.get_field("commitCharacters")?.is_none() }
+    let items = result.field("items")?
+    assert items.index(0)?.field("commitCharacters")?.decode<Vec<str>>()? == ["(", "."]
+    assert items.index(4)?.get_field("commitCharacters")?.is_none()
+    assert s.client.register_provider("second", .Completion)? == 2
+    let next = drain_client(mut s.client)?
+    let original = std.json.Cursor.new(next[0]).field("params")?.field("registrations")?.index(0)?.field("registerOptions")?
+    assert original.field("triggerCharacters")?.decode<Vec<str>>()? == ["."]
+    assert original.get_field("allCommitCharacters")?.is_none()
+}
+
+test "typed trigger registrations distinguish omitted, empty and replacement lists by selector" {
+    let s = typing_server()?
+    let options = CompletionRegistrationOptions {
+        document_selector: .Some([DocumentFilter { language: .Some("blood") }])
+        triggers: .Some([])
+        all_commit_characters: .Some(["🔬", "\""])
+    }
+    assert s.client.register_completion("manual", options)? == 1
+    let sig = SignatureHelpRegistrationOptions { retriggers: .Some(["水"]) }
+    assert s.client.register_signature_help("signature", sig)? == 2
+    let format = OnTypeFormattingRegistrationOptions { first: "\n" }
+    assert s.client.register_on_type_formatting("lines", format)? == 3
+    let out = drain_client(mut s.client)?
+    assert out.len() == 3
+    let methods = ["textDocument/completion", "textDocument/signatureHelp", "textDocument/onTypeFormatting"]
+    for i in 0..out.len() {
+        let req = std.json.Cursor.new(out[i])
+        assert req.field("method")?.as_str()? == "client/registerCapability" && req.field("id")?.as_u64()? == i + 1
+        let item = req.field("params")?.field("registrations")?.index(0)?
+        assert item.field("method")?.as_str()? == methods[i]
+        let opts = item.field("registerOptions")?
+        if i == 0 {
+            assert opts.decode<CompletionRegistrationOptions>()? == options
+            assert opts.field("triggerCharacters")?.decode<Vec<str>>()?.is_empty()
+            assert opts.field("resolveProvider")?.as_bool()? && opts.field("workDoneProgress")?.as_bool()?
+        } else if i == 1 {
+            assert opts.field("documentSelector")?.kind()? is .Null
+            assert opts.field("triggerCharacters")?.decode<Vec<str>>()? == ["("]
+            assert opts.field("retriggerCharacters")?.decode<Vec<str>>()? == ["水"]
+            assert opts.field("workDoneProgress")?.as_bool()?
+        } else {
+            assert opts.decode<OnTypeFormattingRegistrationOptions>()? == format
+            assert opts.get_field("moreTriggerCharacter")?.is_none()
+        }
+    }
+    for id in [3i64, 1, 2] { assert s.handle(client_result(id, "null"))?.is_empty() }
+    for id in ["manual", "signature", "lines"] { assert s.client.registration_active(id) }
+}
+
+test "invalid trigger overrides and unnegotiated provider options do not reserve a batch" {
+    let s = typing_server()?
+    let valid = Registration.signature_help("ready", SignatureHelpRegistrationOptions { triggers: .Some(["😀"]) })
+    for (provider, fields) in [
+        (DynamicProvider.Completion, r#""triggerCharacters":["."] , "trig\u0067erCharacters":["⁂"]"#),
+        (.Completion, r#""triggerCharacters":["",":"]"#),
+        (.Completion, r#""triggerCharacters":["a","a"]"#),
+        (.Completion, r#""triggerCharacters":null"#),
+        (.Completion, r#""allCommitCharacters":["👩‍💻"]"#),
+        (.Completion, r#""retriggerCharacters":["$"]"#),
+        (.Completion, r#""resolveProvider":false"#),
+        (.Completion, r#""workDoneProgress":true"#),
+        (.SignatureHelp, r#""retriggerCharacters":1"#),
+        (.SignatureHelp, r#""triggerCharacters":["aa"]"#),
+        (.SignatureHelp, r#""allCommitCharacters":["$"]"#),
+        (.OnTypeFormatting, r#""firstTriggerCharacter":"x""#),
+        (.OnTypeFormatting, r#""moreTriggerCharacter":["}"]"#),
+        (.OnTypeFormatting, r#""firstTriggerCharacter":";","moreTriggerCharacter":[";"]"#),
+        (.OnTypeFormatting, r#""firstTriggerCharacter":";","moreTriggerCharacter":["x"]"#),
+        (.OnTypeFormatting, r#""firstTriggerCharacter":";","moreTriggerCharacter":null"#),
+        (.OnTypeFormatting, r#""triggerCharacters":[";"]"#),
+    ] {
+        let bad = Registration.new("broken", provider.method())
+        bad.options = "{\"documentSelector\":null,$fields}"
+        assert (try s.client.register_capability(move [valid.clone(), move bad])) is .Err(.InvalidParams)
+    }
+    let bad_selector = CompletionRegistrationOptions {
+        document_selector: .Some([DocumentFilter { language: .Some("") }]), triggers: .Some(["."])
+    }
+    assert (try s.client.register_completion("broken", bad_selector)) is .Err(.InvalidParams)
+    assert s.pending_client_requests() == 0 && s.client.messages.is_empty() && s.client.registrations.is_empty()
+    let format = Registration.on_type_formatting("format", OnTypeFormattingRegistrationOptions { first: ";", more: ["}"] })
+    assert s.client.register_capability(move [valid.clone(), format.clone()])? == 1
+    let _ = drain_client(mut s.client)?
+    assert s.handle(client_result(1, "false"))?.is_empty()
+    assert s.client.registrations.is_empty()
+    assert s.client.register_capability(move [move valid, move format])? == 2
+    let _ = drain_client(mut s.client)?
+    assert s.handle(client_result(2, "null"))?.is_empty()
+    assert s.client.registration_active("format") && s.client.registration_active("ready")
+}
+
+test "typed trigger helpers require negotiated providers and reject calls during startup" {
+    let s = Server.new(move Index {}, move Handlers<Index> {})
+    let completion = CompletionRegistrationOptions {}
+    let sig = SignatureHelpRegistrationOptions {}
+    let format = OnTypeFormattingRegistrationOptions { first: ";" }
+    assert (try s.client.register_completion("one", completion)) is .Err(.NotReady)
+    assert (try s.client.register_signature_help("two", sig)) is .Err(.NotReady)
+    assert (try s.client.register_on_type_formatting("three", format)) is .Err(.NotReady)
+    let caps = TYPING_CAPS.replace("ITEM", LIST_ITEM).replace("LIST", ALL_DEFAULTS)
+    let _ = s.handle(INIT.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    assert (try s.client.register_completion("one", completion)) is .Err(.Unsupported)
+    assert (try s.client.register_signature_help("two", sig)) is .Err(.Unsupported)
+    assert (try s.client.register_on_type_formatting("three", format)) is .Err(.Unsupported)
+    assert s.client.messages.is_empty() && s.pending_client_requests() == 0
+}
+
+test "custom trigger registrations accept escaped field names and outer whitespace" {
+    let s = typing_server()?
+    let custom = Registration.new("custom", "textDocument/signatureHelp")
+    custom.options = r#"  { "document\u0053elector": null, "trig\u0067erCharacters": ["☃"] }  "#
+    assert s.client.register_capability(move [move custom])? == 1
+    let out = drain_client(mut s.client)?
+    let reg = std.json.Cursor.new(out[0]).field("params")?.field("registrations")?.index(0)?
+    let options = reg.field("registerOptions")?
+    assert options.field("triggerCharacters")?.decode<Vec<str>>()? == ["☃"]
+    assert options.field("retriggerCharacters")?.decode<Vec<str>>()? == [","]
+    assert options.field("workDoneProgress")?.as_bool()?
+}
