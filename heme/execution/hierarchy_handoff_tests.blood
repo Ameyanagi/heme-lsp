@@ -1,0 +1,103 @@
+namespace heme
+
+priv const PREPARE_CALL: str = "textDocument/prepareCallHierarchy"
+priv const PREPARE_TYPE: str = "textDocument/prepareTypeHierarchy"
+
+@tag("native")
+test "queued hierarchy preparation matches serial keys exactly across an intervening edit" {
+    let serial = Server.checked(move StructureService {}, serial_hierarchy())?
+    let plain = hierarchy_workers(false)?
+    let indexed = hierarchy_workers(true)?
+    let open = open_msg("untitled:a", "水🔬")
+    start_script(mut serial, open)?
+    start_script(mut plain, open)?
+    start_script(mut indexed, open)?
+    let before = [nav_req(r#""01/水""#, PREPARE_CALL), nav_req("2", PREPARE_TYPE)]
+    let edit = change_body(2, "body")
+    let after = nav_req("3", PREPARE_TYPE)
+    let want = read_script(mut serial, before, edit, after)?
+    assert want[0].contains("01/水") && want[0].contains(r#""kind":12"#)
+    assert want[1].contains("v1 @0") && want[1].contains(r#""kind":5"#)
+    assert want[2].contains("v2 @0") && want[2].contains("body")
+    assert worker_script(mut plain, hierarchy_table(), before, edit, after)? == want
+    assert indexed_script(mut indexed, ReadSnapshot.reads<StructureService>(), before, edit, after)? == want
+}
+
+@tag("native")
+test "offered hierarchy reads share a revision but retain separate retry rules and outcome names" {
+    let caps = r#"{"general":{"staleRequestSupport":{"cancel":true,"retryOnContentModified":["textDocument/prepareTypeHierarchy"]}}}"#
+    let h = hierarchy_directions()
+    h.analyze = .Some({ mut s, ctx, mut _c => if ctx.offer_reads() { s.visits.push(pos(0, 0)) } })
+    let server = Server.checked_with_reads(move StructureService {}, hierarchy_table, move h)?
+    let _ = server.handle(START.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", "a🔬"))
+    assert accepted(rig.x, nav_req("1", PREPARE_CALL)) && accepted(rig.x, nav_req("2", PREPARE_TYPE))
+    assert settle_service(mut rig, mut server)? == 1 && server.service.visits.len() == 1
+    assert rig.x.read_load().waiting == 2 && rig.x.read_load().snapshots == 1
+    for method in [PREPARE_CALL, PREPARE_TYPE] {
+        assert begin(mut rig)
+        let name = read_method_name(read_call_method(rig.taken[0].job.call))
+        assert name == method
+        assert rig.taken[0].job.stale.cancel && rig.taken[0].job.stale.retry_on_content_modified == (method == PREPARE_TYPE)
+        finish(mut rig, 0, 0, hierarchy_table())
+    }
+    let replies = bodies(rig.x)
+    assert replies.len() == 2 && replies[0].contains(r#""kind":12"#) && replies[1].contains(r#""kind":5"#)
+}
+
+@tag("native")
+test "dynamic hierarchy registration gates worker preparation and both service follow-ups together" {
+    for calls in [false, true] {
+        let provider: DynamicProvider = if calls { .CallHierarchy } else { .TypeHierarchy }
+        let h = hierarchy_directions()
+        h.dynamic_providers = [provider]
+        let s = Server.checked_with_reads(move StructureService {}, hierarchy_table, move h)?
+        let hello = s.handle(START.replace("{}", startup_caps(.Modern, 0)))?
+        let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("callHierarchyProvider")?.is_none() == calls
+        assert caps.get_field("typeHierarchyProvider")?.is_none() != calls
+        let _ = s.handle(READY)?
+        let _ = s.handle(open_msg("untitled:a", "water"))?
+        let method = if calls { PREPARE_CALL } else { PREPARE_TYPE }
+        let directions: [str; 2] = if calls { ["callHierarchy/incomingCalls", "callHierarchy/outgoingCalls"] }
+            else { ["typeHierarchy/supertypes", "typeHierarchy/subtypes"] }
+        assert s.client.register_provider("tree", provider)? == 1
+        let reg = drain_client(mut s.client)?
+        let entry = std.json.Cursor.new(reg[0]).field("params")?.field("registrations")?.index(0)?
+        assert entry.field("method")?.as_str()? == method
+        let job = nav_req("77", method)
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        assert accepted(rig.x, job) && settle_service(mut rig, mut s)? == 1 && !begin(mut rig)
+        assert bodies(rig.x)[0].contains("-32601")
+        for name in directions { structure_error(s.handle(structure_wire(name, "{}"))?, -32601)? }
+        assert accepted(rig.x, ALLOW_FIRST) && accepted(rig.x, job)
+        assert settle_service(mut rig, mut s)? == 2 && begin(mut rig)
+        finish(mut rig, 0, 0, hierarchy_table())
+        let out = bodies(rig.x)
+        let root = std.json.Cursor.new(out[0])
+        assert root.field("id")?.as_u64()? == 77
+        let item = root.field("result")?.index(0)?.decode<HierarchyItem>()?
+        assert item.name == "water"
+        let params = std.json.encode(HierarchyTestParams { item: move item })
+        for name in directions {
+            let reply = s.handle(structure_wire(name, params))?
+            let first = std.json.Cursor.new(reply[0]).field("result")?.index(0)?
+            if name == "callHierarchy/incomingCalls" { assert first.field("from")?.field("name")?.as_str()? == "caller" }
+            else if name == "callHierarchy/outgoingCalls" { assert first.field("to")?.field("name")?.as_str()? == "callee" }
+            else if name == "typeHierarchy/supertypes" { assert first.field("name")?.as_str()? == "base" }
+            else { assert first.field("name")?.as_str()? == "leaf" }
+        }
+        assert s.service.visits.len() == 2
+        assert s.client.unregister_provider("tree")? == 2
+        let _ = drain_client(mut s.client)?
+        assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+        assert accepted(rig.x, job) && settle_service(mut rig, mut s)? == 2 && !begin(mut rig)
+        assert bodies(rig.x)[0].contains("-32601")
+        for name in directions { structure_error(s.handle(structure_wire(name, params))?, -32601)? }
+        assert s.service.visits.len() == 2
+    }
+}

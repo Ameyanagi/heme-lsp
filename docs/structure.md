@@ -88,6 +88,8 @@ The first argument is always `mut S` and the last is `mut Client`. The table sho
 
 Each hierarchy advertises one capability. Register preparation and both directions for that family. Incomplete families stay disabled. Call and type hierarchies are independent.
 
+Preparation starts at a caret. Register it in `Handlers.structure`, [`Reads`](parallel.md#choosing-a-provider) or [`SnapshotReads`](indexed-reads.md). Keep `incoming_calls` and `outgoing_calls`, or `supertypes` and `subtypes`, in `Handlers.structure`. These callbacks receive the current workspace even if a worker prepared the original symbol. A dynamic registration enables all three methods together. A family with worker preparation can stream follow-ups and cannot advertise work-done progress.
+
 Use `doc.hierarchy_item(name, kind, whole, selection)` or `HierarchyItem.new(name, kind, move location, selection)` for a service-managed dependency. The selected name must be inside the symbol's extent. Both hierarchy protocols use the [same item fields](../heme/features/hierarchy.blood). Optional `detail` and `tags` can describe the symbol, including `.Deprecated`.
 
 As in [gopls call hierarchy](https://github.com/golang/tools/blob/master/gopls/internal/golang/call_hierarchy.go), group call sites for the same edge in `from_ranges`. These coordinates always belong to the caller's document. For an incoming edge that is `IncomingCall.caller.uri`. For an outgoing edge it is the input item's URI, even if `OutgoingCall.callee` points into a different file.
@@ -100,41 +102,59 @@ An editor can close a file and reopen it at version 1. Use `item.set_snapshot_da
 
 In a follow-up, `item.snapshot_data<MyKey>(workspace.documents)` returns `.None` after an edit, a lost update or a close and reopen. It also returns `.None` for missing, malformed or mismatched data. The editor can omit presentation fields such as `detail` and `tags`. The check catches mixed-up fields. A client can still supply arbitrary data, so validate the key against your index. Keep these keys within one server connection.
 
-This example indexes one declaration per line. The same technique works for type hierarchies. Save it as `hierarchy_key_tests.blood` in the [greeting package](../README.md#build-your-first-server) and run `blood test --frozen -k 'hierarchy keys expire'`.
+In this example each line names a class that extends the previous one. A read provider identifies the class at the caret. The service follows the saved key up or down the hierarchy. Save the example as `hierarchy_key_tests.blood` in the [greeting package](../README.md#build-your-first-server) and run `blood test --frozen -k 'hierarchy keys expire'`.
 
 ```blood
 namespace greeting
 
 priv fn line_symbol(doc: heme.Document, line: u64) -> Option<heme.HierarchyItem> from {} {
     let name = doc.line(line)?
+    if name.trim_view().is_empty() { return .None }
     let span = doc.full_line_range(line)?
-    let item = doc.hierarchy_item(name, .Function, span, span)
+    let item = doc.hierarchy_item(name, .Class, span, span)
     if !item.set_snapshot_data(doc, line) { return .None }
     .Some(move item)
 }
 
-priv fn current_line(workspace: heme.Workspace, item: heme.HierarchyItem) -> Option<u64> {
-    let line = item.snapshot_data<u64>(workspace.documents)?
-    let doc = workspace.documents.get(item.uri)?
-    if doc.line(line)? != item.name { return .None }
-    .Some(line)
+priv fn type_reads() -> heme.Reads {
+    heme.Reads { prepare_type_hierarchy: .Some({ ctx, at =>
+        let .Some(item) = line_symbol(ctx.document, at.line) else { return heme.Answer.Empty }
+        heme.Answer.Value([move item])
+    }) }
+}
+
+priv fn adjacent(ws: heme.Workspace, item: heme.HierarchyItem, parent: bool)
+    -> heme.Answer<Vec<heme.HierarchyItem>> {
+    let .Some(line) = item.snapshot_data<u64>(ws.documents) else { return .Empty }
+    let .Some(doc) = ws.documents.get(item.uri) else { return .Empty }
+    let .Some(name) = doc.line(line) else { return .Empty }
+    if name != item.name { return .Empty }
+    if parent && line == 0 { return .Value([]) }
+    let next = if parent { line - 1 } else { line + 1 }
+    let .Some(found) = line_symbol(doc, next) else { return .Value([]) }
+    .Value([move found])
 }
 
 test "hierarchy keys expire when the same file reopens" {
-    let c = heme.TestClient.new(heme.Server.new(move Greeting {}))?
+    let server = heme.Server.checked_with_reads(move Greeting {}, type_reads, structure: .{
+        supertypes: .Some({ mut _s, ws, item, mut _c => adjacent(ws, item, true) })
+        subtypes: .Some({ mut _s, ws, item, mut _c => adjacent(ws, item, false) })
+    })?
+    let c = heme.TestClient.new(move server)?
     let uri = "untitled:example"
-    c.open(uri, "text", "parse\nemit")?
-    let doc = c.workspace().documents.get(uri).get()?
-    let item = line_symbol(doc, 1).get()?
-    assert current_line(c.workspace(), item) == .Some(1)
+    c.open(uri, "text", "Node\nCall")?
+    let items = c.prepare_type_hierarchy(uri, .{ line: 1, character: 0 })?.get()?
+    let parents = c.supertypes(items[0])?.get()?
+    assert parents[0].name == "Node"
+    assert c.subtypes(parents[0])?.get()?[0].name == "Call"
     c.close(uri)?
-    c.open(uri, "text", "parse\nemit")?
-    assert current_line(c.workspace(), item).is_none()
+    c.open(uri, "text", "Node\nCall")?
+    assert c.supertypes(items[0])?.is_none()
     c.shutdown()?
 }
 ```
 
-Document requests use the open overlay. Unopened and excluded targets return null. Hierarchy follow-ups may name external items, so the callback receives the workspace and no file is implicitly opened. A target awaiting a full update yields `CONTENT_MODIFIED`. Numeric bounds and range ordering apply everywhere. Heme also checks actual encoded boundaries when the document is open.
+Document requests use the open overlay. Unopened and excluded targets return null. Hierarchy follow-ups may name external items, so the callback receives the workspace and no file is implicitly opened. A target awaiting a full update yields `CONTENT_MODIFIED`. Numeric bounds and range ordering apply everywhere. On the service, Heme also checks encoded character boundaries in each open document. A worker can check those boundaries only in its own document.
 
 Malformed parameters yield `INVALID_PARAMS`. Invalid provider output yields an internal error before any result is sent. Disabled requests yield `MethodNotFound` before parameter decoding. Notifications for these request methods are ignored.
 

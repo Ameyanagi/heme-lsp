@@ -159,6 +159,8 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `selection_range` | `textDocument/selectionRange` | `[Position]` | `Answer<Vec<SelectionRange>>` |
 | `linked_editing_range` | `textDocument/linkedEditingRange` | `Position` | `Answer<LinkedEditingRanges>` |
 | `moniker` | `textDocument/moniker` | `Position` | `Answer<Vec<Moniker>>` |
+| `prepare_call_hierarchy` | `textDocument/prepareCallHierarchy` | `Position` | `Answer<Vec<HierarchyItem>>` |
+| `prepare_type_hierarchy` | `textDocument/prepareTypeHierarchy` | `Position` | `Answer<Vec<HierarchyItem>>` |
 | `semantic_tokens_full` | `textDocument/semanticTokens/full` | *(none)* | `Answer<SemanticTokens>` |
 | `semantic_tokens_range` | `textDocument/semanticTokens/range` | `Range` | `Answer<SemanticTokens>` |
 | `inline_value` | `textDocument/inlineValue` | `Range`, `InlineValueContext` | `Answer<Vec<InlineValue>>` |
@@ -169,6 +171,8 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `color_presentations` | `textDocument/colorPresentation` | `Range`, `Color` | `Answer<Vec<ColorPresentation>>` |
 
 A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
+
+[Hierarchy preparation](structure.md#follow-a-hierarchy-across-files) can use the current document or an immutable index. Keep the two follow-up callbacks for each family in `Handlers.structure`. They can inspect the workspace and stream results. The three requests share one registration.
 
 [Color discovery and presentation](assists.md#offer-colors-and-replacements) share one capability. Register both methods. For example, scan a large document on a worker and keep a presentation callback that depends on session settings in `Handlers.assists`.
 

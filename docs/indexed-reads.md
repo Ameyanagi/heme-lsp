@@ -201,6 +201,12 @@ as `Reads`. Each callback receives the borrowed snapshot `I` before
 Heme releases the inline snapshot borrow before invoking an eager resolver.
 The resolver can then safely update the service.
 
+For [call and type hierarchies](structure.md#follow-a-hierarchy-across-files), look up the
+symbol at the caret in `prepare_call_hierarchy` or `prepare_type_hierarchy`. A follow-up
+can arrive after an edit. Attach a key with `item.set_snapshot_data(ctx.document, key)`
+for a local symbol, or include your index revision in `item.set_data(key)` for an
+external symbol. Check the key in both follow-up handlers before reading the index.
+
 Because workers never copy `Documents`, Heme checks `origin_selection_range`,
 highlights, document symbols and any location targeting `ctx.document` against
 `ctx.document`'s exact scalar boundaries. Targets in other URIs are checked

@@ -60,7 +60,7 @@ Preflight validation reuses Heme's existing capability rules (`valid_action_kind
 | Project | `project.save_include_text: true` without `project.did_save`, `project.resolve_workspace_symbol` without `project.workspace_symbols`, empty filter lists, invalid URI schemes, or blank/multi-line globs on any of the six file operation handlers |
 | Commands | `project.commands` without either `project.execute_command` or `project.execute_command_roundtrip`, both handlers together, blank, padded or duplicate command IDs, or a handler with no commands unless `.ExecuteCommand` is selected for dynamic discovery |
 | Virtual documents | Repeated, invalid or oversized schemes in `project.text_document_content.schemes`, or an empty list without `.TextDocumentContent` selected for dynamic discovery |
-| Structure | Incomplete call hierarchy (`prepare_call_hierarchy`, `incoming_calls`, `outgoing_calls`) or incomplete type hierarchy (`prepare_type_hierarchy`, `supertypes`, `subtypes`) |
+| [Structure](structure.md#follow-a-hierarchy-across-files) | Incomplete call hierarchy (`prepare_call_hierarchy`, `incoming_calls`, `outgoing_calls`) or incomplete type hierarchy (`prepare_type_hierarchy`, `supertypes`, `subtypes`). Preparation may use `structure`, `Reads` or `SnapshotReads`. Both follow-ups belong in `structure`. |
 
 ## What stays allowed
 
