@@ -6,6 +6,30 @@ pub fn TestClient.send_progress<S: std.Storable, T: std.Json>(mut c: TestClient<
     c.notify("$$/progress", ProgressParams<T> { token: token.clone(), value })?
 }
 
+// A progress payload can be much larger than the envelope. Locate both
+// fields in one pass, then decode the value only for the requested token.
+priv fn read_test_page<T: std.Json>(params: [u8], token: ProgressToken) -> Option<T> from {} fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(params)
+    let key = FieldSpan {}
+    let payload = FieldSpan {}
+    while fields.next_field()? is .Some(member) {
+        if member.key_eq("token") { note_field(mut key, member, fields.offset())? }
+        else if member.key_eq("value") { note_field(mut payload, member, fields.offset())? }
+    }
+    let received = decode_field<ProgressToken>(key, params, "token")?
+    let bytes = required_bytes(payload, params, "value")?
+    if received != token { return .None }
+    .Some(std.json.decode_bytes<T>(bytes)?)
+}
+
+priv fn test_page<T: std.Json>(message: TestMessage, token: ProgressToken) -> Option<T> from {} fails { TestError } {
+    if message.method != "$$/progress" || message.id.is_some() || message.work_done { return .None }
+    let .Ok(page) = try read_test_page<T>(message.params, token) else {
+        fail TestError.Unexpected("Response did not match the expected type")
+    }
+    move page
+}
+
 /// The partial results that the last request sent for this token, one value
 /// per message. Work-done progress notifications on a shared or active work
 /// token are available through messages(). An editor appends the
@@ -15,11 +39,24 @@ pub fn TestClient.partial_results<S: std.Storable, T: std.Json + std.Storable>(c
     -> Vec<T> fails { TestError } {
     let parts: Vec<T> = []
     for message in c.messages {
-        if message.method != "$$/progress" || message.work_done { continue }
-        let progress = message.params<ProgressParams<JsonValue>>()?
-        if progress.token == token { parts.push(decode_test<T>(progress.value.raw)?) }
+        if test_page<T>(message, token)? is .Some(page) { parts.push(move page) }
     }
     parts
+}
+
+/// Assemble a list from the last exchange. Append each matching array in
+/// wire order, then the items returned by the request. If the server sent
+/// no pages, the caller gets its final list back without a copy.
+/// Use partial_results for non-list payloads or to check page boundaries.
+pub fn TestClient.collect_items<S: std.Storable, T: std.Json + std.Storable>(c: TestClient<S>,
+    token: ProgressToken, move final_items: Vec<T>) -> Vec<T> from { final_items } fails { TestError } {
+    let items: Vec<T> = []
+    for message in c.messages {
+        if test_page<Vec<T>>(message, token)? is .Some(page) { items.append_move(move page) }
+    }
+    // append_move adopts the final buffer if there were no items in progress.
+    items.append_move(move final_items)
+    move items
 }
 
 /// Whether the server currently advertises workDoneProgress for this

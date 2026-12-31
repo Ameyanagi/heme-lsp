@@ -50,6 +50,7 @@ test "changing two words after an emoji uses the original positions" {
 
 - `messages()` contains the last exchange's notifications and server requests. Read it before the next operation. Use `message.params<T>()?` to decode a payload. A request has an `id` you can pass to `respond`.
 - `partial_results(token)` decodes partial-result `$/progress` payloads for `token`. Work-done notifications, even on a shared token, remain available through `messages()`.
+- `collect_items(token, move final_items)` joins matching list pages and the final list, in order. Use it to [compare a streamed search with an ordinary search](partial-results.md). Pass the list from the successful reply, including an empty list if everything was streamed. A matching page of the wrong type fails with `TestError.Unexpected`.
 - `capabilities()` holds the static `initialize` capabilities. `complete_with`, `signature_help_with`, `pull_diagnostics`, `pull_workspace_diagnostics`, and `reports_work_done` also reflect active managed dynamic registrations once acknowledged and until the last registration for that provider retires.
 - `diagnostics(uri)` is `.None` if the operation sent no publication for that URI. An empty published list clears previous diagnostics.
 - A successful request can return `.None`. For example, a hover provider can have nothing to say at the cursor.
@@ -101,7 +102,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | [Respond as the editor](client.md) | `respond`, `respond_null`, `respond_error`, `respond_error_with_data`, `timeout` |
 | [Let time pass or post an event](background-work.md#test-it-without-waiting) | `advance`, `post` |
 | [Report activity](work-done.md) | `send_progress` |
-| [Read a list sent in parts](partial-results.md) | `partial_results` |
+| [Read a list sent in parts](partial-results.md) | `collect_items`, `partial_results` |
 | [Use custom methods](custom.md) | `request`, `notify` |
 
 ## Choose the next check

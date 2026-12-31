@@ -1,0 +1,163 @@
+namespace heme
+
+priv fn page_message(move params: str) -> TestMessage {
+    TestMessage { method: "$$/progress", params }
+}
+
+priv fn page_editor() -> TestClient<EmptyParams> fails { TestError, CustomRouteError } {
+    let handlers = Handlers<EmptyParams> {}
+    handlers.custom.request("test/pages", send_pages)?
+    TestClient.new(Server.new(move EmptyParams {}, move handlers))?
+}
+
+priv fn page_sample(count: u64, items: u64) -> Vec<TestMessage> from {} {
+    let messages = Vec.with_capacity<TestMessage>(count)
+    for i in 0..count {
+        let values: Vec<u64> = [i * items + j for j in 0..items]
+        messages.push(page_message(std.json.encode(ProgressParams<Vec<u64>> { token: .Integer(7), value: move values })))
+    }
+    move messages
+}
+
+priv fn measure_partial_read(mut b: std.perf.Bencher, count: u64, items: u64, selected: bool) -> u64 {
+    let .Ok(editor) = try TestClient.new(Server.new(move EmptyParams {}, move Handlers<EmptyParams> {})) else { return 0 }
+    editor.messages = page_sample(count, items)
+    let token = ProgressToken.Integer(if selected { 7 } else { 8 })
+    let result = 0u64
+    while b.step() {
+        let pages: Result<Vec<Vec<u64>>, TestError> = try editor.partial_results(token)
+        let .Ok(parts) = pages else { return 0 }
+        if selected {
+            if parts.len() != count { return 0 }
+            result += parts[count - 1][items - 1] + 1
+        } else {
+            if !parts.is_empty() { return 0 }
+            result += editor.messages.len()
+        }
+    }
+    result
+}
+
+pub fn bench_read_pages_two(mut b: std.perf.Bencher) -> u64 { measure_partial_read(mut b, 2, 3, true) }
+pub fn bench_read_pages_many(mut b: std.perf.Bencher) -> u64 { measure_partial_read(mut b, 64, 64, true) }
+pub fn bench_read_pages_large(mut b: std.perf.Bencher) -> u64 { measure_partial_read(mut b, 2, 2048, true) }
+pub fn bench_read_pages_ignored(mut b: std.perf.Bencher) -> u64 { measure_partial_read(mut b, 2, 2048, false) }
+
+test "partial page reads follow decoded member names including escaped keys and preserve null payloads" {
+    let c = page_editor()?
+    c.messages = [
+        page_message(r#"{"extra":null,"value":null,"to\u006ben":-7}"#),
+        page_message(r#"{"to\u006ben":-7,"va\u006cue":true,"other":{}}"#),
+        page_message(r#"{"token":"-7","value":[5,6]}"#)
+    ]
+    let values: Vec<Option<bool>> = c.partial_results(.Integer(-7))?
+    assert values.len() == 2 && values[0].is_none() && values[1] == .Some(true)
+    let raw: Vec<JsonValue> = c.partial_results(.Integer(-7))?
+    assert raw.len() == 2 && raw[0].raw == "null" && raw[1].raw == "true"
+    let list: Vec<Vec<u64>> = c.partial_results(.String("-7"))?
+    assert list.len() == 1 && list[0] == [5u64, 6]
+}
+
+test "partial page reads reject missing or duplicate progress fields even on another token" {
+    let c = page_editor()?
+    for malformed in [
+        r#"{"token":7}"#, r#"{"value":[]}"#, r#"{"token":2147483648,"value":[]}"#,
+        r#"{"token":7,"to\u006ben":8,"value":[]}"#, r#"{"token":7,"value":[],"val\u0075e":null}"#
+    ] {
+        c.messages = [page_message(malformed.clone())]
+        for token in [7i32, 8] {
+            let pages: Result<Vec<Vec<u64>>, TestError> = try c.partial_results(.Integer(token))
+            assert pages is .Err(.Unexpected)
+        }
+    }
+}
+
+@tag("native")
+test "partial page reads skip unrelated payloads without allocating byte copies" {
+    let c = page_editor()?
+    c.messages = page_sample(4, 1024)
+    let start = std.perf.heap_bytes()
+    let ignored: Vec<Vec<str>> = c.partial_results(.Integer(8))?
+    let bytes = std.perf.heap_bytes() - start
+    assert ignored.is_empty() && bytes <= 1024
+}
+
+test "collect_items combines matching arrays and a final tail without consuming the last exchange" {
+    let c = page_editor()?
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.Integer(7)) })?
+    let _ = c.request("test/pages", EmptyParams {})?
+    let tail: Vec<str> = ["d", "d"]
+    let all = c.collect_items(.Integer(7), move tail)?
+    assert all == ["a", "b", "c", "d", "d"]
+    let pages: Vec<Vec<str>> = c.partial_results(.Integer(7))?
+    assert pages.len() == 2 && pages[0] == ["a", "b"] && pages[1] == ["c"]
+    let none: Vec<str> = []
+    assert (try c.collect_items(.String("7"), move none)) is .Err(.Unexpected)
+    let unrelated: Vec<str> = ["local"]
+    assert c.collect_items(.Integer(8), move unrelated)? == ["local"]
+    c.shutdown()?
+}
+
+test "collect_items gives the same outline with and without a partial token and after cancellation" {
+    let c = scan_client()?
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.Integer(7)) })?
+    let rest = c.symbols(SCANNED)?.get()?
+    assert rest.is_empty()
+    let streamed = c.collect_items(.Integer(7), move rest)?
+    assert streamed.len() == 2 && streamed[0].name == "a" && streamed[1].name == "b"
+    c.next_request(move TestRequestOptions { cancelled: true, partial_result_token: .Some(.Integer(7)) })?
+    assert (try c.symbols(SCANNED)) is .Err(.Rejected { code, .. }) && code == REQUEST_CANCELLED
+    assert c.messages().is_empty()
+    let full = c.symbols(SCANNED)?.get()?
+    assert full.len() == 2 && c.messages().is_empty()
+    let plain = c.collect_items(.Integer(7), move full)?
+    assert std.json.encode(plain) == std.json.encode(streamed)
+    c.shutdown()?
+}
+
+test "collect_items ignores work progress on the same token and rejects a malformed later page" {
+    let c = page_editor()?
+    c.messages = [
+        page_message(r#"{"token":"a","value":[]}"#),
+        TestMessage { method: "$$/progress", work_done: true, params: r#"{"token":"a","value":{"kind":"report"}}"# },
+        page_message(r#"{"value":[1,2],"token":"a"}"#),
+        page_message(r#"{"token":"a","value":[3]}"#)
+    ]
+    let tail: Vec<u64> = [4]
+    assert c.collect_items(.String("a"), move tail)? == [1u64, 2, 3, 4]
+    c.messages.push(page_message(r#"{"token":"a","value":false}"#))
+    let empty: Vec<u64> = []
+    assert (try c.collect_items(.String("a"), move empty)) is .Err(.Unexpected)
+}
+
+@tag("native")
+test "collect_items transfers an unsplit list without allocating" {
+    let c = page_editor()?
+    c.messages = page_sample(2, 512)
+    let tail: Vec<str> = ["x".repeat(32768), "y"]
+    let start = std.perf.heap_allocs()
+    let all = c.collect_items(.Integer(-1), move tail)?
+    assert std.perf.heap_allocs() == start
+    assert all.len() == 2 && all[0].len() == 32768 && all[1] == "y"
+}
+
+priv fn progress_with_request(mut _s: EmptyParams, _ws: Workspace, _params: CustomParams, mut client: Client)
+    -> CustomReply {
+    let _ = try client.send_request("$$/progress", ProgressParams<Vec<str>> { token: .Integer(9), value: ["rpc"] })
+    let notice: Vec<str> = ["notice"]
+    let _ = try client.send_partial_result(move notice)
+    CustomReply.null()
+}
+
+test "partial page reads ignore requests with the progress method and a live request ID" {
+    let handlers = Handlers<EmptyParams> {}
+    handlers.custom.request("test/pageRequest", progress_with_request)?
+    let c = TestClient.new(Server.new(move EmptyParams {}, move handlers))?
+    c.next_request(move TestRequestOptions { partial_result_token: .Some(.Integer(9)) })?
+    let _ = c.request("test/pageRequest", EmptyParams {})?
+    assert c.messages().len() == 2 && c.messages()[0].id.is_some() && c.messages()[1].id.is_none()
+    let pages: Vec<Vec<str>> = c.partial_results(.Integer(9))?
+    assert pages.len() == 1 && pages[0] == ["notice"]
+    let tail: Vec<str> = []
+    assert c.collect_items(.Integer(9), move tail)? == ["notice"]
+}

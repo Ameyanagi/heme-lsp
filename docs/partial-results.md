@@ -48,7 +48,8 @@ test "one search serves editors with and without partial results" {
     editor.open("untitled:b", "notes", "water")?
     let start = heme.Position { line: 0, character: 0 }
 
-    assert editor.references("untitled:a", position: start)?.get()?.len() == 3
+    let plain = editor.references("untitled:a", position: start)?.get()?
+    assert plain.len() == 3
     assert editor.messages().is_empty()
 
     editor.next_request(move heme.TestRequestOptions { partial_result_token: .Some(.String("uses")) })?
@@ -56,9 +57,22 @@ test "one search serves editors with and without partial results" {
     let pages: Vec<Vec<heme.Location>> = editor.partial_results(.String("uses"))?
     assert rest.is_empty() && pages.len() == 2
     assert pages[0].len() == 2 && pages[1][0].uri == "untitled:b"
+    let matches = editor.collect_items(.String("uses"), move rest)?
+    assert matches.len() == plain.len()
+    for i in 0..matches.len() {
+        assert matches[i].uri == plain[i].uri && matches[i].range == plain[i].range
+    }
     editor.shutdown()?
 }
 ```
+
+Use `collect_items` when the test cares about the list the editor displays.
+Pass the token and the items from the final reply. Heme appends those items
+after all matching pages, preserving order and duplicates. The same call
+works when the provider sends the whole list in one reply. Use
+`partial_results` to check page boundaries or read object payloads.
+Both read only the most recent exchange, so call them before the next
+request or notification.
 
 Pass the request's `ctx` to `stream`, even while looking in other documents. Heme checks ranges against the original snapshot. If the editor accepts the page and there is room for it, `stream` sends the matches and empties `found`. When the token is missing, the queue is busy or the context points at another document, `found` keeps the items. Return whatever is left.
 
