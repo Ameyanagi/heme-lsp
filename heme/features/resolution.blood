@@ -454,7 +454,7 @@ priv fn push_canonical(mut out: std.bytes.Bytes, node: std.json.DocNode) {
 
 // Editors parse command arguments and write them again. Check their value,
 // not their spelling. The cost is linear in their size, plus sorting the keys.
-priv fn seal_arguments(mut buffer: std.bytes.Bytes, args: Vec<JsonValue>) {
+priv fn seal_arguments(mut buffer: std.bytes.Bytes, args: [JsonValue]) {
     buffer.push_u64_be(args.len())
     let doc = std.json.Doc.new()
     let text = std.bytes.Bytes.new()
@@ -534,16 +534,12 @@ priv fn sealed_document(documents: Documents, sealed: SealedData, id: jsonrpc.Id
 
 // Additional edits cannot share a start or overlap with the primary edit.
 priv fn check_additional_edits(doc: Document, primary: Option<Range>, edits: Vec<TextEdit>) fails { EditError } {
-    let all = edits.clone()
-    if primary is .Some(range) { all.push(TextEdit { range, new_text: "" }) }
-    let _ = process_edits(doc, mut all, false)?
-    for i in 1..all.len() {
-        if all[i - 1].range.start == all[i].range.start { fail EditError.Overlap }
-    }
+    let main: Option<EditSpan> = if primary is .Some(range) { .Some(EditSpan { range, bytes: 0 }) } else { .None }
+    check_edit_spans(.Some(doc), edits, main, true)?
 }
 
 priv fn encode_resolved(id: jsonrpc.Id, value: str, mut out: std.bytes.Bytes) {
-    raw_result(id, value, "Invalid resolved result", mut out)
+    raw_result(id, value, .RequestParams, mut out)
 }
 
 priv fn optional_text(object: std.json.Cursor, name: str) -> Option<str> fails { std.json.Bad } {
@@ -602,7 +598,8 @@ priv fn decode_completion_seal(data: std.json.Cursor) -> (SealedData, DeferredCo
 // and a different representation must not prevent resolution. Edits change
 // the document and commands run, so a damaged one is an error and never
 // looks absent. The reply would otherwise repeat it.
-priv fn returned_item(raw: [u8]) -> (CompletionItem, Option<std.json.Cursor>) from { raw } fails { std.json.Bad } {
+priv fn returned_item(raw: [u8]) -> (CompletionItem, Option<std.json.Cursor>, ResolutionLayout)
+    from { raw } fails { std.json.Bad } {
     let fields = std.json.Cursor.new(raw)
     let seen = ReturnedKeys {}
     let labeled = false
@@ -610,10 +607,21 @@ priv fn returned_item(raw: [u8]) -> (CompletionItem, Option<std.json.Cursor>) fr
     let edit: Option<IncomingEdit> = .None
     let format: Option<u64> = .None
     let data = FieldSpan {}
+    let layout = ResolutionLayout {}
+    let last = 0u64
     while fields.next_field()? is .Some(member) {
         // Even ignored extension fields will be echoed. Check their keys
         // before skipping nulls and decode the remaining fields in wire order.
         let key = record_key(mut seen, member, fields.offset())?
+        let end = fields.offset()
+        match key {
+            "detail" => remember_part(mut layout, .Detail, last, end)?,
+            "documentation" => remember_part(mut layout, .Documentation, last, end)?,
+            "additionalTextEdits" => remember_part(mut layout, .AdditionalEdits, last, end)?,
+            "command" => remember_part(mut layout, .Command, last, end)?,
+            _ => (),
+        }
+        last = end
         let value = member.value
         if key == "label" { item.label = value.as_str()?; labeled = true; continue }
         if value.kind()? is .Null { continue }
@@ -655,23 +663,28 @@ priv fn returned_item(raw: [u8]) -> (CompletionItem, Option<std.json.Cursor>) fr
     if !labeled { fail missing_field(fields.offset(), "label") }
     // Snippet text can depend on any of label, insertText and textEdit.
     receive_primary(mut item, move edit, format)?
-    (move item, span_value(data, raw)?)
-}
-
-@derive(std.Json)
-priv struct CompletionPatch {
-    @std.Json(omit_empty: true) detail: Option<str> = .None
-    @std.Json(omit_empty: true) documentation: Option<SignatureDocumentation> = .None
-    @std.Json(rename: "additionalTextEdits", omit_empty: true) additional_edits: Vec<TextEdit> = []
-    @std.Json(omit_empty: true) command: Option<Command> = .None
+    (move item, span_value(data, raw)?, move layout)
 }
 
 priv fn same_command(a: Option<Command>, b: Option<Command>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    if x.title != y.title || x.command != y.command || x.tooltip != y.tooltip { return false }
+    let .Some(args) = x.arguments else { return y.arguments.is_none() }
+    let .Some(other) = y.arguments else { return false }
+    if args.len() != other.len() { return false }
+    // Compare identical bytes directly. Only canonicalize changed arguments.
     let left = std.bytes.Bytes.new()
     let right = std.bytes.Bytes.new()
-    seal_command(mut left, a)
-    seal_command(mut right, b)
-    left.view_of() == right.view_of()
+    for i in 0..args.len() {
+        if args[i] == other[i] { continue }
+        left.clear()
+        right.clear()
+        seal_arguments(mut left, args[i..i + 1])
+        seal_arguments(mut right, other[i..i + 1])
+        if left.view_of() != right.view_of() { return false }
+    }
+    true
 }
 
 // The list and the resolve request use the same rules. Keep only the wanted
@@ -684,7 +697,7 @@ priv fn checked_completion(doc: Document, item: CompletionItem, fields: Deferred
         fail CompletionFailure { message: "The resolver returned a command that the item does not defer. Use resolve_with" }
     }
     if !fields.additional_edits && !resolved.additional_edits.is_empty() &&
-        std.json.encode(resolved.additional_edits) != std.json.encode(item.additional_edits) {
+        resolved.additional_edits != item.additional_edits {
         fail CompletionFailure { message: "The resolver returned additional edits that the item does not defer. Use resolve_with" }
     }
     if !wanted.detail { resolved.detail = .None }
@@ -708,8 +721,8 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
     workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool
     fails { std.json.Bad } {
     let .Some(run) = handlers.resolve_completion else { return false }
-    let raw: view str = raw_params(req.params)
-    let (item, seal) = returned_item(raw)?
+    let raw: view str = raw_params(req.params).trim_view()
+    let (item, seal, layout) = returned_item(raw)?
     // Items without data are repeated too, so check this before their return.
     if !runnable(item.command) {
         reject(req.id, INVALID_PARAMS, "Invalid completion command", mut out)
@@ -754,12 +767,7 @@ priv fn resolve_item<S: std.Storable>(mut service: S, handlers: Handlers<S>, sup
                 },
             }
             adapt_documentation(mut ready.documentation, mut ready.markdown, support.markdown)
-            let patch = CompletionPatch {
-                detail: move ready.detail, additional_edits: move ready.additional_edits, command: move ready.command
-            }
-            if move ready.markdown is .Some(source) { patch.documentation = .Some(.Markdown(move source)) }
-            else if move ready.documentation is .Some(text) { patch.documentation = .Some(.Text(move text)) }
-            encode_resolved(req.id, merge_members(raw, std.json.encode(patch), [])?, mut out)
+            resolved_completion(req.id, raw, layout, ready, mut out)
         },
     }
     true
@@ -833,15 +841,15 @@ priv fn settle_item(mut item: CompletionItem, move ready: CompletionResolution) 
     if ready.command.is_some() { item.command = move ready.command }
 }
 
-@derive(std.Json)
 priv struct ActionPatch {
-    @std.Json(omit_empty: true) edit: Option<PreparedEdit> = .None
-    @std.Json(omit_empty: true) command: Option<Command> = .None
+    edit: Option<PreparedEdit> = .None
+    command: Option<Command> = .None
 }
 
 // Action resolve echoes the original object, including editor extensions.
 // The diagnostics array can dominate the request. Walk past it only once.
 priv struct ActionFields {
+    layout: ResolutionLayout = ResolutionLayout {}
     title: FieldSpan = FieldSpan {}
     kind: FieldSpan = FieldSpan {}
     diagnostics: FieldSpan = FieldSpan {}
@@ -856,6 +864,7 @@ priv struct ActionFields {
 priv fn action_fields(raw: [u8]) -> ActionFields fails { std.json.Bad } {
     let result = ActionFields {}
     let fields = std.json.Cursor.new(raw)
+    let last = 0u64
     while fields.next_field()? is .Some(member) {
         let end = fields.offset()
         if member.key_eq("title") { note_field(mut result.title, member, end)? }
@@ -863,10 +872,21 @@ priv fn action_fields(raw: [u8]) -> ActionFields fails { std.json.Bad } {
         else if member.key_eq("diagnostics") { note_field(mut result.diagnostics, member, end)? }
         else if member.key_eq("tags") { note_field(mut result.tags, member, end)? }
         else if member.key_eq("disabled") { note_field(mut result.disabled, member, end)? }
-        else if member.key_eq("command") { note_field(mut result.command, member, end)? }
-        else if member.key_eq("isPreferred") { note_field(mut result.preferred, member, end)? }
+        else if member.key_eq("command") {
+            note_field(mut result.command, member, end)?
+            remember_part(mut result.layout, .Command, last, end)?
+        }
+        else if member.key_eq("isPreferred") {
+            note_field(mut result.preferred, member, end)?
+            remember_part(mut result.layout, .Preferred, last, end)?
+        }
         else if member.key_eq("data") { note_field(mut result.data, member, end)? }
-        else if member.key_eq("edit") { note_field(mut result.edit, member, end)? }
+        else if member.key_eq("edit") {
+            note_field(mut result.edit, member, end)?
+            if result.edit.duplicate { fail repeated_field(end) }
+            remember_part(mut result.layout, .Edit, last, end)?
+        }
+        last = end
     }
     result
 }
@@ -899,7 +919,7 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
     workspace: Workspace, req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool
     fails { std.json.Bad } {
     let .Some(run) = handlers.resolve_code_action else { return false }
-    let raw: view str = raw_params(req.params)
+    let raw: view str = raw_params(req.params).trim_view()
     let fields = action_fields(raw)?
     let title = span_required(fields.title, raw, "title")?.as_str()?
     let kind = if span_optional(fields.kind, raw)? is .Some(value) { value.as_str()? } else { "" }
@@ -948,7 +968,7 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
         reject(req.id, INVALID_PARAMS, "The offered action had no edit", mut out)
         return true
     }
-    let action = DeferredAction { title, kind, data_json: move sealed.value, defers: parts, command: command.clone() }
+    let action = DeferredAction { title, kind, data_json: move sealed.value, defers: parts, command: move command }
     let ctx = Context { document: doc, workspace, resolution: support, actions: action_reach(client_actions) }
     if ctx.is_cancelled() {
         reject(req.id, REQUEST_CANCELLED, "Request cancelled", mut out)
@@ -968,12 +988,8 @@ priv fn resolve_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, s
             match move result {
                 .Err(problem) => reject(req.id, problem.code, problem.message, mut out),
                 .Ok(patch) => {
-                    if patch.command.is_none() { patch.command = move command }
-                    let replaced: Vec<str> = ["edit", "command"]
-                    // The offer could not know this. Do not invite an automatic run.
-                    if patch.edit is .Some(edit) && edit.needs_confirmation() { replaced.push("isPreferred") }
-                    let merged = merge_members(raw, std.json.encode(patch), move replaced)?
-                    encode_resolved(req.id, merged, mut out)
+                    if patch.command.is_none() { patch.command = move action.command }
+                    resolved_action(req.id, raw, fields.layout, patch, mut out)
                 },
             }
         },

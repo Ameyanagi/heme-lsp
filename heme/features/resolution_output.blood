@@ -1,0 +1,86 @@
+namespace heme
+
+// Record only members that a successful resolve can replace. Each span
+// starts just before its separator (the opening brace for the first key)
+// and ends just after the value. The decoders check duplicates, including
+// escape-equivalent keys, before the provider sees the request.
+@derive(Copy)
+priv enum Resolvable { Detail, Documentation, AdditionalEdits, Command, Edit, Preferred }
+
+@derive(Copy)
+priv struct ReturnedSpan {
+    part: Resolvable = .Detail
+    before: u64 = 0
+    end: u64 = 0
+}
+
+priv struct ResolutionLayout {
+    count: u64 = 0
+    spans: [ReturnedSpan; 4] = [ReturnedSpan {}; 4]
+}
+
+priv fn remember_part(mut layout: ResolutionLayout, part: Resolvable, before: u64, end: u64) fails { std.json.Bad } {
+    if layout.count == layout.spans.len() { fail repeated_field(end) }
+    layout.spans[layout.count] = ReturnedSpan { part, before, end }
+    layout.count += 1
+}
+
+// A request's params and a reply's result have the same JSON depth.
+// Copy complete runs of retained members from the validated request,
+// including extension fields, without re-parsing their contents. The
+// label or title is always retained, so every new member starts with ','.
+priv fn resolved_output(id: jsonrpc.Id, raw: view str, layout: ResolutionLayout, mut out: std.bytes.Bytes,
+    replace: Resolvable -> bool, finish: |mut [u8], mut u64|) {
+    let fits = try_sized_output(id, 0, mut out) { mut dst, mut at =>
+        let start = 0u64
+        for i in 0..layout.count + 1 {
+            let stop = raw.len() - 1
+            if i < layout.count {
+                if !replace(layout.spans[i].part) { continue }
+                stop = layout.spans[i].before
+            }
+            if start < stop {
+                // A removed prefix leaves a comma before the first retained key.
+                if at == 0 && start != 0 {
+                    std.json.put(mut dst, mut at, "{")
+                    start = std.json.skip_ws(raw, start) + 1
+                }
+                std.json.put(mut dst, mut at, raw[start..stop])
+            }
+            if i < layout.count { start = layout.spans[i].end }
+        }
+        finish(mut dst, mut at)
+    }
+    if !fits { reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out) }
+}
+
+priv fn resolved_completion(id: jsonrpc.Id, raw: view str, layout: ResolutionLayout, patch: CompletionResolution,
+    mut out: std.bytes.Bytes) {
+    resolved_output(id, raw, layout, mut out, |part: Resolvable| {
+        match part {
+            .Detail => patch.detail.is_some(),
+            .Documentation => patch.documentation.is_some() || patch.markdown.is_some(),
+            .AdditionalEdits => !patch.additional_edits.is_empty(),
+            .Command => patch.command.is_some(),
+            _ => false,
+        }
+    }) { mut dst, mut at =>
+        put_completion_docs(mut dst, mut at, patch.detail, patch.documentation, patch.markdown)
+        put_completion_edits(mut dst, mut at, patch.additional_edits, patch.command)
+        std.json.put(mut dst, mut at, "}")
+    }
+}
+
+priv fn resolved_action(id: jsonrpc.Id, raw: view str, layout: ResolutionLayout, patch: ActionPatch,
+    mut out: std.bytes.Bytes) {
+    // A deferred edit may introduce a confirmation the offer could not
+    // anticipate. Do not invite the editor to apply it automatically.
+    let confirm = patch.edit is .Some(edit) && edit.needs_confirmation()
+    resolved_output(id, raw, layout, mut out, |part: Resolvable| {
+        part is .Edit || part is .Command || (confirm && part is .Preferred)
+    }) { mut dst, mut at =>
+        if patch.edit is .Some(edit) { put_member(mut dst, mut at, ",\"edit\":", edit) }
+        if patch.command is .Some(command) { put_member(mut dst, mut at, ",\"command\":", command) }
+        std.json.put(mut dst, mut at, "}")
+    }
+}

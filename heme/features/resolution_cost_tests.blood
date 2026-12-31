@@ -1,0 +1,232 @@
+namespace heme
+
+// Allocate the provider's strings before dispatch so a second full-size
+// buffer in validation, merging or error handling is visible to the test.
+priv fn buffered_resolver() -> Server<Lazy> fails { ProtocolError, std.json.Bad } {
+    let h = lazy_handlers()
+    h.resolve_completion = .Some({ mut s, _ctx, _item, mut _c =>
+        let answer = CompletionResolution {}
+        if !s.reply.is_empty() { answer.documentation = .Some(std.mem.replace(mut s.reply, "")) }
+        if !s.other.is_empty() { answer.additional_edits.push(replacement(0, 0, std.mem.replace(mut s.other, ""))) }
+        .Value(move answer)
+    })
+    h.resolve_code_action = .Some({ mut s, ctx, _action, mut _c =>
+        let edit = ctx.document.edit(replacement(0, 0, "").range, std.mem.replace(mut s.reply, ""))
+        if !s.other.is_empty() {
+            let .Some(doc) = ctx.workspace.documents.get("file:///b") else { return .Empty }
+            edit.add(doc, [replacement(0, 0, std.mem.replace(mut s.other, ""))])
+        }
+        .Value(.Edit(move edit))
+    })
+    let server = Server.new(move Lazy {}, move h)
+    let _ = lazy_start(mut server, LAZY_CAPS)?
+    let _ = server.handle(OPEN.replace("file:///a", "file:///b"))?
+    server
+}
+
+@tag("native")
+test "oversized resolution patches fail before copying documentation, edits or the combined workspace" {
+    let s = buffered_resolver()?
+    let item = resolve_call("completionItem", first_item(mut s)?)
+    let action = resolve_call("codeAction", offered_actions(mut s)?[0])
+    for kind in 0..3 {
+        if kind == 0 { s.service.reply = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6) }
+        if kind == 1 { s.service.other = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6) }
+        if kind == 2 {
+            s.service.reply = "a".repeat(MAX_MESSAGE_BYTES / 2)
+            s.service.other = "b".repeat(MAX_MESSAGE_BYTES / 2)
+        }
+        let body = if kind == 2 { action } else { item }
+        let before = std.perf.heap_bytes()
+        let reply = s.handle(body)?
+        let used = std.perf.heap_bytes() - before
+        assert reply.len() == 1 && error_code(reply)? == -32603
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+        assert error_message(reply)? == "Result exceeds maximum message size"
+        assert used < 32768 && reply[0].cap() < 4096
+    }
+}
+
+@tag("native")
+test "large resolved items and actions need only their result buffer and fixed metadata" {
+    let s = buffered_resolver()?
+    let item = resolve_call("completionItem", first_item(mut s)?)
+    let action = resolve_call("codeAction", offered_actions(mut s)?[0])
+    for kind in 0..3 {
+        let size = 262144u64
+        if kind == 1 { s.service.other = "x".repeat(size) }
+        else { s.service.reply = "x".repeat(size) }
+        let body = if kind == 2 { action } else { item }
+        let before = std.perf.heap_bytes()
+        let reply = s.handle(body)?
+        let used = std.perf.heap_bytes() - before
+        assert reply.len() == 1 && reply[0].len() > size
+        assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+        assert used < size + 32768
+    }
+}
+
+@derive(Copy)
+priv enum ResolveQuery { Completion, Action, LargeDoc, LargeEdit }
+
+priv fn deferred_bench_query(kind: ResolveQuery) -> (Server<Lazy>, str) fails { ProtocolError, std.json.Bad } {
+    let h = lazy_handlers()
+    if kind is .LargeDoc {
+        h.resolve_completion = .Some({ mut _s, _ctx, _item, mut _c =>
+            .Value(CompletionResolution { documentation: .Some("x".repeat(65536)) })
+        })
+    } else if kind is .LargeEdit {
+        h.resolve_completion = .Some({ mut _s, _ctx, _item, mut _c =>
+            .Value(CompletionResolution { additional_edits: [replacement(0, 0, "x".repeat(65536))] })
+        })
+    }
+    let s = Server.new(move Lazy {}, move h)
+    let _ = lazy_start(mut s, LAZY_CAPS)?
+    let body = if kind is .Action { resolve_call("codeAction", offered_actions(mut s)?[0]) }
+        else { resolve_call("completionItem", first_item(mut s)?) }
+    (move s, move body)
+}
+
+priv fn time_resolve(mut b: std.perf.Bencher, kind: ResolveQuery) -> u64 {
+    let query: Option<(Server<Lazy>, str)> = try deferred_bench_query(kind)
+    let .Some((s, body)) = move query else { return 0 }
+    time_query(mut b, mut s, body)
+}
+
+pub fn bench_resolved_completion(mut b: std.perf.Bencher) -> u64 { time_resolve(mut b, .Completion) }
+pub fn bench_resolved_action(mut b: std.perf.Bencher) -> u64 { time_resolve(mut b, .Action) }
+pub fn bench_resolved_completion_64k(mut b: std.perf.Bencher) -> u64 { time_resolve(mut b, .LargeDoc) }
+pub fn bench_resolved_edit_64k(mut b: std.perf.Bencher) -> u64 { time_resolve(mut b, .LargeEdit) }
+
+test "escaped duplicate action edits are rejected before entering the resolver" {
+    let s = lazy_server(LAZY_CAPS)?
+    let offered = offered_actions(mut s)?[0]
+    let body = offered.replace(r#"{"title""#, r#"{"edit":null,"ed\u0069t":{},"title""#)
+    assert body != offered
+    let reply = s.handle(resolve_call("codeAction", body))?
+    assert reply.len() == 1 && error_code(reply)? == -32602
+    assert std.json.Cursor.new(reply[0]).field("id")?.as_str()? == "r-7"
+    assert s.service.actions == 0
+}
+
+test "resolved properties can replace escaped keys before, between and after retained members" {
+    let s = lazy_server(LAZY_CAPS)?
+    let item = first_item(mut s)?
+    let original = item[1..item.len() - 1]
+    let ext = r#""fut\u0075re" : [ 1.0, { "a" : "\u6c34" } ]"#
+    let a = r#""det\u0061il" : null"#
+    let b = r#""\u0064ocumentation" : "old""#
+    let c = r#""additionalText\u0045dits" : []"#
+    for input in ["{ ${a}, ${b} ,\n ${ext}, ${original} , ${c} }",
+        "{${original} , ${a} , ${ext} , ${c} , ${b} }", "{${c} , ${original} , ${b}, ${a}, ${ext}}"] {
+        let reply = s.handle(resolve_call("completionItem", input))?
+        let result = result_text(reply)?
+        let cursor = std.json.Cursor.new(result)
+        check_unique_keys(cursor)?
+        assert cursor.field("detail")?.as_str()? == "class Map"
+        assert cursor.field("documentation")?.as_str()? == "From file:///a"
+        assert cursor.field("additionalTextEdits")?.index(0)?.field("newText")?.as_str()? == "import std.Map 🔬\n"
+        assert cursor.field("future")?.raw()?.to_str()? == r#"[ 1.0, { "a" : "\u6c34" } ]"#
+        assert cursor.field("data")?.raw()? == std.json.Cursor.new(item).field("data")?.raw()?
+    }
+}
+
+@tag("native")
+test "checking unchanged command arguments and additional edits avoids serialized copies" {
+    let doc = Document.new("file:///a", "test", 1, "x", .Utf16)
+    let command = Command { title: "Inspect", command: "inspect", arguments: .Some([JsonValue.new("x".repeat(131072))]) }
+    let item = CompletionItem {
+        label: "x", command: .Some(move command), additional_edits: [replacement(0, 0, "y".repeat(131072))]
+    }
+    let offered = CompletionResolution { command: item.command.clone(), additional_edits: item.additional_edits.clone() }
+    let before = std.perf.heap_bytes()
+    let _ = checked_completion(doc, item, DeferredCompletion {}, DeferredCompletion {}, move offered)?
+    assert std.perf.heap_bytes() == before
+}
+
+test "matching a repeated command accepts reordered objects and equivalent numbers only" {
+    let raw = r#"{"title":"Run","command":"run","arguments":[{"a":1.0,"b":[true,"x"]},null]}"#
+    let a: Option<Command> = .Some(std.json.decode<Command>(raw)?)
+    let b: Option<Command> = .Some(std.json.decode<Command>(r#"{"title":"Run","command":"run","arguments":[{"b":[true,"\u0078"],"a":1e0},null]}"#)?)
+    assert same_command(a, b)
+    for changed in [
+        raw.replace("1.0", "1.00001"), raw.replace("1.0", "2.0"), raw.replace("true", "false"), raw.replace(",null", ""),
+        raw.replace("Run", "Other"), raw.replace("run", "open"), raw.replace(r#""a":1.0"#, r#""a":0,"a":1.0"#)
+    ] {
+        assert !same_command(a, .Some(std.json.decode<Command>(changed)?))
+    }
+    assert !same_command(a, .None) && !same_command(.None, a)
+}
+
+@tag("native")
+test "a replaced member frees its entire space at the response limit with an escaped ID" {
+    let s = buffered_resolver()?
+    let original = first_item(mut s)?
+    let prefix = r#"{"docum\u0065ntation":"old","future":{"v":1.0},"label""#
+    let input = original.replace(r#"{"label""#, prefix.replace("old", "x".repeat(2048)))
+    assert input.len() > 2048
+    let body = resolve_call("completionItem", input).replace(r#""r-7""#, std.json.encode(limited_id()))
+    s.service.reply = "a"
+    let sample = s.handle(body)?
+    assert std.json.Cursor.new(sample[0]).field("result")?.field("documentation")?.as_str()? == "a"
+    let bytes = MAX_MESSAGE_BYTES + 1 - sample[0].len()
+    for extra in 0..2 {
+        s.service.reply = "a".repeat(bytes + extra)
+        let before = std.perf.heap_bytes()
+        let reply = s.handle(body)?
+        let used = std.perf.heap_bytes() - before
+        assert reply.len() == 1
+        let root = std.json.Cursor.new(reply[0])
+        assert root.field("id")?.as_str()? == "q\"水\n"
+        if extra == 0 {
+            assert reply[0].len() == MAX_MESSAGE_BYTES && used < MAX_MESSAGE_BYTES + 65536
+            let value = root.field("result")?
+            assert value.field("documentation")?.raw()?.len() == bytes + 2
+            assert value.field("future")?.raw()?.to_str()? == r#"{"v":1.0}"#
+        } else {
+            assert error_code(reply)? == -32603
+            assert used < 65536 && reply[0].cap() < 4096
+        }
+    }
+}
+
+test "resolved fields agree with the object merge for shuffled old keys and partial patches" (seed: u64, mut t: std.Tape) {
+    let fields: Vec<str> = [r#""label":"f""#, r#""data":null"#, r#""a\u0062":[1.0,{"label":"z"}]"#]
+    for field in [r#""det\u0061il":"first""#, r#""documentation":null"#, r#""additionalTextEdits":[]"#, r#""co\u006dmand":null"#] {
+        if t.pick(4) != 0 { fields.push(field.clone()) }
+    }
+    for i in 0..fields.len() { fields.swap(i, t.pick(fields.len())) }
+    let raw = "{${std.text.join(fields, ",")}}"
+    let (_, _, layout) = returned_item(raw)?
+    let patch = CompletionResolution {}
+    let updates: Vec<str> = []
+    if t.pick(2) != 0 {
+        patch.detail = .Some("type\nx")
+        updates.push(r#""detail":"type\nx""#)
+    }
+    match t.pick(3) {
+        1 => {
+            patch.documentation = .Some("🖊")
+            updates.push(r#""documentation":"🖊""#)
+        },
+        2 => {
+            patch.markdown = .Some("**x**")
+            updates.push(r#""documentation":{"kind":"markdown","value":"**x**"}"#)
+        },
+        _ => (),
+    }
+    if t.pick(2) != 0 {
+        patch.additional_edits.push(replacement(0, 0, "x"))
+        updates.push("\"additionalTextEdits\":${std.json.encode(patch.additional_edits)}")
+    }
+    if t.pick(2) != 0 {
+        patch.command = .Some(Command { title: "Open", command: "open" })
+        updates.push("\"command\":${std.json.encode(patch.command)}")
+    }
+    let expected = merge_members(raw, "{${std.text.join(updates, ",")}}", [])?
+    let wire = std.bytes.Bytes.new()
+    resolved_completion(limited_id(), raw, layout, patch, mut wire)
+    let root = std.json.Cursor.new(wire)
+    assert root.field("id")?.as_str()? == "q\"水\n"
+    assert root.field("result")?.raw()?.to_str()? == expected
+}
