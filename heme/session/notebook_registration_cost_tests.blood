@@ -1,0 +1,61 @@
+namespace heme
+
+priv fn notebook_filter_batch(count: u64) -> NotebookSyncOptions {
+    let selector = Vec.with_capacity<NotebookSelector>(count)
+    for i in 0..count {
+        let filter = NotebookDocumentFilter {
+            notebook_type: .Some("workbook-$i")
+            scheme: .Some("file")
+            pattern: .Some(GlobPattern.relative_uri("file:///work/水", "src/**/*.nb"))
+        }
+        selector.push(NotebookSelector.matching(move filter).with_languages(["python", "sql"]))
+    }
+    NotebookSyncOptions { selector, save: true }
+}
+
+priv fn notebook_registration_cost(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let client = Client { phase: .Ready, dynamic_notebook_sync: .Some(notebook_filter_batch(count)) }
+    let bytes = 0u64
+    while b.step() {
+        let .Ok(id) = try client.register_notebook_sync("notebooks") else { return 0 }
+        bytes += client.queued_bytes
+        forget_call(mut client, id)
+        client.next_id = 1
+        client.messages.clear()
+        client.queued_bytes = 0
+    }
+    bytes
+}
+
+pub fn bench_notebook_registration_one(mut b: std.perf.Bencher) -> u64 { notebook_registration_cost(mut b, 1) }
+pub fn bench_notebook_registration_batch(mut b: std.perf.Bencher) -> u64 { notebook_registration_cost(mut b, 32) }
+pub fn bench_notebook_registration_many(mut b: std.perf.Bencher) -> u64 { notebook_registration_cost(mut b, 256) }
+
+@tag("native")
+test "notebook registration sizes a full queue without copying selectors and writes once on retry" {
+    let c = Client { phase: .Ready, dynamic_notebook_sync: .Some(notebook_filter_batch(256)) }
+    let id = c.register_notebook_sync("notebooks")?
+    let size = c.queued_bytes
+    assert size > 30_000 && c.messages.len() == 1
+    forget_call(mut c, id)
+    c.messages.clear()
+    c.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+    let before = std.perf.heap_allocs()
+    let refused = try c.register_notebook_sync("notebooks")
+    let copies = std.perf.heap_allocs() - before
+    assert refused is .Err(.QueueFull) && c.next_id == 2
+    assert c.pending_count() == 0 && c.messages.is_empty() && c.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+    assert copies == 0
+
+    c.queued_bytes -= 1
+    let start = std.perf.heap_bytes()
+    let next = c.register_notebook_sync("notebooks")?
+    let used = std.perf.heap_bytes() - start
+    assert next == 2 && c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+    assert size <= used && used < size + 4096
+    let batch = std.json.Cursor.new(c.messages[0]).field("params")?.decode<RegistrationParams>()?
+    assert batch.registrations.len() == 1
+    let saved = batch.registrations[0].options<NotebookSyncOptions>()?.get()?
+    assert saved.save && saved.selector.len() == 256
+    assert saved.selector == c.dynamic_notebook_sync.get()?.selector
+}
