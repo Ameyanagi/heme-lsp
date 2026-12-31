@@ -32,7 +32,7 @@ priv fn stub_actions(mut _service: Mirror, ctx: heme.Context, selection: heme.Ra
 
 | Constructor or method | Behavior when `snippetEditSupport` is absent |
 | --- | --- |
-| `template.edit(range)` | Uses `template.plain()` with the default values of the placeholders |
+| `template.edit(range)` | Uses `template.plain()` with placeholder defaults and [editor variable fallbacks](completion.md#snippets) |
 | `SnippetTextEdit.new(range, snippet)` | Refuses the whole edit with `EditError.Unsupported` |
 | `SnippetTextEdit.or_plain(range, snippet, plain)` | Downgrades cleanly to a plain `TextEdit` |
 | `doc.snippet_edit(range, snippet)` | Single-edit `WorkspaceEdit` requiring `snippetEditSupport` |

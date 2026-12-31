@@ -41,7 +41,24 @@ A malformed capability turns off only the property it describes. Entries in `com
 
 ## Snippets
 
-`Snippet` has `text`, `stop`, `placeholder` and `choice`. It escapes literal text and derives the plain form from the same parts. Index 0 is the final caret position. `set_snippet` stores the plain form in `text_edit` if there is one, otherwise in `insert_text`. Set `text_edit` first.
+`Snippet` has `text`, `stop`, `placeholder`, `choice` and `variable`. It escapes literal text and derives the plain form from the same parts. Index 0 is the final caret position. `set_snippet` stores the plain form in `text_edit` if there is one, otherwise in `insert_text`. Set `text_edit` first.
+
+Use `template.variable(.SelectedText, "value")` to insert the selection, with
+`value` as the literal default. The editor expands `${TM_SELECTED_TEXT:value}`
+at insertion time. An editor without snippet support gets `value`.
+The fallback can be a borrowed line or token and defaults to the empty string.
+Heme never reads the editor's selection or filesystem to expand a variable.
+
+| `SnippetVariable` | Value at insertion |
+| --- | --- |
+| `.SelectedText`, `.CurrentWord`, `.CurrentLine` | Selected text, word under the caret or current line |
+| `.LineIndex`, `.LineNumber` | Line number starting at zero or one, respectively |
+| `.FileName`, `.FileNameBase` | File name with or without its extension |
+| `.Directory`, `.FilePath` | Containing directory or full file path |
+
+The same template can produce a [workspace edit](snippet-edits.md) with
+`template.edit(range)`. The [consumer test](../tests/consumer/snippet_variables_tests.blood)
+checks a borrowed fallback containing literal dollar signs and braces.
 
 To supply LSP snippet syntax directly, set the `snippet` field and put the plain text in `text_edit.new_text` or `insert_text`. Otherwise the fallback is the label. Heme does not parse this source. Use a raw string such as `r#"for ${1:x}"#`, because `$` interpolates in an ordinary Blood string.
 
