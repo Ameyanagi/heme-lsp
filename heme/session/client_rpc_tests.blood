@@ -595,3 +595,56 @@ test "client RPC stdio drains oversized responses and recovers malformed respons
         decoder.finish()?
     }
 }
+
+test "outbound client requests, notifications and progress reserve space for the envelope" {
+    let c = Client { phase: .Ready, partial_token: .Some(.Integer(8)) }
+    let good = JsonValue { raw: nested_array(std.json.MAX_DEPTH - 1) }
+    let bad = JsonValue { raw: nested_array(std.json.MAX_DEPTH) }
+    assert (try c.send_request("app/get", bad)) is .Err(.InvalidParams)
+    assert (try c.send_notification("app/tell", bad)) is .Err(.InvalidParams)
+    assert (try c.telemetry_event(bad)) is .Err(.InvalidParams)
+    assert (try c.send_partial_result(good.clone())) is .Err(.InvalidParams)
+    assert c.messages.is_empty() && c.pending_count() == 0 && c.queued_bytes == 0
+    assert c.request_progress.is_empty()
+    assert c.send_request("app/get", good)? == 1
+    c.send_notification("app/tell", good)?
+    c.telemetry_event(good)?
+    let shorter = nested_array(std.json.MAX_DEPTH - 2)
+    c.send_partial_result(move JsonValue { raw: shorter.clone() })?
+    assert c.request_progress == [3u64]
+    let out = drain_client(mut c)?
+    assert out.len() == 4
+    for i in 0..3 {
+        assert std.json.Cursor.new(out[i]).field("params")?.raw()?.to_str()? == good.raw
+    }
+    let progress = std.json.Cursor.new(out[3]).field("params")?
+    assert progress.field("token")?.as_i64()? == 8 && progress.field("value")?.raw()?.to_str()? == shorter
+}
+
+test "client parameters cannot add envelope fields or change size during encoding" {
+    let c = Client { phase: .Ready }
+    let method = "check/水\n\"\\"
+    for text in ["", "null", r#"{}, "other":42"#, r#"{"n":"\ud800"}"#, r#"{"v":1} {}"#, "[0,]"] {
+        for spaces in [0u64, 512] {
+            let raw = WatchedRawJson { raw: "${" ".repeat(spaces)}$text" }
+            assert (try c.send_request(method, raw)) is .Err(.InvalidParams)
+            assert (try c.send_notification(method, raw)) is .Err(.InvalidParams)
+        }
+    }
+    let unstable = try enqueue_client(mut c, method, .None, true) { mut dst, mut at =>
+        if dst.len() == 256 { at += 257 } else { std.json.put(mut dst, mut at, "{}") }
+    }
+    assert unstable is .Err(.InvalidParams)
+    let broken = try enqueue_client(mut c, method, .None, true) { mut dst, mut at =>
+        std.json.put(mut dst, mut at, r#"["x"]"#)
+        dst[2] = 0xff
+    }
+    assert broken is .Err(.InvalidParams)
+    assert c.messages.is_empty() && c.queued_bytes == 0 && c.pending_count() == 0
+    let json = " \n {\"text\":\"${"水[{}]".repeat(256)}\"} \t"
+    assert c.send_request(method, WatchedRawJson { raw: json.clone() })? == 1
+    let out = drain_client(mut c)?
+    let expected = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(.Int(1), method, .Some(move json), mut expected)?
+    assert out.len() == 1 && out[0].view_of() == expected.view_of()
+}

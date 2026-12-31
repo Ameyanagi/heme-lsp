@@ -20,21 +20,27 @@ priv fn needs_frame_count(id: jsonrpc.Id, text: u64, raw: u64 = 0) -> bool {
     6 * (text + id_bytes) + raw + 128 > MAX_MESSAGE_BYTES
 }
 
-priv fn error_fits(id: jsonrpc.Id, code: i32, message: str, raw: u64) -> bool {
-    if message.len() > MAX_MESSAGE_BYTES || raw > MAX_MESSAGE_BYTES { return false }
-    if !needs_frame_count(id, message.len(), raw) { return true }
+// Keep a short message on the single-pass path. Larger messages need
+// enough room for the escaped text, ID and any raw data in one allocation.
+priv fn error_room(id: jsonrpc.Id, code: i32, message: str, raw: u64) -> Option<u64> {
+    if message.len() > MAX_MESSAGE_BYTES || raw > MAX_MESSAGE_BYTES { return .None }
+    let text = message.len() + (if id is .Str(s) { s.len() } else { 0u64 })
+    if text <= 32 && !needs_frame_count(id, message.len(), raw) { return .Some(128 + 6 * text + raw) }
     let size = r#"{"code":,"message":}"#.len() + json_size(code) + json_size(message)
     if raw != 0 { size += r#","data":"#.len() + raw }
-    size + reply_frame_size(id, ERROR_PREFIX) <= MAX_MESSAGE_BYTES
+    let total = size + reply_frame_size(id, ERROR_PREFIX)
+    if total <= MAX_MESSAGE_BYTES { .Some(total) } else { .None }
 }
 
 // A request ID can fill nearly the entire incoming frame. Keep it even
 // if only an empty error message fits. Never recursively reject a reply.
 priv fn oversized_error(id: jsonrpc.Id, message: str, mut out: std.bytes.Bytes) {
     let code = jsonrpc.ERR_INTERNAL_ERROR
-    if error_fits(id, code, message, 0) {
+    if error_room(id, code, message, 0) is .Some(room) {
+        out.reserve(room)
         jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
-    } else if error_fits(id, code, "", 0) {
+    } else if error_room(id, code, "", 0) is .Some(room) {
+        out.reserve(room)
         jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: "" }, mut out)
     } else {
         jsonrpc.encode_error_into(.Null, jsonrpc.RpcError { code, message: "Request ID is too large" }, mut out)
@@ -42,12 +48,14 @@ priv fn oversized_error(id: jsonrpc.Id, message: str, mut out: std.bytes.Bytes) 
 }
 
 // The provider owns these strings until dispatch returns. A non-empty
-// data field has already passed check_error_data.
-priv fn borrowed_error(id: jsonrpc.Id, code: i32, message: str, raw: str, mut out: std.bytes.Bytes) {
-    if !error_fits(id, code, message, raw.len()) {
-        oversized_error(id, "Error exceeds maximum message size", mut out)
+// data field has already been checked for the error envelope.
+priv fn borrowed_error(id: jsonrpc.Id, code: i32, message: str, raw: str, mut out: std.bytes.Bytes,
+    overflow: str = "Error exceeds maximum message size") {
+    let .Some(room) = error_room(id, code, message, raw.len()) else {
+        oversized_error(id, overflow, mut out)
         return
     }
+    out.reserve(room)
     out.push_str(ERROR_PREFIX)
     out.push_str("{\"code\":")
     out.push_i64(code.to_i64())
@@ -62,12 +70,13 @@ priv fn borrowed_error(id: jsonrpc.Id, code: i32, message: str, raw: str, mut ou
 }
 
 priv fn bounded_error(id: jsonrpc.Id, error: jsonrpc.RpcError, overflow: str, mut out: std.bytes.Bytes) {
-    let raw = if error.data is .Some(value) { value.len() } else { 0u64 }
-    if !error_fits(id, error.code, error.message, raw) {
-        oversized_error(id, overflow, mut out)
-        return
-    }
-    jsonrpc.encode_error_into(id, error, mut out)
+    // Custom and lifecycle errors preserve their code and use null for
+    // invalid data. Count all four bytes of this fallback before writing.
+    let raw = if error.data is .Some(value) {
+        if value.len() > MAX_MESSAGE_BYTES { oversized_error(id, overflow, mut out); return }
+        if value.is_empty() || !valid_data(value, 2) { "null" } else { value }
+    } else { "" }
+    borrowed_error(id, error.code, error.message, raw, mut out, overflow)
 }
 
 // Only count the escaped ID if it could push the result over the limit.

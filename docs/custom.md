@@ -66,7 +66,7 @@ Construct request responses with `CustomReply`:
 - `CustomReply.value(v)` encodes any `T: std.Json` as the JSON-RPC `result`.
 - `CustomReply.null()` sends `"result":null`.
 - `CustomReply.answer(move answer)` converts an existing `Answer<T>` (`Value`, `Empty`, `Error`).
-- `CustomReply.error(code, message)` and `CustomReply.error_with_data(code, message, data)` return structured JSON-RPC errors. Empty messages fall back to `"Custom request failed"`.
+- `CustomReply.error(code, message)` and `CustomReply.error_with_data(code, message, data)` return structured JSON-RPC errors. Empty messages fall back to `"Custom request failed"`. If a custom encoder writes invalid JSON or nests data too deeply for the error object, Heme sends `null` for that field and keeps the code and message when they fit.
 - `CustomReply.invalid_params(message)` and `CustomReply.from_invalid(err)` return `-32602`.
 
 Notifications emitted through `mut client` during a custom request are flushed

@@ -81,8 +81,8 @@ pub fn Client.next_request_id(mut client: Client) -> i64 fails { ClientError } {
     id
 }
 
-// Count the escaped representation before allocating a large payload. A
-// short value fits in the first pass, including most protocol parameters.
+// Only telemetry and extension progress need an owned value to inspect or
+// reshape the parameters before sending.
 priv fn client_value<T: std.Json>(client: Client, value: T) -> str fails { ClientError } {
     if client.phase is .Closed { fail .NotReady }
     if client.messages.len() >= MAX_CLIENT_MESSAGES || client.queued_bytes >= MAX_MESSAGE_BYTES { fail .QueueFull }
@@ -114,23 +114,64 @@ priv fn finish_json_value<T: std.Json>(value: T, scratch: [u8], len: u64) -> Opt
     .Some(move raw)
 }
 
-// Validate the full encoded params, including custom std.Json writers. Commit
-// the queue and caller metadata only after all fallible checks succeed.
-priv fn enqueue_client(mut client: Client, method: str, params: Option<str>, id: Option<i64>) fails { ClientError } {
+priv const CLIENT_PREFIX: str = "{\"jsonrpc\":\"2.0\",\"method\":"
+priv const CLIENT_PARAMS: str = ",\"params\":"
+
+// For short parameters even a list of nested arrays fits the envelope.
+// Otherwise start at the enclosing object so Blood checks the exact depth
+// in the same pass as the syntax and UTF-8. Stop at the caller's boundary
+// to reject trailing values and extra fields from a custom writer.
+priv fn client_params_fit(wire: [u8], start: u64, end: u64) -> bool fails { std.json.Bad } {
+    if end - start <= (std.json.MAX_DEPTH - 1) * 2 {
+        return (try jsonrpc.validate_params_bytes(wire[start..end])).is_ok()
+    }
+    let reader = std.json.Pull.with_surrogates(wire, .Reject)
+    reader.enter_object()?
+    while reader.next_field_key()?.is_some() {
+        if reader.offset() >= start {
+            if !(reader.peek_kind()? is .Object | .Array) { return false }
+            reader.skip_value()?
+            return std.json.skip_ws(wire, reader.offset()) == end
+        }
+        reader.skip_value()?
+    }
+    false
+}
+
+// Count the escaped method, parameters and ID together before allocating.
+// Small values fit in scratch. Larger values write directly into the frame.
+// Check the parameter slice in isolation so even a custom std.Json writer
+// cannot add fields to the surrounding request.
+priv fn enqueue_client(mut client: Client, method: str, id: Option<i64>, has_params: bool,
+    put: |mut [u8], mut u64|) fails { ClientError } {
     if client.phase is .Closed { fail .NotReady }
     if method.is_empty() { fail .InvalidParams }
     if method.len() > MAX_CLIENT_NAME_BYTES { fail .TooLarge }
-    if client.messages.len() >= MAX_CLIENT_MESSAGES { fail .QueueFull }
-    if params is .Some(raw) && raw.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
-    let wire = std.bytes.Bytes.new()
-    let encoded = if id is .Some(n) {
-        try jsonrpc.encode_request_raw_into(.Int(n), method, params, mut wire)
-    } else {
-        try jsonrpc.encode_notification_raw_into(method, params, mut wire)
+    if client.messages.len() >= MAX_CLIENT_MESSAGES || client.queued_bytes >= MAX_MESSAGE_BYTES { fail .QueueFull }
+    let scratch: [u8; 256] = [0u8; 256]
+    let len = 0u64
+    let size = CLIENT_PREFIX.len() + json_size(method) + 1
+    if has_params {
+        put(mut scratch, mut len)
+        if len > MAX_MESSAGE_BYTES { fail .TooLarge }
+        size += CLIENT_PARAMS.len() + len
     }
-    if encoded.is_err() { fail .InvalidParams }
-    if wire.len() > MAX_MESSAGE_BYTES { fail .TooLarge }
-    if client.queued_bytes + wire.len() > MAX_MESSAGE_BYTES { fail .QueueFull }
+    if id is .Some(n) { size += RESULT_ID.len() + json_size(n) }
+    if size > MAX_MESSAGE_BYTES { fail .TooLarge }
+    if size + client.queued_bytes > MAX_MESSAGE_BYTES { fail .QueueFull }
+    let wire = std.bytes.Bytes.with_capacity(size)
+    wire.push_str(CLIENT_PREFIX)
+    std.json.push_str(mut wire, method)
+    let start = 0u64
+    if has_params {
+        wire.push_str(CLIENT_PARAMS)
+        start = wire.len()
+        if len <= scratch.len() { wire.push_bytes(scratch[..len]) }
+        else if put_result(len, mut wire, put) != len { fail .InvalidParams }
+    }
+    if id is .Some(n) { wire.push_str(RESULT_ID); wire.push_i64(n) }
+    wire.push_byte('}')
+    if has_params && !(client_params_fit(wire.view_of(), start, start + len) ?? false) { fail .InvalidParams }
     client.queued_bytes += wire.len()
     client.messages.push(move wire)
 }
@@ -159,11 +200,17 @@ priv fn admit_no_params(client: Client) fails { ClientError } {
 /// Send an extension notification with object or array parameters.
 pub fn Client.send_notification<P: std.Json>(mut client: Client, method: str, params: P) fails { ClientError } {
     admit_method(client, method, false)?
+    if method != "$$/progress" {
+        enqueue_client(mut client, method, .None, true) { mut dst, mut at =>
+            std.Json.to_json(params, mut dst, mut at)
+        }?
+        return
+    }
     let value = client_value(client, params)?
     // A custom provider can use the generic API for a progress notification.
     // Only this escape hatch needs to read the token back from encoded params.
     let scoped = false
-    if method == "$$/progress" {
+    {
         let fields = std.json.Cursor.new(value)
         let .Some(token) = progress_token(fields, "token") ?? .None else { fail .InvalidParams }
         if client.work.lookup(token) is .Some(.Held) { fail .InvalidProgress }
@@ -183,22 +230,22 @@ pub fn Client.send_notification<P: std.Json>(mut client: Client, method: str, pa
         }
     }
     let index = client.messages.len()
-    enqueue_client(mut client, method, .Some(move value), .None)?
+    enqueue_client(mut client, method, .None, true) { mut dst, mut at => std.json.put(mut dst, mut at, value) }?
     if scoped { client.request_progress.push(index) }
 }
 
 pub fn Client.send_notification_no_params(mut client: Client, method: str) fails { ClientError } {
     admit_no_params(client)?
     if method == "$$/progress" { fail .InvalidParams }
-    enqueue_client(mut client, method, .None, .None)?
+    enqueue_client(mut client, method, .None, false) { mut _dst, mut _at => () }?
 }
 
-priv fn issue_client_request(mut client: Client, method: str, params: Option<str>, move progress_token: Option<ProgressToken>,
-    move registrations: Vec<str> = []) -> i64 fails { ClientError } {
+priv fn issue_client_request(mut client: Client, method: str, move progress_token: Option<ProgressToken>,
+    move registrations: Vec<str>, has_params: bool, put: |mut [u8], mut u64|) -> i64 fails { ClientError } {
     let id = client.available_id()?
     if client.pending.len() >= MAX_CLIENT_REQUESTS { fail .QueueFull }
     let index = client.messages.len()
-    enqueue_client(mut client, method, params, .Some(id))?
+    enqueue_client(mut client, method, .Some(id), has_params, put)?
     client.next_id += 1
     client.pending.insert(id, ClientCall {
         method: method.clone(), progress_token, registrations, queued_index: index
@@ -215,14 +262,14 @@ pub fn Client.send_request<P: std.Json>(mut client: Client, method: str, params:
 priv fn queue_request<P: std.Json>(mut client: Client, method: str, params: P, move registrations: Vec<str>)
     -> i64 fails { ClientError } {
     admit_method(client, method, true)?
-    if client.pending.len() >= MAX_CLIENT_REQUESTS { fail .QueueFull }
-    let value = client_value(client, params)?
-    issue_client_request(mut client, method, .Some(move value), move .None, move registrations)?
+    issue_client_request(mut client, method, move .None, move registrations, true) { mut dst, mut at =>
+        std.Json.to_json(params, mut dst, mut at)
+    }?
 }
 
 pub fn Client.send_request_no_params(mut client: Client, method: str) -> i64 fails { ClientError } {
     admit_no_params(client)?
-    issue_client_request(mut client, method, .None, move .None)?
+    issue_client_request(mut client, method, move .None, move [], false) { mut _dst, mut _at => () }?
 }
 
 @derive(Copy, std.Json)
