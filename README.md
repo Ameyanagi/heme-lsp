@@ -255,7 +255,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 - Set `Handlers.language_ids` to the exact modes the server handles, for example `["uslaw"]`. An empty list accepts all modes. An excluded document stays outside the workspace even if a client sends it. Match the editor's language ID so unsaved documents work without a filename.
 - Use `ctx.offset_at(point)` or `ctx.line_prefix(point)` for the byte offset or text before the caret. A token's `range.contains(point)` excludes its end. For navigation just after a name, try `range.touches(point)`.
 - Use [`ctx.caret(point)`](docs/provider-design.md#find-a-token-at-the-caret) to find a token with your own character rule. It gives you the text and its editor range together. For a selection, `doc.slice(range)` borrows the text and `doc.byte_range(range)` returns the two byte offsets.
-- Convert byte offsets with `doc.range(start, end)` or `doc.line_range(line, start, end)`. For ordered tokens, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
+- Convert byte offsets with `doc.range(start, end)` or `doc.line_range(line, start, end)`. For nearby tokens in either direction, reuse `let cursor = doc.positions()` and call `cursor.range(start, end)`.
 - Use `ctx.workspace.documents.get(uri)` to read another open file. Heme stores open documents only and never reads a path from an editor URI.
 - In `analyze`, publish an empty list after a repair to clear old warnings. `ctx.previous` holds the last readable snapshot if one exists. `ctx.document.changes_since(old)` finds the affected lines. Rebuild from the current snapshot on open or after a lost change.
 - In `removed`, drop cached analysis for both `.Closed` and `.Invalidated`.
