@@ -5,19 +5,29 @@ const { LanguageClient, TransportKind } = require('vscode-languageclient/node')
 
 exports.testCompletion = async function (waitFor) {
   const lists = []
-  const resolved = []
+  const resolved = new Map()
+  let focus
   // Observe the replies before the client applies the list defaults.
   const sendRequest = async (type, param, token, next) => {
-    const result = await next(type, param, token)
     const method = type.method ?? type
+    if (method === 'textDocument/completion') focus = undefined
+    const result = await next(type, param, token)
     if (method === 'textDocument/completion') lists.push(structuredClone(result))
-    if (method === 'completionItem/resolve') resolved.push(structuredClone({ param, result }))
+    if (method === 'completionItem/resolve') resolved.set(token, structuredClone({ param, result }))
     return result
+  }
+  // A wire response can arrive before the language client has converted its
+  // additional edits. Accepting the snippet then can lose the edit on line 0.
+  const resolveCompletionItem = async (item, token, next) => {
+    const entry = { token }
+    focus = entry
+    entry.item = await next(item, token)
+    return entry.item
   }
   const client = new LanguageClient(
     'completion-fixture', 'Completion fixture',
     { command: process.env.HEME_COMPLETION_SERVER, transport: TransportKind.stdio },
-    { documentSelector: [{ language: 'plaintext', scheme: 'untitled' }], middleware: { sendRequest } }
+    { documentSelector: [{ language: 'plaintext', scheme: 'untitled' }], middleware: { sendRequest, resolveCompletionItem } }
   )
   // VS Code cannot resolve a command, so the list must have it.
   const commands = []
@@ -51,16 +61,38 @@ exports.testCompletion = async function (waitFor) {
     }
 
     // Focusing an entry in the widget resolves it.
-    resolved.length = 0
-    const focused = label => waitFor(() => resolved.find(({ param }) => param.label === label), 'Not resolved: ' + label)
+    resolved.clear()
+    focus = undefined
     await vscode.commands.executeCommand('editor.action.triggerSuggest')
-    await focused('mean')
-    await vscode.commands.executeCommand('selectNextSuggestion')
-    const { param, result } = await focused('measure')
+    // A provider registering during startup can refresh the list and cancel
+    // resolution mid-selection. Move once per fresh first entry. Never accept
+    // a response for an item that has since lost focus.
+    let moved
+    const { param, result } = await waitFor(async () => {
+      if (!focus?.item || focus.token.isCancellationRequested) return
+      const { item, token } = focus
+      const label = item.label
+      assert.equal(item.additionalTextEdits?.length, 1)
+      assert.equal(item.additionalTextEdits[0].newText, `#${label}\n`)
+      const reply = resolved.get(token)
+      assert.ok(reply, 'Missing resolve response for ' + label)
+      assert.equal(reply.param.label, label)
+      if (label === 'mean') {
+        if (moved !== focus) {
+          moved = focus
+          await vscode.commands.executeCommand('selectNextSuggestion')
+        }
+        return
+      }
+      assert.ok(moved, 'Expected mean to be focused first')
+      assert.equal(label, 'measure')
+      return reply
+    }, () => 'Expected a resolved measure suggestion, last focus was ' + focus?.item?.label)
     assert.deepEqual(Object.keys(param.data).sort(), ['check', 'fields', 'revision', 'value', 'version'])
     assert.deepEqual(result.documentation, { kind: 'markdown', value: 'Insert the **measure** template 📘' })
     await vscode.commands.executeCommand('acceptSelectedSuggestion')
-    await waitFor(() => doc.getText() === '#measure\nPlan\n朝 🔬 測定 🔬: value ± error 終', 'Wrong text after accepting')
+    await waitFor(() => doc.getText() === '#measure\nPlan\n朝 🔬 測定 🔬: value ± error 終',
+      () => 'Wrong text after accepting measure: ' + JSON.stringify(doc.getText()))
     await waitFor(() => commands.length === 1, 'The command of the accepted item did not run')
     await waitFor(() => doc.getText(editor.selection) === 'value', 'The first placeholder is not selected')
     await vscode.commands.executeCommand('type', { text: '12' })

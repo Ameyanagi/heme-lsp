@@ -92,7 +92,7 @@ async function waitFor(check, message) {
     if (value) return value
     await new Promise(resolve => setTimeout(resolve, 100))
   }
-  assert.fail(message)
+  assert.fail(typeof message === 'function' ? message() : message)
 }
 
 exports.run = async function () {
