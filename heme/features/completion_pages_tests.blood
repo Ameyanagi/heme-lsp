@@ -1,0 +1,166 @@
+namespace heme
+
+priv fn completion_page_wire(token: str = "7") -> str {
+    let body = MENU.replace(r#""id":6"#, r#""id":"03/水""#)
+    if token.is_empty() { return body }
+    body.replace(r#""position":"#, "\"partialResultToken\":$token,\"position\":")
+}
+
+priv fn page_shelf() -> Vec<CompletionItem> {
+    let items = shelf(["map", "match", "main", "max", "水"])
+    for i in 0..items.len() {
+        items[i].snippet = .Some("m$${1:x}-$i")
+        items[i].replace_range = .Some(word(5))
+        items[i].commit_characters.push("x")
+        items[i].commit_characters.push("abcde"[i..i+1].clone())
+    }
+    items
+}
+
+priv fn completion_pages(batch: u64, mode: str = "complete") -> Server<Shelf> fails { RegistrationError } {
+    let handlers = shelf_handlers()
+    handlers.partial_batch_size = batch
+    if mode == "incomplete" {
+        handlers.completion = .Some({ mut s, _ctx, _at, _trigger, mut _client =>
+            Answer.Value(CompletionList { items: s.items.clone(), is_incomplete: true })
+        })
+    } else if mode == "busy" {
+        handlers.completion = .Some({ mut s, _ctx, _at, _trigger, mut c =>
+            c.queued_bytes = MAX_MESSAGE_BYTES - 1
+            Answer.Value(CompletionList { items: s.items.clone() })
+        })
+    }
+    Server.checked(move Shelf { items: page_shelf() }, move handlers)?
+}
+
+priv fn shelf_caps() -> str {
+    r#"{"textDocument":{"completion":{"completionItem":ITEM,"completionList":LIST}}}"#
+        .replace("ITEM", LIST_ITEM).replace("LIST", ALL_DEFAULTS)
+}
+
+test "completion batches expand factored defaults and preserve resolver identity on every item" {
+    let client = TestClient.with_options(completion_pages(2)?, capabilities_json: .Some(shelf_caps()))?
+    let uri = "file:///a"
+    client.open(uri, "text", MENU_TEXT)?
+    let point = pos(1, 2)
+    let normal = client.completion(uri, point)?.get()?
+    assert normal.items.len() == 5 && !normal.is_incomplete
+    client.next_request(move TestRequestOptions { partial_result_token: .Some(.String("menu")) })?
+    let rest = client.complete_with(uri, point, .Invoked)?.get()?
+    assert rest.items.is_empty() && !rest.is_incomplete
+    let pages: Vec<Vec<CompletionItem>> = client.partial_results(.String("menu"))?
+    assert pages.len() == 3 && pages[0].len() == 2 && pages[1].len() == 2 && pages[2].len() == 1
+    let i = 0u64
+    for page in pages {
+        for item in page {
+            assert item.replace_range == .Some(word(5)) && item.snippet.is_some()
+            assert item.commit_characters.len() == 4 && item.insert_text_mode == .Some(.AsIs)
+            assert std.json.encode(item) == std.json.encode(normal.items[i])
+            let resolved = client.resolve_completion(item)?
+            assert resolved.detail == .Some(item.label.clone())
+            i += 1
+        }
+    }
+    client.replace(uri, "changed")?
+    assert (try client.resolve_completion(pages[2][0])) is .Err(.Rejected { code, .. }) && code == CONTENT_MODIFIED
+    client.shutdown()?
+}
+
+test "completion batches leave incomplete, small and queue-limited menus intact" {
+    for (size, mode) in [(0u64, "complete"), (5, "complete"), (2, "incomplete"), (1, "busy")] {
+        let s = completion_pages(size, mode)?
+        let _ = s.handle(INIT.replace("{}", shelf_caps()))?
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+        let normal = page_values(s.handle(completion_page_wire(""))?)?
+        let paged = page_values(s.handle(completion_page_wire())?)?
+        assert normal == paged && normal.len() == 1
+        let result = std.json.Cursor.new(normal[0])
+        assert result.field("isIncomplete")?.as_bool()? == (mode == "incomplete")
+        assert result.field("applyKind")?.field("data")?.as_u64()? == 2
+        assert result.field("itemDefaults")?.get_field("editRange")?.is_some()
+    }
+}
+
+test "completion batches validate every row before the first page and preserve request semantics" {
+    for enabled in [false, true] {
+        let s = if enabled { completion_pages(1)? }
+            else { Server.new(move Shelf { items: [] }, move Handlers<Shelf> {}) }
+        let hello = s.handle(INIT)?
+        let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("completionProvider")?.is_some() == enabled
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+        for token in ["7", "false", "1.1", "[]", r#""a","partialResultToken":"b""#] {
+            let wire = completion_page_wire(token)
+            assert s.handle(wire.replace(r#""id":"03/水","#, ""))?.is_empty()
+            let out = s.handle(wire)?
+            if enabled && token == "7" {
+                let pages = page_values(out)?
+                assert page_counts(pages)? == [1, 1, 1, 1, 1, 0]
+                let joined = page_joined(pages)
+                let original = page_values(s.handle(completion_page_wire(""))?)?
+                assert joined == page_text(std.json.Cursor.new(original[0]).field("items")?)?
+                assert !joined.contains("insertTextFormat") && !joined.contains("commitCharacters")
+            } else { structure_error(out, if enabled { -32602 } else { -32601 })? }
+        }
+        if enabled {
+            s.service.items[4].text_edit = .Some(TextEdit { range: word(20), new_text: "invalid" })
+            structure_error(s.handle(completion_page_wire())?, -32603)?
+        }
+    }
+}
+
+priv fn finish_page(mut s: Shelf, _ctx: Context, item: CompletionItem, mut _c: Client)
+    -> Answer<CompletionResolution> {
+    s.resolved += 1
+    if item.label == "stale" { return Answer.content_modified("Search again") }
+    if item.label == "cancel" { return Answer.cancelled("Stopped") }
+    let .Ok(.Some(key)) = try item.data<str>() else { return .Empty }
+    .Value(CompletionResolution { detail: .Some("Picked $key") })
+}
+
+test "completion batches settle all required fields first and discard the entire menu on cancellation" {
+    let h = shelf_handlers()
+    h.resolve_completion = .Some(finish_page)
+    h.partial_batch_size = 1
+    let items = page_shelf()
+    for i in 0..items.len() { items[i].resolve_with("key-$i", .{ detail: true }) }
+    let s = Server.checked(move Shelf { items }, move h)?
+    let _ = s.handle(INIT.replace("{}", shelf_caps().replace(r#"["detail"]"#, "[]")))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+    let wire = completion_page_wire()
+    let parts = page_values(s.handle(wire)?)?
+    assert parts.len() == 6 && s.service.resolved == 5
+    for i in 0..5u64 {
+        let entry = std.json.Cursor.new(parts[i]).index(0)?
+        assert entry.field("detail")?.as_str()? == "Picked key-$i"
+        assert entry.get_field("data")?.is_none()
+    }
+    s.service.items[4].label = "stale"
+    structure_error(s.handle(wire)?, -32801)?
+    assert s.service.resolved == 10
+    s.service.items[3].label = "cancel"
+    structure_error(s.handle(wire)?, -32800)?
+    assert s.service.resolved == 14
+}
+
+priv fn read_shelf() -> Reads {
+    Reads { completion: .Some({ _ctx, _at, _trigger => Answer.Value(CompletionList { items: page_shelf() }) }) }
+}
+
+test "completion batches apply to service handlers only even when a worker needs eager resolution" {
+    let h = shelf_handlers()
+    h.completion = .None
+    h.partial_batch_size = 1
+    let bad = try Server.checked_with_reads(move Shelf { items: [] }, read_shelf, h.clone())
+    assert bad is .Err(_)
+    h.references = .Some({ mut _s, _ctx, _input, mut _c => Answer.Empty })
+    let s = Server.checked_with_reads(move Shelf { items: [] }, read_shelf, move h)?
+    let _ = s.handle(INIT.replace("{}", shelf_caps().replace(r#"["detail"]"#, "[]")))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", MENU_TEXT.replace("\n", "\\n")))?
+    let single = page_values(s.handle(completion_page_wire())?)?
+    assert single.len() == 1 && std.json.Cursor.new(single[0]).field("items")?.decode<Vec<CompletionItem>>()?.len() == 5
+}

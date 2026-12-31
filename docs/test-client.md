@@ -56,6 +56,8 @@ test "changing two words after an emoji uses the original positions" {
 
 After a streamed `inline_completion` request, the final list is empty. Read [the pages](partial-results.md#lists-that-can-arrive-in-parts) in order with `let pages: Vec<Vec<heme.InlineCompletionItem>> = client.partial_results(token)?` before sending the next request.
 
+For a [paged completion menu](partial-results.md#batch-a-completion-menu), `completion` and `complete_with` return an empty list. Read the items with `let pages: Vec<Vec<heme.CompletionItem>> = client.partial_results(token)?`. Each one can be passed directly to `resolve_completion`.
+
 For a [paged code action menu](partial-results.md#batch-a-code-action-menu), `code_action_pages(uri, token)` returns a vector of pages. Call it before the next message to bind local and versioned edits to the original workspace. For legacy command menus, use `partial_results` with `Vec<Vec<heme.Command>>`.
 
 ## Find a test helper

@@ -8,7 +8,7 @@ A search through many files takes time. An editor that offers a `partialResultTo
 | Show calls or related types during a hierarchy search | `client.stream_hierarchy(workspace, item, mut found)` |
 | Split a long list that is already complete | `Handlers.partial_batch_size` |
 
-Both approaches work with the [20 list methods](#lists-that-can-arrive-in-parts) below. Automatic batching also works with [code actions](#batch-a-code-action-menu). Provider signatures stay the same, and an editor without a token gets one ordinary reply.
+Both approaches work with the [20 list methods](#lists-that-can-arrive-in-parts) below. Automatic batching also works with [completions](#batch-a-completion-menu) and [code actions](#batch-a-code-action-menu). Provider signatures stay the same, and an editor without a token gets one ordinary reply.
 
 ## Show matches while the search runs
 
@@ -90,6 +90,14 @@ let handlers = heme.Handlers<Notes> {
 Heme checks the complete list before it sends the first batch. A list of up to 500 visible items stays an ordinary reply. Heme counts folds after applying the editor’s line and range limits. Batches do not make the first match appear before the provider returns.
 
 One size applies to all these methods. It also splits a longer list passed to `stream` or `stream_hierarchy`. Zero, the default, turns off automatic batching. `Server.checked` rejects a batch size if no registered handler can use it.
+
+### Batch a completion menu
+
+Set `partial_batch_size` alongside `completion` in `Handlers`. Heme checks every item and supplies the fields this editor needs immediately before sending the first page. The editor gets arrays of `CompletionItem` followed by an empty `[]` reply. Each item includes its own edit, commit characters and resolution data when applicable. There are no list defaults to apply to a page.
+
+An `is_incomplete: true` list always stays in one reply so the editor knows to ask again. If the expanded pages exceed the queue budget, the ordinary reply still benefits from [list defaults](completion.md#large-lists).
+
+The [downstream example](../tests/consumer/completion_tests.blood) checks both editor profiles and resolves an item from the second page.
 
 ### Batch a code action menu
 

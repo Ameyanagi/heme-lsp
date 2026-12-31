@@ -95,6 +95,8 @@ for word in ["import", "in", "include", "inline"] {
 
 The [consumer test](../tests/consumer/completion_tests.blood) runs this provider with and without list defaults, and resolves an item in both.
 
+Set `Handlers.partial_batch_size` to [send a long menu in parts](partial-results.md#batch-a-completion-menu) when the editor offers a partial result token. Each page contains complete items, so repeating fields can increase the total number of bytes. An incomplete list keeps its `isIncomplete` flag and always arrives in one reply.
+
 | Default | Sent once when `completionList.itemDefaults` lists it and |
 | --- | --- |
 | `editRange` | Every item has a `text_edit`. If any item has a `replace_range`, all items must have the same two ranges. |
