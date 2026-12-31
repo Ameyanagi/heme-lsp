@@ -1,0 +1,194 @@
+namespace heme
+
+priv struct DeepRows {
+    data: str = "null"
+    as_command: bool = false
+    stream: bool = false
+    prior: bool = false
+    retained: u64 = 0
+    tooltip: bool = false
+}
+
+priv fn nested_array(n: u64) -> str { "${"[".repeat(n)}${"]".repeat(n)}" }
+
+priv fn deep_command(raw: str) -> Command from {} {
+    Command { title: "Open", command: "open", arguments: .Some([JsonValue { raw: raw.clone() }]) }
+}
+
+priv fn deep_rows<T: PartialItem<Context> + std.Json + std.Storable>(mut state: DeepRows, ctx: Context, mut c: Client,
+    build: fn(str, bool) -> T) -> Vec<T> from {} {
+    let rows: Vec<T> = []
+    if state.prior {
+        rows.push(build("null", false))
+        c.stream(ctx, mut rows)
+    }
+    rows.push(build("null", false))
+    rows.push(build(state.data, state.as_command))
+    if state.stream { c.stream(ctx, mut rows) }
+    state.retained = rows.len()
+    rows
+}
+
+priv fn deep_providers() -> Handlers<DeepRows> {
+    let h = Handlers<DeepRows> { partial_batch_size: 1 }
+    h.assists.document_links = .Some({ mut state, ctx, mut c =>
+        let links = deep_rows(mut state, ctx, mut c) { raw, _ =>
+            DocumentLink { range: page_span(0), target: .Some("file:///b"), tooltip: .Some("preview"), data_json: raw.clone() }
+        }
+        state.tooltip = !links.is_empty() && links[0].tooltip.is_some()
+        Answer.Value(move links)
+    })
+    h.assists.code_lenses = .Some({ mut state, ctx, mut c =>
+        let items = deep_rows(mut state, ctx, mut c) { raw, command =>
+            if command { CodeLens { range: page_span(0), command: .Some(deep_command(raw)) } }
+            else { CodeLens { range: page_span(0), data_json: raw.clone(), command: .Some(deep_command("null")) } }
+        }
+        Answer.Value(move items)
+    })
+    h.semantic.inlay_hint = .Some({ mut state, ctx, _span, mut c =>
+        let items = deep_rows(mut state, ctx, mut c) { raw, command =>
+            let hint = InlayHint { position: pos(0, 0), label: .Text("Name") }
+            if command {
+                hint.label = .Parts([InlayHintLabelPart { value: "Name", command: .Some(deep_command(raw)) }])
+            } else { hint.data = .Set(JsonValue { raw: raw.clone() }) }
+            move hint
+        }
+        Answer.Value(move items)
+    })
+    h.inline_completion = .Some({ mut state, ctx, _input, mut c =>
+        let items = deep_rows(mut state, ctx, mut c) { raw, _ =>
+            InlineCompletionItem { insert_text: .Text("name"), command: .Some(deep_command(raw)) }
+        }
+        Answer.Value(InlineCompletionList { items })
+    })
+    h.completion = .Some({ mut state, _ctx, _pos, _trigger, mut _c =>
+        let item = CompletionItem { label: "name", command: .Some(deep_command(state.data)) }
+        Answer.Value(CompletionList { items: [item.clone(), move item] })
+    })
+    h
+}
+
+priv fn deep_server() -> Server<DeepRows> fails { ProtocolError, RegistrationError } {
+    let s = Server.checked(move DeepRows {}, deep_providers())?
+    let _ = s.handle(INIT)?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN.replace("hello", PAGE_LINES))?
+    s
+}
+
+test "nested keys and command arguments count both list and progress envelopes" {
+    let s = deep_server()?
+    for (method, depth, cmd) in [
+        ("documentLink", 3u64, false), ("codeLens", 3, false), ("codeLens", 5, true),
+        ("inlayHint", 3, false), ("inlayHint", 7, true)
+    ] {
+        let request = decoration_request(method, "7")
+        for stream in [false, true] {
+            s.service = DeepRows { data: nested_array(std.json.MAX_DEPTH - depth - 1), stream, as_command: cmd }
+            let good = page_values(s.handle(request)?)?
+            assert page_counts(good)? == [1, 1, 0]
+            assert good[1].contains(s.service.data)
+            if stream { assert s.service.retained == 0 }
+            s.service.data = nested_array(std.json.MAX_DEPTH - depth)
+            let whole = page_values(s.handle(request)?)?
+            assert page_counts(whole)? == [2] && whole[0].contains(s.service.data)
+            assert s.service.retained == 2
+            if method == "documentLink" {
+                assert s.service.tooltip && !whole[0].contains("tooltip")
+            }
+            for token in ["", "7"] {
+                for raw in [nested_array(std.json.MAX_DEPTH - depth + 1), r#""\udc00""#] {
+                    s.service.data = raw.clone()
+                    structure_error(s.handle(decoration_request(method, token))?, -32603)?
+                }
+            }
+        }
+    }
+}
+
+test "nested keys that cannot follow a sent page fail instead of truncating the stream" {
+    let s = deep_server()?
+    for (method, depth, cmd) in [
+        ("documentLink", 3u64, false), ("codeLens", 5, true), ("inlayHint", 7, true)
+    ] {
+        s.service = DeepRows { data: nested_array(std.json.MAX_DEPTH - depth), prior: true, as_command: cmd }
+        let replies = s.handle(decoration_request(method, "7"))?
+        assert replies.len() == 2
+        assert std.json.Cursor.new(replies[0]).field("params")?.field("token")?.as_i64()? == 7
+        assert page_failure(replies)?.0 == -32803
+    }
+}
+
+test "completion commands have the same depth inside a list and a progress notification" {
+    let s = deep_server()?
+    for method in ["completion", "inlineCompletion"] {
+        for token in ["", "7"] {
+            let request = decoration_request(method, token)
+            s.service.data = nested_array(std.json.MAX_DEPTH - 6)
+            let values = page_values(s.handle(request)?)?
+            if token.is_empty() {
+                assert values.len() == 1 && values[0].contains(r#""items":["#) && values[0].contains(s.service.data)
+            } else {
+                assert page_counts(values)? == [1, 1, 0] && values[1].contains(s.service.data)
+            }
+            for raw in [nested_array(std.json.MAX_DEPTH - 5), r#""\udc00""#] {
+                s.service.data = raw.clone()
+                structure_error(s.handle(request)?, -32603)?
+            }
+        }
+    }
+}
+
+priv fn resolving_rows(lazy: bool) -> Server<DeepRows> fails { ProtocolError, RegistrationError } {
+    let h = deep_providers()
+    h.assists.resolve_code_lens = .Some({ mut s, _ws, _lens, mut _c => .Value(deep_command(s.data)) })
+    h.semantic.inlay_hint_resolve = .Some({ mut s, _ws, hint, mut _c =>
+        let part = InlayHintLabelPart { value: "x", command: .Some(deep_command(s.data)) }
+        .Value(InlayHint { position: hint.position, label: .Parts([move part]) })
+    })
+    h.completion = .Some({ mut _s, _ctx, _point, _trigger, mut _c =>
+        let item = CompletionItem { label: "name" }
+        item.resolve_with(1u64, DeferredCompletion { command: true })
+        .Value(CompletionList { items: [move item] })
+    })
+    h.resolve_completion = .Some({ mut s, _ctx, _item, mut _c =>
+        .Value(CompletionResolution { command: .Some(deep_command(s.data)) })
+    })
+    let s = Server.checked(move DeepRows {}, move h)?
+    let caps = r#"{"textDocument":{
+        "inlayHint":{"resolveSupport":{"properties":["label.command"]}},
+        "completion":{"completionItem":{"resolveSupport":{"properties":["command"]}}}}}"#
+    let _ = s.handle(if lazy { INIT.replace("{}", caps) } else { INIT.clone() })?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+test "resolved commands account for their own response depth, including eager fallback" {
+    let s = resolving_rows(true)?
+    let offered = s.handle(decoration_request("completion", ""))?
+    let list = std.json.Cursor.new(offered[0]).field("result")?.field("items")?
+    let item = page_text(list.next_elem()?.get()?)?
+    let hint = r#"{"position":{"line":0,"character":0},"label":[{"value":"x"}]}"#
+    for (method, args, depth) in [
+        ("codeLens/resolve", ASSIST_ITEM, 4u64), ("inlayHint/resolve", hint, 6),
+        ("completionItem/resolve", item, 4), ("textDocument/completion", "", 6)
+    ] {
+        let request = if args.is_empty() { decoration_request("completion", "") } else { structure_wire(method, args) }
+        if args.is_empty() { s = resolving_rows(false)? }
+        s.service.data = nested_array(std.json.MAX_DEPTH - depth)
+        let good = page_values(s.handle(request)?)?
+        assert good.len() == 1 && good[0].contains(s.service.data)
+        for raw in [nested_array(std.json.MAX_DEPTH - depth + 1), r#""\udc00""#] {
+            s.service.data = raw.clone()
+            let replies = s.handle(request)?
+            if args.is_empty() {
+                assert replies.len() == 2
+                assert std.json.Cursor.new(replies[0]).field("method")?.as_str()? == "window/logMessage"
+                let items = std.json.Cursor.new(replies[1]).field("result")?.field("items")?
+                let kept = items.next_elem()?.get()?
+                assert kept.field("label")?.as_str()? == "name" && kept.get_field("command")?.is_none()
+            } else { structure_error(replies, -32603)? }
+        }
+    }
+}

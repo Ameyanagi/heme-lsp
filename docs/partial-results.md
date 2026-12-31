@@ -128,7 +128,9 @@ In a [test](../tests/consumer/local_actions_tests.blood), call `editor.code_acti
 | `structure.outgoing_calls` | `OutgoingCall` | Call sites belong to the input symbol's document |
 | `structure.supertypes`, `structure.subtypes` | `HierarchyItem` | Selection, extent, document boundaries and depth of the lookup data |
 
-For [selection ranges](structure.md#expand-a-selection), keep the original request context when calling `stream`. A progress message adds one object around the result, so a selection with exactly `MAX_SELECTION_PARENTS` can travel only in an ordinary reply. If a page contains such a selection, `stream` leaves the page in your vector. Return it with the rest. If you sent an earlier page, the request ends with `RequestFailed` to prevent an incomplete result.
+For [selection ranges](structure.md#expand-a-selection), keep the original request context when calling `stream`. A progress message adds one object around an array result. A selection with exactly `MAX_SELECTION_PARENTS` can travel only in an ordinary reply. The same limit can affect deeply nested lookup data and command arguments in document links, code lenses and inlay hints.
+
+If a page exceeds this nesting limit, `stream` leaves the vector intact, including tooltips the editor would omit. Return those items with the rest. Heme sends one ordinary reply when it fits. If you already sent a page, the request ends with `RequestFailed` so the editor can discard the incomplete result.
 
 For inline completion, stream a vector of items and return the remaining items in `InlineCompletionList`. The progress messages carry arrays. The ordinary reply keeps its `items` wrapper. After a stream, `TestClient.inline_completion` decodes the final `[]` as an empty list. See the [downstream test for inline suggestions and hints](../tests/consumer/partial_results_tests.blood).
 

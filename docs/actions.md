@@ -106,6 +106,8 @@ The menu shows the title of the command. The command can belong to the editor or
 
 Heme sends the entries only if the editor sets `textDocument.codeAction.documentationSupport`. [`Server.checked`](registration.md) rejects an entry that no editor could show, for example one for `source` in this server. `Server.new` leaves out such an entry and keeps the others.
 
+Heme checks that command arguments fit within Blood's JSON nesting limit in the message that carries them. For a dynamic code action provider, the arguments must also fit in `client/registerCapability`. Pass a short lookup key when the underlying data has a deep structure.
+
 To test tags and help, use the `Modern` [test profile](test-profiles.md). The default profile supports neither.
 
 ## Check the workflow
