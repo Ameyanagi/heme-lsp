@@ -109,20 +109,43 @@ pub fn InlineCompletionItem.snippet(move value: str) -> InlineCompletionItem {
 @derive(std.Json)
 pub struct InlineCompletionList { pub items: Vec<InlineCompletionItem> }
 
-// Check everything that does not depend on the document. The caller resolves
-// the coordinates once it has the snapshot.
-priv fn inline_params(params: std.json.Cursor) -> Option<InlineCompletionParams> fails { std.json.Bad } {
-    let position = required_member(params, "position")?.decode<Position>()?
-    let context = required_member(params, "context")?
-    let trigger = required_member(context, "triggerKind")?.decode<InlineCompletionTrigger>()?
+// Keep the resolved caret beside the normalized, owned provider input.
+priv struct InlineCompletionInput {
+    document: view Document
+    point: ResolvedPoint
+    params: InlineCompletionParams
+}
+
+priv fn inline_completion_input(targets: TargetDocs, raw: [u8], id: jsonrpc.Id, mut out: std.bytes.Bytes)
+    -> Option<InlineCompletionInput> from { targets } fails { std.json.Bad } {
+    let fields = point_fields(raw)?
+    let .Some(uri) = indexed_uri(fields.document, raw, id, mut out)? else { return .None }
+    let position = decode_field<Position>(fields.position, raw, "position")?
+    let context = required_bytes(fields.context, raw, "context")?
+    let slots = trigger_fields(context)?
+    let trigger = decode_field<InlineCompletionTrigger>(slots.kind, context, "triggerKind")?
     let selected: Option<SelectedCompletionInfo> = .None
-    if optional_member(context, "selectedCompletionInfo")? is .Some(field) {
-        let info = field.decode<SelectedCompletionInfo>()?
-        if !info.range.valid() { return .None }
-        selected = .Some(move info)
+    if optional_bytes(slots.selected, context)? is .Some(bytes) {
+        selected = .Some(std.json.decode_bytes<SelectedCompletionInfo>(bytes)?)
     }
-    if !position.valid() { return .None }
-    .Some(InlineCompletionParams { position, trigger, selected })
+    if !position.valid() || (selected is .Some(info) && !info.range.valid()) {
+        reject(id, INVALID_PARAMS, "Invalid inline completion position or range", mut out)
+        return .None
+    }
+    let .Some(target) = query_point(targets, uri, position, id, mut out) else { return .None }
+    let input = InlineCompletionParams { position: target.point.position, trigger }
+    if move selected is .Some(info) {
+        let start = resolve_point(target.document, info.range.start)
+        let end = resolve_point(target.document, info.range.end)
+        if start is .Some(a) && end is .Some(b) {
+            info.range = Range { start: a.position, end: b.position }
+            input.selected = .Some(move info)
+        } else {
+            reject(id, INVALID_PARAMS, "Invalid selected completion range", mut out)
+            return .None
+        }
+    }
+    .Some(InlineCompletionInput { document: target.document, point: target.point, params: move input })
 }
 
 priv fn valid_inline_items(doc: Document, items: Vec<InlineCompletionItem>) -> bool {
@@ -139,37 +162,12 @@ priv fn inline_completion_request<S: std.Storable>(mut service: S, handlers: Han
     req: jsonrpc.Request, mut out: std.bytes.Bytes, mut client: Client) -> bool fails { std.json.Bad } {
     let .Some(run) = handlers.inline_completion else { return false }
     let raw: view str = raw_params(req.params)
-    let params = std.json.Cursor.new(raw)
-    let uri = required_member(required_member(params, "textDocument")?, "uri")?.as_str()?
-    if blank_uri(uri) {
-        reject(req.id, INVALID_PARAMS, "Expected a document URI", mut out)
-        return true
-    }
-    let .Some(input) = inline_params(params)? else {
-        reject(req.id, INVALID_PARAMS, "Invalid inline completion position or range", mut out)
-        return true
-    }
-    let .Some(doc) = query_target(workspace.documents, uri, req.id, mut out) else { return true }
-    let .Some(point) = resolve_point(doc, input.position) else {
-        reject(req.id, INVALID_PARAMS, "Invalid position", mut out)
-        return true
-    }
-    input.position = point.position
-    if input.selected is .Some(info) {
-        let start = resolve_point(doc, info.range.start)
-        let end = resolve_point(doc, info.range.end)
-        if start is .Some(a) && end is .Some(b) {
-            let range = Range { start: a.position, end: b.position }
-            input.selected = .Some(SelectedCompletionInfo { range, text: info.text.clone() })
-        } else {
-            reject(req.id, INVALID_PARAMS, "Invalid selected completion range", mut out)
-            return true
-        }
-    }
-    let prepared = ContextInput.Point(point)
-    let ctx = Context { document: doc, workspace, input: .Some(prepared) }
+    let targets = TargetDocs.Workspace(workspace.documents)
+    let .Some(input) = inline_completion_input(targets, raw, req.id, mut out)? else { return true }
+    let doc: view Document = input.document
+    let ctx = Context { document: doc, workspace, input: .Some(.Point(input.point)) }
     begin_items(mut client, doc, .InlineCompletions)
-    let result = run(mut service, ctx, input, mut client)
+    let result = run(mut service, ctx, input.params, mut client)
     // Progress contains arrays. An ordinary reply keeps its list wrapper,
     // including when the queue cannot admit the first page.
     let answer = std.mem.replace(mut result, .Empty)

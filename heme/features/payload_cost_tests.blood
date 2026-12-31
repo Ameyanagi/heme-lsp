@@ -1,0 +1,193 @@
+namespace heme
+
+// Each provider consumes the decoded input and returns a minimal reply so
+// the measurement includes actual routing without timing a large result.
+@derive(Copy)
+priv struct PayloadProbe { calls: u64 = 0, count: u64 = 0 }
+
+priv fn payload_signature(mut state: PayloadProbe, _ctx: Context, _at: Position, input: SignatureHelpContext,
+    mut _client: Client) -> Answer<SignatureHelp> {
+    state.calls += 1
+    if input.active_signature_help is .Some(previous) { state.count = previous.signatures.len() }
+    .Empty
+}
+
+priv fn payload_inline(mut state: PayloadProbe, _ctx: Context, input: InlineCompletionParams, mut _client: Client)
+    -> Answer<InlineCompletionList> {
+    state.calls += 1
+    if input.selected is .Some(item) { state.count = item.text.len() }
+    .Empty
+}
+
+priv fn payload_selection(mut state: PayloadProbe, _ctx: Context, points: [Position], mut _client: Client)
+    -> Answer<Vec<SelectionRange>> {
+    state.calls += 1
+    state.count = points.len()
+    .Empty
+}
+
+priv fn payload_ranges(mut state: PayloadProbe, _ctx: Context, input: RangesFormattingParams, mut _client: Client)
+    -> Answer<Vec<TextEdit>> {
+    state.calls += 1
+    state.count = input.ranges.len()
+    .Empty
+}
+
+priv fn payload_range(mut state: PayloadProbe, _ctx: Context, _span: Range, _options: FormattingOptions,
+    mut _client: Client) -> Answer<Vec<TextEdit>> {
+    state.calls += 1
+    state.count = 1
+    .Empty
+}
+
+priv fn payload_server() -> Server<PayloadProbe> fails { ProtocolError } {
+    let server = Server.new(move PayloadProbe {}, assists: .{ signature_help: .Some(payload_signature) },
+        structure: .{ selection_range: .Some(payload_selection) }, inline_completion: .Some(payload_inline),
+        range_formatting: .Some(payload_range), ranges_formatting: .Some(payload_ranges))
+    let _ = server.handle(RANGES_INIT)?
+    let _ = server.handle(READY)?
+    let _ = server.handle(OPEN)?
+    server
+}
+
+priv fn payload_wire(method: str, params: str) -> str {
+    r#"{"jsonrpc":"2.0","id":"input\"水","method":"textDocument/METHOD","params":PARAMS}"#
+        .replace("METHOD", method).replace("PARAMS", params)
+}
+
+priv fn signature_payload(size: u64) -> str {
+    let raw = r#"{"context":{"activeSignatureHelp":{"signatures":[{"documentation":"DOC","label":"run()"}]},"triggerKind":3,"isRetrigger":true},"position":{"line":0,"character":1},"textDocument":{"uri":"file:///a"}}"#
+    raw.replace("DOC", "x".repeat(size))
+}
+
+priv fn inline_payload(size: u64) -> str {
+    let raw = r#"{"context":{"selectedCompletionInfo":{"text":"DOC","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":2}}},"triggerKind":1},"position":{"line":0,"character":1},"textDocument":{"uri":"file:///a"}}"#
+    raw.replace("DOC", "x".repeat(size))
+}
+
+priv fn selection_payload(count: u64) -> str {
+    let points = [pos(0, i % 6) for i in 0..count]
+    r#"{"positions":POINTS,"textDocument":{"uri":"file:///a"}}"#.replace("POINTS", std.json.encode(points))
+}
+
+priv fn ranges_payload(count: u64) -> str {
+    let rows = [Range { start: pos(0, i % 5), end: pos(0, i % 5 + 1) } for i in 0..count]
+    let raw = r#"{"ranges":ROWS,"options":{"tabSize":4,"insertSpaces":true},"textDocument":{"uri":"file:///a"}}"#
+    raw.replace("ROWS", std.json.encode(rows))
+}
+
+test "large retriggers and selections reach their providers exactly once with the complete input" {
+    let server = payload_server()?
+    for (method, params, count) in [
+        ("signatureHelp", signature_payload(4096), 1u64), ("inlineCompletion", inline_payload(8192), 8192),
+        ("selectionRange", selection_payload(1024), 1024), ("rangesFormatting", ranges_payload(256), 256)
+    ] {
+        let before = server.service.calls
+        let reply = server.handle(payload_wire(method, params))?
+        assert reply.len() == 1 && server.service.calls == before + 1 && server.service.count == count
+        let root = std.json.Cursor.new(reply[0])
+        assert root.field("id")?.as_str()? == "input\"水"
+        assert root.get_field("result")?.is_some() && root.get_field("error")?.is_none()
+    }
+}
+
+test "indexed document requests reject escaped duplicates only for the fields they consume" {
+    let server = payload_server()?
+    let off = Server.new(move PayloadProbe {})
+    let _ = off.handle(RANGES_INIT)?
+    let _ = off.handle(READY)?
+    let _ = off.handle(OPEN)?
+    for (method, params, key, alias) in [
+        ("signatureHelp", signature_payload(32), "context", r#"c\u006fntext"#),
+        ("signatureHelp", signature_payload(32), "isRetrigger", r#"isRetrigg\u0065r"#),
+        ("signatureHelp", signature_payload(32), "activeSignatureHelp", r#"activeSignature\u0048elp"#),
+        ("inlineCompletion", inline_payload(32), "selectedCompletionInfo", r#"selectedCompletion\u0049nfo"#),
+        ("inlineCompletion", inline_payload(32), "triggerKind", r#"trigger\u004bind"#),
+        ("inlineCompletion", inline_payload(32), "position", r#"\u0070osition"#),
+        ("selectionRange", selection_payload(8), "positions", r#"positi\u006fns"#),
+        ("rangesFormatting", ranges_payload(4), "ranges", r#"rang\u0065s"#),
+        ("rangesFormatting", ranges_payload(4), "options", r#"opti\u006fns"#)
+    ] {
+        for (name, escaped) in [(key.clone(), alias.clone()), ("textDocument", r#"text\u0044ocument"#)] {
+            let original = "\"$name\":"
+            let before = server.service.calls
+            let object = std.json.Cursor.new(params)
+            let field = if object.get_field(name)? is .Some(found) { found }
+                else { object.field("context")?.field(name)? }
+            let encoded: view str = std.text.from_utf8_slice(field.raw()?)?
+            for copy in ["null", encoded.to_owned()] {
+                let changed = params.replace(original, "\"$escaped\":$copy,$original")
+                assert changed != params
+                let call = payload_wire(method, changed)
+                let bad = server.handle(call)?
+                assert error_code(bad)? == -32602
+                assert std.json.Cursor.new(bad[0]).field("id")?.as_str()? == "input\"水"
+                assert error_code(off.handle(call)?)? == -32601
+                assert server.handle(call.replace(r#""id":"input\"水","#, ""))?.is_empty()
+                assert server.service.calls == before
+            }
+            let known = params.replace(original, "\"$escaped\":")
+            // Only the outer request and trigger context ignore extensions.
+            // FormattingOptions treats every custom key as a real setting.
+            let prefix = r#"{"ignored":1,"ign\u006fred":2,"#
+            let rest = known[1..]
+            let extended = "$prefix$rest".replace(r#""context":{"#, "\"context\":$prefix")
+            let ok = server.handle(payload_wire(method, extended))?
+            assert ok.len() == 1 && std.json.Cursor.new(ok[0]).get_field("result")?.is_some()
+            assert server.service.calls == before + 1
+        }
+    }
+}
+
+// Include the whole input decoder, with the largest field first. A lookup
+// that restarts from the beginning for every key exceeds the step budget.
+@budget(max_steps: 260_000)
+priv fn previous_signatures(doc: Document, raw: str) -> u64 fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let .Some(input) = signature_input(.Single(doc), raw, .Int(1), mut out)? else { return 0 }
+    let .Some(help) = input.context.active_signature_help else { return 0 }
+    help.signatures.len()
+}
+
+test "retriggers locate the position and trigger after a long signature" {
+    let doc = Document.new("file:///a", "test", 1, "abc", .Utf16)
+    assert previous_signatures(doc, signature_payload(4096))? == 1
+}
+
+@tag("native")
+test "inline completion keeps one owned copy of the selected text when clamping" {
+    let doc = Document.new("file:///a", "test", 1, "a", .Utf16)
+    let raw = inline_payload(8192)
+    let out = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    let .Some(input) = inline_completion_input(.Single(doc), raw, .Int(1), mut out)? else { assert false; return }
+    let used = std.perf.heap_bytes() - before
+    let .Some(item) = input.params.selected else { assert false; return }
+    assert item.range.end == pos(0, 1) && item.text.len() == 8192
+    assert used < item.text.len() + 512
+}
+
+priv fn payload_cost(mut b: std.perf.Bencher, method: str, params: str) -> u64 {
+    let .Ok(server) = try payload_server() else { return 0 }
+    time_query(mut b, mut server, payload_wire(method, params))
+}
+
+pub fn bench_payload_signature_short(mut b: std.perf.Bencher) -> u64 {
+    payload_cost(mut b, "signatureHelp", signature_payload(8))
+}
+
+pub fn bench_payload_signature_4k(mut b: std.perf.Bencher) -> u64 {
+    payload_cost(mut b, "signatureHelp", signature_payload(4096))
+}
+
+pub fn bench_payload_inline_8k(mut b: std.perf.Bencher) -> u64 {
+    payload_cost(mut b, "inlineCompletion", inline_payload(8192))
+}
+
+pub fn bench_payload_selections_1024(mut b: std.perf.Bencher) -> u64 {
+    payload_cost(mut b, "selectionRange", selection_payload(1024))
+}
+
+pub fn bench_payload_ranges_256(mut b: std.perf.Bencher) -> u64 {
+    payload_cost(mut b, "rangesFormatting", ranges_payload(256))
+}
