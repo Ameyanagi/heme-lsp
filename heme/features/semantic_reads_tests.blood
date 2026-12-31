@@ -1,0 +1,248 @@
+namespace heme
+
+priv struct SemanticIndex {
+    previous: str = ""
+    resolved: bool = false
+}
+
+priv fn read_token_pair(doc: Document, version: i32) -> Answer<SemanticTokens> {
+    if doc.version() != version { return Answer.content_modified("Read mixed revisions") }
+    let .Some(first) = doc.range(0, 4) else { return .Empty }
+    let .Some(second) = doc.range(5, 8) else { return .Empty }
+    let .Some(tokens) = doc.semantic_tokens([
+        SemanticToken { range: first, token_type: 1, modifiers: 3 },
+        SemanticToken { range: second, token_type: 0, modifiers: 3 }
+    ]) else { return .Empty }
+    tokens.result_id = .Some("v$version")
+    .Value(move tokens)
+}
+
+priv fn read_token_range(doc: Document, version: i32, span: Range) -> Answer<SemanticTokens> {
+    if doc.version() != version { return Answer.content_modified("Read mixed revisions") }
+    let .Some(tokens) = doc.semantic_tokens([SemanticToken { range: span, token_type: 0, modifiers: 3 }])
+        else { return .Empty }
+    .Value(move tokens)
+}
+
+priv fn read_inline_frame(version: i32, span: Range, stop: InlineValueContext) -> Answer<Vec<InlineValue>> {
+    let end = stop.stopped_location.end
+    .Value([InlineValue.Text {
+        range: span, text: "v$version #${stop.frame_id} at ${end.line}/${end.character}"
+    }])
+}
+
+priv fn read_hint_label(version: i32, span: Range, can_resolve: bool) -> Answer<Vec<InlayHint>> {
+    let hint = InlayHint { position: span.end, label: .Text("v$version") }
+    if !can_resolve { hint.tooltip = .Some(.Text("eager")) }
+    .Value([move hint])
+}
+
+priv fn semantic_table() -> Reads {
+    Reads {
+        semantic_tokens_full: .Some({ ctx => read_token_pair(ctx.document, ctx.document.version()) })
+        semantic_tokens_range: .Some({ ctx, span => read_token_range(ctx.document, ctx.document.version(), span) })
+        inline_value: .Some({ ctx, span, stop => read_inline_frame(ctx.document.version(), span, stop) })
+        inlay_hint: .Some({ ctx, span => read_hint_label(ctx.document.version(), span, ctx.support.inlay_hint_resolve.tooltip) })
+    }
+}
+
+impl ReadSnapshot<i32> for SemanticIndex {
+    fn snapshot_key(_s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey.for_document(doc, 4))
+    }
+    fn build_snapshot(_s: Self, doc: Document, _w: Workspace) -> Option<i32> { .Some(doc.version()) }
+    fn reads() -> SnapshotReads<i32> {
+        SnapshotReads {
+            semantic_tokens_full: .Some({ version, ctx => read_token_pair(ctx.document, version) })
+            semantic_tokens_range: .Some({ version, ctx, span => read_token_range(ctx.document, version, span) })
+            inline_value: .Some({ version, _ctx, span, stop => read_inline_frame(version, span, stop) })
+            inlay_hint: .Some({ version, ctx, span => read_hint_label(version, span, ctx.support.inlay_hint_resolve.tooltip) })
+        }
+    }
+}
+
+priv fn semantic_followups() -> Handlers<SemanticIndex> {
+    Handlers<SemanticIndex> { semantic: .{
+        legend: semantic_test_legend()
+        semantic_tokens_full_delta: .Some({ mut state, ctx, previous, mut _c =>
+            state.previous = previous.clone()
+            read_token_pair(ctx.document, ctx.document.version()).map { move tokens => SemanticTokensUpdate.Full(move tokens) }
+        })
+        inlay_hint_resolve: .Some({ mut state, _ws, hint, mut _c =>
+            state.resolved = true
+            let resolved = hint.clone()
+            resolved.tooltip = .Some(.Text("resolved"))
+            Answer.Value(move resolved)
+        })
+    } }
+}
+
+priv fn serial_semantic() -> Handlers<SemanticIndex> {
+    let h = semantic_followups()
+    h.semantic.semantic_tokens_full = .Some({ mut _s, ctx, mut _c => read_token_pair(ctx.document, ctx.document.version()) })
+    h.semantic.semantic_tokens_range = .Some({ mut _s, ctx, span, mut _c =>
+        read_token_range(ctx.document, ctx.document.version(), span)
+    })
+    h.semantic.inline_value = .Some({ mut _s, ctx, span, stop, mut _c => read_inline_frame(ctx.document.version(), span, stop) })
+    h.semantic.inlay_hint = .Some({ mut _s, ctx, span, mut _c =>
+        read_hint_label(ctx.document.version(), span, ctx.workspace.settings.inlay_hint_resolve_support().tooltip)
+    })
+    h
+}
+
+priv fn semantic_workers(indexed: bool) -> Server<SemanticIndex> fails { RegistrationError } {
+    if indexed { Server.checked_with_snapshot(move SemanticIndex {}, semantic_followups())? }
+    else { Server.checked_with_reads(move SemanticIndex {}, semantic_table, semantic_followups())? }
+}
+
+test "semantic reads normalize ranges and keep delta and lazy resolve on the service" {
+    for indexed in [false, true] {
+        for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+            let c = TestClient.with_options(semantic_workers(indexed)?, TestOptions.semantic(encoding, semantic_test_legend()))?
+            let caps = c.capabilities()
+            let .Some(tokens) = caps.semantic_tokens else { assert false; return }
+            assert tokens.legend.token_types == ["variable", "type"]
+            assert tokens.full.get()?.delta && tokens.range == .Some(true)
+            assert caps.inlay_hint.get()?.resolve_provider == .Some(true)
+            assert caps.inline_value.is_some()
+            let uri = "untitled:試"
+            c.open(uri, "test", "🔬 水\r\nx")?
+            let full = c.semantic_tokens_full(uri)?.get()?
+            let first = encoding.units("🔬")
+            let last = encoding.units("水")
+            assert full.result_id == .Some("v1") && full.data == [0u64, 0, first, 1, 3, 0, first + 1, last, 0, 3]
+            let span = Range { start: pos(0, first + 1), end: pos(0, 999) }
+            let range = c.semantic_tokens_range(uri, span)?.get()?
+            assert range.data == [0u64, first + 1, last, 0, 3]
+            let stop = InlineValueContext { frame_id: -7, stopped_location: Range { start: pos(1, 0), end: pos(2, 0) } }
+            let values = c.inline_value(uri, span, stop)?.get()?
+            let end = pos(0, first + 1 + last)
+            assert values == [InlineValue.Text { range: Range { start: span.start, end }, text: "v1 #-7 at 1/1" }]
+            let hints = c.inlay_hint(uri, span)?.get()?
+            assert hints.len() == 1 && hints[0].position == end && hints[0].tooltip.is_none()
+            let resolved = c.inlay_hint_resolve(hints[0])?
+            assert resolved.tooltip is .Some(.Text(text)) && text == "resolved" && c.state().resolved
+            c.change(uri, move [TextEdit { range: Range { start: pos(1, 0), end: pos(1, 1) }, new_text: "y" }])?
+            let update = c.semantic_tokens_full_delta(uri, full)?.get()?
+            assert update.tokens().get()?.result_id == .Some("v2") && c.state().previous == "v1"
+            c.shutdown()?
+        }
+    }
+}
+
+test "semantic read registration checks exact owners, token legends and progress families" {
+    for name in ["semantic_tokens_full", "semantic_tokens_range", "inline_value", "inlay_hint"] {
+        let serial = serial_semantic()
+        let method = match name {
+            "semantic_tokens_full" => "textDocument/semanticTokens/full",
+            "semantic_tokens_range" => "textDocument/semanticTokens/range",
+            "inline_value" => "textDocument/inlineValue",
+            _ => "textDocument/inlayHint",
+        }
+        if name != "semantic_tokens_full" { serial.semantic.semantic_tokens_full = .None }
+        if name != "semantic_tokens_range" { serial.semantic.semantic_tokens_range = .None }
+        if name != "inline_value" { serial.semantic.inline_value = .None }
+        if name != "inlay_hint" { serial.semantic.inlay_hint = .None }
+        let .Err(overlap) = try serial.validate_with_reads(semantic_table()) else { assert false; return }
+        assert overlap.field == "reads.$name"
+        let indexed = ReadSnapshot.reads<SemanticIndex>()
+        let .Err(shared) = try serial.validate_with_snapshot_reads(indexed) else { assert false; return }
+        assert shared == overlap
+        let s = Server.new(move SemanticIndex {}, move serial)
+        assert (try s.register_reads(semantic_table)) is .Err(.Duplicate(path)) && path == method
+        assert (try s.register_snapshot_reads()) is .Err(.Duplicate(path)) && path == method
+        let source: WorkDoneProvider = match name {
+            "inline_value" => .InlineValue, "inlay_hint" => .InlayHint, _ => .SemanticTokens,
+        }
+        let h = Handlers<SemanticIndex> { work_done_progress: [source], semantic: .{ legend: semantic_test_legend() } }
+        let table = semantic_table()
+        if name == "semantic_tokens_range" { table.semantic_tokens_full = .None }
+        let .Err(progress) = try h.validate_with_reads(table) else { assert false; return }
+        assert progress.field == "work_done_progress[0]" && progress.message.contains("reads.$name")
+    }
+    let h = Handlers<SemanticIndex> {}
+    let .Err(missing) = try h.validate_with_reads(semantic_table()) else { assert false; return }
+    assert missing.field == "semantic.legend.token_types"
+    h.semantic.legend = semantic_test_legend()
+    h.dynamic_providers = [.SemanticTokens, .InlineValue, .InlayHint]
+    h.validate_with_reads(semantic_table())?
+    h.validate_with_snapshot_reads(ReadSnapshot.reads<SemanticIndex>())?
+    h.partial_batch_size = 1
+    assert (try h.validate_with_reads(semantic_table())) is .Err(problem) && problem.field == "partial_batch_size"
+    h.partial_batch_size = 0
+    h.semantic.partial_batch_size = 1
+    assert (try h.validate_with_reads(semantic_table())) is .Err(problem) && problem.field == "semantic.partial_batch_size"
+    h.semantic.semantic_tokens_full_delta = semantic_followups().semantic.semantic_tokens_full_delta
+    h.validate_with_reads(semantic_table())?
+}
+
+priv fn read_full_only() -> Reads {
+    Reads { semantic_tokens_full: .Some({ _ctx => .Value(SemanticTokens { data: [] }) }) }
+}
+
+priv fn read_range_only() -> Reads {
+    Reads { semantic_tokens_range: .Some({ _ctx, _span => .Value(SemanticTokens { data: [] }) }) }
+}
+
+test "full and range tokens can be split across the service and read table" {
+    for read_full in [true, false] {
+        let handlers = serial_semantic()
+        if read_full { handlers.semantic.semantic_tokens_full = .None }
+        else { handlers.semantic.semantic_tokens_range = .None }
+        let table: fn() -> Reads = if read_full { read_full_only } else { read_range_only }
+        let s = Server.checked_with_reads(move SemanticIndex {}, table, move handlers)?
+        let c = TestClient.with_options(move s, TestOptions.semantic(.Utf16, semantic_test_legend()))?
+        let .Some(options) = c.capabilities().semantic_tokens else { assert false; return }
+        assert options.range == .Some(true) && options.full.get()?.delta
+        c.open("a", "test", "🔬 水")?
+        let span = Range { start: pos(0, 3), end: pos(0, 4) }
+        let full = c.semantic_tokens_full("a")?.get()?
+        let range = c.semantic_tokens_range("a", span)?.get()?
+        assert full.data.is_empty() == read_full
+        assert range.data.is_empty() != read_full
+        c.shutdown()?
+    }
+}
+
+test "failed initialization cannot disable semantic reads on a later connection attempt" {
+    let server = Server.checked_with_reads(move SemanticExample {}, semantic_table,
+        initialize: .Some(semantic_retry), semantic: .{ legend: semantic_test_legend() })?
+    assert error_code(server.handle(INIT)?)? == -32803
+    assert error_code(server.handle(INIT)?)? == -32603
+    assert !has_any_read(server.active_reads)
+    let hello = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let options = caps.field("semanticTokensProvider")?
+    assert options.field("range")?.as_bool()? && !options.field("full")?.field("delta")?.as_bool()?
+    assert server.handle(READY)?.is_empty()
+    assert server.handle(OPEN.replace("hello", "🔬 水"))?.is_empty()
+    let result = server.handle(semantic_packet("textDocument/semanticTokens/full", SEMANTIC_DOC))?
+    assert std.json.Cursor.new(result[0]).field("result")?.field("resultId")?.as_str()? == "v1"
+}
+
+test "a shared semantic token capability cannot advertise progress for a read" {
+    let handlers = serial_semantic()
+    handlers.semantic.semantic_tokens_full = .None
+    handlers.work_done_progress = [.SemanticTokens]
+    let server = Server.new(move SemanticIndex {}, move handlers)
+    server.register_reads(read_full_only)?
+    let hello = server.handle(INIT.replace("{}", SEMANTIC_CAPS))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let options = caps.field("semanticTokensProvider")?
+    assert options.field("range")?.as_bool()? && options.field("full")?.field("delta")?.as_bool()?
+    assert options.get_field("workDoneProgress")?.is_none()
+}
+
+test "a disabled full read leaves progress available to a serial range provider" {
+    let handlers = serial_semantic()
+    handlers.semantic.semantic_tokens_full = .None
+    handlers.work_done_progress = [.SemanticTokens]
+    let server = Server.new(move SemanticIndex {}, move handlers)
+    server.register_reads(read_full_only)?
+    let range_only = SEMANTIC_CAPS.replace(r#""full":{"delta":true},"#, "")
+    let hello = server.handle(INIT.replace("{}", range_only))?
+    let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    let options = caps.field("semanticTokensProvider")?
+    assert options.field("range")?.as_bool()? && options.get_field("full")?.is_none()
+    assert options.field("workDoneProgress")?.as_bool()?
+}

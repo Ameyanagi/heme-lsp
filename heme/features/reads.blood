@@ -82,6 +82,11 @@ pub struct Reads {
     pub selection_range: Option<fn(ReadContext, [Position]) -> Answer<Vec<SelectionRange>>> = .None
     pub linked_editing_range: Option<fn(ReadContext, Position) -> Answer<LinkedEditingRanges>> = .None
     pub moniker: Option<fn(ReadContext, Position) -> Answer<Vec<Moniker>>> = .None
+    /// Use Handlers.semantic.legend for both token methods. Deltas stay on the service.
+    pub semantic_tokens_full: Option<fn(ReadContext) -> Answer<SemanticTokens>> = .None
+    pub semantic_tokens_range: Option<fn(ReadContext, Range) -> Answer<SemanticTokens>> = .None
+    pub inline_value: Option<fn(ReadContext, Range, InlineValueContext) -> Answer<Vec<InlineValue>>> = .None
+    pub inlay_hint: Option<fn(ReadContext, Range) -> Answer<Vec<InlayHint>>> = .None
 }
 
 // Validation, capability negotiation and routing need only the methods.
@@ -101,6 +106,10 @@ priv struct ReadMethods {
     selection_range: bool = false
     linked_editing_range: bool = false
     moniker: bool = false
+    semantic_tokens_full: bool = false
+    semantic_tokens_range: bool = false
+    inline_value: bool = false
+    inlay_hint: bool = false
 }
 
 priv fn has_any_read(methods: ReadMethods) -> bool {
@@ -122,10 +131,14 @@ priv fn read_methods(reads: Reads) -> ReadMethods {
         selection_range: reads.selection_range.is_some()
         linked_editing_range: reads.linked_editing_range.is_some()
         moniker: reads.moniker.is_some()
+        semantic_tokens_full: reads.semantic_tokens_full.is_some()
+        semantic_tokens_range: reads.semantic_tokens_range.is_some()
+        inline_value: reads.inline_value.is_some()
+        inlay_hint: reads.inlay_hint.is_some()
     }
 }
 
-priv fn effective_reads<S: std.Storable>(server: Server<S>) -> ReadMethods {
+priv fn registered_reads<S: std.Storable>(server: Server<S>) -> ReadMethods {
     if server.snapshot_reads.inline.is_some() { server.snapshot_reads.methods } else { read_methods(server.reads) }
 }
 
@@ -149,7 +162,7 @@ pub enum ReadsError {
 /// rejects options that reads cannot honor.
 pub fn Server.register_reads<S: std.Storable>(mut server: Server<S>, reads: fn() -> Reads) fails { ReadsError } {
     if !(server.phase is .New) { fail .Started }
-    let current = effective_reads(server)
+    let current = registered_reads(server)
     if has_any_read(current) { fail .AlreadyRegistered }
     let table = reads()
     check_read_methods(server.handlers, read_methods(table))?
@@ -191,6 +204,10 @@ priv enum ReadMethod {
     SelectionRange
     LinkedEditingRange
     Moniker
+    SemanticTokensFull
+    SemanticTokensRange
+    InlineValue
+    InlayHint
 }
 
 // A validated request, without the function that answers it.
@@ -208,6 +225,10 @@ priv enum ReadCall {
     SelectionRange { positions: Vec<Position> }
     LinkedEditingRange { at: ResolvedPoint }
     Moniker { at: ResolvedPoint }
+    SemanticTokensFull
+    SemanticTokensRange { span: Range }
+    InlineValue { span: Range, stop: InlineValueContext }
+    InlayHint { span: Range }
 }
 
 priv struct ReadPlan {
@@ -237,6 +258,10 @@ priv fn read_method(reads: ReadMethods, method: str) -> Option<ReadMethod> {
         "textDocument/selectionRange" => if reads.selection_range { .Some(.SelectionRange) } else { .None },
         "textDocument/linkedEditingRange" => if reads.linked_editing_range { .Some(.LinkedEditingRange) } else { .None },
         "textDocument/moniker" => if reads.moniker { .Some(.Moniker) } else { .None },
+        "textDocument/semanticTokens/full" => if reads.semantic_tokens_full { .Some(.SemanticTokensFull) } else { .None },
+        "textDocument/semanticTokens/range" => if reads.semantic_tokens_range { .Some(.SemanticTokensRange) } else { .None },
+        "textDocument/inlineValue" => if reads.inline_value { .Some(.InlineValue) } else { .None },
+        "textDocument/inlayHint" => if reads.inlay_hint { .Some(.InlayHint) } else { .None },
         _ => .None,
     }
 }
@@ -252,6 +277,11 @@ priv fn plan_read(targets: TargetDocs, client: Client, method: ReadMethod, req: 
 priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Request, completion: CompletionPolicy,
     stale: StaleRequestSupport, mut out: std.bytes.Bytes) -> Option<ReadPlan> from { targets } fails { std.json.Bad } {
     let params = std.json.Cursor.new(raw_params(req.params))
+    if semantic_read_shape(method) is .Some(shape) {
+        let .Some(input) = semantic_input(targets, shape, params, req.id, mut out)? else { return .None }
+        let .Some(call) = semantic_read_call(method, input) else { return .None }
+        return .Some(ReadPlan { document: input.document, call: move call, stale })
+    }
     let .Some(uri) = query_uri(params, req.id, mut out)? else { return .None }
     if method is .SelectionRange {
         let .Some(input) = selection_input(targets, uri, params, req.id, mut out)? else { return .None }
@@ -281,7 +311,8 @@ priv fn plan_read_in(targets: TargetDocs, method: ReadMethod, req: jsonrpc.Reque
         .Implementation => .Implementation(point),
         .LinkedEditingRange => .LinkedEditingRange(point),
         .Moniker => .Moniker(point),
-        .Symbols | .FoldingRange | .SelectionRange => return .None,
+        .Symbols | .FoldingRange | .SelectionRange | .SemanticTokensFull | .SemanticTokensRange |
+        .InlineValue | .InlayHint => return .None,
     }
     .Some(ReadPlan { document: target.document, call: move call, stale })
 }
@@ -355,6 +386,24 @@ priv fn answer_read(reads: Reads, call: ReadCall, id: jsonrpc.Id, ctx: ReadConte
         .Moniker(at) => if reads.moniker is .Some(run) {
             let reply = run(read_at(ctx, at), at.position)
             structure_answer(id, reply, mut out, structure_monikers)
+            return
+        },
+        .SemanticTokensFull => if reads.semantic_tokens_full is .Some(run) && ctx.input is .Preferences(prefs) {
+            let answer = run(ctx)
+            semantic_encode_tokens(id, ctx.document, prefs.vocabulary, mut answer, 0, mut out, mut Client {})
+            return
+        },
+        .SemanticTokensRange(span) => if reads.semantic_tokens_range is .Some(run) && ctx.input is .Preferences(prefs) {
+            let answer = run(ctx, span)
+            semantic_encode_tokens(id, ctx.document, prefs.vocabulary, mut answer, 0, mut out, mut Client {})
+            return
+        },
+        .InlineValue { span, stop } => if reads.inline_value is .Some(run) {
+            semantic_encode_inline(id, ctx.document, span, run(ctx, span, stop), mut out)
+            return
+        },
+        .InlayHint(span) => if reads.inlay_hint is .Some(run) {
+            semantic_encode_hints(id, ctx.document, targets, span, run(ctx, span), mut out)
             return
         },
     }

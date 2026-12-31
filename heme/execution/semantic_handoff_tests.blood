@@ -1,0 +1,174 @@
+namespace heme
+
+priv fn semantic_job(id: str, method: str) -> str {
+    let params = semantic_wire_params(method).replace("file:///a", "untitled:a")
+    semantic_packet(method, params).replace(r#""01/\ud83d\udd2c""#, id)
+}
+
+priv fn narrow_tokens() -> str {
+    SEMANTIC_CAPS.replace(r#"["variable","type"]"#, r#"["variable"]"#)
+        .replace(r#"["readonly","static"]"#, r#"["static"]"#)
+}
+
+@tag("native")
+test "semantic workers use the right revision and vocabulary for every queued read" {
+    let open = open_msg("untitled:a", r#"🔬 水\r\nx"#)
+    let edit = change_body(2, r#"🎯 文\r\ny"#)
+    let before = [
+        semantic_job(r#""0042/水""#, "textDocument/semanticTokens/full"),
+        semantic_job("2", "textDocument/semanticTokens/range"),
+        semantic_job("3", "textDocument/inlineValue"),
+        semantic_job("4", "textDocument/inlayHint")
+    ]
+    let after = semantic_job("5", "textDocument/semanticTokens/full")
+    for caps in [SEMANTIC_CAPS, narrow_tokens()] {
+        let serial = Server.checked(move SemanticIndex {}, serial_semantic())?
+        let plain = semantic_workers(false)?
+        let indexed = semantic_workers(true)?
+        start_script(mut serial, open, caps)?
+        start_script(mut plain, open, caps)?
+        start_script(mut indexed, open, caps)?
+        let want = read_script(mut serial, before, edit, after)?
+        let data = if caps == SEMANTIC_CAPS { "[0,0,2,1,3,0,3,1,0,3]" } else { "[0,3,1,0,2]" }
+        assert want[0].contains(data) && want[0].contains("v1")
+        assert want[1].contains(if caps == SEMANTIC_CAPS { "[0,3,1,0,3]" } else { "[0,3,1,0,2]" })
+        assert want[2].contains("v1 #7 at 0/4") && want[3].contains("v1") && !want[3].contains("eager")
+        assert want[4].contains(data) && want[4].contains("v2")
+        assert worker_script(mut plain, semantic_table(), before, edit, after)? == want
+        assert indexed_script(mut indexed, ReadSnapshot.reads<SemanticIndex>(), before, edit, after)? == want
+    }
+}
+
+@tag("native")
+test "analyzer offers freeze the negotiated vocabulary before admitting semantic tokens" {
+    let h = Handlers<bool> {
+        semantic: .{ legend: semantic_test_legend() }
+        analyze: .Some({ mut offered, ctx, mut _c => offered = ctx.offer_reads() })
+    }
+    let server = Server.checked_with_reads(move false, semantic_table, move h)?
+    let _ = server.handle(START.replace("{}", narrow_tokens()))?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", r#"🔬 水\r\nx"#))
+    assert accepted(rig.x, semantic_job("1", "textDocument/semanticTokens/range"))
+    assert accepted(rig.x, semantic_job("2", "textDocument/semanticTokens/full"))
+    assert accepted(rig.x, semantic_job("3", "textDocument/inlayHint"))
+    assert accepted(rig.x, semantic_job("4", "textDocument/inlineValue"))
+    assert settle_service(mut rig, mut server)? == 1 && server.service
+    for i in 0..4 {
+        assert begin(mut rig)
+        assert rig.taken[0].lease.preferences.is_some() == (i < 2)
+        finish(mut rig, 0, 0, semantic_table())
+    }
+    let replies = bodies(rig.x)
+    assert replies.len() == 4
+    assert replies[0].contains("[0,3,1,0,2]") && replies[1].contains("[0,3,1,0,2]")
+    assert replies[2].contains("v1") && replies[3].contains("v1 #7 at 0/4")
+    assert rig.x.read_load().snapshots == 0
+}
+
+@tag("native")
+test "a dynamic token registration gates workers and service deltas without enabling range" {
+    let h = semantic_followups()
+    h.dynamic_providers = [.SemanticTokens]
+    let server = Server.checked_with_reads(move SemanticIndex {}, semantic_table, move h)?
+    let caps = SEMANTIC_CAPS.replace(r#""requests""#, r#""dynamicRegistration":true,"requests""#)
+        .replace(r#""range":{}"#, r#""range":false"#)
+    let hello = server.handle(START.replace("{}", caps))?
+    let announced = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+    assert announced.get_field("semanticTokensProvider")?.is_none()
+    let _ = server.handle(READY)?
+    let _ = server.handle(open_msg("untitled:a", "🔬 水"))?
+    assert server.client.register_provider("syntax", .SemanticTokens)? == 1
+    let reg = drain_client(mut server.client)?
+    let registration = std.json.Cursor.new(reg[0]).field("params")?.field("registrations")?.index(0)?
+    assert registration.field("method")?.as_str()? == "textDocument/semanticTokens"
+    let options = registration.field("registerOptions")?
+    assert options.field("full")?.field("delta")?.as_bool()? && options.get_field("range")?.is_none()
+    let full = semantic_job("10", "textDocument/semanticTokens/full")
+    let delta = semantic_job("11", "textDocument/semanticTokens/full/delta")
+    let range = semantic_job("12", "textDocument/semanticTokens/range")
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, full) && accepted(rig.x, delta)
+    assert settle_service(mut rig, mut server)? == 2 && !begin(mut rig)
+    assert sent(rig.x)? == ["10 -32601", "11 -32601"]
+    assert accepted(rig.x, ALLOW_FIRST) && accepted(rig.x, full) && accepted(rig.x, delta) && accepted(rig.x, range)
+    assert settle_service(mut rig, mut server)? == 4 && begin(mut rig)
+    assert server.service.previous == "答/1" && sent(rig.x)? == ["11 ok", "12 -32601"]
+    assert server.client.unregister_provider("syntax")? == 2
+    let _ = drain_client(mut server.client)?
+    assert accepted(rig.x, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
+    assert accepted(rig.x, semantic_job("13", "textDocument/semanticTokens/full")) && accepted(rig.x, delta)
+    assert settle_service(mut rig, mut server)? == 3 && !begin(mut rig)
+    assert sent(rig.x)? == ["13 -32601", "11 -32601"]
+    finish(mut rig, 0, 0, semantic_table())
+    assert sent(rig.x)? == ["10 ok"]
+}
+
+@tag("native")
+test "semantic handoffs observe method names and settle a cancelled token worker exactly once" {
+    let server = Server.checked_with_reads(move ReadObs {}, semantic_table, semantic: .{ legend: semantic_test_legend() },
+        observer: .{ after_handoff: .Some(read_obs_done) })?
+    start_script(mut server, open_msg("untitled:a", "🔬 水"), SEMANTIC_CAPS)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    let methods = ["textDocument/semanticTokens/full", "textDocument/semanticTokens/range",
+        "textDocument/inlineValue", "textDocument/inlayHint"]
+    for i in 0..methods.len() { assert accepted(rig.x, semantic_job("$i", methods[i])) }
+    assert run_obs_service(mut rig, mut server)? == methods.len()
+    for _ in methods { assert begin(mut rig) }
+    assert accepted(rig.x, cancel_body("1"))
+    assert run_obs_service(mut rig, mut server)? == 1 && sent(rig.x)? == ["1 -32800"]
+    assert server.service.log == ["read textDocument/semanticTokens/range cancelled"]
+    for i in [3u64, 2, 1, 0] { finish(mut rig, i, 0, semantic_table()) }
+    assert run_obs_service(mut rig, mut server)? == 3
+    assert sent(rig.x)? == ["3 ok", "2 ok", "0 ok"]
+    assert server.service.log == [
+        "read textDocument/semanticTokens/range cancelled", "read textDocument/inlayHint ok",
+        "read textDocument/inlineValue ok", "read textDocument/semanticTokens/full ok"
+    ]
+    assert rig.x.read_load().snapshots == 0 && run_obs_service(mut rig, mut server)? == 0
+}
+
+priv fn invalid_semantic_table() -> Reads {
+    Reads {
+        semantic_tokens_full: .Some({ _ctx => .Value(SemanticTokens { data: [0, 3, 1, 2, 0] }) })
+        semantic_tokens_range: .Some({ ctx, _span =>
+            Answer.error_with_data(SERVER_CANCELLED, "retry", ctx.support.semantic_tokens.server_cancel)
+        })
+        inline_value: .Some({ ctx, _span, _stop =>
+            .Value([InlineValue.Text { range: ctx.document.full_range(), text: "outside the selection" }])
+        })
+        inlay_hint: .Some({ ctx, span =>
+            let half = Range { start: pos(0, 0), end: pos(0, 1) }
+            let part = InlayHintLabelPart { value: "split scalar", location: .Some(ctx.document.location(half)) }
+            .Value([InlayHint { position: span.start, label: .Parts([move part]) }])
+        })
+    }
+}
+
+@tag("native")
+test "semantic workers validate token kinds, selection bounds and hint links before replying" {
+    for retry in [false, true] {
+        let caps = SEMANTIC_CAPS.replace(r#""requests""#, r#""serverCancelSupport":RETRY,"requests""#).replace("RETRY", "$retry")
+        let server = Server.checked_with_reads(move SemanticIndex {}, invalid_semantic_table,
+            semantic: .{ legend: semantic_test_legend() })?
+        start_script(mut server, open_msg("untitled:a", "🔬 水"), caps)?
+        let rig = new_rig(ReadLimits {})
+        defer close_rig(move rig)
+        let table = invalid_semantic_table()
+        for method in ["textDocument/semanticTokens/full", "textDocument/inlayHint", "textDocument/inlineValue"] {
+            let body = worker_response(mut rig, mut server, table, semantic_job(r#""09/水""#, method))
+            let reply = std.json.Cursor.new(body)
+            assert reply.field("id")?.as_str()? == "09/水"
+            assert reply.field("error")?.field("code")?.as_i64()? == -32603 && reply.get_field("result")?.is_none()
+        }
+        let body = worker_response(mut rig, mut server, table, semantic_job("5", "textDocument/semanticTokens/range"))
+        let error = std.json.Cursor.new(body).field("error")?
+        let code: i64 = if retry { -32802 } else { -32803 }
+        assert error.field("code")?.as_i64()? == code && error.field("message")?.as_str()? == "retry"
+        assert error.field("data")?.as_bool()? == retry
+    }
+}

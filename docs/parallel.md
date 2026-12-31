@@ -157,6 +157,10 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `selection_range` | `textDocument/selectionRange` | `[Position]` | `Answer<Vec<SelectionRange>>` |
 | `linked_editing_range` | `textDocument/linkedEditingRange` | `Position` | `Answer<LinkedEditingRanges>` |
 | `moniker` | `textDocument/moniker` | `Position` | `Answer<Vec<Moniker>>` |
+| `semantic_tokens_full` | `textDocument/semanticTokens/full` | *(none)* | `Answer<SemanticTokens>` |
+| `semantic_tokens_range` | `textDocument/semanticTokens/range` | `Range` | `Answer<SemanticTokens>` |
+| `inline_value` | `textDocument/inlineValue` | `Range`, `InlineValueContext` | `Answer<Vec<InlineValue>>` |
+| `inlay_hint` | `textDocument/inlayHint` | `Range` | `Answer<Vec<InlayHint>>` |
 
 A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
 
@@ -167,6 +171,8 @@ Folding reads borrow the editor's `FoldingSupport`. Use `line_folding_only` and 
 For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics, edits and handlers that change service state stay on the service thread.
 
 `ctx.support` holds the same `heme.ReadSupport` as `client.support().reads` in ordinary callbacks. Use `ctx.support.hover_markdown` to skip expensive Markdown formatting or `ctx.support.definition_links` to decide whether to compute an origin range. Heme still adapts the result if you always supply both forms. The worker gets these choices with its snapshot, without parsing capability JSON.
+
+[Semantic reads](semantic.md#run-on-a-worker) share the legend in `Handlers.semantic`. Heme normalizes the requested range and debugger stop location against the admitted document. Token deltas and hint resolution run on the service thread. For links on inlay labels, Heme checks exact positions in the current snapshot and checks the URI and range structure for other files.
 
 Read `ctx.support.semantic_tokens` for multiline tokens, overlap, syntax highlighting and server cancellation. `ctx.support.inlay_hint_resolve` lists fields the editor can obtain lazily. Only defer fields when the server also has a resolver. Ordinary callbacks can use the same choices through `settings.semantic_tokens_support()` and `settings.inlay_hint_resolve_support()`.
 

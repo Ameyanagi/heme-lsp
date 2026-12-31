@@ -199,7 +199,7 @@ pub fn main() -> u8 {
 
 After a cancellation the editor gets its error at once and Heme discards whatever the callback returns.
 
-**Both `serve_stdio` entry points run one service callback at a time.** If a slow hover, completion, outline or navigation query would hold up typing, use [parallel reads](docs/parallel.md) or [indexed reads](docs/indexed-reads.md). Build one server with `Server.checked_with_reads` or `Server.checked_with_snapshot` for both `TestClient` and the concurrent runner. Workers read immutable snapshots while the service thread applies edits in order.
+**Both `serve_stdio` entry points run one service callback at a time.** If a slow hover, completion, outline, navigation or highlighting request would hold up typing, use [parallel reads](docs/parallel.md) or [indexed reads](docs/indexed-reads.md). Build one server with `Server.checked_with_reads` or `Server.checked_with_snapshot` for both `TestClient` and the concurrent runner. Workers read immutable snapshots while the service thread applies edits in order.
 
 To embed a server in another process, [supply a byte stream](docs/transports.md) to `heme_concurrent.serve_transport`. The optional `heme_concurrent.net` package [serves TCP and Unix-domain sockets](docs/transports.md#serve-a-socket) the same way. The same queue limits, cancellation and shutdown rules apply.
 
@@ -240,7 +240,7 @@ Register callbacks on [`Handlers<S>`](heme/features/handlers.blood), where `S` i
 | Serve read-only generated documents | `project.text_document_content` | [Virtual documents](docs/virtual-documents.md) |
 | Follow notebook cells | `notebooks` | [Notebooks](docs/notebooks.md) and [testing](docs/testing-notebooks.md) |
 | Read settings, prompt the user or send the editor a request | `heme.Client`, `response` | [Client requests](docs/client.md) |
-| Run hovers, completions, outlines and navigation on workers | `Server.checked_with_reads`, `serve_registered` | [Parallel reads](docs/parallel.md) |
+| Run hovers, completions, outlines, navigation and semantic queries on workers | `Server.checked_with_reads`, `serve_registered` | [Parallel reads](docs/parallel.md) |
 | Use a shared analysis index on workers | `Server.checked_with_snapshot`, `serve_snapshot` | [Indexed reads](docs/indexed-reads.md) |
 | Limit the wait for a specific reply | `client.set_timeout`, `reply.timed_out` | [Editor timeouts](docs/editor-timeouts.md) |
 | Check after a pause in typing | `client.set_alarm`, `alarm` | [Background work](docs/background-work.md) |
@@ -272,7 +272,7 @@ The wire tests exercise all 95 distinct method names in the [LSP 3.18 model](htt
 
 The [coverage report](docs/protocol-coverage.md) measures successful conversations. Some optional fields and capability combinations remain unsupported.
 
-By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy. For expensive hovers, completions, outlines or navigation queries, [parallel reads](docs/parallel.md) and [indexed reads](docs/indexed-reads.md) let later edits proceed while workers answer from immutable snapshots. See [how to run a provider](docs/architecture.md#choose-how-to-run-a-provider) to choose a callback and driver.
+By default, Heme serializes service callbacks. The concurrent runner can read, cancel and write while a handler is busy. For expensive read-only queries such as semantic highlighting, [parallel reads](docs/parallel.md) and [indexed reads](docs/indexed-reads.md) let later edits proceed while workers answer from immutable snapshots. See [how to run a provider](docs/architecture.md#choose-how-to-run-a-provider) to choose a callback and driver.
 
 ## Verify a change
 

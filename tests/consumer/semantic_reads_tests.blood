@@ -1,0 +1,69 @@
+namespace downstream
+
+priv fn todo_tokens(ctx: heme.ReadContext) -> heme.Answer<heme.SemanticTokens> {
+    let doc = ctx.document
+    let tokens: Vec<heme.SemanticToken> = []
+    for line in 0..doc.line_count() {
+        if ctx.is_cancelled() { return .Empty }
+        let .Some(text) = doc.line(line) else { continue }
+        let .Ok(start) = try text.find("TODO") else { continue }
+        let .Some(range) = doc.line_range(line, start, start + 4) else { continue }
+        tokens.push(heme.SemanticToken { range, token_type: 0 })
+    }
+    heme.Answer.from_option(doc.semantic_tokens(tokens))
+}
+
+priv fn highlights() -> heme.Reads {
+    heme.Reads { semantic_tokens_full: .Some(todo_tokens) }
+}
+
+test "a downstream token read highlights the first TODO per line in editor coordinates" {
+    let legend = heme.SemanticTokensLegend { token_types: ["keyword"] }
+    let server = heme.Server.checked_with_reads(move (), highlights, semantic: .{ legend: legend.clone() })?
+    let editor = heme.TestClient.with_options(move server, heme.TestOptions.semantic(.Utf16, legend))?
+    editor.open("file:///notes", "notes", "🔬 TODO TODO\r\n\n水TODO")?
+    let tokens = editor.semantic_tokens_full("file:///notes")?.get()?
+    assert tokens.data == [0u64, 3, 4, 0, 0, 2, 1, 4, 0, 0]
+    editor.shutdown()?
+}
+
+priv struct TraceIndex {}
+
+impl heme.ReadSnapshot<i32> for TraceIndex {
+    fn snapshot_key(_s: Self, doc: heme.Document, _ws: heme.Workspace) -> Option<heme.SnapshotKey> {
+        .Some(heme.SnapshotKey.for_document(doc, 4))
+    }
+    fn build_snapshot(_s: Self, doc: heme.Document, _ws: heme.Workspace) -> Option<i32> { .Some(doc.version()) }
+    fn reads() -> heme.SnapshotReads<i32> {
+        heme.SnapshotReads {
+            semantic_tokens_range: .Some({ _version, ctx, span =>
+                let token = heme.SemanticToken { range: span, token_type: 0 }
+                heme.Answer.from_option(ctx.document.semantic_tokens([token]))
+            })
+            inline_value: .Some({ version, _ctx, span, frame =>
+                .Value([heme.InlineValue.Text { range: span, text: "v$version in ${frame.frame_id}" }])
+            })
+            inlay_hint: .Some({ version, _ctx, span =>
+                .Value([heme.InlayHint { position: span.end, label: .Text("v$version") }])
+            })
+        }
+    }
+}
+
+test "a downstream index can serve ranges and debugger values without full token support" {
+    let legend = heme.SemanticTokensLegend { token_types: ["variable"] }
+    let server = heme.Server.checked_with_snapshot(move TraceIndex {}, semantic: .{ legend: legend.clone() })?
+    let editor = heme.TestClient.with_options(move server, heme.TestOptions.semantic(.Utf8, legend))?
+    let .Some(caps) = editor.capabilities().semantic_tokens else { assert false; return }
+    assert caps.range == .Some(true) && caps.full.is_none()
+    let uri = "untitled:trace"
+    editor.open(uri, "x", "水")?
+    let span = heme.Range { start: .{ line: 0, character: 0 }, end: .{ line: 0, character: 3 } }
+    let frame = heme.InlineValueContext { frame_id: 7, stopped_location: span }
+    let values = editor.inline_value(uri, span, frame)?.get()?
+    assert values == [heme.InlineValue.Text { range: span, text: "v1 in 7" }]
+    assert editor.semantic_tokens_range(uri, span)?.get()?.data == [0u64, 0, 3, 0, 0]
+    let hints = editor.inlay_hint(uri, span)?.get()?
+    assert hints.len() == 1 && hints[0].position == span.end && hints[0].label is .Text(name) && name == "v1"
+    editor.shutdown()?
+}

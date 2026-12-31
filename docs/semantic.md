@@ -1,10 +1,10 @@
 # Semantic tokens, inline values and inlay hints
 
-Set `Handlers.semantic` to a `SemanticHandlers<S>`. Each callback is
+For service callbacks, set `Handlers.semantic` to a `SemanticHandlers<S>`. Each callback is
 optional. The names follow [Tower LSP Server 0.23.0](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html).
 A document callback receives mutable service state and a `Context`, then
 the inputs in the table. Resolution receives a `Workspace` and the hint.
-Every callback ends with a `mut Client`.
+Each service callback ends with a `mut Client`. Four document queries can also [run on a worker](#run-on-a-worker).
 
 | Request | Registration and additional input | Value inside `Answer` |
 | --- | --- | --- |
@@ -18,11 +18,68 @@ Every callback ends with a `mut Client`.
 Semantic token requests require the editor's `textDocument.semanticTokens`
 capability (`relative` format, supported request forms and vocabulary) and
 a valid legend. Delta requires full support on both sides. Baseline inline
-values and inlay hints are advertised statically whenever registered;
-resolving a hint requires a hint provider and at least one supported lazy
+values and inlay hints are advertised whenever registered.
+Resolving a hint requires a hint provider and at least one supported lazy
 property in `textDocument.inlayHint.resolveSupport`. Unavailable methods
 return `-32601`. A malformed request returns `-32602`. A closed document
 returns `null`, and a lost change returns `CONTENT_MODIFIED` until recovery.
+
+## Run on a worker
+
+Use `Reads` when a document contains everything you need. For example, this
+provider highlights the first `TODO` on each line, even after a non-ASCII
+prefix. It uses the same legend and position encoding as the service API.
+The example runs inline in `TestClient`. Pass the server to
+[`serve_registered`](parallel.md) to process requests on worker threads.
+
+```blood
+namespace downstream
+
+priv fn todo_tokens(ctx: heme.ReadContext) -> heme.Answer<heme.SemanticTokens> {
+    let doc = ctx.document
+    let tokens: Vec<heme.SemanticToken> = []
+    for line in 0..doc.line_count() {
+        if ctx.is_cancelled() { return .Empty }
+        let .Some(text) = doc.line(line) else { continue }
+        let .Ok(start) = try text.find("TODO") else { continue }
+        let .Some(range) = doc.line_range(line, start, start + 4) else { continue }
+        tokens.push(heme.SemanticToken { range, token_type: 0 })
+    }
+    heme.Answer.from_option(doc.semantic_tokens(tokens))
+}
+
+priv fn highlights() -> heme.Reads {
+    heme.Reads { semantic_tokens_full: .Some(todo_tokens) }
+}
+
+test "a downstream token read highlights the first TODO per line in editor coordinates" {
+    let legend = heme.SemanticTokensLegend { token_types: ["keyword"] }
+    let server = heme.Server.checked_with_reads(move (), highlights, semantic: .{ legend: legend.clone() })?
+    let editor = heme.TestClient.with_options(move server, heme.TestOptions.semantic(.Utf16, legend))?
+    editor.open("file:///notes", "notes", "🔬 TODO TODO\r\n\n水TODO")?
+    let tokens = editor.semantic_tokens_full("file:///notes")?.get()?
+    assert tokens.data == [0u64, 3, 4, 0, 0, 2, 1, 4, 0, 0]
+    editor.shutdown()?
+}
+```
+
+Register `semantic_tokens_full`, `semantic_tokens_range`, `inline_value`
+and `inlay_hint` in either `Reads` or [`SnapshotReads<I>`](indexed-reads.md).
+Indexed callbacks take the immutable index first. See the
+[downstream tests](../tests/consumer/semantic_reads_tests.blood) for an
+index serving debugger values, range tokens and hints together.
+
+- Set `Handlers.semantic.legend` for both token methods. The full and range
+  methods can have different owners. Heme shares the editor's token filter
+  across requests and applies it before sending each answer.
+- Keep `semantic_tokens_full_delta` and `inlay_hint_resolve` on
+  `Handlers.semantic`. A worker can return a result ID for a snapshot the
+  service already knows. If the service cannot find the matching array,
+  return `SemanticTokensUpdate.Full`. If the full callback itself needs to
+  update the service cache, use the [service example](#highlight-a-word).
+- Workers return one answer. Use service callbacks for partial results
+  or work-done progress. The progress setting covers the whole token
+  family, including full and range requests.
 
 ## Highlight a word
 
