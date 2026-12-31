@@ -263,6 +263,12 @@ The [three cancellation models](queue-verification.md) use small queues to make 
 
 The [linearizability tests](linear-verification.md) run real readers, callbacks, load observations and writes. Blood checks each recorded history against a reference queue, respecting both client order and non-overlapping calls. This explores all four-message scripts at two capacities. Thread schedules are sampled. A history that exceeds the search budget fails the test. History counts are separate from graph edge counts.
 
+## Diagnostic retries
+
+The [publication model](../verification/publication_retry_tests.blood) explores 20 reachable states and 180 transitions. Two analyzers can add or withdraw a finding. A job can capture the document, wait while it closes and reopens at version 1, then attempt to publish with zero, 255 or 256 log messages ahead of it. The test editor checks every log, the publication or its absence, and both retained findings after each action.
+
+Eight required transitions cover the last available slot, retry after a refusal, clearing an empty result and checking stale snapshots before queue limits. Two negative controls lose stored results on a full queue or silently rebind a stale job to the latest snapshot. Each produces a two-step counterexample.
+
 ## When an editor call can stay pending
 
 The [liveness test](../verification/client_liveness_tests.blood) reuses the two-call [client model](../verification/client_tests.blood). It asks a different question about the same graph. Will both pending slots eventually be released and stay free?

@@ -73,6 +73,12 @@ capabilities. A rejected report leaves existing editor markers untouched.
 Each publication replaces all markers for its URI, so sending separate
 reports for each analyzer would lose results.
 
+The [Blood retry model](../verification/publication_retry_tests.blood)
+checks a service with two analyzers through the public test editor. It
+exercises retries after a full queue and after reopening a document at the
+same version. Run `blood test --frozen -k 'checked diagnostic retries'`
+to replay the model.
+
 ## Semantics
 
 - **Snapshot-scoped grouping.** Buckets are keyed by document URI and exact

@@ -1,0 +1,252 @@
+namespace conformance
+
+// A producer holds a snapshot across callbacks. Opening the same URI, text
+// and version again changes its identity. Model the two contributors and the
+// last observable effect independently of Heme's document and queue types.
+@derive(Copy, Eq, std.Hash)
+priv struct Findings { lint: bool = false, syntax: bool = false }
+
+@derive(Copy, Eq, std.Hash)
+priv enum RetryEffect { Quiet, Full, Stale, Published(Findings), Unexpected }
+
+@derive(Copy, Eq, std.Hash)
+priv struct RetryView {
+    current: bool = true
+    stored: Findings = Findings {}
+    last: RetryEffect = .Quiet
+}
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum RetryAction { Lint, Syntax, ClearLint, ClearSyntax, Reopen, Capture, Send, LastSlot, Saturate }
+
+@derive(Copy)
+priv struct RetryModel {}
+
+impl verify.Named<RetryAction> for RetryModel {
+    fn action_name(_m: Self, event: RetryAction) -> str { "$event" }
+}
+
+impl verify.Model<RetryView, RetryAction> for RetryModel {
+    fn init(_m: Self, mut out: Vec<RetryView>) { out.push(RetryView {}) }
+
+    fn actions(_m: Self, _s: RetryView, mut out: Vec<RetryAction>) {
+        for event in [RetryAction.Lint, .Syntax, .ClearLint, .ClearSyntax, .Reopen, .Capture, .Send, .LastSlot, .Saturate] {
+            out.push(event)
+        }
+    }
+
+    fn step(_m: Self, s: RetryView, event: RetryAction) -> Option<RetryView> {
+        let next = RetryView { current: s.current, stored: s.stored }
+        match event {
+            .Lint => next.stored.lint = true,
+            .Syntax => next.stored.syntax = true,
+            .ClearLint => next.stored.lint = false,
+            .ClearSyntax => next.stored.syntax = false,
+            .Reopen => next = RetryView { current: false },
+            .Capture => next.current = true,
+            .Send | .LastSlot | .Saturate => {
+                if !s.current { next.last = .Stale }
+                else if event == .Saturate { next.last = .Full }
+                else { next.last = .Published(s.stored) }
+            },
+        }
+        .Some(next)
+    }
+}
+
+priv const RETRY_BOTH: Findings = Findings { lint: true, syntax: true }
+priv const RETRY_URI: str = "untitled:retry"
+priv const RETRY_METHOD: str = "test/retry"
+
+@derive(Copy)
+priv enum RetryFault { None, DropOnFull, UseLatest }
+
+priv struct RetryService {
+    fault: RetryFault
+    set: heme.DiagnosticSet = heme.DiagnosticSet.new()
+    held: Option<heme.SnapshotId> = .None
+}
+
+@derive(Copy, std.Json)
+priv struct RetryInput { action: RetryAction }
+
+priv fn retry_service(mut state: RetryService, ws: heme.Workspace, params: heme.CustomParams,
+    mut client: heme.Client) -> heme.CustomReply {
+    let .Some(doc) = ws.documents.get(RETRY_URI) else { return heme.CustomReply.null() }
+    let .Ok(input) = try params.decode<RetryInput>() else { return heme.CustomReply.null() }
+    let action = input.action
+    match action {
+        .Capture => state.held = .Some(doc.snapshot_id()),
+        .Lint | .Syntax | .ClearLint | .ClearSyntax => {
+            let source = if action is .Lint | .ClearLint { "lint" } else { "syntax" }
+            let rows: Vec<heme.Diagnostic> = []
+            if action is .Lint | .Syntax {
+                let p = heme.Position { line: 0, character: 0 }
+                rows.push(heme.Diagnostic { range: heme.Range { start: p, end: p }, message: source.clone() })
+            }
+            if (try state.set.update(ws, doc.snapshot_id(), source, move rows)).is_err() {
+                return heme.CustomReply.null()
+            }
+        },
+        .Reopen => return heme.CustomReply.null(),
+        .Send | .LastSlot | .Saturate => {
+            let .Some(key) = state.held else { return heme.CustomReply.null() }
+            let count = match action {
+                .Saturate => heme.MAX_CLIENT_MESSAGES,
+                .LastSlot => heme.MAX_CLIENT_MESSAGES - 1,
+                _ => 0u64,
+            }
+            for _ in 0..count {
+                if (try client.try_log_message(.Log, "waiting")).is_err() { return heme.CustomReply.null() }
+            }
+            let sent = if state.fault is .UseLatest {
+                try state.set.try_publish(ws, doc.snapshot_id(), mut client)
+            } else { try state.set.try_publish(ws, key, mut client) }
+            return match sent {
+                .Ok(true) => heme.CustomReply.value("sent"),
+                .Ok(false) => heme.CustomReply.value("stale"),
+                .Err(.QueueFull) => {
+                    if state.fault is .DropOnFull { let _ = state.set.drop(RETRY_URI) }
+                    heme.CustomReply.value("full")
+                },
+                .Err(_) => heme.CustomReply.null(),
+            }
+        },
+    }
+    heme.CustomReply.value("saved")
+}
+
+priv fn retry_findings(items: [heme.Diagnostic]) -> Option<Findings> {
+    if items.is_empty() { return .Some(Findings {}) }
+    if items.len() == 1 {
+        if items[0].message == "lint" { return .Some(Findings { lint: true }) }
+        if items[0].message == "syntax" { return .Some(Findings { syntax: true }) }
+    }
+    if items.len() == 2 && items[0].message == "lint" && items[1].message == "syntax" {
+        return .Some(Findings { lint: true, syntax: true })
+    }
+    .None
+}
+
+priv fn retry_exchange(mut editor: heme.TestClient<RetryService>, action: RetryAction) -> RetryEffect
+    fails { heme.TestError } {
+    if action == .Reopen {
+        editor.close(RETRY_URI)?
+        if !editor.messages().is_empty() { return .Unexpected }
+        editor.open(RETRY_URI, "text", "a")?
+        return if editor.messages().is_empty() { .Quiet } else { .Unexpected }
+    }
+    let result = editor.request(RETRY_METHOD, RetryInput { action })?.decode<str>()?
+    let messages = editor.messages()
+    let prior = match action { .LastSlot => 255u64, .Saturate => 256u64, _ => 0u64 }
+    if messages.len() < prior { return .Unexpected }
+    for i in 0..prior {
+        if messages[i].id.is_some() || messages[i].method != "window/logMessage" { return .Unexpected }
+        let log = messages[i].params<heme.WindowMessage>()?
+        if log.level != .Log || log.message != "waiting" { return .Unexpected }
+    }
+    if messages.len() == prior {
+        return match result { "saved" => .Quiet, "full" => .Full, "stale" => .Stale, _ => .Unexpected }
+    }
+    if result != "sent" || messages.len() != prior + 1 || messages[prior].id.is_some() { return .Unexpected }
+    let .Some(report) = editor.diagnostics(RETRY_URI) else { return .Unexpected }
+    let .Some(rows) = retry_findings(report.diagnostics) else { return .Unexpected }
+    if report.version != .Some(1) { return .Unexpected }
+    .Published(rows)
+}
+
+priv struct RetryConnection {
+    initial: heme.TestClient<RetryService>
+    editor: heme.TestClient<RetryService>
+    last: RetryEffect = .Quiet
+}
+
+impl verify.Sut<RetryView, RetryAction> for RetryConnection {
+    fn reset(mut c: Self) {
+        c.editor = c.initial.clone()
+        c.last = .Quiet
+    }
+
+    fn apply(mut c: Self, action: RetryAction) fails { verify.Refused } {
+        let .Ok(effect) = try retry_exchange(mut c.editor, action) else { fail verify.Refused {} }
+        c.last = effect
+    }
+
+    fn observe(c: Self) -> RetryView {
+        let state = c.editor.state()
+        let ws = c.editor.workspace()
+        let wrong = RetryView { last: .Unexpected }
+        let .Some(doc) = ws.documents.get(RETRY_URI) else { return wrong }
+        let .Some(key) = state.held else { return wrong }
+        let .Some(rows) = state.set.diagnostics(ws, doc.snapshot_id()) else { return wrong }
+        let .Some(stored) = retry_findings(rows) else { return wrong }
+        RetryView { current: ws.documents.lookup(key).is_some(), stored, last: c.last }
+    }
+}
+
+priv fn retry_connection(fault: RetryFault) -> RetryConnection needs { std.test.Asserts }
+    fails { heme.TestError, heme.CustomRouteError } {
+    let hooks = heme.Handlers<RetryService> {}
+    hooks.custom_request(RETRY_METHOD, retry_service)?
+    let editor = heme.TestClient.new(heme.Server.new(move RetryService { fault }, move hooks))?
+    editor.open(RETRY_URI, "text", "a")?
+    assert retry_exchange(mut editor, .Capture)? == .Quiet
+    RetryConnection { initial: editor.clone(), editor: move editor }
+}
+
+priv fn publication_retry_coverage() -> heme_verify.ReplayCoverage needs { std.test.Asserts }
+    fails { heme.TestError, heme.CustomRouteError } {
+    let sut = retry_connection(.None)?
+    let spec = verify.spec<RetryModel, RetryView, RetryAction>(RetryModel {})
+    let graph = spec.explore(.{ name: "diagnostic retry", deadlock: true })
+    assert graph.is_exhausted()
+    assert graph.states_len() == 20
+    assert graph.generated_edges() == 180
+    let report = heme_verify.replay_graph("diagnostic retry", spec, graph, mut sut, [
+        ("two contributors fill the final slot together", { s, a, t =>
+            s.stored == RETRY_BOTH && a == .LastSlot && t.last == .Published(RETRY_BOTH)
+        }),
+        ("a rejected report preserves both contributors", { s, a, t =>
+            s.stored == RETRY_BOTH && a == .Saturate && t.stored == RETRY_BOTH && t.last == .Full
+        }),
+        ("a later batch publishes both after a refusal", { s, a, t =>
+            s.last == .Full && a == .Send && t.last == .Published(RETRY_BOTH)
+        }),
+        ("an empty retry clears previous findings", { s, a, t =>
+            s.last == .Full && a == .Send && t.last == .Published(Findings {})
+        }),
+        ("reopening after a refusal invalidates the held revision", { s, a, t =>
+            s.last == .Full && a == .Reopen && !t.current && t.stored == Findings {}
+        }),
+        ("a stale key takes precedence over a full queue", { s, a, t =>
+            !s.current && a == .Saturate && t.last == .Stale
+        }),
+        ("an old job cannot publish a new analyzer result", { s, a, t =>
+            !s.current && s.stored.syntax && a == .Send && t.last == .Stale
+        }),
+        ("recapturing the revision keeps only the remaining source", { s, a, t =>
+            !s.current && a == .Capture && t.current && t.stored == Findings { lint: true }
+        }),
+    ])
+    report
+}
+
+@tag("model")
+test "checked diagnostic retries expose lost findings and stale publications in two steps" {
+    let spec = verify.spec<RetryModel, RetryView, RetryAction>(RetryModel {})
+    let graph = spec.explore(.{ name: "diagnostic retry controls", deadlock: true })
+    assert graph.is_exhausted()
+    let dropping = retry_connection(.DropOnFull)?
+    let lost = spec.try_conform(graph, mut dropping, .{ name: "queue full discards findings" })
+    assert lost is .Violated { witness: .Edge { steps, .. }, .. } && steps == [RetryAction.Lint, .Saturate]
+    verify.breaks("lost findings", lost, .{ kind: .Some(.ConformDrift) }).assert_caught()
+    let latest = retry_connection(.UseLatest)?
+    let stale = spec.try_conform(graph, mut latest, .{ name: "reuse a job for a reopened document" })
+    assert stale is .Violated { witness: .Edge { steps, .. }, .. } && steps == [RetryAction.Reopen, .Send]
+    verify.breaks("reused job", stale, .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
+
+@tag("model")
+test "checked diagnostic retries preserve analyzer state across queue saturation and same-version reopens" {
+    let _ = publication_retry_coverage()?
+}
