@@ -138,6 +138,6 @@ Document requests use the open overlay. Unopened and excluded targets return nul
 
 Malformed parameters yield `INVALID_PARAMS`. Invalid provider output yields an internal error before any result is sent. Disabled requests yield `MethodNotFound` before parameter decoding. Notifications for these request methods are ignored.
 
-A provider returns its complete result unless you opt in. Definition, declaration, type definition, implementation, references, highlights, selections, monikers and folds can also [arrive in parts](partial-results.md), either while a search runs or split by a batch size.
+A provider returns its complete result unless you opt in. Definition, declaration, type definition, implementation, references, highlights, selections, monikers and folds can also [arrive in parts](partial-results.md), either while a search runs or split by a batch size. For incoming calls, outgoing calls, supertypes and subtypes, use [`client.stream_hierarchy(workspace, item, mut rows)`](partial-results.md#stream-a-hierarchy) with the callback's original input. Preparation always returns a single result.
 
 This group covers the corresponding [Tower LSP Server 0.23.0 methods](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/trait.LanguageServer.html) using the [LSP language features](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#languageFeatures).

@@ -6,6 +6,7 @@ namespace conformance
 priv enum ShelfKind {
     References, Locations, Links, Marks, Folds, DocumentLinks, Lenses
     Hints, Values, InlineCompletions, Monikers, Colors, Presentations, Selections
+    Incoming, Outgoing, RelatedTypes
 }
 
 // The search finds item n on line n % 5. It streams pages of these sizes and
@@ -28,6 +29,20 @@ priv fn shelf_span(n: u64) -> heme.Range {
 priv fn shelf_uri(n: u64) -> str { if n % 2 == 0 || n > 4 { SHELF_URI.clone() } else { "lib:$n" } }
 
 priv fn shelf_place(n: u64, _lazy: bool) -> heme.Location { heme.Location { uri: shelf_uri(n), range: shelf_span(n) } }
+
+priv fn shelf_symbol(n: u64, lazy: bool) -> heme.HierarchyItem {
+    let node = heme.HierarchyItem.new("n$n", .Function, move shelf_place(n, lazy), shelf_span(n))
+    node.set_data(n)
+    node
+}
+
+priv fn shelf_caller(n: u64, lazy: bool) -> heme.IncomingCall {
+    heme.IncomingCall { caller: shelf_symbol(n, lazy), from_ranges: [shelf_span(n)] }
+}
+
+priv fn shelf_callee(n: u64, lazy: bool) -> heme.OutgoingCall {
+    heme.OutgoingCall { callee: shelf_symbol(n, lazy), from_ranges: [shelf_span(n)] }
+}
 
 priv fn shelf_target(n: u64, _lazy: bool) -> heme.LocationLink {
     heme.LocationLink {
@@ -180,6 +195,22 @@ priv fn shelf_server(method: str, kind: ShelfKind, caps: str, lazy: bool, batch:
         "foldingRange" => { handlers.structure.folding_range = .Some(shelf_folds) },
         "documentLink" => { handlers.assists.document_links = .Some(shelf_document_links) },
         "codeLens" => { handlers.assists.code_lenses = .Some(shelf_lenses) },
+        "callHierarchy/incomingCalls" | "callHierarchy/outgoingCalls" => {
+            handlers.structure.prepare_call_hierarchy = .Some({ mut _s, _ctx, _p, mut _c => .Empty })
+            handlers.structure.incoming_calls = .Some({ mut s, ws, item, mut c =>
+                shelf_search(s, shelf_caller) { mut page => c.stream_hierarchy(ws, item, mut page) }
+            })
+            handlers.structure.outgoing_calls = .Some({ mut s, ws, item, mut c =>
+                shelf_search(s, shelf_callee) { mut page => c.stream_hierarchy(ws, item, mut page) }
+            })
+        },
+        "typeHierarchy/supertypes" | "typeHierarchy/subtypes" => {
+            handlers.structure.prepare_type_hierarchy = .Some({ mut _s, _ctx, _p, mut _c => .Empty })
+            handlers.structure.supertypes = .Some({ mut s, ws, item, mut c =>
+                shelf_search(s, shelf_symbol) { mut page => c.stream_hierarchy(ws, item, mut page) }
+            })
+            handlers.structure.subtypes = handlers.structure.supertypes
+        },
         "inlayHint" => {
             handlers.semantic.inlay_hint = .Some({ mut s, ctx, _span, mut c =>
                 shelf_search(s, shelf_hint) { mut page => c.stream(ctx, mut page) }
@@ -255,9 +286,12 @@ priv fn shelf_ask(mut server: heme.Server<Shelf>, method: str, script: ShelfScri
         _ => r#","position":{"line":0,"character":0}"#,
     }
     let progress = if token { r#","partialResultToken":"part""# } else { "" }
-    let params = "{\"textDocument\":{\"uri\":\"$SHELF_URI\"}$fields$progress}"
+    let hierarchy = method.starts_with("callHierarchy/") || method.starts_with("typeHierarchy/")
+    let params = if hierarchy { "{\"item\":${shelf_symbol_json(0)}$progress}" }
+        else { "{\"textDocument\":{\"uri\":\"$SHELF_URI\"}$fields$progress}" }
+    let route = if hierarchy { method.clone() } else { "textDocument/$method" }
     let reply = ShelfReply {}
-    for bytes in server.handle(symbol_call("textDocument/$method", params))? {
+    for bytes in server.handle(symbol_call(route, params))? {
         let message = std.json.Value.parse_bytes(bytes)?
         if tower_at(message, "id") is .Some(id) {
             // A second reply, or a part after the reply, cannot match any expectation.
@@ -273,6 +307,12 @@ priv fn shelf_ask(mut server: heme.Server<Shelf>, method: str, script: ShelfScri
 
 priv fn shelf_span_json(n: u64) -> str {
     r#"{"start":{"line":N,"character":0},"end":{"line":N,"character":1}}"#.replace("N", "$n")
+}
+
+priv fn shelf_symbol_json(n: u64) -> str {
+    let span = shelf_span_json(n)
+    let uri = shelf_uri(n)
+    "{\"name\":\"n$n\",\"kind\":12,\"uri\":\"$uri\",\"range\":$span,\"selectionRange\":$span,\"data\":$n}"
 }
 
 // None is a fold this editor cannot show.
@@ -312,6 +352,9 @@ priv fn shelf_json(kind: ShelfKind, n: u64, e: ShelfEditor) -> Option<str> from 
         .Monikers => "{\"scheme\":\"lib\",\"identifier\":\"id$n\",\"unique\":\"scheme\"}",
         .Selections => "{\"range\":$span}",
         .InlineCompletions => "{\"insertText\":\"s$n\",\"range\":$span}",
+        .Incoming => "{\"from\":${shelf_symbol_json(n)},\"fromRanges\":[$span]}",
+        .Outgoing => "{\"to\":${shelf_symbol_json(n)},\"fromRanges\":[$span]}",
+        .RelatedTypes => shelf_symbol_json(n),
     })
 }
 
@@ -518,6 +561,26 @@ priv fn shelf_decoration_matrix() -> heme_verify.MatrixCoverage needs { std.test
     matrix.finish("Inlay hints, inline values and completions, colors, monikers and selections in parts", 196)
 }
 
+priv fn shelf_hierarchy_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
+    let matrix = shelf_matrix()
+    let methods = [
+        ("callHierarchy/incomingCalls", ShelfKind.Incoming), ("callHierarchy/outgoingCalls", .Outgoing),
+        ("typeHierarchy/supertypes", .RelatedTypes), ("typeHierarchy/subtypes", .RelatedTypes)
+    ]
+    for (name, _) in methods { matrix.expect(.Reachable, name) }
+    for (name, kind) in methods {
+        shelf_cases(mut matrix, name, kind, "", ShelfEditor {}, [name.clone()])?
+    }
+    matrix.finish("Call and type hierarchy follow-ups in parts", 112)
+}
+
+@tag("model")
+@timeout(ms: 120000)
+test "hierarchy parts preserve edge direction, call sites, lookup data and the final reply" {
+    let _ = shelf_hierarchy_matrix()?
+}
+
 @tag("model")
 @timeout(ms: 120000)
 test "streamed decorations match the method-specific item, empty and error shapes" {
@@ -526,7 +589,8 @@ test "streamed decorations match the method-specific item, empty and error shape
 
 priv fn partial_list_matrices() -> Vec<heme_verify.MatrixCoverage> needs { std.test.Asserts }
     fails { heme.ProtocolError, heme.CustomRouteError, std.json.Bad } {
-    [shelf_jumps_matrix()?, shelf_types_matrix()?, shelf_items_matrix()?, shelf_folds_matrix()?, shelf_decoration_matrix()?]
+    [shelf_jumps_matrix()?, shelf_types_matrix()?, shelf_items_matrix()?, shelf_folds_matrix()?,
+        shelf_decoration_matrix()?, shelf_hierarchy_matrix()?]
 }
 
 @tag("model")
@@ -568,6 +632,8 @@ priv fn shelf_route(i: u64) -> (str, ShelfKind) {
         16 => ("inlineCompletion", .InlineCompletions), 17 => ("documentColor", .Colors),
         18 => ("colorPresentation", .Presentations), 19 => ("moniker", .Monikers),
         20 => ("selectionRange", .Selections),
+        21 => ("callHierarchy/incomingCalls", .Incoming), 22 => ("callHierarchy/outgoingCalls", .Outgoing),
+        23 => ("typeHierarchy/supertypes", .RelatedTypes), 24 => ("typeHierarchy/subtypes", .RelatedTypes),
         _ => (SHELF_GOTO[i % 4].clone(), if i < 10 { .Locations } else { .Links }),
     }
 }
@@ -579,7 +645,7 @@ priv fn draw_shelf(mut t: std.Tape) -> ShelfTrial from {} {
     for size in script.sizes { total += size }
     if total > 0 && t.pick(4) == 0 { script.bad = .Some(t.pick(total)) }
     ShelfTrial {
-        route: t.pick(21), batch: t.pick(4), script
+        route: t.pick(25), batch: t.pick(4), script
         editor: ShelfEditor {
             links: bits & 1 != 0, lines: bits & 2 != 0, texts: bits & 4 != 0, kinds: bits & 8 != 0
             tooltips: bits & 16 != 0, lazy: bits & 32 != 0

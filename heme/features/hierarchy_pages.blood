@@ -1,0 +1,92 @@
+namespace heme
+
+// Hierarchy follow-ups can start at a dependency outside the overlay. Keep
+// their original item and workspace available without creating a document.
+@derive(Copy)
+priv struct HierarchyPage {
+    workspace: view Workspace
+    item: view HierarchyItem
+}
+
+priv fn hierarchy_source(page: HierarchyPage) -> u64 {
+    if page.workspace.documents.get(page.item.uri) is .Some(doc) { doc.revision } else { 0 }
+}
+
+priv fn begin_hierarchy(mut client: Client, page: HierarchyPage, rule: PartialRule) {
+    if client.partial_token.is_none() { return }
+    client.partial_items.source = hierarchy_source(page)
+    client.partial_items.rule = rule
+}
+
+// A progress envelope adds one level beyond the ordinary response. The
+// data has already passed strict JSON validation at the ordinary depth.
+priv fn hierarchy_fits_page<T: HierarchyRow>(items: [T], depth: u64) -> bool {
+    for entry in items {
+        let raw = HierarchyRow.symbol<T>(entry).data_json
+        if raw.is_empty() { continue }
+        let at = 0u64
+        if (try std.json.skip_value_at(raw, mut at, depth)).is_err() { return false }
+    }
+    true
+}
+
+impl PartialItem<HierarchyPage> for IncomingCall {
+    fn belongs(rule: PartialRule) -> bool { rule is .IncomingCalls }
+
+    fn fit(mut items: Vec<IncomingCall>, page: HierarchyPage, mut _state: PartialItems) -> bool {
+        hierarchy_incoming(page.workspace.documents, items)
+    }
+
+    fn fits_frame(items: [IncomingCall]) -> bool { hierarchy_fits_page(items, 5) }
+}
+
+impl PartialItem<HierarchyPage> for OutgoingCall {
+    fn belongs(rule: PartialRule) -> bool { rule is .OutgoingCalls }
+
+    fn fit(mut items: Vec<OutgoingCall>, page: HierarchyPage, mut _state: PartialItems) -> bool {
+        hierarchy_outgoing(page.workspace.documents, page.item.uri, items)
+    }
+
+    fn fits_frame(items: [OutgoingCall]) -> bool { hierarchy_fits_page(items, 5) }
+}
+
+impl PartialItem<HierarchyPage> for HierarchyItem {
+    fn belongs(rule: PartialRule) -> bool { rule is .RelatedTypes }
+
+    fn fit(mut items: Vec<HierarchyItem>, page: HierarchyPage, mut _state: PartialItems) -> bool {
+        hierarchy_items(page.workspace.documents, items)
+    }
+
+    fn fits_frame(items: [HierarchyItem]) -> bool { hierarchy_fits_page(items, 4) }
+}
+
+/// Send incoming calls, outgoing calls, supertypes or subtypes in parts.
+/// Pass the workspace and original input item from the callback. An
+/// accepted page clears the vector. Return whatever remains in the reply.
+pub fn Client.stream_hierarchy<T: PartialItem<HierarchyPage> + std.Json + std.Storable>(mut client: Client,
+    workspace: Workspace, item: HierarchyItem, mut items: Vec<T>) {
+    if items.is_empty() || !PartialItem.belongs<T>(client.partial_items.rule) || workspace.is_cancelled() { return }
+    let page = HierarchyPage { workspace, item }
+    if hierarchy_source(page) != client.partial_items.source { return }
+    if !queue_items(mut client, page, mut items, true) { return }
+    items.clear()
+    workspace.flush(mut client)
+}
+
+// Use the same checks for explicit pages, automatic batching and an
+// ordinary reply. The last path needs no progress frame or queue space.
+priv fn answer_hierarchy<T: PartialItem<HierarchyPage> + std.Json + std.Storable>(id: jsonrpc.Id,
+    mut answer: Answer<Vec<T>>, page: HierarchyPage, mut out: std.bytes.Bytes, mut client: Client) {
+    if list_stopped(id, page.workspace, mut out, client) { return }
+    let count = if answer is .Value(items) { items.len() } else { 0u64 }
+    if answers_in_parts(client, count) && finish_pages(id, mut answer, page, mut out, mut client) { return }
+    let state = client.partial_items
+    match std.mem.replace(mut answer, .Empty) {
+        .Value(items) => {
+            if !PartialItem.fit<T>(mut items, page, mut state) { structure_invalid(id, mut out); return }
+            list_result(id, items, mut out)
+        },
+        .Empty => jsonrpc.encode_result_null_into(id, mut out),
+        .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
+    }
+}

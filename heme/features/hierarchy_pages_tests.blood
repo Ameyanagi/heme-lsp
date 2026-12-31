@@ -1,0 +1,220 @@
+namespace heme
+
+priv const HIERARCHY_PAGES: [str; 4] = [
+    "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls", "typeHierarchy/supertypes", "typeHierarchy/subtypes"
+]
+
+priv fn hierarchy_page_request(method: str, token: str, uri: str = "file:///a") -> str {
+    let prefix = if token.is_empty() { "" } else { "\"partialResultToken\":$token," }
+    let params = structure_params(method, 1).replace("file:///a", uri).replace(r#""item":"#, "$prefix\"item\":")
+    structure_wire(method, params)
+}
+
+priv fn page_symbol(item: HierarchyItem, n: u64) -> HierarchyItem {
+    let node = item.clone()
+    node.name = "s$n"
+    node.range = page_span(n)
+    node.selection_range = node.range
+    // The first row stays shallow. Later rows echo a depth probe when
+    // present, otherwise they use their own number.
+    if n == 0 || item.data_json.is_empty() { node.set_data(n) }
+    node
+}
+
+priv fn next_caller(item: HierarchyItem, n: u64) -> IncomingCall {
+    IncomingCall { caller: page_symbol(item, n), from_ranges: [page_span(n)] }
+}
+
+priv fn next_callee(item: HierarchyItem, n: u64) -> OutgoingCall {
+    OutgoingCall { callee: page_symbol(item, n), from_ranges: [page_span(n)] }
+}
+
+priv fn related_pages<T: PartialItem<HierarchyPage> + std.Json + std.Storable>(mut state: Pages, ws: Workspace,
+    item: HierarchyItem, mut client: Client, make: fn(HierarchyItem, u64) -> T) -> Answer<Vec<T>> {
+    state.calls += 1
+    for _ in 0..state.chatter { client.log_message(.Info, "Reading") }
+    let found: Vec<T> = []
+    let n = 0u64
+    for size in state.sizes.clone() {
+        for _ in 0..size { found.push(make(item, page_line(state, n))); n += 1 }
+        client.stream_hierarchy(ws, item, mut found)
+        state.kept.push(found.len())
+    }
+    for _ in 0..state.rest { found.push(make(item, page_line(state, n))); n += 1 }
+    if state.failure is .Some(message) { return Answer.error_with_data(REQUEST_FAILED, message.clone(), n) }
+    if found.is_empty() { .Empty } else { .Value(move found) }
+}
+
+priv fn hierarchy_page_handlers(batch: u64) -> Handlers<Pages> {
+    let structure = StructureHandlers<Pages> {}
+    structure.prepare_call_hierarchy = .Some({ mut _s, _x, _p, mut _c => Answer.Empty })
+    structure.prepare_type_hierarchy = structure.prepare_call_hierarchy
+    structure.incoming_calls = .Some({ mut s, ws, item, mut c =>
+        related_pages(mut s, ws, item, mut c, next_caller)
+    })
+    structure.outgoing_calls = .Some({ mut s, ws, item, mut c =>
+        related_pages(mut s, ws, item, mut c, next_callee)
+    })
+    structure.supertypes = .Some({ mut s, ws, item, mut c =>
+        related_pages(mut s, ws, item, mut c, page_symbol)
+    })
+    structure.subtypes = structure.supertypes
+    Handlers<Pages> { structure: move structure, partial_batch_size: batch }
+}
+
+test "live hierarchy pages append to a complete list and keep the original token and data" {
+    for batch in [0u64, 2] {
+        let server = page_server(hierarchy_page_handlers(batch))?
+        for method in HIERARCHY_PAGES {
+            for uri in ["file:///a", "lib:external"] {
+                page_search(mut server, [1, 3], 1)
+                let token = r#""水/7""#
+                let out = server.handle(hierarchy_page_request(method, token, uri))?
+                let pages = page_values(out, token)?
+                assert server.service.kept == [0u64, 0]
+                let expected: Vec<u64> = if batch == 0 { [1, 3, 1, 0] } else { [1, 2, 1, 1, 0] }
+                assert page_counts(pages)? == expected
+                page_search(mut server, [1, 3], 1)
+                let whole = page_values(server.handle(hierarchy_page_request(method, "", uri))?)?
+                assert server.service.kept == [1u64, 4]
+                assert whole.len() == 1 && page_joined(pages) == whole[0]
+                assert whole[0].contains(r#""data":4"#)
+            }
+        }
+    }
+}
+
+test "hierarchy cancellation keeps unsent results and the following request starts clean" {
+    let server = page_server(hierarchy_page_handlers(1))?
+    for method in HIERARCHY_PAGES {
+        page_search(mut server, [2, 1], 1)
+        let wire = hierarchy_page_request(method, "7")
+        let cancelled = handle_cancelled(mut server, wire)?
+        structure_error(cancelled, REQUEST_CANCELLED.to_i64())?
+        assert server.service.kept == [2u64, 3]
+        page_search(mut server, [1], 0)
+        let next = page_values(server.handle(wire)?)?
+        assert page_counts(next)? == [1u64, 0] && server.service.kept == [0u64]
+    }
+}
+
+test "an invalid hierarchy page takes precedence over a later error and valid prefixes survive" {
+    let server = page_server(hierarchy_page_handlers(0))?
+    for method in HIERARCHY_PAGES {
+        let wire = hierarchy_page_request(method, "7")
+        server.service = Pages { sizes: [1, 2], bad: .Some(1), failure: .Some("lost connection") }
+        let bad = server.handle(wire)?
+        assert bad.len() == 2 && page_failure(bad)?.0 == -32603
+        server.service = Pages { sizes: [1], rest: 2, failure: .Some("lost connection") }
+        let failed = server.handle(wire)?
+        assert failed.len() == 2 && page_failure(failed)? == (REQUEST_FAILED.to_i64(), "lost connection")
+        assert std.json.Cursor.new(failed[1]).field("error")?.field("data")?.as_u64()? == 3
+        page_search(mut server, [], 0)
+        assert page_values(server.handle(wire)?)? == ["null"]
+    }
+}
+
+test "hierarchy streaming checks the requested direction and caller before consuming a page" {
+    let handlers = hierarchy_page_handlers(0)
+    handlers.structure.outgoing_calls = .Some({ mut s, ws, item, mut client =>
+        let wrong: Vec<IncomingCall> = [next_caller(item, 0)]
+        client.stream_hierarchy(ws, item, mut wrong)
+        s.kept.push(wrong.len())
+        let other = item.clone()
+        other.uri = "lib:other"
+        let rows: Vec<OutgoingCall> = [next_callee(item, 1)]
+        client.stream_hierarchy(ws, other, mut rows)
+        s.kept.push(rows.len())
+        client.stream_hierarchy(ws, item, mut rows)
+        s.kept.push(rows.len())
+        Answer.Empty
+    })
+    let server = page_server(move handlers)?
+    let pages = page_values(server.handle(hierarchy_page_request("callHierarchy/outgoingCalls", "7"))?)?
+    assert page_counts(pages)? == [1u64, 0] && server.service.kept == [1u64, 1, 0]
+}
+
+test "hierarchy lists split automatically only when a token and enough results are present" {
+    let server = page_server(hierarchy_page_handlers(2))?
+    for method in HIERARCHY_PAGES {
+        for uri in ["file:///a", "lib:external"] {
+            page_search(mut server, [], 5)
+            let full = page_values(server.handle(hierarchy_page_request(method, "", uri))?)?
+            assert page_counts(full)? == [5u64]
+            let parts = page_values(server.handle(hierarchy_page_request(method, "7", uri))?)?
+            assert page_counts(parts)? == [2u64, 2, 1, 0] && page_joined(parts) == full[0]
+            page_search(mut server, [], 2)
+            let short = page_values(server.handle(hierarchy_page_request(method, "7", uri))?)?
+            assert page_counts(short)? == [2u64]
+            assert server.service.calls == 1
+        }
+    }
+}
+
+test "a complete call or type family alone can enable partial batches" {
+    for enable_calls in [false, true] {
+        let handlers = hierarchy_page_handlers(1)
+        if enable_calls {
+            handlers.structure.prepare_type_hierarchy = .None
+            handlers.structure.supertypes = .None
+            handlers.structure.subtypes = .None
+        } else {
+            handlers.structure.prepare_call_hierarchy = .None
+            handlers.structure.incoming_calls = .None
+            handlers.structure.outgoing_calls = .None
+        }
+        let _ = Server.checked(move Pages {}, move handlers)?
+    }
+}
+
+test "hierarchy data at the depth limit falls back before the first page and fails after a prefix" {
+    let server = page_server(hierarchy_page_handlers(1))?
+    for method in HIERARCHY_PAGES {
+        let reserved = if method.starts_with("callHierarchy/") { 4u64 } else { 3u64 }
+        let count = std.json.MAX_DEPTH - reserved
+        let wire = hierarchy_page_request(method, "7")
+        for depth in [count - 1, count] {
+            let data = "[".repeat(depth)
+            data.push("]".repeat(depth))
+            let request = wire.replace(r#""item":{"#, "\"item\":{\"data\":$data,")
+            page_search(mut server, [2], 1)
+            let pages = page_values(server.handle(request)?)?
+            let expected: Vec<u64> = if depth == count { [3] } else { [1, 1, 1, 0] }
+            assert page_counts(pages)? == expected
+            assert page_joined(pages).contains(data)
+            assert server.service.kept[0] == if depth == count { 2 } else { 0 }
+            if depth == count {
+                page_search(mut server, [1], 1)
+                let prefix = server.handle(request)?
+                assert prefix.len() == 2 && page_failure(prefix)?.0 == -32803
+            }
+        }
+    }
+}
+
+test "hierarchy pages keep their rows when a full client queue requires an ordinary response" {
+    let server = page_server(hierarchy_page_handlers(1))?
+    for method in HIERARCHY_PAGES {
+        server.service = Pages { sizes: [2, 1], rest: 1, chatter: MAX_CLIENT_MESSAGES }
+        let reply = server.handle(hierarchy_page_request(method, "7"))?
+        assert reply.len() == MAX_CLIENT_MESSAGES + 1 && server.service.kept == [2u64, 3]
+        let last = std.json.Cursor.new(reply[MAX_CLIENT_MESSAGES])
+        assert last.field("id")?.as_str()? == "03/水"
+        assert page_counts([page_text(last.field("result")?)?])? == [4u64]
+    }
+}
+
+test "hierarchy page requests honor the family gate, invalid items and notification silence" {
+    let server = page_server(hierarchy_page_handlers(1))?
+    let off = page_server(move Handlers<Pages> {})?
+    for method in HIERARCHY_PAGES {
+        page_search(mut server, [2], 2)
+        let wire = hierarchy_page_request(method, "7")
+        let bad = wire.replace(r#""kind":12"#, r#""kind":27"#)
+        structure_error(server.handle(bad)?, -32602)?
+        structure_error(off.handle(bad)?, -32601)?
+        structure_error(off.handle(wire)?, -32601)?
+        assert server.handle(wire.replace(r#""id":"03/水","#, ""))?.is_empty()
+        assert server.service.calls == 0 && off.service.calls == 0
+    }
+}

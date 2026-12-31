@@ -189,6 +189,7 @@ extract_example "$(dirname "$readme")/docs/symbols.md" 2 symbol_match_tests.bloo
 extract_example "$(dirname "$readme")/docs/structure.md" 3 hierarchy_key_tests.blood
 extract_example "$(dirname "$readme")/docs/roundtrips.md" 1 preview_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 1 pages_tests.blood
+extract_example "$(dirname "$readme")/docs/partial-results.md" 3 subtype_tests.blood
 timeouts="$(dirname "$readme")/docs/editor-timeouts.md"
 extract_example "$timeouts" 1 timeout_tests.blood
 extract_example "$timeouts" 2 "$work/late.blood"

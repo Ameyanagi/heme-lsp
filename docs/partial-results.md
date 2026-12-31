@@ -5,9 +5,10 @@ A search through many files takes time. An editor that offers a `partialResultTo
 | To do this | Use |
 | --- | --- |
 | Show matches before the search ends | `client.stream(ctx, mut found)` in the provider |
+| Show calls or related types during a hierarchy search | `client.stream_hierarchy(workspace, item, mut found)` |
 | Split a long list that is already complete | `Handlers.partial_batch_size` |
 
-They cover the [16 list methods](#lists-that-can-arrive-in-parts) below. Provider signatures stay the same, and an editor without a token gets one ordinary reply.
+They cover the [20 list methods](#lists-that-can-arrive-in-parts) below. Provider signatures stay the same, and an editor without a token gets one ordinary reply.
 
 ## Show matches while the search runs
 
@@ -88,7 +89,7 @@ let handlers = heme.Handlers<Notes> {
 
 Heme checks the complete list before it sends the first batch. A list of up to 500 visible items stays an ordinary reply. Heme counts folds after applying the editor’s line and range limits. Batches do not make the first match appear before the provider returns.
 
-One size applies to all 16 methods. It also splits a longer list passed to `stream`. Zero, the default, turns it off. `Server.checked` rejects a batch size if no registered handler can use it.
+One size applies to all 20 methods. It also splits a longer list passed to `stream` or `stream_hierarchy`. Zero, the default, turns off automatic batching. `Server.checked` rejects a batch size if no registered handler can use it.
 
 ## Lists that can arrive in parts
 
@@ -107,6 +108,9 @@ One size applies to all 16 methods. It also splits a longer list passed to `stre
 | `semantic.inline_value` | `InlineValue` | Each value must fit in the requested range |
 | `structure.moniker` | `Moniker` | The scheme and identifier must be present |
 | `inline_completion` | `InlineCompletionItem` | Each range must fit on one line. Each command must have an identifier |
+| `structure.incoming_calls` | `IncomingCall` | Call sites belong to the caller in each row |
+| `structure.outgoing_calls` | `OutgoingCall` | Call sites belong to the input symbol's document |
+| `structure.supertypes`, `structure.subtypes` | `HierarchyItem` | Selection, extent, document boundaries and depth of the lookup data |
 
 For [selection ranges](structure.md#expand-a-selection), keep the original request context when calling `stream`. A progress message adds one object around the result, so a selection with exactly `MAX_SELECTION_PARENTS` can travel only in an ordinary reply. If a page contains such a selection, `stream` leaves the page in your vector. Return it with the rest. If you sent an earlier page, the request ends with `RequestFailed` to prevent an incomplete result.
 
@@ -118,6 +122,62 @@ Anywhere else, and for items of another method, `stream` leaves the vector alone
 
 These lists have a batch size of their own: [symbols](symbols.md#partial-results), [workspace diagnostics](pull.md#partial-results) and [semantic tokens](semantic.md). For any other method, `client.send_partial_result` sends a value unchanged. Its shape is then up to you. [Parallel](parallel.md) and [indexed reads](indexed-reads.md) send one answer, so register a provider that streams in `Handlers`.
 
+## Stream a hierarchy
+
+Pass the callback's workspace and its original input item to `stream_hierarchy`. An input may come from a dependency outside the open buffers. Heme checks positions against every available document and checks range ordering even for external files. Preparation returns one complete reply. The four [follow-up methods](structure.md#follow-a-hierarchy-across-files) can stream.
+
+In this example the first line names a base type and each later line names a subtype. Save it as `subtype_tests.blood` in the [greeting package](../README.md#build-your-first-server).
+
+```blood
+namespace greeting
+
+priv fn class_at(doc: heme.Document, line: u64) -> Option<heme.HierarchyItem> from {} {
+    let name = doc.line(line)?
+    if name.is_empty() { return .None }
+    let range = doc.full_line_range(line)?
+    let node = doc.hierarchy_item(name, .Class, range, range)
+    if !node.set_snapshot_data(doc, line) { return .None }
+    .Some(move node)
+}
+
+priv fn derived_types(mut _s: Greeting, workspace: heme.Workspace, item: heme.HierarchyItem, mut client: heme.Client)
+    -> heme.Answer<Vec<heme.HierarchyItem>> {
+    let .Some(0) = item.snapshot_data<u64>(workspace.documents) else { return .Empty }
+    let .Some(doc) = workspace.documents.get(item.uri) else { return .Empty }
+    let found: Vec<heme.HierarchyItem> = []
+    for line in 1..doc.line_count() {
+        if workspace.is_cancelled() { return .Empty }
+        if class_at(doc, line) is .Some(node) { found.push(move node) }
+        if found.len() == 2 { client.stream_hierarchy(workspace, item, mut found) }
+    }
+    .Value(move found)
+}
+
+test "a type hierarchy streams the first two names and returns the rest" {
+    let structure = heme.StructureHandlers<Greeting> {
+        prepare_type_hierarchy: .Some({ mut _s, ctx, point, mut _c =>
+            let .Some(node) = class_at(ctx.document, point.line) else { return .Empty }
+            .Value([move node])
+        })
+        subtypes: .Some(derived_types)
+        supertypes: .Some({ mut _s, _ws, _item, mut _c => .Empty })
+    }
+    let server = heme.Server.checked(move Greeting {}, structure: move structure)?
+    let c = heme.TestClient.new(move server)?
+    let uri = "untitled:shapes"
+    c.open(uri, "text", "Shape\nCircle\nTriangle\nSquare")?
+    let roots = c.prepare_type_hierarchy(uri, .{ line: 0, character: 0 })?.get()?
+    c.next_request(move heme.TestRequestOptions { partial_result_token: .Some(.Integer(7)) })?
+    assert c.subtypes(roots[0])?.get()?.is_empty()
+    let pages: Vec<Vec<heme.HierarchyItem>> = c.partial_results(.Integer(7))?
+    assert pages.len() == 2 && pages[0].len() == 2 && pages[1][0].name == "Square"
+    assert c.subtypes(roots[0])?.get()?.len() == 3
+    c.shutdown()?
+}
+```
+
+Here the provider returns the last name to Heme. Heme sends that name as the last page and ends the request with `[]`. Without a token the same provider returns all three names together. A progress message adds a level of nesting around lookup data. A page too deep to send stays in the vector. Return it with the remaining results so Heme can send a complete reply or report a failed stream.
+
 ## What the editor can rely on
 
 - **Same items.** The parts, appended in order, equal the list that an editor without a token would get.
@@ -125,7 +185,7 @@ These lists have a batch size of their own: [symbols](symbols.md#partial-results
 - **One shape.** A request sends locations or links and never both. A provider that mixes them fails the request.
 - **Checked items.** Every part passes the checks of a complete reply. After an invalid item Heme sends no further parts and answers with `-32603`. A subsequent provider error cannot hide the validation failure.
 - **Errors.** `.Error` after valid parts keeps its code, message and data. [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#partialResults) tells the editor to discard the parts of a failed request. After a cancellation it may show them as incomplete.
-- **Cancellation.** `stream` sends nothing once the request is cancelled. Parts that are still queued are dropped.
+- **Cancellation.** Both streaming methods stop sending when the request is cancelled. Heme drops the parts still in the queue.
 
 The outgoing queue allows 256 messages and 16 MiB per batch of checked sends. Heme counts the encoded bytes of each page, including the escaped token. It combines small batches to fit and reserves one message for any remaining matches from `client.stream`. An early flush in the concurrent runner frees the queue for the next page.
 
