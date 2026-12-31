@@ -56,6 +56,8 @@ test "changing two words after an emoji uses the original positions" {
 
 After a streamed `inline_completion` request, the final list is empty. Read [the pages](partial-results.md#lists-that-can-arrive-in-parts) in order with `let pages: Vec<Vec<heme.InlineCompletionItem>> = client.partial_results(token)?` before sending the next request.
 
+For a [paged code action menu](partial-results.md#batch-a-code-action-menu), `code_action_pages(uri, token)` returns a vector of pages. Call it before the next message to bind local and versioned edits to the original workspace. For legacy command menus, use `partial_results` with `Vec<Vec<heme.Command>>`.
+
 ## Find a test helper
 
 All names below are methods on `heme.TestClient`. To see a signature in the version you installed, run this command in your package.
@@ -82,7 +84,7 @@ blood show --sig --docs heme.TestClient.apply_external_reviewed
 | [Request semantic features](semantic.md) | `semantic_tokens_full`, `semantic_tokens_full_delta`, `semantic_tokens_range`, `inlay_hint`, `inlay_hint_resolve`, `inline_value` |
 | [Pull diagnostics](pull.md) | `pull_diagnostics`, `pull_workspace_diagnostics` |
 | [Rename or format](editing.md) | `prepare_rename`, `rename`, `formatting`, `range_formatting`, `ranges_formatting`, `on_type_formatting` |
-| [Get a quick fix](actions.md) | `code_actions`, `code_actions_with`, `resolve_action`, `legacy_code_actions`, `legacy_code_actions_with` |
+| [Get a quick fix](actions.md) | `code_actions`, `code_actions_with`, `code_action_pages`, `resolve_action`, `legacy_code_actions`, `legacy_code_actions_with` |
 | [Apply a fix and run a command](command-actions.md) | `apply_action`, `execute_action_command`, `execute_command` |
 | [Apply or review text](change-annotations.md) | `apply_edits`, `apply`, `apply_reviewed` |
 | [Check closed files](closed-files.md) | `apply_external`, `apply_external_reviewed` |

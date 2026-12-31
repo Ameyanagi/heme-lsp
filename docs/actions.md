@@ -124,6 +124,10 @@ If no usable choices remain after an error, the request returns `-32801` for a s
 
 Cancellation stops eager resolution of deferred actions without calling remaining resolvers or logging a warning, and replies with `-32800` whether it arrives through `ctx.is_cancelled()` or from a resolver returning `Answer.cancelled(...)`.
 
+## Large menus
+
+Set `Handlers.partial_batch_size` to [send the menu in parts](partial-results.md#batch-a-code-action-menu) when an editor supplies a partial result token. The size counts the choices the editor can use. The same filtering, deferred resolution and preferred-action rules apply to every page.
+
 ## Editor integration
 
 With Neovim 0.11, the built-in workspace edit helper accepts `documentChanges` but some builds omit this capability from the handshake. Pass the following capabilities when starting the client, as in the [tested setup](../tests/editors/neovim.lua).

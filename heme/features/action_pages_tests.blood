@@ -1,0 +1,201 @@
+namespace heme
+
+priv fn picked_actions(mut state: Picker, ctx: Context, span: Range, input: CodeActionContext, mut c: Client)
+    -> Answer<Vec<CodeAction>> {
+    let .Value(choices) = offer_pick(mut state, ctx, span, input, mut c) else { return .Empty }
+    let items = std.mem.replace(mut choices, [])
+    let local = ctx.local_quick_fix("Local", move [TextEdit { range: span, new_text: "L" }])
+    local.is_preferred = true
+    items.push(move local)
+    items.push(CodeAction.command(picked_command()))
+    items.push(CodeAction.command(move Command { title: "More", command: "more.run" }))
+    items.push(CodeAction.command_for("source.pick", move Command { title: "Source", command: "source.run" }))
+    if state.offer == "broken" { items.push(CodeAction { title: " " }) }
+    .Value(move items)
+}
+
+priv fn action_pages(batch: u64, legacy: bool = false) -> Server<Picker> fails { RegistrationError } {
+    Server.checked(move Picker { parts: if legacy { .Command } else { .Edit } }, move Handlers<Picker> {
+        code_actions: .Some(picked_actions), resolve_code_action: .Some(finish_pick)
+        code_action_kinds: ["quickfix", "source"], legacy_code_actions: legacy, partial_batch_size: batch
+    })?
+}
+
+priv fn actions_wire(token: str = "7") -> str {
+    let body = ACTION_REQUEST.replace(r#""id":"act""#, r#""id":"03/水""#)
+    if token.is_empty() { return body }
+    body.replace(r#""context":"#, "\"partialResultToken\":$token,\"context\":")
+}
+
+test "code action batches preserve provider order and all adapted fields" {
+    for legacy in [true, false] {
+        for lazy in [false, true] {
+            let caps = if legacy { "{}" } else { pick_caps(r#"["edit"]"#, lazy, true) }
+            let plain = action_pages(0, legacy)?
+            let batched = action_pages(2, legacy)?
+            let _ = start_pick(mut plain, caps)?
+            let _ = start_pick(mut batched, caps)?
+            let request = actions_wire()
+            let normal = page_values(plain.handle(request)?)?
+            let count = if legacy { 3u64 } else { 4u64 }
+            assert page_counts(normal)? == [count]
+            assert page_values(batched.handle(actions_wire(""))?)? == normal
+            let parts = page_values(batched.handle(request)?)?
+            assert page_counts(parts)? == [2, count - 2, 0]
+            assert page_joined(parts) == normal[0]
+            assert batched.service.resolved == if legacy || !lazy { 2 } else { 0 }
+            let filtered = request.replace(r#""diagnostics":[]"#, r#""diagnostics":[],"only":["source"]"#)
+            batched.handlers.partial_batch_size = 1
+            assert page_counts(page_values(batched.handle(filtered)?)?)? == [1]
+        }
+    }
+}
+
+test "code action batches validate tokens and preserve method and notification semantics" {
+    for enabled in [false, true] {
+        let s = if enabled { action_pages(1)? } else { Server.new(move Picker {}, move Handlers<Picker> {}) }
+        let hello = s.handle(INIT.replace("{}", literal_edits(true)))?
+        let caps = std.json.Cursor.new(hello[0]).field("result")?.field("capabilities")?
+        assert caps.get_field("codeActionProvider")?.is_some() == enabled
+        let _ = s.handle(READY)?
+        let _ = s.handle(OPEN)?
+        let token = r#""pick/水""#
+        for offer in [token.clone(), "true", "{}", "1.5", r#"7,"partialResult\u0054oken":8"#] {
+            let wire = actions_wire(offer)
+            assert s.handle(wire.replace(r#""id":"03/水","#, ""))?.is_empty()
+            let out = s.handle(wire)?
+            if enabled && offer == token {
+                assert page_counts(page_values(out, token)?)? == [1, 1, 1, 1, 0]
+            } else { structure_error(out, if enabled { -32602 } else { -32601 })? }
+        }
+    }
+}
+
+test "code action batches bind local and versioned edits before apply and preserve deferred choices" {
+    let uri = "untitled:作業"
+    let span = Range { start: pos(0, 0), end: pos(0, 2) }
+    for versioned in [true, false] {
+        let caps = pick_caps(r#"["edit"]"#, true, versioned)
+        let c = TestClient.with_options(action_pages(1)?, capabilities_json: .Some(caps))?
+        c.open(uri, "text", "🔬x")?
+        c.next_request(move TestRequestOptions { partial_result_token: .Some(.String("menu")) })?
+        assert c.code_actions(uri, span)?.get()?.is_empty()
+        assert c.code_action_pages(uri, .Integer(0))?.is_empty()
+        let pages = c.code_action_pages(uri, .String("menu"))?
+        let n = if versioned { 1u64 } else { 0u64 }
+        assert pages.len() == n + 3
+        let local = pages[n][0]
+        assert local.title == "Local" && local.has_edit() && local.unversioned.is_none()
+        assert local.edit.changes[0].document.uri == uri && local.edit.changes[0].document.version == 1
+        assert local.is_preferred.is_some() == versioned
+        assert pages[n + 1][0].command is .Some(cmd) && cmd.command == "pick.run"
+        if versioned {
+            assert pages[0][0].is_deferred()
+            let ready = c.resolve_action(pages[0][0])?
+            assert ready.has_edit() && !ready.is_deferred()
+            c.apply_action(ready)?
+            assert c.workspace().documents.get(uri).get()?.text() == "Px"
+        } else {
+            assert (try c.code_action_pages("untitled:other", .String("menu"))) is .Err(.Unexpected)
+            c.apply_action(local)?
+            assert c.workspace().documents.get(uri).get()?.text() == "Lx"
+        }
+        assert (try c.apply_action(local)) is .Err(.Unexpected)
+        c.close(uri)?
+        c.open(uri, "text", "🔬x")?
+        assert (try c.apply_action(local)) is .Err(.Unexpected)
+        assert c.code_action_pages(uri, .String("menu"))?.is_empty()
+        c.shutdown()?
+    }
+}
+
+test "code action batches clear preferred choices before any page when a late action fails" {
+    let s = action_pages(1)?
+    s.service.offer = "broken"
+    let _ = start_pick(mut s, literal_edits(true))?
+    let out = s.handle(actions_wire())?
+    assert out.len() == 6
+    let first = std.json.Cursor.new(out[0])
+    assert first.field("method")?.as_str()? == "window/logMessage"
+    for i in 1..5 {
+        let note = std.json.Cursor.new(out[i])
+        assert note.field("method")?.as_str()? == "$$/progress"
+        let item = note.field("params")?.field("value")?.index(0)?
+        assert item.get_field("isPreferred")?.is_none()
+    }
+    assert page_text(std.json.Cursor.new(out[5]).field("result")?)? == "[]"
+}
+
+@derive(Copy)
+priv struct ActionPayload {
+    depth: u64
+    diagnostic: bool = false
+    room: u64 = MAX_MESSAGE_BYTES
+    slots: u64 = MAX_CLIENT_MESSAGES
+}
+
+priv fn payload_choices(mut state: ActionPayload, _ctx: Context, span: Range, _input: CodeActionContext, mut client: Client)
+    -> Answer<Vec<CodeAction>> {
+    for _ in state.slots..MAX_CLIENT_MESSAGES { client.log_message(.Info, "Other work") }
+    if state.room < MAX_MESSAGE_BYTES { client.queued_bytes = MAX_MESSAGE_BYTES - state.room }
+    let n = state.depth
+    let data = "${"[".repeat(n)}${"]".repeat(n)}"
+    let action = CodeAction.command(picked_command())
+    if state.diagnostic {
+        action.diagnostics.push(Diagnostic { range: span, message: "Nested", data_json: move data })
+    } else {
+        let cmd = picked_command()
+        cmd.arguments = .Some([JsonValue { raw: move data }])
+        action.set_command(move cmd)
+    }
+    let actions: Vec<CodeAction> = []
+    for _ in 0..3 { actions.push(action.clone()) }
+    .Value(move actions)
+}
+
+priv fn payload_menu(state: ActionPayload, legacy: bool = false) -> Server<ActionPayload>
+    fails { RegistrationError, ProtocolError } {
+    let s = Server.checked(move state, code_actions: .Some(payload_choices), legacy_code_actions: legacy, partial_batch_size: 1)?
+    let caps = if legacy { "{}" } else {
+        literal_edits(true).replace(r#""codeAction":{"#, r#""publishDiagnostics":{"dataSupport":true},"codeAction":{"#)
+    }
+    let _ = s.handle(INIT.replace("{}", caps))?
+    let _ = s.handle(READY)?
+    let _ = s.handle(OPEN)?
+    s
+}
+
+test "code action batches count the enclosing objects for arguments and reported diagnostic data" {
+    for (legacy, diagnostic) in [(true, false), (false, false), (false, true)] {
+        let last = std.json.MAX_DEPTH - (if legacy { 4u64 } else { 5u64 })
+        let s = payload_menu(ActionPayload { depth: last - 1, diagnostic }, legacy)?
+        let parts = page_values(s.handle(actions_wire())?)?
+        assert page_counts(parts)? == [1, 1, 1, 0]
+        if diagnostic { assert parts[0].contains(r#""data":[["#) }
+        s.service.depth = last
+        let whole = page_values(s.handle(actions_wire())?)?
+        assert page_counts(whole)? == [3]
+        assert whole == page_values(s.handle(actions_wire(""))?)?
+        s.service.depth = last + 1
+        for token in ["", "7"] { structure_error(s.handle(actions_wire(token))?, -32603)? }
+    }
+}
+
+test "code action batches preserve every choice when the queue only admits a single message" {
+    let s = payload_menu(ActionPayload { depth: 1 })?
+    let single = page_values(s.handle(actions_wire(""))?)?
+    let full = page_values(s.handle(actions_wire())?)?
+    assert page_counts(full)? == [1, 1, 1, 0] && page_joined(full) == single[0]
+    s.service.room = 1
+    assert page_values(s.handle(actions_wire())?)? == single
+    s.service.room = MAX_MESSAGE_BYTES
+    for slots in [1u64, 0] {
+        s.service.slots = slots
+        let out = s.handle(actions_wire())?
+        let start = MAX_CLIENT_MESSAGES - slots
+        assert out.len() == MAX_CLIENT_MESSAGES + 1
+        let tail = out[start..out.len()].to_vec()
+        let replies = page_values(tail)?
+        assert page_joined(replies) == single[0] && replies.len() == slots + 1
+    }
+}
