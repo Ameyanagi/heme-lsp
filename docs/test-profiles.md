@@ -24,6 +24,8 @@ let modern = heme.TestClient.with_options(
 )?
 ```
 
+The modern profile advertises both dynamic notebook synchronization and execution summaries. To test an editor that supplies a summary without declaring support, use the same `NotebookCellInput.execution_summary` with the minimal profile. The callback can inspect both the [cell and the advertised flag](notebooks.md#inspect-snapshots-and-events).
+
 ## Customizing one group or patching capabilities
 
 Define a small `@derive(std.Json)` struct for just the capability fields you want to change and apply it without losing the rest of the profile:

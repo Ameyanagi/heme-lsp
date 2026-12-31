@@ -92,6 +92,8 @@ priv fn selected_notebooks() -> Vec<heme.NotebookSelector> {
 
 ## Inspect snapshots and events
 
+Check `client.support().notebook_execution_summary` to learn whether this editor advertises [execution summaries](https://github.com/microsoft/language-server-protocol/blob/f0e04f524315ea1e9d431437c6a566abdc1b59cb/_specifications/lsp/3.18/notebookDocument/notebook.md#L280-L304). This flag is independent of dynamic registration. Read `cell.execution_summary` to see the result for a specific cell. An editor may omit a summary or supply one without advertising the flag. Within a summary, `success: .None` means the outcome is unknown.
+
 `server.notebooks()` and `workspace.notebooks()` borrow the same per-connection collection. Use `len()`, `uris()`, `get(notebook_uri)` or `for_cell(cell_uri)`. A cell URI is opaque. Always look it up directly. A cell can move without changing its URI.
 
 Each `NotebookDocument` exposes `uri()`, `notebook_type()`, `version()`, `cells()`, `cell(uri)` and the zero-based `index_of(uri)`. A `NotebookCell` has a `document` URI, a `kind` of `.Markup` or `.Code`, and an optional `execution_summary` with an execution order and optional success flag. Both the notebook and the cell have a `metadata<T>()` method for application-defined `std.Json` records. Absence yields `.None`. A present object that cannot decode as `T` raises `std.json.Bad`.
