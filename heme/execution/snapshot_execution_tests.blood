@@ -125,10 +125,10 @@ priv fn close_snap_rig<I: std.Portable + std.Shareable>(move rig: SnapRig<I>) {
     SnapshotExecution.close(move x)
 }
 
-priv fn settle_snap_service(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapProbe>) -> u64
-    fails { ProtocolError } {
+priv fn settle_snap_service<S: std.Storable + ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    mut rig: SnapRig<I>, mut server: Server<S>) -> u64 fails { ProtocolError } {
     let turns: u64 = 0
-    let x: view SnapshotExecution<ProjectSnap> = rig.x
+    let x: view SnapshotExecution<I> = rig.x
     loop {
         let step = advance_with(x.execution, mut server, mut rig.held, .None, 0) { mut session, job =>
             route_snapshot_read(x, mut session, job)
@@ -153,10 +153,13 @@ priv fn begin_snap<I: std.Portable + std.Shareable>(mut rig: SnapRig<I>) -> bool
 }
 
 priv fn finish_snap(mut rig: SnapRig<ProjectSnap>, index: u64, now: u64 = 0) {
+    finish_snap_with(mut rig, index, ReadSnapshot.reads<SnapProbe>(), now)
+}
+
+priv fn finish_snap_with<I: std.Portable + std.Shareable>(mut rig: SnapRig<I>, index: u64, table: SnapshotReads<I>, now: u64 = 0) {
     let next = rig.taken.try_remove(index)
     if move next is .Some(item) {
         let TakenSnapRead { slot, job, document, snapshot } = move item
-        let table = ReadSnapshot.reads<SnapProbe>()
         let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
         finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, now, job.observe)
     }
@@ -863,27 +866,8 @@ impl ReadSnapshot<ProjectSnap> for SnapNavProbe {
     }
 }
 
-priv fn settle_snap_nav(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapNavProbe>) -> u64 fails { ProtocolError } {
-    let turns: u64 = 0
-    let x: view SnapshotExecution<ProjectSnap> = rig.x
-    loop {
-        let step = advance_with(x.execution, mut server, mut rig.held, .None, 0) { mut session, job =>
-            route_snapshot_read(x, mut session, job)
-        }?
-        if !(step is .Ran) { break }
-        turns += 1
-    }
-    turns
-}
-
 priv fn finish_snap_nav(mut rig: SnapRig<ProjectSnap>, index: u64, now: u64 = 0) {
-    let next = rig.taken.try_remove(index)
-    if move next is .Some(item) {
-        let TakenSnapRead { slot, job, document, snapshot } = move item
-        let table = ReadSnapshot.reads<SnapNavProbe>()
-        let out = compute_snapshot_read(rig.x.execution, table, slot, job, document, snapshot)
-        finish_snapshot_read(rig.x, slot, move document, move snapshot, move out, now, job.observe)
-    }
+    finish_snap_with(mut rig, index, ReadSnapshot.reads<SnapNavProbe>(), now)
 }
 
 priv fn snap_nav_msg(id: str, method: str, uri: str, extra: str = "") -> str {
@@ -917,7 +901,7 @@ test "indexed navigation shares one snapshot across mixed methods and isolates c
     assert snap_accept(rig, change_msg("file:///defs", 2, "new_longer_fn"))
     assert snap_accept(rig, snap_nav_msg("8", "textDocument/definition", "file:///use"))
     assert snap_accept(rig, snap_nav_msg("9", "textDocument/references", "file:///use", r#","context":{"includeDeclaration":true}"#))
-    assert settle_snap_nav(mut rig, mut s)? == 10
+    assert settle_snap_service(mut rig, mut s)? == 10
 
     // Seven reads on epoch 2 share build #1; two reads on epoch 3 share build #2.
     assert s.service.builds.load(.Relaxed) == 2
@@ -983,13 +967,13 @@ test "indexed navigation dynamic gating and hook inline fallback preserve linkSu
     let _ = drain_client(mut s.client)?
     // Before editor acknowledgement: rejected with -32601 and zero builds.
     assert snap_accept(rig, snap_nav_msg("1", "textDocument/definition", "file:///use"))
-    assert settle_snap_nav(mut rig, mut s)? == 1
+    assert settle_snap_service(mut rig, mut s)? == 1
     assert sent(rig.x.execution)? == ["1 -32601"] && s.service.builds.load(.Relaxed) == 0
 
     // Acknowledge registration, admit definition #2 to a worker, then trigger hook fallback on #3.
     assert snap_accept(rig, ALLOW_FIRST)
     assert snap_accept(rig, snap_nav_msg("2", "textDocument/definition", "file:///use"))
-    assert settle_snap_nav(mut rig, mut s)? == 2 && begin_snap(mut rig)
+    assert settle_snap_service(mut rig, mut s)? == 2 && begin_snap(mut rig)
     assert s.service.builds.load(.Relaxed) == 1
 
     // A before hook bumps epoch and size beyond remaining budget -> answers inline with LocationLink!
@@ -1003,7 +987,7 @@ test "indexed navigation dynamic gating and hook inline fallback preserve linkSu
         after: .Some({ mut state, _w, _info, outcome => state.hook_log.push(outcome_name(outcome)) })
     }
     assert snap_accept(rig, snap_nav_msg("3", "textDocument/definition", "file:///use"))
-    assert settle_snap_nav(mut rig, mut s)? == 1
+    assert settle_snap_service(mut rig, mut s)? == 1
     assert s.service.hook_log == ["before:textDocument/definition", "ok"]
     assert rig.x.snapshot_load().active_bytes == 128
     let inline_reply = snap_bodies(rig)
@@ -1017,7 +1001,7 @@ test "indexed navigation dynamic gating and hook inline fallback preserve linkSu
     let _ = drain_client(mut s.client)?
     assert snap_accept(rig, r#"{"jsonrpc":"2.0","id":2,"result":null}"#)
     assert snap_accept(rig, snap_nav_msg("4", "textDocument/definition", "file:///use"))
-    assert settle_snap_nav(mut rig, mut s)? == 2
+    assert settle_snap_service(mut rig, mut s)? == 2
     assert sent(rig.x.execution)? == ["4 -32601"]
     finish_snap_nav(mut rig, 0)
     let worker_reply = snap_bodies(rig)
@@ -1042,7 +1026,7 @@ priv fn indexed_nav_project() -> Server<SnapNavProbe> fails { ProtocolError, Reg
 
 priv fn project_nav(mut rig: SnapRig<ProjectSnap>, mut server: Server<SnapNavProbe>, request: str) -> u64 {
     if !snap_accept(rig, request) { return 0 }
-    let .Ok(1) = try settle_snap_nav(mut rig, mut server) else { return 0 }
+    let .Ok(1) = try settle_snap_service(mut rig, mut server) else { return 0 }
     if !begin_snap(mut rig) { return 0 }
     finish_snap_nav(mut rig, 0)
     let replies = snap_bodies(rig)

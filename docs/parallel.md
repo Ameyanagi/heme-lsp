@@ -1,6 +1,6 @@
 # Parallel reads
 
-By default every callback runs on one thread, in arrival order. A slow hover, completion or navigation query then delays the next edit. `heme_concurrent.serve_registered` moves read-only document queries (`hover`, `completion`, `document_symbols`, `definition`, `references`, `document_highlight`, `declaration`, `type_definition` and `implementation`) to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
+By default every callback runs on one thread, in arrival order. A slow hover, completion or navigation query then delays the next edit. `heme_concurrent.serve_registered` moves [read-only document queries](#choosing-a-provider) to a fixed number of worker threads. Edits and all other callbacks keep running one at a time on the calling thread.
 
 Use it when an answer needs only the text of one document and can take more than a few milliseconds. For answers that need a provider's index, see [indexed reads](indexed-reads.md). For fast providers `heme_concurrent.serve_stdio` is simpler.
 
@@ -153,8 +153,13 @@ The following providers can run on worker threads via `heme.Reads` or share an i
 | `declaration` | `textDocument/declaration` | `Position` | `Answer<GotoResult>` |
 | `type_definition` | `textDocument/typeDefinition` | `Position` | `Answer<GotoResult>` |
 | `implementation` | `textDocument/implementation` | `Position` | `Answer<GotoResult>` |
+| `selection_range` | `textDocument/selectionRange` | `[Position]` | `Answer<Vec<SelectionRange>>` |
+| `linked_editing_range` | `textDocument/linkedEditingRange` | `Position` | `Answer<LinkedEditingRanges>` |
+| `moniker` | `textDocument/moniker` | `Position` | `Answer<Vec<Moniker>>` |
 
 A worker sends one answer. To show the first matches of a long search, register its provider in `Handlers` and [send the list in parts](partial-results.md).
+
+Selection reads receive normalized carets in editor order, including duplicates. Return one chain per caret in that order. Use `SelectionRange.at(point)` for an empty leaf and `widen(parent)` to add distinct parents. Requests with more than 64 KiB of selection parameters run inline so large decoded lists stay out of the worker queue.
 
 For queries that depend on other files, use [indexed reads](indexed-reads.md). Diagnostics, edits and handlers that change service state stay on the service thread.
 

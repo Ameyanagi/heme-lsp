@@ -1,0 +1,115 @@
+namespace heme
+
+// One running and the remaining queued reads must all see the same version.
+// Compare entire responses, including ids and encodings, with a serial session.
+priv fn read_script<S: std.Storable>(mut server: Server<S>, before: [str], edit: str, after: str) -> Vec<str>
+    fails { ProtocolError } {
+    let want: Vec<str> = []
+    for body in before { want.push(server.handle(body)?[0].to_str() ?? "") }
+    let _ = server.handle(edit)?
+    want.push(server.handle(after)?[0].to_str() ?? "")
+    want
+}
+
+priv fn worker_script<S: std.Storable>(mut server: Server<S>, reads: Reads, before: [str], edit: str, after: str)
+    -> Vec<str> needs { std.test.Asserts } fails { ProtocolError } {
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    for body in before { assert accepted(rig.x, body) }
+    assert settle_service(mut rig, mut server)? == before.len()
+    assert rig.x.read_load().waiting == before.len() && begin(mut rig)
+    assert accepted(rig.x, edit) && accepted(rig.x, after)
+    assert settle_service(mut rig, mut server)? == 2
+    assert rig.x.read_load().snapshots == 2 && rig.x.read_load().waiting == before.len()
+    finish(mut rig, 0, 0, reads)
+    while begin(mut rig) { finish(mut rig, 0, 0, reads) }
+    assert rig.x.read_load().snapshots == 0
+    bodies(rig.x)
+}
+
+priv fn indexed_script<S: std.Storable + ReadSnapshot<I>, I: std.Portable + std.Shareable>(
+    mut server: Server<S>, reads: SnapshotReads<I>, before: [str], edit: str, after: str)
+    -> Vec<str> needs { std.test.Asserts } fails { ProtocolError } {
+    let rig = new_snap_rig<I>(ReadLimits {})
+    defer close_snap_rig(move rig)
+    for body in before { assert accepted(rig.x.execution, body) }
+    assert settle_snap_service(mut rig, mut server)? == before.len()
+    assert rig.x.execution.read_load().waiting == before.len() && begin_snap(mut rig)
+    assert accepted(rig.x.execution, edit) && accepted(rig.x.execution, after)
+    assert settle_snap_service(mut rig, mut server)? == 2
+    assert rig.x.snapshot_load().active == 2 && rig.x.execution.read_load().waiting == before.len()
+    finish_snap_with(mut rig, 0, reads)
+    while begin_snap(mut rig) { finish_snap_with(mut rig, 0, reads) }
+    assert rig.x.snapshot_load().active == 0 && rig.x.execution.read_load().snapshots == 0
+    bodies(rig.x.execution)
+}
+
+priv fn start_script<S: std.Storable>(mut server: Server<S>, open: str, caps: str = "{}") fails { ProtocolError } {
+    let _ = server.handle(START.replace("{}", caps))?
+    let _ = server.handle(READY)?
+    let _ = server.handle(open)?
+}
+
+priv fn selections_req(id: str, padding: str = "") -> str {
+    let extra =
+        r#","positions":[{"line":1,"character":99},{"line":0,"character":0},{"line":0,"character":0}]"#
+    nav_req(id, "textDocument/selectionRange", "$extra$padding")
+}
+
+@tag("native")
+test "queued and indexed structure reads match serial replies across an intervening edit" {
+    let open = open_msg("untitled:a", r#"水🔬\r\n水🔬"#)
+    let serial = Server.new(move StructureIndex {}, serial_structure())
+    let plain = structure_workers(false)?
+    let indexed = structure_workers(true)?
+    start_script(mut serial, open)?
+    start_script(mut plain, open)?
+    start_script(mut indexed, open)?
+    let before = [selections_req(r#""007/水""#), nav_req("2", "textDocument/linkedEditingRange"),
+        nav_req("3", "textDocument/moniker")]
+    let edit = change_body(2, "edited")
+    let after = nav_req("4", "textDocument/moniker")
+    let want = read_script(mut serial, before, edit, after)?
+    assert want[0].contains("parent") && want[1].contains("wordPattern")
+    assert want[2].contains("v1/0/0") && want[3].contains("v2/0/0")
+    assert worker_script(mut plain, structure_table(), before, edit, after)? == want
+    assert indexed_script(mut indexed, ReadSnapshot.reads<StructureIndex>(), before, edit, after)? == want
+}
+
+@tag("native")
+test "large selection inputs stay off the worker queue without losing a valid result" {
+    let s = structure_workers(false)?
+    start_script(mut s, open_msg("untitled:a", r#"a\nb"#))?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    let padding = " ".repeat(MAX_WORKER_SELECTION_BYTES)
+    assert accepted(rig.x, selections_req("0", padding))
+    assert accepted(rig.x, selections_req("1"))
+    assert settle_service(mut rig, mut s)? == 2 && rig.x.read_load().waiting == 1
+    let inline = bodies(rig.x)
+    assert inline.len() == 1 && inline[0].contains("parent")
+    assert begin(mut rig)
+    finish(mut rig, 0, 0, structure_table())
+    assert bodies(rig.x) == [inline[0].replace(r#""id":0"#, r#""id":1"#)]
+}
+
+@tag("native")
+test "an analyzer can admit structure reads and cancellation settles a running and a waiting request once" {
+    let server = Server.checked_with_reads(move false, structure_table,
+        analyze: .Some({ mut offered, ctx, mut _c => offered = ctx.offer_reads() }))?
+    let _ = server.handle(START)?
+    let _ = server.handle(READY)?
+    let rig = new_rig(ReadLimits {})
+    defer close_rig(move rig)
+    assert accepted(rig.x, open_msg("untitled:a", r#"水🔬\r\n水🔬"#))
+    assert accepted(rig.x, selections_req("1"))
+    assert accepted(rig.x, nav_req("2", "textDocument/linkedEditingRange"))
+    assert accepted(rig.x, nav_req("3", "textDocument/moniker"))
+    assert settle_service(mut rig, mut server)? == 1 && server.service
+    assert rig.x.read_load().waiting == 3 && begin(mut rig)
+    assert accepted(rig.x, cancel_body("1")) && accepted(rig.x, cancel_body("2"))
+    assert sent(rig.x)? == ["1 -32800", "2 -32800"]
+    finish(mut rig, 0, 0, structure_table())
+    assert drain_workers_once(rig.x, structure_table()) == 1
+    assert sent(rig.x)? == ["3 ok"] && rig.x.read_load().snapshots == 0
+}

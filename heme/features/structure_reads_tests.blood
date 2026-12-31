@@ -1,0 +1,142 @@
+namespace heme
+
+@derive(Copy)
+priv struct StructureIndex {}
+
+priv fn expand_read(doc: Document, points: [Position]) -> Answer<Vec<SelectionRange>> {
+    let result: Vec<SelectionRange> = []
+    for point in points {
+        let item = SelectionRange.at(point)
+        let _ = item.widen(doc.full_range())
+        result.push(move item)
+    }
+    .Value(move result)
+}
+
+priv fn linked_read(doc: Document) -> Answer<LinkedEditingRanges> {
+    let .Some(first) = doc.full_line_range(0) else { return .Empty }
+    let .Some(second) = doc.full_line_range(1) else { return .Empty }
+    .Value(LinkedEditingRanges { ranges: [second, first], word_pattern: .Some(".+") })
+}
+
+priv fn version_name(doc: Document, version: i32, at: Position) -> Answer<Vec<Moniker>> {
+    if doc.version() != version { return Answer.content_modified("Read mixed revisions") }
+    .Value([Moniker { scheme: "test", identifier: "v$version/${at.line}/${at.character}", unique: .Document }])
+}
+
+priv fn structure_table() -> Reads {
+    Reads {
+        selection_range: .Some({ ctx, points => expand_read(ctx.document, points) })
+        linked_editing_range: .Some({ ctx, _ => linked_read(ctx.document) })
+        moniker: .Some({ ctx, at => version_name(ctx.document, ctx.document.version(), at) })
+    }
+}
+
+impl ReadSnapshot<i32> for StructureIndex {
+    fn snapshot_key(_s: Self, doc: Document, _w: Workspace) -> Option<SnapshotKey> {
+        .Some(SnapshotKey.for_document(doc, 4))
+    }
+    fn build_snapshot(_s: Self, doc: Document, _w: Workspace) -> Option<i32> { .Some(doc.version()) }
+    fn reads() -> SnapshotReads<i32> {
+        SnapshotReads {
+            selection_range: .Some({ _v, ctx, points => expand_read(ctx.document, points) })
+            linked_editing_range: .Some({ _v, ctx, _ => linked_read(ctx.document) })
+            moniker: .Some({ version, ctx, at => version_name(ctx.document, version, at) })
+        }
+    }
+}
+
+priv fn serial_structure() -> Handlers<StructureIndex> {
+    Handlers<StructureIndex> { structure: .{
+        selection_range: .Some({ mut _s, ctx, points, mut _c => expand_read(ctx.document, points) })
+        linked_editing_range: .Some({ mut _s, ctx, _p, mut _c => linked_read(ctx.document) })
+        moniker: .Some({ mut _s, ctx, at, mut _c => version_name(ctx.document, ctx.document.version(), at) })
+    } }
+}
+
+priv fn structure_workers(indexed: bool) -> Server<StructureIndex> fails { RegistrationError } {
+    let h = Handlers<StructureIndex> {}
+    if indexed { Server.checked_with_snapshot(move StructureIndex {}, move h)? }
+    else { Server.checked_with_reads(move StructureIndex {}, structure_table, move h)? }
+}
+
+test "portable structure reads use the ordered clamped positions in each negotiated encoding" {
+    let uri = "untitled:pair"
+    for indexed in [false, true] {
+        for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+            let c = TestClient.with_options(structure_workers(indexed)?, move TestOptions { encoding })?
+            let caps = c.capabilities()
+            assert caps.selection_range == .Some(true) && caps.linked_editing_range == .Some(true)
+            assert caps.moniker == .Some(true) && caps.folding_range.is_none()
+            c.open(uri, "test", STRUCTURE_TEXT)?
+            let end = encoding.units("水🔬")
+            let inputs = [pos(1, 999), pos(0, 0), pos(1, 0), pos(1, 0)]
+            let points = c.selection_range(uri, inputs)?.get()?
+            assert points.len() == 4 && points[0].range.start == pos(1, end)
+            assert points[1].range.start == pos(0, 0) && points[2] == points[3]
+            assert points[2].parents.len() == 1 && points[2].parents[0].end == pos(1, end)
+            let linked = c.linked_editing_range(uri, pos(0, 0))?.get()?
+            assert linked.ranges[0].end == pos(1, end) && linked.ranges[1].end == pos(0, end)
+            assert linked.word_pattern == .Some(".+")
+            let names = c.moniker(uri, pos(0, 999))?.get()?
+            assert names[0].identifier.ends_with("/0/$end")
+            assert c.selection_range(uri, [])?.get()?.is_empty()
+            assert c.moniker("untitled:closed", pos(0, 0))?.is_none()
+            let bad = match encoding { .Utf8 => pos(0, 1), .Utf16 => pos(0, 2), .Utf32 => pos(3, 0) }
+            assert (try c.selection_range(uri, [pos(0, 0), bad])) is .Err(.Rejected { code: -32602, .. })
+            assert (try c.linked_editing_range(uri, bad)) is .Err(.Rejected { code: -32602, .. })
+            assert (try c.moniker(uri, bad)) is .Err(.Rejected { code: -32602, .. })
+            c.shutdown()?
+        }
+    }
+}
+
+priv fn broken_structure() -> Reads {
+    Reads {
+        selection_range: .Some({ _ctx, _ => .Value([]) })
+        linked_editing_range: .Some({ ctx, _ =>
+            .Value(LinkedEditingRanges { ranges: [ctx.document.full_range(), ctx.document.full_range()] })
+        })
+        moniker: .Some({ _ctx, _ => .Value([Moniker { scheme: " ", identifier: "x", unique: .Project }]) })
+    }
+}
+
+test "structure reads reject misaligned selections, overlapping linked ranges and invalid monikers" {
+    let uri = "untitled:invalid"
+    let c = TestClient.new(Server.checked_with_reads(move StructureIndex {}, broken_structure, move Handlers<StructureIndex> {})?)?
+    c.open(uri, "test", "word")?
+    assert (try c.selection_range(uri, [pos(0, 1)])) is .Err(.Rejected { code: -32603, .. })
+    assert (try c.linked_editing_range(uri, pos(0, 1))) is .Err(.Rejected { code: -32603, .. })
+    assert (try c.moniker(uri, pos(0, 1))) is .Err(.Rejected { code: -32603, .. })
+    c.shutdown()?
+}
+
+test "structure read registration checks each owner and rejects progress with an actionable field" {
+    for kind in [WorkDoneProvider.SelectionRange, .LinkedEditingRange, .Moniker] {
+        let serial = serial_structure()
+        let name = match kind {
+            .SelectionRange => "selection_range", .LinkedEditingRange => "linked_editing_range", _ => "moniker"
+        }
+        let method = match kind {
+            .SelectionRange => "textDocument/selectionRange",
+            .LinkedEditingRange => "textDocument/linkedEditingRange",
+            _ => "textDocument/moniker"
+        }
+        if !(kind is .SelectionRange) { serial.structure.selection_range = .None }
+        if !(kind is .LinkedEditingRange) { serial.structure.linked_editing_range = .None }
+        if !(kind is .Moniker) { serial.structure.moniker = .None }
+        let .Err(overlap) = try serial.validate_with_reads(structure_table()) else { assert false; return }
+        assert overlap.field == "reads.$name"
+        let .Err(shared) = try serial.validate_with_snapshot_reads(ReadSnapshot.reads<StructureIndex>()) else { assert false; return }
+        assert shared == overlap
+        let s = Server.new(move StructureIndex {}, move serial)
+        let .Err(.Duplicate(path)) = try s.register_reads(structure_table) else { assert false; return }
+        assert path == method
+        let h = Handlers<StructureIndex> { work_done_progress: [kind] }
+        let .Err(progress) = try h.validate_with_reads(structure_table()) else { assert false; return }
+        assert progress.field == "work_done_progress[0]" && progress.message.contains("reads.$name")
+    }
+    let dynamic = Handlers<StructureIndex> { dynamic_providers: [.SelectionRange, .LinkedEditingRange, .Moniker] }
+    dynamic.validate_with_reads(structure_table())?
+    dynamic.validate_with_snapshot_reads(ReadSnapshot.reads<StructureIndex>())?
+}

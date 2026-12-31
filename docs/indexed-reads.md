@@ -1,8 +1,6 @@
 # Share a provider index with parallel reads
 
-Use `Server.checked_with_snapshot` for an expensive hover, completion, outline or read-only
-navigation query (`definition`, `references`, `document_highlight`,
-`declaration`, `type_definition` and `implementation`) that depends on an
+Use `Server.checked_with_snapshot` for a [read provider](parallel.md#choosing-a-provider) that depends on an
 analysis index. The service thread chooses the index at the request's turn,
 after all preceding edits. A later edit can update the service while a worker
 still reads the earlier index. Two requests for the same revision—even for
