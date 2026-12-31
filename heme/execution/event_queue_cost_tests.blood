@@ -1,0 +1,50 @@
+namespace heme
+
+// Workload after encoding. Include ownership transfer, producer wakeups
+// and mutex handoff. The host and service run here on the same thread.
+priv fn event_turns(mut b: std.perf.Bencher, depth: u64) -> u64 {
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    x.traffic.with { mut t => { t.takes_events = true } }
+    for i in 0..(depth - 1) {
+        if (try post_at(x, HostEvent { name: "refresh", data: "true" }, i)).is_err() { return 0 }
+    }
+    let bytes = 0u64
+    while b.step() {
+        if (try post_at(x, HostEvent { name: "refresh", data: "true" }, depth)).is_err() { return 0 }
+        let next = x.traffic.with { mut t => take_event(mut t) }
+        let .Some(event) = next else { return 0 }
+        bytes += event_size(event)
+    }
+    bytes
+}
+
+pub fn bench_event_turn_one(mut b: std.perf.Bencher) -> u64 { event_turns(mut b, 1) }
+pub fn bench_event_turn_64(mut b: std.perf.Bencher) -> u64 { event_turns(mut b, MAX_HOST_EVENTS) }
+
+@tag("native")
+test "host events wrap and refill without shifting their sequence or losing the byte budget" {
+    let x = Execution.new(ExecutionLimits {})
+    defer Execution.close(move x)
+    x.traffic.with { mut t => { t.takes_events = true } }
+    let held = 0u64
+    let delivered = 0u64
+    for i in 0..(MAX_HOST_EVENTS * 8) {
+        let value = new_host_event("refresh", i)?
+        held += event_size(value)
+        post_at(x, move value, i)?
+        if i + 1 < MAX_HOST_EVENTS { continue }
+        assert x.load().events == MAX_HOST_EVENTS
+        assert (try x.post("extra", true)) is .Err(.Full)
+        let event = x.traffic.with { mut t => take_event(mut t) }.get()?
+        assert event.decode<u64>()? == delivered
+        held -= event_size(event)
+        delivered += 1
+        assert x.traffic.with { mut t => t.event_bytes } == held
+    }
+    x.traffic.with { mut t => discard_events(mut t) }
+    assert x.load().events == 0 && x.traffic.with { mut t => t.event_bytes } == 0
+    x.post("restart", false)?
+    let final = x.traffic.with { mut t => take_event(mut t) }.get()?
+    assert final.name == "restart" && !final.decode<bool>()?
+}
