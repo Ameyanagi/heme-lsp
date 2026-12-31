@@ -118,6 +118,7 @@ For [signature help](assists.md#show-the-active-argument), `client.support().rea
 | `show_document(params)` | `window.showDocument.support` | `document_shown()?` returns a boolean |
 | [`register_watched_files(id, move watchers)` and `unregister_watched_files(id)`](watched-files.md) | `watched_files_support()` | `is_null()` |
 | [`register_configuration(id, sections)` and `unregister_configuration(id)`](project.md#keep-settings-and-folders-current) | `supports_registration("workspace/didChangeConfiguration")` | `is_null()` |
+| [`register_document_sync(id, move options)` and `unregister_document_sync(id)`](dynamic-registration.md#choose-which-documents-to-synchronize) | `uses_dynamic_document_sync()` | `is_null()` for the whole batch |
 | [`register_provider(id, provider)` and `unregister_provider(id)`](dynamic-registration.md) | `uses_dynamic_registration(provider)` | `is_null()` and the updated `registration_active(id)` |
 | [`register_completion`, `register_signature_help` and `register_on_type_formatting`](dynamic-registration.md#choose-triggers-per-language) | `uses_dynamic_registration(provider)` | `is_null()` and the updated `registration_active(id)` |
 | [`register_commands(id, move commands)` and `register_content_schemes(id, move schemes)`](dynamic-registration.md#choose-what-to-register) | `uses_dynamic_registration(.ExecuteCommand)` or `uses_dynamic_registration(.TextDocumentContent)` | `is_null()` |

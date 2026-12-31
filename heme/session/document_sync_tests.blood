@@ -1,0 +1,162 @@
+namespace heme
+
+test "change registration rejects invalid sync kinds before sending any part of a batch" {
+    let s = editor_server(CLIENT_CAPS)?
+    for raw in ["", "{}", "null", r#"{"documentSelector":null}"#, r#"{"syncKind":1}"#,
+        r#"{"documentSelector":null,"syncKind":2,"sync\u004bind":1}"#,
+        r#"{"documentSelector":[{}],"syncKind":2}"#,
+        r#"{"documentSelector":null,"document\u0053elector":[],"syncKind":1}"#
+    ] {
+        let item = Registration.new("bad", "textDocument/didChange")
+        item.options = raw.clone()
+        let first = Registration.new("first", "textDocument/hover")
+        assert (try s.client.register_capability(move [move first, move item])) is .Err(.InvalidParams)
+        assert s.client.messages.is_empty() && s.pending_client_requests() == 0
+    }
+    for value in ["0", "3", "-1", "2.0", "1e0", "false", "null", r#""2""#, "[]", "{}"] {
+        let change = Registration.new("bad", "textDocument/didChange")
+        change.options = r#"{"documentSelector":null,"syncKind":KIND}"#.replace("KIND", value)
+        assert (try s.client.register_capability(move [move change])) is .Err(.InvalidParams)
+        assert s.client.messages.is_empty() && s.pending_client_requests() == 0
+    }
+    let good = Registration.new("valid", "textDocument/didChange")
+    good.options = r#"{"documentSelector":null,"sync\u004bind":2}"#
+    assert s.client.register_capability(move [move good])? == 1
+    let no = editor_server("{}")?
+    let unsupported = Registration.new("unavailable", "textDocument/didChange")
+    assert (try no.client.register_capability(move [move unsupported])) is .Err(.Unsupported)
+    assert no.client.messages.is_empty() && no.pending_client_requests() == 0
+}
+
+test "change registration options use numeric kinds and the editor default selector" {
+    for (kind, n) in [(TextDocumentSyncKind.None, 0u64), (.Full, 1), (.Incremental, 2)] {
+        let options = TextDocumentChangeRegistrationOptions { sync_kind: kind }
+        let raw = std.json.encode(options)
+        let cursor = std.json.Cursor.new(raw)
+        cursor.field("documentSelector")?.as_null()?
+        assert kind.number() == n && cursor.field("syncKind")?.as_u64()? == n
+        assert cursor.decode<TextDocumentChangeRegistrationOptions>()? == options
+    }
+    for raw in [r#"{"syncKind":3}"#, r#"{"documentSelector":null}"#, r#"{"syncKind":true}"#] {
+        assert (try std.json.Cursor.new(raw).decode<TextDocumentChangeRegistrationOptions>()).is_err()
+    }
+}
+
+test "document sync falls back to the same static open change and close unless both sides opt in" {
+    for enable in [false, true] { for (flag, offered) in [
+        ("true", true), ("false", false), ("1", false), ("null", false),
+        (r#"true,"dynamic\u0052egistration":true"#, false)
+    ] {
+        let caps = r#"{"textDocument":{"synchronization":{"dynamicRegistration":FLAG,"willSave":true}}}"#
+            .replace("FLAG", flag)
+        let s = Server.new(move Index {}, dynamic_document_sync: enable,
+            project: ProjectHandlers<Index> { will_save: .Some({ mut _s, _ctx, _reason, mut _c => () }) })
+        assert !s.client.uses_dynamic_document_sync()
+        let init = s.handle(INIT.replace("{}", caps))?
+        assert init.len() == 1
+        let reply = std.json.Cursor.new(init[0])
+        assert reply.field("id")?.as_str()? == "1"
+        let sync = reply.field("result")?.field("capabilities")?.field("textDocumentSync")?
+        let active = enable && offered
+        assert sync.field("openClose")?.as_bool()? == !active
+        assert sync.field("change")?.as_u64()? == (if active { 0 } else { 2 })
+        assert sync.field("willSave")?.as_bool()?
+        assert s.client.supports_registration("textDocument/didChange") == offered
+        assert s.client.uses_dynamic_document_sync() == active
+        assert (try s.client.register_document_sync("before", sync_kind: .Full)) is .Err(.NotReady)
+        assert (try s.client.unregister_document_sync("before")) is .Err(.NotReady)
+        assert s.handle(READY)?.is_empty()
+        if active {
+            assert s.client.register_document_sync("after", sync_kind: .Full)? == 1
+            assert drain_client(mut s.client)?.len() == 1
+        } else {
+            assert (try s.client.register_document_sync("after", sync_kind: .Full)) is .Err(.Unsupported)
+            assert (try s.client.unregister_document_sync("after")) is .Err(.Unsupported)
+            assert s.pending_client_requests() == 0
+        }
+        let _ = s.handle(STOP)?
+        assert !s.client.uses_dynamic_document_sync()
+        assert (try s.client.register_document_sync("after", sync_kind: .Full)) is .Err(.NotReady)
+        assert (try s.client.unregister_document_sync("after")) is .Err(.NotReady)
+    } }
+}
+
+test "document sync registers and removes all three matching methods and selectors in one call" {
+    let uri = "file:///main.bl"
+    for kind in [TextDocumentSyncKind.Full, .Incremental] { for filtered in [false, true] {
+        let server = Server.checked(move Index {}, dynamic_document_sync: true)?
+        let c = TestClient.with_options(move server, profile: .Modern)?
+        assert c.server.client.uses_dynamic_document_sync() && c.messages().is_empty()
+        let filter = DocumentFilter { language: .Some("blood"), scheme: .Some("file") }
+        let selector: Option<Vec<DocumentFilter>> = if filtered { .Some([filter]) } else { .None }
+        let options = TextDocumentChangeRegistrationOptions { document_selector: selector, sync_kind: kind }
+        let id = c.server.client.register_document_sync("my/水", move options.clone())?
+        assert id == 1 && c.server.pending_client_requests() == 1
+        let sent = drain_client(mut c.server.client)?
+        assert sent.len() == 1
+        let request = std.json.Cursor.new(sent[0])
+        assert request.field("id")?.as_i64()? == id && request.field("method")?.as_str()? == "client/registerCapability"
+        let items = request.field("params")?.decode<RegistrationParams>()?.registrations
+        assert items.len() == 3
+        let ids = ["my/水/open", "my/水/change", "my/水/close"]
+        let methods = ["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"]
+        for i in 0..3 {
+            let item = items[i]
+            assert item.id == ids[i] && item.method == methods[i]
+            let raw = std.json.Cursor.new(item.options)
+            assert raw.get_field("documentSelector")?.is_some()
+            assert raw.get_field("syncKind")?.is_some() == (i == 1)
+            if i == 1 {
+                assert item.options<TextDocumentChangeRegistrationOptions>()?.get()? == options
+            } else {
+                assert item.options<TextDocumentRegistrationOptions>()?.get()?.document_selector == options.document_selector
+            }
+        }
+        c.respond_null(id)?
+        assert c.server.pending_client_requests() == 0 && c.messages().is_empty()
+        c.open(uri, "blood", "a🔬")?
+        if kind is .Full {
+            c.replace(uri, "a水")?
+        } else {
+            c.change(uri, move [TextEdit { range: Range { start: pos(0, 1), end: pos(0, 3) }, new_text: "水" }])?
+        }
+        assert c.workspace().documents.get(uri).get()?.text() == "a水" && c.messages().is_empty()
+        c.close(uri)?
+        assert c.workspace().documents.get(uri).is_none() && c.messages().is_empty()
+        let remove = c.server.client.unregister_document_sync("my/水")?
+        assert remove == 2 && c.server.pending_client_requests() == 1
+        let sent_remove = drain_client(mut c.server.client)?
+        assert sent_remove.len() == 1
+        let deletion = std.json.Cursor.new(sent_remove[0])
+        assert deletion.field("id")?.as_i64()? == remove
+        assert deletion.field("method")?.as_str()? == "client/unregisterCapability"
+        let batch = deletion.field("params")?.field("unregisterations")?.decode<Vec<Unregistration>>()?
+        assert batch == [item.unregistration() for item in items]
+        c.respond_null(remove)?
+        assert c.server.pending_client_requests() == 0 && c.messages().is_empty()
+    } }
+}
+
+test "document sync refuses blank IDs invalid filters inactive kinds and conflicts atomically" {
+    let s = Server.new(move Index {}, dynamic_document_sync: true, dynamic_providers: [.Hover],
+        hover: .Some({ mut _s, _ctx, _p, mut _c => .Empty }))
+    let _ = s.handle(INIT.replace("{}", CLIENT_CAPS))?
+    assert s.handle(READY)?.is_empty()
+    for id in ["", "\u{3000}", "a\nb"] {
+        assert (try s.client.register_document_sync(id, sync_kind: .Full)) is .Err(.InvalidParams)
+        assert (try s.client.unregister_document_sync(id)) is .Err(.InvalidParams)
+    }
+    assert (try s.client.register_document_sync("x", sync_kind: .None)) is .Err(.InvalidParams)
+    assert (try s.client.register_document_sync("x", sync_kind: .Full,
+        document_selector: .Some([DocumentFilter {}]))) is .Err(.InvalidParams)
+    let relative = DocumentFilter { pattern: .Some(GlobPattern.relative_uri("file:///dir", "**/*.bl")) }
+    assert (try s.client.register_document_sync("x", sync_kind: .Incremental,
+        document_selector: .Some([relative]))) is .Err(.Unsupported)
+    assert s.client.messages.is_empty() && s.pending_client_requests() == 0
+    assert s.client.register_provider("x/close", .Hover)? == 1
+    assert drain_client(mut s.client)?.len() == 1
+    assert (try s.client.register_document_sync("x", sync_kind: .Incremental)) is .Err(.InvalidParams)
+    assert (try s.client.unregister_document_sync("x")) is .Err(.InvalidParams)
+    assert s.client.messages.is_empty() && s.pending_client_requests() == 1
+    assert s.client.register_document_sync("another", sync_kind: .Incremental)? == 2
+}

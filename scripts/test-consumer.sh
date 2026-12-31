@@ -181,6 +181,7 @@ extract_example "$readme" 2 main_tests.blood
 guide="$(dirname "$readme")/docs/test-client.md"
 extract_example "$guide" 1 edit_tests.blood
 extract_example "$(dirname "$readme")/docs/dynamic-registration.md" 1 dynamic_tests.blood
+extract_example "$(dirname "$readme")/docs/dynamic-registration.md" 3 subscription_tests.blood
 extract_example "$(dirname "$readme")/docs/diagnostic-set.md" 3 delivery_tests.blood
 extract_example "$(dirname "$readme")/docs/provider-design.md" 1 counts_tests.blood
 extract_example "$(dirname "$readme")/docs/provider-design.md" 2 numbers_tests.blood

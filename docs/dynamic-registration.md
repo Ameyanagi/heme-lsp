@@ -119,8 +119,8 @@ The specialized helpers supply a different set per registration. Names
 must be valid, nonempty and distinct across pending and active
 registrations of that kind. Only acknowledged names are available.
 With an empty static fallback, editors without dynamic support get no
-commands or schemes. Document ownership, notebook synchronization and
-incremental changes stay connection-wide.
+commands or schemes. For open, change and close notifications,
+[choose which documents to synchronize](#choose-which-documents-to-synchronize).
 
 ## Choose triggers per language
 
@@ -168,3 +168,74 @@ For methods outside `dynamic_providers`, the generic helpers leave
 tracking to your application. A raw `send_request` also bypasses this
 tracking. Keep their IDs distinct from managed IDs and avoid advertising
 the same method twice for the same selector.
+
+## Choose which documents to synchronize
+
+By default Heme advertises incremental synchronization at startup. Set
+`Handlers.dynamic_document_sync` to ask for open, change and close events
+for specific languages later. When the editor allows this, the startup
+reply disables the static open, change and close subscription. Save options
+and notebook synchronization keep their own settings. Older editors get
+the usual static behavior.
+
+This test uses the [README server](../README.md#build-your-first-server).
+Add it to a sibling test file. The handler requests full text on every
+change to a greeting document. Use `.Incremental` to request ranged edits.
+
+```blood
+namespace greeting
+
+priv struct Subscription { pending: Option<i64> = .None, active: bool = false }
+
+priv fn subscribe(mut s: Subscription, _ws: heme.Workspace, mut client: heme.Client) {
+    if !client.uses_dynamic_document_sync() { return }
+    let options = heme.TextDocumentChangeRegistrationOptions {
+        document_selector: .Some([heme.DocumentFilter { language: .Some("greeting") }])
+        sync_kind: .Full
+    }
+    if (try client.register_document_sync("greetings", move options)) is .Ok(id) {
+        s.pending = .Some(id)
+    }
+}
+
+priv fn subscribed(mut s: Subscription, _ws: heme.Workspace, reply: heme.ClientResponse, mut _client: heme.Client) {
+    if s.pending != .Some(reply.id) { return }
+    s.pending = .None
+    if reply.is_null() { s.active = reply.method == "client/registerCapability" }
+}
+
+test "a greeting subscription starts only when the editor accepts the three methods" {
+    let handlers = heme.Handlers<Subscription> {
+        dynamic_document_sync: true
+        initialized: .Some(subscribe)
+        response: .Some(subscribed)
+    }
+    let server = heme.Server.checked(move Subscription {}, move handlers)?
+    let editor = heme.TestClient.with_options(move server, profile: .Modern)?
+    assert editor.capabilities().sync.change == heme.TextDocumentSyncKind.None.number()
+    assert editor.messages().len() == 1 && !editor.state().active
+    let batch = editor.messages()[0].params<heme.RegistrationParams>()?
+    assert batch.registrations.len() == 3
+    let change = batch.registrations[1].options<heme.TextDocumentChangeRegistrationOptions>()?.get()?
+    assert change.sync_kind == .Full
+    let id = editor.messages()[0].id.get()?
+    editor.respond_null(id)?
+    assert editor.state().active
+    editor.open("untitled:hello", "greeting", "Hello")?
+    editor.replace("untitled:hello", "Hello there")?
+    editor.close("untitled:hello")?
+}
+```
+
+To stop, call `client.unregister_document_sync("greetings")` and store the
+returned request ID in `s.pending`. A failed request leaves the old state
+intact. Reserve the ID suffixes `/open`, `/change` and `/close` for the
+three methods. Keep the IDs unique across the session.
+
+These calls follow the same application-managed lifecycle as file watchers.
+The editor applies the selector. Heme still tracks incoming document
+lifetimes, including opens and closes in flight during registration.
+Use `Handlers.language_ids` to restrict which documents the server accepts.
+For a custom `register_capability` batch, `textDocument/didChange` needs
+a `documentSelector` (which may be `null`) and an active `syncKind`
+(`1` for full text or `2` for incremental changes).
