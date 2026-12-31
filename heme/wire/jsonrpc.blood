@@ -50,15 +50,26 @@ priv fn bounded_error(id: jsonrpc.Id, error: jsonrpc.RpcError, overflow: str, mu
     jsonrpc.encode_error_into(id, error, mut out)
 }
 
-// Reserve enough space for the body and the usual ID. The JSON-RPC library
-// handles escaping for longer IDs, which can grow the buffer as needed.
-priv fn result_with(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, write: |mut std.bytes.Bytes|) {
+// Only count the escaped ID if it could push the result over the limit.
+priv fn result_fits(id: jsonrpc.Id, bytes: u64) -> bool {
+    !needs_frame_count(id, 0, bytes) || bytes + reply_frame_size(id, RESULT_PREFIX) <= MAX_MESSAGE_BYTES
+}
+
+priv fn result_start(estimate: u64, mut out: std.bytes.Bytes) {
     out.reserve(64 + estimate)
     out.push_str(RESULT_PREFIX)
-    write(mut out)
+}
+
+priv fn result_end(id: jsonrpc.Id, mut out: std.bytes.Bytes) {
     out.push_str(RESULT_ID)
     jsonrpc.encode_id_into(id, mut out)
     out.push_byte('}')
+}
+
+priv fn result_with(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, write: |mut std.bytes.Bytes|) {
+    result_start(estimate, mut out)
+    write(mut out)
+    result_end(id, mut out)
 }
 
 // A typed writer counts bytes past the end of the slice. If the estimate
@@ -75,30 +86,42 @@ priv fn put_result(room: u64, mut out: std.bytes.Bytes, put: |mut [u8], mut u64|
     used
 }
 
-// A borrowed set of rows can use the same retry as an owned JSON value.
-// A zero estimate requests an exact count before allocating the buffer.
+// Very small or uncertain estimates use the stack. The same writer counts
+// any excess bytes, so a bad estimate never triggers an oversized retry.
 priv fn sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, put: |mut [u8], mut u64|) {
-    let room = std.num.min(estimate, MAX_MESSAGE_BYTES)
-    if room == 0 {
-        let scratch = [0u8; 1]
+    let room = estimate
+    if room < 128 || room > MAX_SAMPLED_BYTES {
+        let scratch = [0u8; 512]
+        room = 0
         put(mut scratch, mut room)
-    }
-    result_with(id, room, mut out) { mut dst =>
-        let needed = put_result(room, mut dst, put)
+        if !result_fits(id, room) {
+            reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
+            return
+        }
+        if room <= 30 { out.push_str(RESULT_PREFIX) } else { result_start(room, mut out) }
+        if room <= scratch.len() {
+            out.push_bytes(scratch[..room])
+        } else {
+            let _ = put_result(room, mut out, put)
+        }
+    } else {
+        let base = out.len()
+        result_start(room, mut out)
+        let needed = put_result(room, mut out, put)
+        if !result_fits(id, needed) {
+            out.truncate(base)
+            reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
+            return
+        }
         if needed > room {
-            dst.reserve(needed + 32)
-            let _ = put_result(needed, mut dst, put)
+            out.reserve(needed + 32)
+            let _ = put_result(needed, mut out, put)
         }
     }
+    result_end(id, mut out)
 }
 
 priv fn sized_result<T: std.Json>(id: jsonrpc.Id, value: T, estimate: u64, mut out: std.bytes.Bytes) {
-    // Tiny replies can use the library's inline scratch. For a small edit
-    // or diagnostic, reserving the envelope too avoids a second allocation.
-    if estimate < 128 {
-        jsonrpc.encode_result_into(id, value, mut out)
-        return
-    }
     sized_output(id, estimate, mut out) { mut dst, mut at =>
         std.Json.to_json(value, mut dst, mut at)
     }
@@ -127,9 +150,8 @@ priv fn row_average(count: u64, measure: u64 -> u64) -> u64 {
     (total - low - high + 5) / 6
 }
 
-// A tree or text edit may span thousands of bytes per row. Bound only the
-// extrapolated part of the total. With a very large guess, ask the JSON-RPC
-// encoder to measure the value before committing the space.
+// A tree or text edit may span thousands of bytes per row. The output
+// writer measures very large estimates before committing the space.
 priv const MAX_SAMPLED_BYTES: u64 = 2_097_152
 
 priv fn sampled_size(count: u64, fixed: u64, average: u64) -> u64 {

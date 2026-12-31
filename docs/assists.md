@@ -200,6 +200,8 @@ Use `.Index(i)` for a zero-based parameter, `.Default` to omit the field and `.I
 
 Heme reads these preferences once at initialization. A repeated `signatureInformation` group disables all four options. A repeated leaf such as `activeParameterSupport` disables only that option.
 
+The 16 MiB reply limit includes the request ID, JSON escapes and the labels each client receives. If the same long span appears many times, sending text in place of offsets can put the reply over the limit. Heme returns `-32603` with the request ID in that case.
+
 ## Offer colors and replacements
 
 Register `document_colors` and `color_presentations` independently in `Handlers.assists`, [`Reads`](parallel.md#choosing-a-provider) or [`SnapshotReads<I>`](indexed-reads.md). A worker sees an immutable document. Its presentation callback receives the normalized range and the chosen color, and `ctx.caret(range.start)` reuses the checked position. A missing document or index produces `[]` for either method.
