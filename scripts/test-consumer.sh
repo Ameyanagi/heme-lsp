@@ -185,6 +185,7 @@ extract_example "$(dirname "$readme")/docs/provider-design.md" 1 counts_tests.bl
 extract_example "$(dirname "$readme")/docs/provider-design.md" 2 numbers_tests.blood
 extract_example "$(dirname "$readme")/docs/markdown.md" 1 source_tests.blood
 extract_example "$(dirname "$readme")/docs/markdown.md" 2 expression_tests.blood
+extract_example "$(dirname "$readme")/docs/symbols.md" 2 symbol_match_tests.blood
 extract_example "$(dirname "$readme")/docs/roundtrips.md" 1 preview_tests.blood
 extract_example "$(dirname "$readme")/docs/partial-results.md" 1 pages_tests.blood
 timeouts="$(dirname "$readme")/docs/editor-timeouts.md"

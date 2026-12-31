@@ -61,10 +61,13 @@ The reasons are `.Manual`, `.AfterDelay` and `.FocusOut`. Save notifications req
 
 Register `workspace_symbols` to receive `Workspace`, `WorkspaceSymbolParams` and `mut Client`. Return `Answer<Vec<WorkspaceSymbol>>`. The query can be empty. `params.matches(name)` implements an ordered subsequence match with simple Unicode case folding. The handler decides which index or open documents to search.
 
+Use [`params.matches_parts`](symbols.md#match-workspace-labels) to search a
+label composed of borrowed strings before allocating the final name.
+
 - Use `WorkspaceSymbol.at(name, kind, move doc.location(range))` for a known location. Set `container` and `tags` as needed. Heme adapts symbol kinds and the `.Deprecated` tag to the client's workspace symbol capabilities. [Document and workspace symbols](symbols.md) lists the fallbacks and the batching option.
 - Use `WorkspaceSymbol.deferred(name, kind, uri)` and `symbol.set_data(key)` to postpone computing the range. Register `resolve_workspace_symbol` with `Workspace`, `WorkspaceSymbol` and `mut Client` arguments. Read the key with `symbol.data<Key>()`, recheck it against your index and return `Answer<Range>`. Heme fills in the range and preserves the other fields. An empty answer keeps a range the editor already sent. Without one it becomes `RequestFailed` because a [resolve response](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_symbolResolve) requires a symbol.
 - Heme advertises `workspaceSymbolProvider.resolveProvider` only when both callbacks exist and `workspace.symbol.resolveSupport.properties` includes `location.range`. For other clients it resolves deferred entries during search and omits private data. A missing range without a resolver is a provider error.
-- Optional progress tokens use `ProgressToken.Integer` or `ProgressToken.String`. These handlers return one complete result.
+- Optional progress tokens use `ProgressToken.Integer` or `ProgressToken.String`. Return one complete list. Heme can [send it in batches](symbols.md#partial-results) when the request includes a partial result token.
 
 ## Receive workspace events
 

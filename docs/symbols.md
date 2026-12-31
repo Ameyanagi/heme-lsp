@@ -77,6 +77,35 @@ Set `document_symbol_batch_size` or `project.workspace_symbol_batch_size` to spl
 
 The provider still returns the whole answer, so batching does not make the first symbols appear earlier. `client.send_partial_result` sends its value unchanged. If you use it for symbols, you must match the editor's shape, kinds and tags yourself. `client.stream` sends [references and other flat lists](partial-results.md) during a search. It does not take symbols.
 
+## Match workspace labels
+
+`WorkspaceSymbolParams.matches(name)` checks for an ordered subsequence.
+Case uses simple Unicode folding. For example, `ks` can match `Kelvin ſcale`.
+An empty query accepts every name. The client can rank the survivors.
+
+If the label has several parts, check them together before allocating a
+display string. `matches_parts` treats the pieces as a single name and adds
+no separators of its own. A match can start in one piece and finish in another.
+
+```blood
+namespace greeting
+
+priv fn matched_label(params: heme.WorkspaceSymbolParams, number: view str, title: view str) -> Option<str> from {} {
+    if !params.matches_parts(["§ ", number, ". ", title]) { return .None }
+    .Some("§ $number. $title")
+}
+
+test "only build the workspace label when its parts match" {
+    let doc = heme.Document.new("untitled:chapter", "text", 1, "15\nTransport Act", .Utf16)
+    let number = doc.line(0).get()?
+    let title = doc.line(1).get()?
+    let by_number = heme.WorkspaceSymbolParams { query: "5act" }
+    let result = matched_label(by_number, number, title).get()?
+    assert result == "§ 15. Transport Act" && by_number.matches(result)
+    assert matched_label(heme.WorkspaceSymbolParams { query: "act5" }, number, title).is_none()
+}
+```
+
 ## Deferred workspace ranges
 
 Return `WorkspaceSymbol.deferred` and register `resolve_workspace_symbol` to postpone a range. [Workspace providers](project.md) describes the callbacks. An editor whose `resolveSupport.properties` includes `location.range` receives `WorkspaceSymbol[]` with your data. For any other editor, Heme resolves every range during the search and sends `SymbolInformation[]`.
