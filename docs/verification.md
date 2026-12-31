@@ -441,6 +441,7 @@ blood bench --frozen --json -k bench_diagnostic_ --samples 7 --warmup-ms 50 --mi
 blood bench --frozen --json -k bench_cached_findings_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_window_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_telemetry_event_ --samples 7 --warmup-ms 50 --min-ms 50
+blood bench --frozen --json -k bench_document_sync_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_reply_ --samples 7 --warmup-ms 50 --min-ms 50
 blood bench --frozen --json -k bench_edits_ --samples 7 --warmup-ms 50 --min-ms 50
 blood test --frozen --release --show-output -k 'latency of a megabyte reply'

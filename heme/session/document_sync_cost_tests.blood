@@ -1,0 +1,90 @@
+namespace heme
+
+priv fn sync_connection() -> Client {
+    let c = Client { phase: .Ready, dynamic_document_sync: true }
+    for method in ["textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"] {
+        let _ = c.dynamic.insert(method.clone())
+    }
+    c
+}
+
+priv fn language_filters(count: u64) -> TextDocumentChangeRegistrationOptions {
+    let filters = Vec.with_capacity<DocumentFilter>(count)
+    for i in 0..count {
+        filters.push(DocumentFilter { scheme: .Some("file"), language: .Some("language-$i") })
+    }
+    TextDocumentChangeRegistrationOptions { sync_kind: .Incremental, document_selector: .Some(move filters) }
+}
+
+// Charge the caller's one owned selector, request validation and wire output.
+priv fn document_sync_cost(mut b: std.perf.Bencher, count: u64, remove: bool) -> u64 {
+    let c = sync_connection()
+    let options = language_filters(count)
+    let bytes = 0u64
+    while b.step() {
+        let result = if remove { try c.unregister_document_sync("editor") }
+            else { try c.register_document_sync("editor", move options.clone()) }
+        let .Ok(id) = move result else { return 0 }
+        forget_call(mut c, id)
+        c.next_id = 1
+        bytes += c.queued_bytes
+        c.messages.clear()
+        c.queued_bytes = 0
+    }
+    bytes
+}
+
+pub fn bench_document_sync_single(mut b: std.perf.Bencher) -> u64 { document_sync_cost(mut b, 1, false) }
+pub fn bench_document_sync_filters(mut b: std.perf.Bencher) -> u64 { document_sync_cost(mut b, 32, false) }
+pub fn bench_document_sync_many(mut b: std.perf.Bencher) -> u64 { document_sync_cost(mut b, 256, false) }
+pub fn bench_document_sync_remove(mut b: std.perf.Bencher) -> u64 { document_sync_cost(mut b, 0, true) }
+
+@tag("native")
+test "a shared sync selector is admitted before any large copy and written into one wire buffer" {
+    let c = sync_connection()
+    let id = c.register_document_sync("large", move language_filters(256))?
+    let size = c.queued_bytes
+    assert size > 30_000 && c.messages.len() == 1
+    forget_call(mut c, id)
+    c.messages.clear()
+    c.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+    let denied = language_filters(256)
+    let first = std.perf.heap_bytes()
+    let refused = try c.register_document_sync("large", move denied)
+    let waste = std.perf.heap_bytes() - first
+    assert refused is .Err(.QueueFull) && c.next_id == 2
+    assert c.pending_count() == 0 && c.messages.is_empty() && c.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+    assert waste < 4096
+    c.queued_bytes -= 1
+    let admitted = language_filters(256)
+    let start = std.perf.heap_bytes()
+    let next = c.register_document_sync("large", move admitted)?
+    let used = std.perf.heap_bytes() - start
+    assert next == 2 && c.messages.len() == 1 && c.queued_bytes == MAX_MESSAGE_BYTES
+    assert size <= used && used < size + 4096
+    let batch = std.json.Cursor.new(c.messages[0]).field("params")?.decode<RegistrationParams>()?
+    assert batch.registrations.len() == 3
+    for item in batch.registrations {
+        let selector = item.options<TextDocumentRegistrationOptions>()?.get()?.document_selector.get()?
+        assert selector.len() == 256 && selector[255].language == .Some("language-255")
+    }
+}
+
+@tag("native")
+test "oversized sync IDs and selectors are refused without copying the repeated value" {
+    let c = sync_connection()
+    let huge = "x".repeat(MAX_MESSAGE_BYTES / 3 + 1)
+    let before = std.perf.heap_bytes()
+    let add = try c.register_document_sync(huge, sync_kind: .Full)
+    let remove = try c.unregister_document_sync(huge)
+    let waste = std.perf.heap_bytes() - before
+    assert add is .Err(.TooLarge) && remove is .Err(.TooLarge) && waste < 4096
+    let options = TextDocumentChangeRegistrationOptions {
+        sync_kind: .Full, document_selector: .Some([DocumentFilter { language: .Some(move huge) }])
+    }
+    let start = std.perf.heap_bytes()
+    let refused = try c.register_document_sync("x", move options)
+    let spent = std.perf.heap_bytes() - start
+    assert refused is .Err(.TooLarge) && spent < 4096
+    assert c.messages.is_empty() && c.next_id == 1 && c.pending_count() == 0
+}
