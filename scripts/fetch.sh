@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Blood 0.0.26 requires a local package receipt before frozen mode can run.
+# Fetch a local package receipt before running in frozen mode.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 saved=$(mktemp)

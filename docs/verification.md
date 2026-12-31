@@ -32,7 +32,7 @@ jq '.models[] | select(.name == "Editor reply deadlines") | .goals' dist/model-c
 
 A hit is an edge that satisfied the named condition in a completed replay. Several conditions can hold on one edge. These counts describe inputs to the finite model. They say nothing about real-world frequency. An unsuccessful model run clears the local report to prevent a stale result from being mistaken for a pass.
 
-The [reporter](../verification/coverage_tests.blood) and its [shared test helper](../heme_verify/replay.blood) use [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.26/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
+The [reporter](../verification/coverage_tests.blood) and its [shared test helper](../heme_verify/replay.blood) use [Blood's verification library](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/verify/README.md). Each model supplies a transition rule independent of Heme. For conformance, Blood resets the implementation, replays a shortest path to each reachable state and tries each action from there. Rows labelled **refinement** check distinct concrete snapshots of the same abstract state. A successful run has four measurements.
 
 - **States** counts the distinct states the implementation replay reached. A refinement row counts concrete snapshots.
 - **Transitions** counts the directed edges checked by `try_conform` or `try_refine`. In a conformance row this must agree with the exhausted model graph. Each refinement checks the expected number of concrete states and edges. Unknown, bounded and sampled verdicts fail this gate.
@@ -462,7 +462,7 @@ with the buffers already open.
 
 ## Choosing a Blood test
 
-Use the [Blood 0.0.26 testing guide](https://github.com/anomalyco/blood/blob/v0.0.26/docs/guide/testing.md) and [verify reference](https://github.com/anomalyco/blood/tree/v0.0.26/pkg/verify) for the pinned compiler. Run `blood guide testing` locally.
+Use the [Blood 0.0.28 testing guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/testing.md) and [verify reference](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/verify) for the pinned compiler. Run `blood guide testing` locally.
 
 | Risk | First test | Follow-up |
 | --- | --- | --- |

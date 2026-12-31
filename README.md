@@ -10,13 +10,13 @@ Build and test a language server in Blood. Write a typed handler and let Heme ma
 - **[Test it without launching an editor](docs/test-client.md)**. Put a caret in `水🔬|unit`, apply an edit and check the next hover with `TestClient`.
 - **[Verify an editing workflow](docs/verify-provider.md)**. Describe how the document can change and let Blood check every reachable transition in your model.
 
-**Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. The [migration notes](docs/migration.md) cover changes since the prototype. This repository targets [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). The framework, its protocol test client and the verification models are Blood.
+**Experimental.** The public API can change. Commit `package.lock` with your application and run its tests when updating Heme. The [migration notes](docs/migration.md) cover changes since the prototype. This repository targets [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). The framework, its protocol test client and the verification models are Blood.
 
 **Try the [six VS Code examples](docs/demo.md).** Run one server or all six together. US law, Japanese law, US patent claims and Japanese patent claims each have their own repository, executable and editor extension. Blood and Python examples demonstrate programming workflows. The [workflow study](docs/workflows.md) records what happened in real editor sessions.
 
 ## Build your first server
 
-With Blood 0.0.26, Git and Clang 16 or newer installed, create a package and add the `heme` subdirectory from GitHub.
+With Blood 0.0.28, Git and Clang 16 or newer installed, create a package and add the `heme` subdirectory from GitHub.
 
 ```sh
 blood new greeting

@@ -47,10 +47,9 @@ in a `Handlers<S>` literal.
 
 ## Decoding parameters and building replies
 
-Because Blood 0.0.26 does not support trait-object type erasure or capturing
-stored closures, custom routes use `CustomParams` and `CustomReply` so user
-code stays on typed `std.Json` values without manual JSON parsing or string
-construction.
+Custom routes use `CustomParams` and `CustomReply` to keep the handler signature
+independent of the message type. Your handler works with typed `std.Json` values
+without manual JSON parsing or string construction.
 
 | Helper | Behavior |
 | --- | --- |

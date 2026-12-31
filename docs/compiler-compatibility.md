@@ -1,6 +1,6 @@
 # Compiler compatibility
 
-Known Blood 0.0.26 limitations that affect code using Heme.
+Known Blood 0.0.28 limitations that affect code using Heme.
 
 ## `UseUninit` after a closure in a branch
 
@@ -17,7 +17,7 @@ It happens when a handler declares a local inside an `if`, `match` or loop, capt
 ```blood
 priv fn analyze(mut s: Session, ctx: heme.Context, mut client: heme.Client) {
     let doc = ctx.document
-    let hit = false // Inside the if, Blood 0.0.26 refuses the reads of doc below.
+    let hit = false // Inside the if, Blood 0.0.28 refuses the reads of doc below.
     if s.drafts.index_of_str_opt(doc.uri()) is .Some(i) {
         s.drafts.with_value_mut(i, |mut n| { n += 1; hit = n > 3 })
         if hit { return }

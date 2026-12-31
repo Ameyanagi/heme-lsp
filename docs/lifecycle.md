@@ -36,8 +36,8 @@ fn server() -> heme.Server<State> {
 ```
 
 The labels fill in `Handlers<State>`. An existing `Handlers` value works the
-same way. Hooks return `Result` because Blood 0.0.26 function values cannot
-declare `fails`. Use `?` on any helper returning the same error type.
+same way. Each hook returns a `Result`. Use `?` on any helper returning the
+same error type.
 
 ## Initialize
 

@@ -1,5 +1,7 @@
 # Migrate a prototype server
 
+Heme now builds and tests with [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Installing a new default compiler leaves existing project pins in place. To migrate a server, run `blood toolchain install 0.0.28` and `blood toolchain use 0.0.28` at its root. Check `blood --version` in that directory before regenerating the lock file.
+
 After changing Heme’s `rev` in `package.blood`, refresh the lock file before fetching. Fetching with the old lock can report that the commit pin exceeds the package edge.
 
 ```sh
@@ -45,7 +47,7 @@ For a server based on [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb1
 | Your tests expect the default editor to require a rename range | The standard test profile now supports the editor's default rename behavior. Call `selection_range()` to check whether Heme supplied an explicit range. |
 | A `match` lists every `EditError` | Handle `InvalidAnnotation`, `ConfirmationUnsupported`, `DocumentOpen`, `InvalidText` and the file operation errors or add a `_` case |
 
-`analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.26 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.
+`analyze`, `initialized` and `removed` keep their signatures. If Blood 0.0.28 reports `UseUninit` on a later read of `ctx`, check for a captured variable declared inside a branch. [Moving the declaration before the branch](compiler-compatibility.md) fixed this in a minimal handler.
 
 ## Update the providers
 

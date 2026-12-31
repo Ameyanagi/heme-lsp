@@ -62,7 +62,7 @@ A library change can affect which analyzer helpers the release compiler
 inlines. Compare the [snapshot and provider benchmarks](verification.md#benchmarks)
 with the whole-process measurements. If the two disagree, inspect both
 the analyzer and Heme. On Linux, setting `BLOOD_KEEP_SYMS=1` when building
-with Blood 0.0.26 retains names for profiling. To check whether your
+with Blood 0.0.28 retains names for profiling. To check whether your
 profiled executable still contains the same instructions, compare the
 `.text` sections before interpreting the counts.
 
