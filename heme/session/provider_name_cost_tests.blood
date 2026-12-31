@@ -1,0 +1,110 @@
+namespace heme
+
+priv fn name_registration_client(progress: bool = true) -> Client {
+    let client = Client { phase: .Ready }
+    let _ = client.dynamic.insert("workspace/executeCommand")
+    let _ = client.dynamic.insert("workspace/textDocumentContent")
+    let options = if progress { r#"{"commands":["fallback"],"workDoneProgress":true}"# }
+        else { r#"{"commands":["fallback"]}"# }
+    client.providers.insert("workspace/executeCommand", ProviderOffer { provider: .ExecuteCommand, options })
+    client.providers.insert("workspace/textDocumentContent", ProviderOffer {
+        provider: .TextDocumentContent, options: r#"{"schemes":["default"]}"#
+    })
+    client
+}
+
+priv fn offered_names(count: u64, commands: bool) -> Vec<str> {
+    let names = Vec.with_capacity<str>(count)
+    for i in 0..count { names.push(if commands { "project.編集.refactor.$i" } else { "preview-$i" }) }
+    move names
+}
+
+priv fn measure_named_registration(mut b: std.perf.Bencher, count: u64, commands: bool) -> u64 {
+    let client = name_registration_client()
+    let names = offered_names(count, commands)
+    let total = 0u64
+    while b.step() {
+        let .Ok(id) = try {
+            if commands { client.register_commands("tools", names.clone())? }
+            else { client.register_content_schemes("tools", names.clone())? }
+        } else { return 0 }
+        total += client.queued_bytes
+        forget_call(mut client, id)
+        client.next_id = 1
+        client.messages.clear()
+        client.queued_bytes = 0
+    }
+    total
+}
+
+pub fn bench_register_names_command(mut b: std.perf.Bencher) -> u64 { measure_named_registration(mut b, 1, true) }
+pub fn bench_register_names_commands(mut b: std.perf.Bencher) -> u64 { measure_named_registration(mut b, 256, true) }
+pub fn bench_register_names_scheme(mut b: std.perf.Bencher) -> u64 { measure_named_registration(mut b, 1, false) }
+pub fn bench_register_names_schemes(mut b: std.perf.Bencher) -> u64 { measure_named_registration(mut b, 256, false) }
+
+test "direct named registrations preserve negotiated options and agree with typed batches" {
+    for progress in [false, true] {
+        let direct = name_registration_client(progress)
+        let batch = name_registration_client(progress)
+        for count in [1u64, 24] {
+            for commands in [false, true] {
+                let key = "選択.\\\""
+                let names = offered_names(count, commands)
+                if commands { names[0] = "open.\"水\\🛠" }
+                let item = if commands { Registration.commands(key, move names.clone()) }
+                    else { Registration.content_schemes(key, move names.clone()) }
+                let sent = if commands { direct.register_commands(key, move names)? }
+                    else { direct.register_content_schemes(key, move names)? }
+                let expected = batch.register_capability(move [move item])?
+                assert sent == expected
+                let a = drain_client(mut direct)?
+                let b = drain_client(mut batch)?
+                assert a.len() == 1 && b.len() == 1 && a[0].to_str()? == b[0].to_str()?
+                assert !direct.registration_active(key)
+                forget_call(mut direct, sent)
+                forget_call(mut batch, expected)
+                assert direct.registrations.is_empty() && batch.registrations.is_empty()
+            }
+        }
+    }
+}
+
+test "direct named registrations reject late collisions and invalid names before reserving any ID" {
+    let client = name_registration_client()
+    assert (try client.register_commands("", ["a"])) is .Err(.InvalidParams)
+    assert (try client.register_content_schemes("view", [])) is .Err(.InvalidParams)
+    assert (try client.register_content_schemes("view", ["a", "b", "a"])) is .Err(.InvalidParams)
+    assert (try client.register_content_schemes("view", ["a", "z".repeat(MAX_CLIENT_NAME_BYTES + 1)])) is .Err(.InvalidParams)
+    assert (try client.register_commands("tools", ["a", "b", "a"])) is .Err(.InvalidParams)
+    assert (try client.register_commands("tools", ["a", "b", "c\nx"])) is .Err(.InvalidParams)
+    assert client.messages.is_empty() && client.pending_count() == 0
+    assert client.register_commands("tools", ["b"])? == 1
+    assert (try client.register_content_schemes("tools", ["a"])) is .Err(.InvalidParams)
+    assert (try client.register_commands("next", ["a", "b"])) is .Err(.InvalidParams)
+    assert client.register_commands("next", ["a"])? == 2
+    assert client.register_content_schemes("view", ["a", "b"])? == 3
+    assert client.pending_count() == 3 && client.messages.len() == 3
+}
+
+@tag("native")
+test "direct named registrations keep long names out of temporary buffers on queue rejection" {
+    let client = name_registration_client()
+    let names: Vec<str> = ["project.${"水".repeat(8192)}", "tool"]
+    let id = client.register_commands("tool", names.clone())?
+    let size = client.queued_bytes
+    assert size > 24000
+    forget_call(mut client, id)
+    client.messages.clear()
+    client.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+    let denied = names.clone()
+    let before = std.perf.heap_bytes()
+    let refused = try client.register_commands("tool", move denied)
+    let used = std.perf.heap_bytes() - before
+    assert refused is .Err(.QueueFull) && used < 4096
+    assert client.registrations.is_empty() && client.pending_count() == 0
+    assert client.messages.is_empty() && client.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+    client.queued_bytes -= 1
+    assert client.register_commands("tool", move names)? == 2
+    assert client.queued_bytes == MAX_MESSAGE_BYTES && !client.registration_active("tool")
+    assert client.pending_count() == 1 && client.messages.len() == 1
+}
