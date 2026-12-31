@@ -8,6 +8,9 @@ pub struct CodeAction {
     pub title: str
     pub kind: str = "quickfix"
     pub edit: WorkspaceEdit = WorkspaceEdit.new()
+    /// Allow a plain, immediate edit of only the request document to be
+    /// offered without a version. Context.local_quick_fix opts in for you.
+    pub allow_unversioned: bool = false
     pub command: Option<Command> = .None
     pub diagnostics: Vec<Diagnostic> = []
     pub is_preferred: bool = false
@@ -123,6 +126,9 @@ pub struct CodeActionResult {
     pub title: str
     pub kind: str
     pub edit: PreparedEdit
+    /// Raw changes map, mutually exclusive with edit. TestClient binds it
+    /// to the request document and returns the checked result in edit.
+    pub unversioned: Option<UnversionedEdit> = .None
     pub command: Option<Command> = .None
     pub diagnostics: Vec<Diagnostic> = []
     pub is_preferred: Option<bool> = .None
@@ -133,14 +139,14 @@ pub struct CodeActionResult {
 
 /// Whether an edit or command still has to be requested with codeAction/resolve.
 pub fn CodeActionResult.is_deferred(action: CodeActionResult) -> bool {
-    if action.data_json.is_empty() || action.disabled.is_some() || !action.edit.is_empty() { return false }
+    if action.data_json.is_empty() || action.disabled.is_some() || action.has_edit() { return false }
     // Resolved data stays in place. An attached command leaves the edit missing.
     action.command.is_none() || sealed_parts(action.data_json) is .Edit
 }
 
 /// Whether this action currently carries a workspace edit.
 pub fn CodeActionResult.has_edit(action: CodeActionResult) -> bool {
-    !action.edit.is_empty()
+    !action.edit.is_empty() || action.unversioned.is_some()
 }
 
 // Decoding only. The writer borrows the edit instead of building this record.
@@ -170,6 +176,9 @@ impl std.Json for CodeActionResult {
             // Even an empty documentChanges array needs client support.
             // An empty WorkspaceEdit is a no-op on all literal clients.
             std.json.put(mut out, mut at, ",\"edit\":{}")
+        } else if x.unversioned is .Some(local) {
+            std.json.put(mut out, mut at, ",\"edit\":")
+            std.Json.to_json(local, mut out, mut at)
         } else if !x.edit.is_empty() || (x.command.is_none() && x.data_json.is_empty()) {
             std.json.put(mut out, mut at, ",\"edit\":")
             std.Json.to_json(x.edit, mut out, mut at)
@@ -209,19 +218,26 @@ impl std.Json for CodeActionResult {
         let start = at
         let wire: WireAction = std.Json.from_json_at(bytes, mut at, depth)?
         let edit = PreparedEdit { changes: [] }
+        let unversioned: Option<UnversionedEdit> = .None
         if !wire.edit_json.is_empty() && wire.edit_json != "null" {
             let raw = std.json.Cursor.new(wire.edit_json)
             // Only a disabled choice can use the empty placeholder. Keep
             // PreparedEdit strict for every edit that might be applied.
             if wire.disabled.is_none() || raw.next_field()?.is_some() {
                 let offset: u64 = 0
-                edit = std.Json.from_json_at(wire.edit_json, mut offset, depth + 1)?
+                if raw.get_field("changes")?.is_some() {
+                    if wire.disabled.is_some() || wire.command.is_some() || !wire.data_json.is_empty() ||
+                        wire.is_preferred == .Some(true) {
+                        fail bad_edit_value(start, "edit", "an immediate local edit")
+                    }
+                    unversioned = .Some(std.Json.from_json_at<UnversionedEdit>(wire.edit_json, mut offset, depth + 1)?)
+                } else { edit = std.Json.from_json_at(wire.edit_json, mut offset, depth + 1)? }
             }
         } else if wire.command.is_none() && wire.data_json.is_empty() {
             fail std.json.Bad { at: start, field: .Some("edit"), expected: "edit, command or data", found: .Missing }
         }
         CodeActionResult {
-            title: move wire.title, kind: move wire.kind, edit: move edit
+            title: move wire.title, kind: move wire.kind, edit: move edit, unversioned
             command: move wire.command, diagnostics: move wire.diagnostics, is_preferred: wire.is_preferred
             disabled: move wire.disabled, tags: move wire.tags, data_json: move wire.data_json
         }
@@ -354,10 +370,15 @@ priv fn offer_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx
     let can_edit = prefs.actions.mode is .Literals && prefs.actions.edits
     let edit = PreparedEdit { changes: [] }
     let data_json = ""
+    let unversioned: Option<UnversionedEdit> = .None
     if has_edit {
-        edit = checked_action_edit(ctx.workspace, move action.edit)?
-        // Never silently drop an edit, even when the action also has a command.
-        if !can_edit { return .None }
+        let fallback = !can_edit && allows_local_change(ctx, action)
+        let checked = checked_action_edit(ctx.workspace, move action.edit)?
+        if can_edit { edit = move checked }
+        else if fallback {
+            unversioned = local_change(move checked, ctx.document.uri())
+            if unversioned.is_none() { return .None }
+        } else { return .None }
     } else if deferred {
         if handlers.resolve_code_action.is_none() {
             fail ActionFailure { message: "Deferred action has no resolver" }
@@ -375,13 +396,13 @@ priv fn offer_action<S: std.Storable>(mut service: S, handlers: Handlers<S>, ctx
         edit = checked_action_edit(ctx.workspace, move action.edit)?
     }
     // Actions with a command, now or later, are never marked preferred. This prevents automatic execution.
-    // The same applies to an edit the user has to confirm.
+    // Neither an unversioned edit nor one needing confirmation is safe to auto-apply.
     let preferred = action.is_preferred && prefs.actions.preferred && action.command.is_none() &&
-        !defers_command(action.defers) && !edit.needs_confirmation()
+        unversioned.is_none() && !defers_command(action.defers) && !edit.needs_confirmation()
     let diagnostics = move action.diagnostics
     adapt_diagnostics(mut diagnostics, prefs.diagnostics)
     .Some(CodeActionResult {
-        title: move action.title, kind: move action.kind, diagnostics, edit
+        title: move action.title, kind: move action.kind, diagnostics, edit, unversioned
         command: move action.command
         is_preferred: if preferred { .Some(true) } else { .None }
         disabled: .None, tags: move action.tags, data_json
@@ -396,6 +417,9 @@ priv fn encode_actions<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<C
         .Empty => jsonrpc.encode_result_null_into(id, mut out),
         .Error { code, message, data } => reject_answer(id, code, message, data, mut out),
         .Value(actions) => {
+            // A provider may return thousands of choices that the client
+            // cannot display. Reserve only after the first usable action.
+            let capacity = if actions.len() > 256 { 256u64 } else { actions.len() }
             let results: Vec<CodeActionResult> = []
             let first: Option<ActionFailure> = .None
             let index: u64 = 0
@@ -407,7 +431,10 @@ priv fn encode_actions<S: std.Storable>(id: jsonrpc.Id, mut answer: Answer<Vec<C
                 }
                 index += 1
                 match try offer_action(mut service, handlers, ctx, context, move action, prefs, mut client) {
-                    .Ok(.Some(prepared)) => results.push(move prepared),
+                    .Ok(.Some(prepared)) => {
+                        if results.is_empty() { results = Vec.with_capacity<CodeActionResult>(capacity) }
+                        results.push(move prepared)
+                    },
                     .Ok(.None) => (),
                     .Err(problem) => {
                         if ctx.is_cancelled() {

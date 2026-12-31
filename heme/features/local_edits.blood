@@ -1,0 +1,84 @@
+namespace heme
+
+/// A single document's plain text edits in the LSP changes map. A wire
+/// response carries no version. TestClient binds these edits to the original
+/// document before exposing a PreparedEdit to the caller.
+pub struct UnversionedEdit {
+    pub uri: str
+    pub edits: Vec<TextEdit>
+}
+
+impl std.Json for UnversionedEdit {
+    fn to_json(change: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"changes\":{")
+        std.json.put_str(mut out, mut at, change.uri)
+        std.json.put(mut out, mut at, ":")
+        std.Json.to_json(change.edits, mut out, mut at)
+        std.json.put(mut out, mut at, "}}")
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0u64)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        std.json.skip_value_at(bytes, mut at, depth)?
+        let fields = std.json.Cursor.new(bytes[start..at])
+        let .Some(changes) = fields.next_field()? else { fail missing_field(start, "changes") }
+        if !changes.key_eq("changes") || fields.next_field()?.is_some() {
+            fail bad_edit_value(start, "changes", "one unversioned changes map")
+        }
+        let map = changes.value
+        let .Some(entry) = map.next_field()? else { fail missing_field(start, "changes") }
+        let uri = entry.key_str()?
+        if blank_uri(uri) || map.next_field()?.is_some() {
+            fail bad_edit_value(start, "changes", "one document")
+        }
+        let items = entry.value.decode<Vec<WireTextEdit>>()?
+        if items.is_empty() { fail bad_edit_value(start, "changes", "one or more edits") }
+        let edits = Vec.with_capacity<TextEdit>(items.len())
+        for item in move items {
+            if !item.annotation.is_empty() || !item.snippet.is_unchanged() || !item.range.valid() {
+                fail bad_edit_value(start, "changes", "plain text edits")
+            }
+            let .Set(text) = move item.new_text else { fail bad_edit_value(start, "newText", "string") }
+            edits.push(TextEdit { range: item.range, new_text: move text })
+        }
+        UnversionedEdit { uri, edits }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail missing_field(0, "changes")
+    }
+}
+
+// Only discard the version after validating the entire proposal. Never
+// convert a resource operation, an external edit or a second open target.
+priv fn local_change(move prepared: PreparedEdit, uri: str) -> Option<UnversionedEdit> from {} {
+    if !prepared.is_text_only() || prepared.changes.len() != 1 || prepared.changes[0].document.uri != uri {
+        return .None
+    }
+    let target = prepared.changes.try_remove(0)?
+    .Some(UnversionedEdit { uri: move target.document.uri, edits: move target.edits })
+}
+
+/// True for a client that accepts an immediate, plain text edit of this
+/// document in a code action. Use supports_action_edits for versioned edits.
+pub fn Context.supports_local_action_edits(ctx: Context) -> bool { ctx.supports_action_literals() }
+
+/// Offer a quick fix for this document. Prefer a versioned edit. When the
+/// editor accepts literals without documentChanges, allow the single-file
+/// changes map and suppress automatic application via isPreferred.
+pub fn Context.local_quick_fix(ctx: Context, move title: str, move edits: Vec<TextEdit>) -> CodeAction from {} {
+    CodeAction { title, edit: ctx.document.edits(move edits), allow_unversioned: true }
+}
+
+// Inspect the original steps before preparation can drop an informational
+// annotation or substitute the plain text alternative to a snippet.
+priv fn allows_local_change(ctx: Context, action: CodeAction) -> bool {
+    if !action.allow_unversioned || !ctx.supports_local_action_edits() || action.command.is_some() ||
+        action.edit.steps.len() != 1 { return false }
+    let .Text { change, note } = action.edit.steps[0] else { return false }
+    note.is_none() && change.edits is .Plain(_)
+}

@@ -56,17 +56,17 @@ Other helpers:
 | Client capabilities | `legacy_code_actions: false` (default) | `legacy_code_actions: true` |
 | --- | --- | --- |
 | `codeActionLiteralSupport` + `documentChanges: true` | Full `CodeAction` literals (`CodeActionOptions`) | Full `CodeAction` literals (`CodeActionOptions`) |
-| `codeActionLiteralSupport` without `documentChanges: true` | Command-only and supported disabled literals | Command-only and supported disabled literals |
+| `codeActionLiteralSupport` without `documentChanges: true` | Commands, supported disabled literals and opted-in local fixes | Commands, supported disabled literals and opted-in local fixes |
 | No `codeActionLiteralSupport` (legacy client) | Disabled (`-32601`) | `codeActionProvider: true`, returns `Command[]` for command-only actions |
 | Malformed `codeAction` or `codeActionLiteralSupport` | Disabled (`-32601`) | Disabled (`-32601`) |
 
-A command-only choice works with any editor that accepts action literals. This includes a deferred command, which Heme computes immediately unless the editor can [resolve it later](resolution.md#capabilities). A legacy `Command[]` list also gets a deferred command immediately. An editor without versioned edit support gets no action that depends on an edit, including a deferred edit or an `.EditOrCommand` action. Heme sends a disabled choice with an empty workspace edit `{}` if the editor supports explanations. Use `legacy_code_actions: true` to serve bare `Command[]` on older editors.
+A command-only choice works with any editor that accepts action literals. This includes a deferred command, which Heme computes immediately unless the editor can [resolve it later](resolution.md#capabilities). A legacy `Command[]` list also gets a deferred command immediately. An editor without versioned edit support can receive an [opted-in local fix](actions.md#offer-a-local-fix-without-version-support). Heme still withholds actions that combine an edit with a command, deferred edits and `.EditOrCommand` actions. Heme sends a disabled choice with an empty workspace edit `{}` if the editor supports explanations. Use `legacy_code_actions: true` to serve bare `Command[]` on older editors.
 
-Check `ctx.supports_action_edits()` before computing edits and `ctx.supports_action_literals()` before building explanations. Heme filters the complete action if it requires an unsupported edit. The `context.only` and `source`/`notebook` filters still apply.
+Check `ctx.supports_action_edits()` before computing versioned edits and `ctx.supports_action_literals()` before building explanations. Heme filters the complete action if it requires an unsupported edit. The `context.only` and `source`/`notebook` filters still apply.
 
 ## Testing with `TestClient`
 
 - `client.code_actions(uri, range)` / `code_actions_with(...)` return `Option<Vec<CodeActionResult>>`, preserving `action.command` and `action.has_edit()`.
-- `client.apply_action(action)` applies only the versioned edit; it refuses disabled, unresolved deferred, and command-only actions, and never executes `action.command` automatically.
+- `client.apply_action(action)` applies the captured edit. It refuses disabled, unresolved deferred and command-only actions and never executes `action.command` automatically.
 - `client.execute_action_command(action)` explicitly dispatches `action.command` through `workspace/executeCommand` (refusing disabled, unresolved deferred, or command-free actions).
 - For legacy clients initialized via `TestClient.with_options` (e.g. `capabilities_json: .Some("{}")`), check `client.capabilities().code_actions` with `.is_legacy()` and request `Command[]` via `client.legacy_code_actions(uri, range)` or `legacy_code_actions_with(...)`.

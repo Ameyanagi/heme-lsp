@@ -37,7 +37,7 @@ For a server based on [`cb17d6c`](https://github.com/Ameyanagi/heme-lsp/tree/cb1
 | `client.references(uri, point, true)` in a test | `client.references(uri, position: point, include_declaration: true)` |
 | `client.definition(uri, point)` in a test yields a list | Use `client.definition(uri, point)?.get()?.locations()` for a list of jump targets |
 | `Diagnostic { code: .Some("E01"), ... }` | Use `.Some(.Text("E01"))` for a string or `.Some(.Integer(7))` for a number. Use `d.has_code("E01")` or `d.has_numeric_code(7)` on a diagnostic or a `ReportedDiagnostic`. |
-| A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` before computing edits. Editors that accept action literals can now receive commands even without versioned edits. |
+| A `code_actions` handler assumes edit support | Check `ctx.supports_action_edits()` for versioned edits. Editors that accept literals can also receive commands and [opted-in local fixes](actions.md#offer-a-local-fix-without-version-support). |
 | `resolve_code_action` returns `Answer<WorkspaceEdit>` | Return `Answer<ActionResolution>` and wrap the edit in `.Edit`. See [below](#update-the-action-resolver) |
 | A `match` lists every `DeferredField` | Handle `.ActionCommand` or add a `_` case |
 | `capabilities().symbols` contains a boolean | Test `.is_some()` for availability and read the optional `label` from `DocumentSymbolProvider`. See [symbol options](symbols.md) |

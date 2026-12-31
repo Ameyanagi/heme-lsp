@@ -1,0 +1,142 @@
+namespace conformance
+
+// Compare raw replies to independently specified edits. This fixture never
+// uses the typed editor or the framework's workspace edit decoder.
+@derive(Copy, Eq, Show)
+priv enum FixShape { Plain, Other, Both, Annotated, Snippet, Command, Invalid, Stale }
+
+@derive(Copy)
+priv struct FixProbe {
+    shape: FixShape
+    allow: bool
+}
+
+priv fn fix_choice(mut s: FixProbe, ctx: heme.Context, span: heme.Range, _input: heme.CodeActionContext, mut _c: heme.Client)
+    -> heme.Answer<Vec<heme.CodeAction>> {
+    let .Some(peer) = ctx.workspace.documents.get("file:///peer") else { return .Empty }
+    let title = if ctx.supports_action_edits() { "versions" }
+        else if ctx.supports_local_action_edits() { "local" } else { "commands" }
+    let edit = heme.TextEdit { range: span, new_text: "X" }
+    let action = if s.allow { ctx.local_quick_fix(move title, move [edit.clone()]) }
+        else { heme.CodeAction.quick_fix(move title, ctx.document.edit(span, "X")) }
+    action.is_preferred = true
+    match s.shape {
+        .Plain => (),
+        .Other => action.edit = peer.edit(span, "X"),
+        .Both => action.edit.add(peer, move [move edit]),
+        .Annotated => {
+            action.edit = heme.WorkspaceEdit.new()
+            action.edit.add_annotated(ctx.document, move [move edit], heme.ChangeAnnotation { label: "Replace" })
+        },
+        .Snippet => action.edit = ctx.document.snippet_edit_or_plain(span, "new", "X"),
+        .Command => action.set_command(heme.Command { title: "Log", command: "probe.log" }),
+        .Invalid => {
+            let bad = span
+            bad.end.character = 99
+            action.edit = ctx.document.edit(bad, "X")
+        },
+        .Stale => {
+            let detached = heme.Document.new(S2C_DOC_URI.clone(), "text", 1, "word", .Utf16)
+            action.edit = detached.edit(span, "X")
+        },
+    }
+    .Value([move action])
+}
+
+priv const LOCAL_CHANGE: str = r#"{"changes":{"file:///s2c.txt":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"newText":"X"}]}}"#
+priv const BOTH_CHANGES: str = r#"{"documentChanges":[{"textDocument":{"uri":"file:///s2c.txt","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"newText":"X"}]},{"textDocument":{"uri":"file:///peer","version":1},"edits":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":4}},"newText":"X"}]}]}"#
+
+priv fn expected_fix(s: FixProbe, editor: MarkEditor, preferred: bool) -> str {
+    if editor is .Legacy { return "[]" }
+    if editor is .WithoutEdits {
+        if !s.allow || s.shape != .Plain { return "[]" }
+        return r#"[{"title":"local","kind":"quickfix","edit":EDIT}]"#.replace("EDIT", LOCAL_CHANGE)
+    }
+    let edit = match s.shape {
+        .Other => MARK_EDIT.replace(S2C_DOC_URI, "file:///peer"),
+        .Both => BOTH_CHANGES,
+        _ => MARK_EDIT,
+    }
+    let extra = if s.shape == .Command { r#","command":COMMAND"#.replace("COMMAND", MARK_LOG) }
+        else if preferred { r#","isPreferred":true"# } else { "" }
+    r#"[{"title":"versions","kind":"quickfix","edit":EDITEXTRA}]"#.replace("EDIT", edit).replace("EXTRA", extra)
+}
+
+priv fn local_action_case(mut matrix: heme_verify.Matrix, registered: bool, editor: MarkEditor, preferred: bool, probe: FixProbe)
+    needs { std.test.Asserts } fails { heme.ProtocolError, heme.RegistrationError, std.json.Bad, std.NotFound } {
+    let handlers = heme.Handlers<FixProbe> {}
+    if registered {
+        handlers.code_actions = .Some(fix_choice)
+        handlers.legacy_code_actions = true
+    }
+    let server = heme.Server.checked(move probe, move handlers)?
+    let flags = if mark_literal(editor) && preferred { r#","isPreferredSupport":true"# } else { "" }
+    let init = server.handle(s2c_init_payload(mark_caps(editor, false, flags)))?
+    assert init.len() == 1
+    let caps = s2c_expect_response(init[0], 1)?
+    let enabled = registered && editor != .Damaged
+    let key = "capabilities.codeActionProvider"
+    let options = if !enabled { !s2c_has(caps, key) }
+        else if editor == .Legacy { s2c_bool(caps, key) == .Some(true) }
+        else { s2c_at(caps, key).get()?.encode() == r#"{"codeActionKinds":["quickfix"]}"# }
+    assert matrix.always("announce exactly the negotiated provider", options)
+    assert server.handle(s2c_initialized_payload())?.is_empty()
+    for uri in [S2C_DOC_URI, "file:///peer"] { assert server.handle(s2c_open_payload(uri, 1, "word"))?.is_empty() }
+    let req = s2c_custom_req(42, "textDocument/codeAction", MARK_REQUEST)
+    assert matrix.always("notification stays silent", server.handle(req.replace(r#""id":42,"#, ""))?.is_empty())
+    let reply = server.handle(req.replace(r#""id":42"#, r#""id":"0007/水""#))?
+    assert reply.len() == 1
+    let body = s2c_parse(reply[0])?
+    assert matrix.always("one response echoes the exact id", body.len() == 3 &&
+        s2c_str(body, "id") == .Some("0007/水") && s2c_str(body, "jsonrpc") == .Some("2.0"))
+    let ok = if !enabled {
+        matrix.reachable("no provider or malformed offer")
+        s2c_i64(body, "error.code") == .Some(-32601)
+    } else if probe.shape == .Stale {
+        matrix.reachable("stale revision rejected")
+        s2c_i64(body, "error.code") == .Some(-32801)
+    } else if probe.shape == .Invalid {
+        matrix.reachable("invalid range rejected")
+        s2c_i64(body, "error.code") == .Some(-32603)
+    } else {
+        let result = s2c_at(body, "result").get()?.encode()
+        if editor == .Legacy { matrix.reachable("never convert edits to commands") }
+        else if editor == .WithoutEdits {
+            if !probe.allow { matrix.reachable("strict by default") }
+            else if probe.shape == .Plain { matrix.reachable("local map without automatic selection") }
+            else { matrix.reachable("no lossy fallback") }
+        } else { matrix.reachable("prefer versioned document changes") }
+        result == expected_fix(probe, editor, preferred)
+    }
+    if !matrix.always("exact edit, command, preferred flag or error", ok) {
+        std.test.fail_msg("Unexpected $editor ${probe.shape} action for allow=${probe.allow} preferred=$preferred, got ${body.encode()}")
+    }
+    matrix.case_checked()
+}
+
+priv fn local_actions_matrix() -> heme_verify.MatrixCoverage needs { std.test.Asserts }
+    fails { heme.ProtocolError, heme.RegistrationError, std.json.Bad, std.NotFound } {
+    let matrix = heme_verify.Matrix.new()
+    for goal in ["no provider or malformed offer", "stale revision rejected", "invalid range rejected",
+        "never convert edits to commands", "strict by default", "local map without automatic selection",
+        "no lossy fallback", "prefer versioned document changes"] {
+        matrix.expect(.Reachable, goal)
+    }
+    matrix.expect_each("announce exactly the negotiated provider")
+    matrix.expect_each("notification stays silent")
+    matrix.expect_each("one response echoes the exact id")
+    matrix.expect_each("exact edit, command, preferred flag or error")
+    for registered in [true, false] { for editor in [MarkEditor.Immediate, .WithoutEdits, .Legacy, .Damaged] {
+        for preferred in [false, true] { for allow in [false, true] {
+            for shape in [FixShape.Plain, .Other, .Both, .Annotated, .Snippet, .Command, .Invalid, .Stale] {
+                local_action_case(mut matrix, registered, editor, preferred, FixProbe { shape, allow })?
+            }
+        } }
+    } }
+    matrix.finish("Local action edits", 256)
+}
+
+@tag("model")
+test "only opted-in immediate fixes can reach editors through an unversioned changes map" {
+    let _ = local_actions_matrix()?
+}

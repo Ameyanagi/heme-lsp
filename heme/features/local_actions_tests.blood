@@ -1,0 +1,174 @@
+namespace heme
+
+priv fn literal_edits(versioned: bool) -> str {
+    ACTION_CAPS.replace(r#""documentChanges":true"#, r#""documentChanges":ENABLED"#)
+        .replace("ENABLED", "$versioned")
+        .replace(r#""codeActionLiteralSupport""#, r#""isPreferredSupport":true,"codeActionLiteralSupport""#)
+}
+
+@derive(Copy)
+priv struct LocalActionState {
+    calls: u64 = 0
+    versioned: bool = false
+    local: bool = false
+}
+
+priv fn local_choices(mut state: LocalActionState, ctx: Context, span: Range, _input: CodeActionContext, mut _c: Client)
+    -> Answer<Vec<CodeAction>> {
+    state.calls += 1
+    state.versioned = ctx.supports_action_edits()
+    state.local = ctx.supports_local_action_edits()
+    let action = ctx.local_quick_fix("Replace initial", move [TextEdit { range: span, new_text: "水" }])
+    action.is_preferred = true
+    let strict = CodeAction.quick_fix("Strict", ctx.document.edit(span, "S"))
+    .Value([move action, move strict])
+}
+
+priv fn local_server() -> Server<LocalActionState> fails { RegistrationError } {
+    Server.checked(move LocalActionState {}, code_actions: .Some(local_choices))?
+}
+
+test "a local quick fix uses the request document only on a literal client without versions" {
+    for versioned in [false, true] {
+        let server = local_server()?
+        let init = server.handle(INIT.replace("{}", literal_edits(versioned)))?
+        let caps = std.json.Cursor.new(init[0]).field("result")?.field("capabilities")?
+        assert caps.field("codeActionProvider")?.field("codeActionKinds")?.decode<Vec<str>>()? == ["quickfix"]
+        assert server.handle(READY)?.is_empty() && server.handle(OPEN)?.is_empty()
+        assert server.handle(ACTION_REQUEST.replace(r#""id":"act","#, ""))?.is_empty() && server.service.calls == 0
+        let replies = server.handle(ACTION_REQUEST)?
+        assert replies.len() == 1
+        let body = std.json.Cursor.new(replies[0])
+        assert body.field("id")?.as_str()? == "act" && body.get_field("error")?.is_none()
+        let rows = body.field("result")?
+        let action = rows.index(0)?
+        assert action.field("title")?.as_str()? == "Replace initial" && action.field("kind")?.as_str()? == "quickfix"
+        assert server.service.calls == 1 && server.service.local && server.service.versioned == versioned
+        assert action.get_field("isPreferred")?.is_some() == versioned
+        let edit = action.field("edit")?
+        assert edit.get_field("documentChanges")?.is_some() == versioned
+        assert edit.get_field("changes")?.is_some() != versioned
+        let selected = if versioned {
+            let target = edit.field("documentChanges")?.index(0)?
+            assert target.field("textDocument")?.field("uri")?.as_str()? == "file:///a"
+            assert target.field("textDocument")?.field("version")?.as_i64()? == 1
+            target.field("edits")?.decode<Vec<TextEdit>>()?
+        } else {
+            let changes = edit.field("changes")?.decode<Map<str, Vec<TextEdit>>>()?
+            assert changes.len() == 1
+            changes.remove("file:///a").get()?
+        }
+        assert selected.len() == 1 && selected[0].new_text == "水"
+        assert selected[0].range == (Range { start: pos(0, 0), end: pos(0, 1) })
+        let parsed = rows.decode<Vec<CodeActionResult>>()?
+        assert parsed.len() == (if versioned { 2u64 } else { 1u64 })
+        assert parsed[0].has_edit() && !parsed[0].is_deferred()
+        assert parsed[0].unversioned.is_some() != versioned
+        assert std.json.encode(parsed) == rows.raw()?.to_str()?
+    }
+}
+
+test "typed local fixes pin the original edit target through change, close and reopen" {
+    let uri = "untitled:文\"字"
+    let span = Range { start: pos(0, 0), end: pos(0, 2) }
+    for versioned in [false, true] {
+        let client = TestClient.with_options(local_server()?, capabilities_json: .Some(literal_edits(versioned)))?
+        client.open(uri, "text", "🔬x")?
+        let actions = client.code_actions(uri, span)?.get()?
+        assert actions[0].unversioned.is_none() && actions[0].has_edit() && actions[0].edit.is_text_only()
+        assert actions[0].edit.changes.len() == 1
+        assert actions[0].edit.changes[0].document.uri == uri && actions[0].edit.changes[0].document.version == 1
+        client.apply_action(actions[0])?
+        assert client.workspace().documents.get(uri).get()?.text() == "水x"
+        assert (try client.apply_action(actions[0])) is .Err(.Unexpected)
+        client.close(uri)?
+        assert (try client.apply_action(actions[0])) is .Err(.Unexpected)
+        client.open(uri, "text", "🔬y")?
+        assert (try client.apply_action(actions[0])) is .Err(.Unexpected)
+        assert client.workspace().documents.get(uri).get()?.text() == "🔬y"
+        let current = client.code_actions(uri, span)?.get()?
+        client.apply_action(current[0])?
+        assert client.workspace().documents.get(uri).get()?.text() == "水y"
+        client.shutdown()?
+    }
+}
+
+priv fn constrained_fixes(mut _state: LocalActionState, ctx: Context, span: Range, _input: CodeActionContext, mut _c: Client)
+    -> Answer<Vec<CodeAction>> {
+    let .Some(other) = ctx.workspace.documents.get("file:///b") else { return .Empty }
+    let main = ctx.document
+    let change = TextEdit { range: span, new_text: "fixed" }
+    let quiet = WorkspaceEdit.new()
+    quiet.add_annotated(main, move [change.clone()], ChangeAnnotation { label: "Details" })
+    let confirm = WorkspaceEdit.new()
+    confirm.add_annotated(main, move [change.clone()], ChangeAnnotation { label: "Confirm", needs_confirmation: true })
+    let snippet = WorkspaceEdit.new()
+    snippet.add_snippets(main, move [SnippetTextEdit.or_plain(span, "new", "fallback")])
+    let file = main.edit(span, "update")
+    file.create_file("file:///new")
+    let both = main.edit(span, "left")
+    both.add(other, move [change.clone()])
+    let command = ctx.local_quick_fix("Edit first", move [change.clone()])
+    command.set_command(Command { title: "Run", command: "demo.run" })
+    .Value([
+        CodeAction { title: "Other", allow_unversioned: true, edit: other.edit(span, "other") },
+        CodeAction { title: "Two", allow_unversioned: true, edit: move both },
+        CodeAction { title: "Annotated", allow_unversioned: true, edit: move quiet },
+        CodeAction { title: "Confirm", allow_unversioned: true, edit: move confirm },
+        CodeAction { title: "Snippet", allow_unversioned: true, edit: move snippet },
+        CodeAction { title: "Create", allow_unversioned: true, edit: move file },
+        move command,
+        ctx.local_quick_fix("Only this", move [move change])
+    ])
+}
+
+test "a local fallback never strips a command, annotation, snippet, file operation or second target" {
+    let server = Server.checked(move LocalActionState {}, code_actions: .Some(constrained_fixes))?
+    let c = TestClient.with_options(move server, capabilities_json: .Some(literal_edits(false)))?
+    c.open("file:///a", "demo", "abc")?
+    c.open("file:///b", "demo", "def")?
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    let actions = c.code_actions("file:///a", span)?.get()?
+    assert actions.len() == 1 && actions[0].title == "Only this"
+    c.apply_action(actions[0])?
+    assert c.workspace().documents.get("file:///a").get()?.text() == "fixedbc"
+    assert c.workspace().documents.get("file:///b").get()?.text() == "def"
+    c.shutdown()?
+}
+
+test "legacy command clients have no path to an unversioned action" {
+    let server = Server.checked(move LocalActionState {}, code_actions: .Some(local_choices), legacy_code_actions: true)?
+    let c = TestClient.with_options(move server, capabilities_json: .Some("{}"))?
+    c.open("a", "demo", "x")?
+    let span = Range { start: pos(0, 0), end: pos(0, 1) }
+    assert c.legacy_code_actions("a", span)?.get()?.is_empty()
+    assert !c.state().local && !c.state().versioned && c.state().calls == 1
+    c.shutdown()?
+}
+
+test "only a single unambiguous plain target can decode as a local edit" {
+    let range = r#"{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}"#
+    let item = r#"{"range":SPAN,"newText":"x"}"#.replace("SPAN", range)
+    let valid = r#"{"changes":{"file:///a":[ITEM]}}"#.replace("ITEM", item)
+    let change = std.json.decode<UnversionedEdit>(valid)?
+    assert change.uri == "file:///a" && change.edits.len() == 1 && std.json.encode(change) == valid
+    assert (try std.json.decode<PreparedEdit>(valid)).is_err()
+    let action = r#"{"title":"Fix","kind":"quickfix","edit":EDIT}"#
+    for invalid in [
+        r#"{"changes":{}}"#, r#"{"changes":{"a":[]}}"#, r#"{"changes":{"\u3000":[ITEM]}}"#,
+        r#"{"changes":{"a":[ITEM],"b":[ITEM]}}"#, r#"{"changes":{"a":[ITEM],"\u0061":[ITEM]}}"#,
+        r#"{"changes":{"a":[ITEM]},"changes":{"b":[ITEM]}}"#,
+        r#"{"changes":{"a":[ITEM]},"documentChanges":[]}"#, r#"{"documentChanges":[],"changes":{"a":[ITEM]}}"#,
+        r#"{"changes":{"a":[ITEM]},"changeAnnotations":{}}"#,
+        r#"{"changes":{"a":[{"range":SPAN,"newText":"t","annotationId":"note"}]}}"#,
+        r#"{"changes":{"a":[{"range":SPAN,"newText":"t","snippet":{"kind":"snippet","value":"u"}}]}}"#
+    ] {
+        let bad = invalid.replace("ITEM", item).replace("SPAN", range)
+        assert (try std.json.decode<UnversionedEdit>(bad)).is_err()
+        assert (try std.json.decode<CodeActionResult>(action.replace("EDIT", bad))).is_err()
+    }
+    for extra in [r#""isPreferred":true"#,r#""command":{"command":"run","title":"Run"}"#,
+        r#""disabled":{"reason":"not available"}"#,r#""data":"deferred""#] {
+        assert (try std.json.decode<CodeActionResult>(action.replace("EDIT", "$valid,$extra"))).is_err()
+    }
+}

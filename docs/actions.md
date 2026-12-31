@@ -31,6 +31,45 @@ You can check `d.tags.contains(.Unnecessary)`, read the rule link in `d.code_des
 
 After checking a hint, use `action.diagnostics.push(d.to_diagnostic(.Hint))` to associate it with the fix. The argument supplies a severity only if the editor omitted one. It defaults to `.Error`. Heme adapts the returned finding to the editor's display capabilities. For the reverse direction, use `finding.reported()` when [testing a Quick Fix](../tests/consumer/actions_tests.blood).
 
+## Offer a local fix without version support
+
+Use `ctx.local_quick_fix` for a plain text change in the document that the
+editor asked about. It uses the editor's version when available. On an
+editor that accepts action literals but lacks `documentChanges`, it opts
+into the unversioned [`changes` map](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit).
+
+```blood
+namespace downstream
+
+priv fn replace_todo(mut _state: (), ctx: heme.Context, selection: heme.Range,
+    request: heme.CodeActionContext, mut _client: heme.Client) -> heme.Answer<Vec<heme.CodeAction>> {
+    if !ctx.supports_local_action_edits() || !request.allows("quickfix") { return .Value([]) }
+    if ctx.document.slice(selection) != .Some("TODO") { return .Value([]) }
+    let change = heme.TextEdit { range: selection, new_text: "DONE" }
+    .Value([ctx.local_quick_fix("Mark task done", move [move change])])
+}
+```
+
+Only use this fallback when the editor can discard stale menu entries.
+The map carries no version. Heme validates the original document revision
+before sending the answer and omits `isPreferred` on this path. The editor
+must still check that its buffer is unchanged when the user selects a fix.
+
+- `ctx.supports_local_action_edits()` covers both formats.
+  `ctx.supports_action_edits()` requires versioned edits.
+- `CodeAction.quick_fix` and `CodeAction.edit_for` keep their version
+  requirement by default. Set `action.allow_unversioned = true` for the same
+  opt-in when constructing an action by hand.
+- The fallback accepts one immediate group of ordinary text edits. Heme
+  withholds the entire action if it also touches another document, includes
+  a command, changes files, uses annotations or includes snippets.
+  Deferred edits and `Client.apply_edit` still require version support.
+- [TestClient](../tests/consumer/local_actions_tests.blood) binds the map
+  to the original open document, so you can use `action.edit` and
+  `editor.apply_action(action)` with either format. When decoding a wire
+  response directly, look for `CodeActionResult.unversioned` before
+  inspecting `edit`. The raw map is separate because it has no revision.
+
 ## Mark generated actions
 
 Tag an action if a language model wrote its edit or command.
@@ -73,7 +112,7 @@ To test tags and help, use the `Modern` [test profile](test-profiles.md). The de
 
 Use the [executable service test](../example/main_tests.blood) as a template. Open text that includes an emoji and two identical markers. Request actions at the second one with a diagnostic hint for the first one. Check the replacement, call `editor.apply_action(actions[0])?` and inspect both the document and the remaining warning. Also test a changed or reopened document between selecting and applying the fix.
 
-Heme currently supports [code action literals](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) with versioned [workspace edits](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspaceEdit). Offering an edit requires both `textDocument.codeAction.codeActionLiteralSupport` and `workspace.workspaceEdit.documentChanges`. An editor that accepts literals can still receive [commands](command-actions.md) and explanations when it lacks versioned edits. Use `heme.CodeAction.disabled("Fix spelling", "Read-only draft")` when the operation is unavailable. For other kinds, use `heme.CodeAction.disabled_for("refactor.extract", "Extract paragraph", "Select a paragraph")`. Supporting editors get an explanation and an empty edit. Other editors get no disabled choice. To compute an edit or command only when the user selects the action, see [deferred resolution](resolution.md). An edit can also propose [file creation, deletion or renaming](resource-edits.md), [interactive snippets](snippet-edits.md) or [confirmation](change-annotations.md). Heme requires editor support for every operation in the proposal.
+By default, offering an edit requires both [code action literal support](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#textDocument_codeAction) and `workspace.workspaceEdit.documentChanges`. A [local fix](#offer-a-local-fix-without-version-support) can opt into the single-document fallback. An editor that accepts literals can still receive [commands](command-actions.md) and explanations when it lacks versioned edits. Use `heme.CodeAction.disabled("Fix spelling", "Read-only draft")` when the operation is unavailable. For other kinds, use `heme.CodeAction.disabled_for("refactor.extract", "Extract paragraph", "Select a paragraph")`. Supporting editors get an explanation and an empty edit. Other editors get no disabled choice. To compute an edit or command only when the user selects the action, see [deferred resolution](resolution.md). An edit can also propose [file creation, deletion or renaming](resource-edits.md), [interactive snippets](snippet-edits.md) or [confirmation](change-annotations.md). Heme requires editor support for every operation in the proposal.
 
 Heme omits choices that depend on unavailable file operations, [snippets](snippet-edits.md) or [confirmations](change-annotations.md) without logging a warning or changing the preferred status of other choices. If the editor already selected a deferred action, an unavailable edit at resolution time fails with `-32803`.
 

@@ -110,6 +110,8 @@ The [parallel navigation matrix](../verification/checked_reads_tests.blood) exer
 
 The [parallel fixture](../tests/cancellation/parallel.blood) exercises actual workers.
 
+The [local action matrix](../verification/local_actions_tests.blood) checks 256 combinations of registration, editor capabilities, preferred support, explicit fallback permission and edit shape. Its expected bytes cover both workspace edit formats, command preservation, validation failures and notification silence. The `bench_action_menu_` pair measures requests returning one or 128 versioned fixes, including document lookups, preparation and serialization.
+
 The [action tag and help matrix](../verification/action_presentation_tests.blood)
 combines 11 forms of `tagSupport` with 6 forms of `documentationSupport`
 for five kinds of editor, with startup and dynamic registration. On all
