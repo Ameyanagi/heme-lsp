@@ -251,3 +251,31 @@ test "a cached token follows its unchanged line across a multiline edit" {
     assert after.text()[a..b] == token.text
 }
 ```
+
+## Convert token coordinates
+
+A tokenizer often reports UTF-8 byte offsets from the start of a line.
+Use `doc.line_range(line, start, end)` for one token. For a stream, keep a
+cursor from `doc.positions()`. Its `line_range` method accepts the same
+arguments and reuses nearby columns even when a provider visits an earlier
+token. Switch to `range` for absolute byte offsets in the same snapshot.
+Create a fresh cursor after an edit.
+
+```blood
+namespace greeting
+
+test "a tokenizer reports line-local bytes and the editor receives UTF-16 columns" {
+    let doc = heme.Document.new("untitled:expr", "text", 1, "defs\r\n🔬 水 = a", .Utf16)
+    let cursor = doc.positions()
+    let right = cursor.line_range(1, 11, 12).get()?
+    let left = cursor.line_range(1, 5, 8).get()?
+    assert right.start.character == 7 && left.start.character == 3
+    assert doc.slice(left).get()? == "水"
+    let icon = cursor.range(6, 10).get()?
+    assert icon.start.line == 1 && icon.end.character == 2
+    assert cursor.line_range(1, 1, 4).is_none()
+}
+```
+
+Line-relative ranges exclude the line terminator. A reversed span, a missing
+line or an endpoint inside a UTF-8 scalar returns `None`.
