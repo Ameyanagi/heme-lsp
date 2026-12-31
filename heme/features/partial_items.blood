@@ -18,6 +18,7 @@ priv enum PartialRule {
     Colors
     Presentations { requested: Range }
     Monikers
+    Selections { sent: u64 }
 }
 
 // A complete result holds locations or links, never a mixture.
@@ -53,6 +54,8 @@ priv trait PartialItem {
     /// Check every item, then adapt the list to the editor. This must agree
     /// with the complete reply of the same method.
     fn fit(mut items: Vec<Self>, ctx: Context, mut state: PartialItems) -> bool
+    /// A progress notification nests the items one level deeper than a reply.
+    fn fits_frame(_items: [Self]) -> bool { true }
     /// Only a capability downgrade needs to replace the item's JSON writer.
     fn put_alternative(_item: Self, _rule: PartialRule, mut _out: [u8], mut _at: u64) -> bool { false }
 }
@@ -178,6 +181,27 @@ impl PartialItem for Moniker {
     }
 }
 
+impl PartialItem for SelectionRange {
+    fn belongs(rule: PartialRule) -> bool { rule is .Selections(_) }
+
+    fn fit(mut items: Vec<SelectionRange>, ctx: Context, mut state: PartialItems) -> bool {
+        let .Selections(sent) = state.rule else { return false }
+        let .Some(.Selection(points)) = ctx.input else { return false }
+        if sent > points.len() || items.len() > points.len() - sent { return false }
+        let end = sent + items.len()
+        if !structure_selections(ctx.document, points[sent..end], items) { return false }
+        state.rule = .Selections(end)
+        true
+    }
+
+    fn fits_frame(items: [SelectionRange]) -> bool {
+        for item in items {
+            if item.parents.len() >= MAX_SELECTION_PARENTS { return false }
+        }
+        true
+    }
+}
+
 priv fn put_items<T: PartialItem + std.Json + std.Storable>(items: [T], rule: PartialRule, mut out: [u8], mut at: u64) {
     std.json.put(mut out, mut at, "[")
     for i in 0..items.len() {
@@ -263,7 +287,7 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
     // A folding limit or line-only display may reduce the final answer to
     // a single batch. No earlier page obliges us to stream it.
     if !more && first && items.len() <= state.batch { return false }
-    if limit == 0 { return false }
+    if limit == 0 || !PartialItem.fits_frame<T>(items) { return false }
     let .Some(plan) = item_batches(items, state.rule, limit, frame, room) else { return false }
     let token = offered.clone()
     client.partial_items = state
@@ -277,7 +301,7 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
 }
 
 /// Send the items a provider has found so far, while it goes on searching.
-/// Works with locations and links, references, highlights, folding ranges,
+/// Works with locations and links, references, highlights, selections, folds,
 /// monikers, document links, code lenses, colors and color presentations,
 /// inlay hints, inline values and inline completion items.
 ///
@@ -289,6 +313,7 @@ pub fn Client.stream<T: PartialItem + std.Json + std.Storable>(mut client: Clien
     if items.is_empty() || !PartialItem.belongs<T>(client.partial_items.rule) || ctx.is_cancelled() { return }
     if ctx.document.revision != client.partial_items.source { return }
     if client.partial_items.rule is .Folds && !(ctx.input is .Some(.Folding)) { return }
+    if client.partial_items.rule is .Selections && !(ctx.input is .Some(.Selection)) { return }
     if !queue_items(mut client, ctx, mut items, true) { return }
     items.clear()
     ctx.flush(mut client)
@@ -309,7 +334,7 @@ priv fn close_items(id: jsonrpc.Id, mut out: std.bytes.Bytes, client: Client, se
         if !state.begun { return false }
         // The editor has already seen a prefix. A successful empty reply
         // would make a truncated search look complete.
-        reject(id, REQUEST_FAILED, "Partial results exceed the client queue limit", mut out)
+        reject(id, REQUEST_FAILED, "Partial results exceed the client message limits", mut out)
         return true
     }
     if state.invalid {
@@ -344,6 +369,13 @@ priv fn finish_items<T: PartialItem + std.Json + std.Storable>(id: jsonrpc.Id, m
     if list_stopped(id, ctx, mut out, client) { return true }
     let count = if answer is .Value(items) { items.len() } else { 0u64 }
     if !answers_in_parts(client, count) { return false }
+    // A successful selection search promises exactly one result per input
+    // position. Check the remaining count before admitting the final batch.
+    if client.partial_items.rule is .Selections(sent) && ctx.input is .Some(.Selection(points)) &&
+        !(answer is .Error) && sent + count != points.len() {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Invalid structure provider result", mut out)
+        return true
+    }
     let sent = true
     match std.mem.replace(mut answer, .Empty) {
         .Value(items) => {

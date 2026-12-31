@@ -66,7 +66,7 @@ blood test --frozen verification/partial_stream_tests.blood
 
 ### Every method and editor
 
-The [matrices](../verification/partial_lists_tests.blood) compare every message of 2,072 requests with the exact JSON that the editor should get. Each row crosses its editors with seven searches, two batch sizes and a request with and without a token. The searches include an empty page, a page that is the whole list and an item on a line that does not exist.
+The [matrices](../verification/partial_lists_tests.blood) compare every message of 2,100 requests with the exact JSON that the editor should get. Each row crosses its editors with seven searches, two batch sizes and a request with and without a token. The searches include an empty page, a page that is the whole list and an item on a line that does not exist.
 
 | Matrix | Requests | Editors and servers |
 | --- | ---: | --- |
@@ -74,11 +74,11 @@ The [matrices](../verification/partial_lists_tests.blood) compare every message 
 | Types and implementations | 448 | The same |
 | References, highlights, links and lenses | 336 | Four forms of `tooltipSupport`, with and without a resolver |
 | Folds | 672 | Whole lines, `rangeLimit`, labels and listed kinds |
-| Hints, inline values and completions, colors and monikers | 168 | Six methods, including array-only empty results and the inline completion wrapper |
+| Hints, inline values and completions, colors, monikers and selections | 196 | Seven methods, including one selection per caret, array-only empty results and the inline completion wrapper |
 
 ### Random searches
 
-A seeded property draws pages, batch sizes, editors and mistakes for all 15 methods. The parts, appended in order, must equal the reply without a token. Blood's `verify.check_compare` then repeats this with 512 fixed draws and with six broken references. It must find a difference for each one.
+A seeded property draws pages, batch sizes, editors and mistakes for all 16 methods. The parts, appended in order, must equal the reply without a token. Blood's `verify.check_compare` then repeats this with 512 fixed draws and with six broken references. It must find a difference for each one.
 
 | Broken rule | What the reference expects |
 | --- | --- |

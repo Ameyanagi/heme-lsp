@@ -159,7 +159,7 @@ The [editor timeout model](../heme/execution/reply_limits_tests.blood) checks th
 
 The [progress matrix](../verification/work_done_tests.blood) requires all 30 eligible providers to be advertised when requested, verifies both ways of attaching options and checks that editors restricted to a boolean keep their boolean. These 33 obligations and the diagnostic format matrix run with the model suite but remain separate from the graph totals.
 
-Five matrices and a transition model check [lists that arrive in parts](progress-verification.md#lists-in-parts). They compare 2,072 requests with JSON written from the specification and replay consecutive searches on one connection. The appended parts must equal the ordinary reply.
+Five matrices and a transition model check [lists that arrive in parts](progress-verification.md#lists-in-parts). They compare 2,100 requests with JSON written from the specification and replay consecutive searches on one connection. The appended parts must equal the ordinary reply.
 
 The [read preferences matrix](../verification/read_support_tests.blood) crosses all 16 combinations of location link support with four hover, outline and completion profiles. It compares the initialization callback with a read provider and the actual encoded hover, including escaped duplicate keys and malformed options.
 
