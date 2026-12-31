@@ -1,0 +1,123 @@
+namespace heme
+
+// Validate an already assembled handler table. Constructing the configuration
+// and negotiating a connection are separate operations.
+priv fn registration_table(count: u64) -> Handlers<RegState> from {} {
+    let table = reg_with_schemes(offered_names(count, false))
+    table.language_ids = offered_names(count, true)
+    table.project.execute_command = .Some(reg_exec_cmd)
+    table.project.commands = offered_names(count, true)
+    table.code_actions = .Some(reg_actions)
+    table.code_action_kinds = offered_names(count, true)
+    table.completion = .Some(reg_completion)
+    table.completion_triggers = [".", "（", "🔬"]
+    table.semantic.semantic_tokens_full = .Some(reg_tokens_full)
+    table.semantic.legend.token_types = offered_names(count, true)
+    move table
+}
+
+priv fn measure_preflight(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let table = registration_table(count)
+    let checked = 0u64
+    while b.step() {
+        if (try table.validate()).is_err() { return 0 }
+        checked += table.project.commands.len()
+    }
+    checked
+}
+
+pub fn bench_preflight_one(mut b: std.perf.Bencher) -> u64 { measure_preflight(mut b, 1) }
+pub fn bench_preflight_small(mut b: std.perf.Bencher) -> u64 { measure_preflight(mut b, 16) }
+pub fn bench_preflight_many(mut b: std.perf.Bencher) -> u64 { measure_preflight(mut b, 256) }
+
+priv fn measure_vocabulary(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let legend = SemanticTokensLegend { token_types: offered_names(count, true) }
+    let options = "{\"textDocument\":{\"semanticTokens\":${std.json.encode(legend)}}}"
+    let settings = Settings { capabilities: .Set(editor_capabilities(move options)) }
+    let checked = 0u64
+    while b.step() {
+        let .Ok(vocab) = try semantic_vocabulary(settings, legend, false) else { return 0 }
+        if !vocab.types[count - 1] { return 0 }
+        checked += vocab.types.len()
+    }
+    checked
+}
+
+pub fn bench_preflight_legend_one(mut b: std.perf.Bencher) -> u64 { measure_vocabulary(mut b, 1) }
+pub fn bench_preflight_legend_small(mut b: std.perf.Bencher) -> u64 { measure_vocabulary(mut b, 4) }
+pub fn bench_preflight_legend_standard(mut b: std.perf.Bencher) -> u64 { measure_vocabulary(mut b, 24) }
+pub fn bench_preflight_legend_many(mut b: std.perf.Bencher) -> u64 { measure_vocabulary(mut b, 256) }
+
+test "registration validation reports the first offending name after a long shared prefix" {
+    let table = registration_table(96)
+    table.validate()?
+    table.project.commands.push(table.project.commands[11].clone())
+    table.project.commands.push("bad ")
+    assert_reg_err(table, "project.commands[96]", "duplicate command identifier 'project.編集.refactor.11'")
+    table.project.commands[96] = "bad "
+    assert_reg_err(table, "project.commands[96]", "without leading or trailing whitespace")
+    let exact = registration_table(32)
+    exact.language_ids.push("水")
+    exact.language_ids.push("水火")
+    exact.language_ids.push("語")
+    exact.language_ids.push("語\u{301}")
+    exact.validate()?
+    exact.language_ids.push("水")
+    assert_reg_err(exact, "language_ids[36]", "duplicate language ID '水'")
+}
+
+test "registration validation keeps each name list independent and preserves the earliest field path" {
+    let table = registration_table(8)
+    table.semantic.legend.token_types.push(table.semantic.legend.token_types[1].clone())
+    assert_reg_err(table, "semantic.legend.token_types[8]", "duplicate token type")
+    table.semantic.legend.token_types[7] = "\u{3000}"
+    assert_reg_err(table, "semantic.legend.token_types[7]", "non-blank")
+    table.completion_triggers.push("（")
+    assert_reg_err(table, "completion_triggers[3]", "duplicate character '（'")
+    table.code_action_kinds.push(table.code_action_kinds[0].clone())
+    assert_reg_err(table, "code_action_kinds[8]", "duplicate code action kind")
+    table.code_action_kinds[6] = "refactor..extract"
+    assert_reg_err(table, "code_action_kinds[6]", "invalid code action kind")
+    let schemes = offered_names(48, false)
+    schemes.push("preview-17")
+    schemes.push("::")
+    assert_reg_err(reg_with_schemes(move schemes), "project.text_document_content.schemes[48]", "duplicate URI scheme 'preview-17'")
+}
+
+@tag("native")
+test "registration validation allocates per list and never per name on a valid table" {
+    let short = registration_table(8)
+    let many = registration_table(256)
+    let before = std.perf.heap_allocs()
+    short.validate()?
+    let first = std.perf.heap_allocs()
+    many.validate()?
+    let second = std.perf.heap_allocs()
+    // Each nontrivial list builds one set of views, sized before insertion.
+    assert second - first <= first - before && second - first <= 36
+}
+
+test "registration vocabulary matches escaped names at original indices on both lookup paths" {
+    let options = r#"{"textDocument":{"semanticTokens":{
+        "tokenTypes":["\u6c34","variable","variable","unknown","\ud83d\udd2c"],
+        "tokenModifiers":["readonly","unknown","readonly"]}}}"#
+    let bad = options.replace(r#""unknown""#, "false")
+    let broken = Settings { capabilities: .Set(editor_capabilities(move bad)) }
+    let settings = Settings { capabilities: .Set(editor_capabilities(move options)) }
+    for count in [0u64, 1, 2, 36] {
+        let legend = SemanticTokensLegend {
+            token_types: ["variable", "水", "function", "🔬"]
+            token_modifiers: ["declaration", "readonly"]
+        }
+        for i in 0..count { legend.token_types.push("tool.$i") }
+        let allowed = semantic_vocabulary(settings, legend, false)?
+        assert allowed.types.len() == count + 4
+        assert allowed.types[0] && allowed.types[1] && !allowed.types[2] && allowed.types[3]
+        assert allowed.modifiers == 2
+        for i in 4..allowed.types.len() { assert !allowed.types[i] }
+        let permissive = semantic_vocabulary(settings, legend, true)?
+        assert !permissive.types[2] && permissive.modifiers == 2
+        for i in 4..permissive.types.len() { assert permissive.types[i] }
+        assert (try semantic_vocabulary(broken, legend, true)).is_err()
+    }
+}
