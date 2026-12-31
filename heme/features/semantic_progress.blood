@@ -104,19 +104,53 @@ priv fn semantic_encode_delta_reply(id: jsonrpc.Id, delta: SemanticTokensDelta, 
     }
 }
 
+priv struct SemanticPages {
+    token: ProgressToken
+    limit: u64
+    frame: u64
+}
+
+// Every extra page repeats the progress envelope and the array wrapper,
+// replacing a comma. Only measure all numbers if a conservative bound on
+// the decimal digits and punctuation would exhaust the available bytes.
+priv fn semantic_pages<T: std.Json>(client: Client, total: u64, limit: u64, value: T,
+    wrapper: u64, bound: u64) -> Option<SemanticPages> from {} {
+    let .Some(token) = client.partial_token else { return .None }
+    let frame = partial_frame_size(token) + wrapper
+    let room = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
+    if frame > room { return .None }
+    let extra = ((total - 1) / limit) * (frame - 1)
+    let size = limit
+    if frame + bound + extra > room {
+        let joined = frame + json_size(value) - wrapper
+        if joined > room { return .None }
+        if joined + extra > room { size = total }
+    }
+    .Some(SemanticPages { token: token.clone(), limit: size, frame })
+}
+
+// Each edit has at most two u64 indices and an optional array of numbers.
+// Allow 20 digits and a comma per number, including in a replacement.
+priv fn semantic_edits_bound(edits: [SemanticTokensEdit]) -> u64 {
+    let maximum = 80 * edits.len()
+    for edit in edits { maximum += 21 * edit.data.len() }
+    maximum
+}
+
 // Use the token reserved by dispatch after checking for collisions. Partial
 // token and edit results cannot carry resultId.
 priv fn semantic_send_tokens(id: jsonrpc.Id, tokens: SemanticTokens, preferred: u64,
     mut out: std.bytes.Bytes, mut client: Client) {
     let total = tokens.data.len() / 5
     let limit = partial_limit(client, preferred, total)
-    if limit > 0 && client.partial_result_token() is .Some(token) && tokens.result_id.is_none() && !tokens.data.is_empty() {
+    if limit > 0 && tokens.result_id.is_none() &&
+        semantic_pages(client, total, limit, tokens, r#"{"data":[]}"#.len(), 21 * tokens.data.len()) is .Some(pages) {
         let at: u64 = 0
         while at < total {
             // Relative positions continue across progress notifications.
-            let end = at + std.num.min(limit, total - at)
+            let end = at + std.num.min(pages.limit, total - at)
             let data = tokens.data.items.slice(5 * at, 5 * end)
-            emit_partial_with(mut client, token, semantic_data_size(data.len())) { mut dst =>
+            emit_partial_with(mut client, pages.token, pages.frame + semantic_data_size(data.len())) { mut dst =>
                 semantic_write_tokens(data, .None, mut dst)
             }
             at = end
@@ -129,12 +163,13 @@ priv fn semantic_send_delta(id: jsonrpc.Id, move delta: SemanticTokensDelta, pre
     mut out: std.bytes.Bytes, mut client: Client) {
     let total = delta.edits.len()
     let limit = partial_limit(client, preferred, total)
-    if limit > 0 && client.partial_result_token() is .Some(token) && delta.result_id.is_none() && total > 0 {
+    if limit > 0 && delta.result_id.is_none() &&
+        semantic_pages(client, total, limit, delta, r#"{"edits":[]}"#.len(), semantic_edits_bound(delta.edits)) is .Some(pages) {
         let at = 0u64
         while at < total {
-            let end = at + std.num.min(limit, total - at)
+            let end = at + std.num.min(pages.limit, total - at)
             let edits = delta.edits.items.slice(at, end)
-            emit_partial_with(mut client, token, semantic_edits_size(edits)) { mut dst =>
+            emit_partial_with(mut client, pages.token, pages.frame + semantic_edits_size(edits)) { mut dst =>
                 semantic_write_edits(edits, .None, mut dst)
             }
             at = end

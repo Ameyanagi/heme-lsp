@@ -221,46 +221,6 @@ priv fn items_size<T: PartialItem + std.Json + std.Storable>(items: [T], rule: P
     size
 }
 
-// The normal one-page case needs no allocation for the plan.
-priv struct ItemBatches {
-    limit: u64
-    first: u64
-    rest: Vec<u64> = []
-}
-
-// Reserve every byte, including each escaped token, before sending a page.
-// If just the repeated frames would exceed the budget, send a single array.
-priv fn item_batches<T: PartialItem + std.Json + std.Storable>(items: [T], rule: PartialRule, limit: u64,
-    frame: u64, room: u64) -> Option<ItemBatches> from {} {
-    let count = 1 + (items.len() - 1) / limit
-    let plan = ItemBatches { limit, first: 0, rest: Vec.with_capacity<u64>(count - 1) }
-    let combined = 1u64
-    for i in 0..count {
-        let at = i * limit
-        let end = at + std.num.min(limit, items.len() - at)
-        let size = items_size(items[at..end], rule)
-        // Joining two arrays replaces "][" with ",".
-        combined += size - 1
-        if combined + frame > room { return .None }
-        if i == 0 { plan.first = size } else { plan.rest.push(size) }
-    }
-    if combined + frame + (count - 1) * (frame + 1) > room {
-        return .Some(ItemBatches { limit: items.len(), first: combined })
-    }
-    .Some(move plan)
-}
-
-priv fn emit_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, token: ProgressToken,
-    size: u64, rule: PartialRule, items: [T]) {
-    emit_partial_with(mut client, token, size) { mut dst =>
-        let start = dst.len()
-        dst.resize(start + size, 0u8)
-        let body = dst.slice_mut(start, start + size)
-        let at: u64 = 0
-        put_items(items, rule, mut body, mut at)
-    }
-}
-
 // Leave the caller's vector intact on admission failure. An explicit page
 // reserves one message for any remaining matches returned by the provider.
 priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client, ctx: Context, mut items: Vec<T>,
@@ -272,13 +232,11 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
     let limit = partial_limit(client, preferred, items.len(), reserved)
     if more && (limit == 0 || client.queued_bytes >= MAX_MESSAGE_BYTES) { return false }
     if state.invalid { return true }
-    let .Some(offered) = client.partial_token else { return false }
-    let frame = partial_frame_size(offered)
-    let room = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
     // Only these two rules can change the vector in fit. They only remove
     // fields or items, so the original size bounds a single adapted batch.
-    if more && (state.rule is .Folds | .DocumentLinks) && items_size(items, state.rule) + frame > room {
-        return false
+    if more && (state.rule is .Folds | .DocumentLinks) && client.partial_token is .Some(offered) {
+        let room = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
+        if items_size(items, state.rule) + partial_frame_size(offered) > room { return false }
     }
     let first = !state.begun
     state.begun = true
@@ -288,16 +246,11 @@ priv fn queue_items<T: PartialItem + std.Json + std.Storable>(mut client: Client
     // a single batch. No earlier page obliges us to stream it.
     if !more && first && items.len() <= state.batch { return false }
     if limit == 0 || !PartialItem.fits_frame<T>(items) { return false }
-    let .Some(plan) = item_batches(items, state.rule, limit, frame, room) else { return false }
-    let token = offered.clone()
-    client.partial_items = state
-    for i in 0..(1 + plan.rest.len()) {
-        let at = i * plan.limit
-        let end = at + std.num.min(plan.limit, items.len() - at)
-        let size = if i == 0 { plan.first } else { plan.rest[i - 1] }
-        emit_items(mut client, token, size, state.rule, items[at..end])
+    let sent = queue_array_pages(mut client, items.len(), limit) { start, end, mut dst, mut at =>
+        put_items(items[start..end], state.rule, mut dst, mut at)
     }
-    true
+    if sent { client.partial_items = state }
+    sent
 }
 
 /// Send the items a provider has found so far, while it goes on searching.

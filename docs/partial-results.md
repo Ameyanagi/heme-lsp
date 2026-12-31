@@ -127,7 +127,9 @@ These lists have a batch size of their own: [symbols](symbols.md#partial-results
 - **Errors.** `.Error` after valid parts keeps its code, message and data. [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#partialResults) tells the editor to discard the parts of a failed request. After a cancellation it may show them as incomplete.
 - **Cancellation.** `stream` sends nothing once the request is cancelled. Parts that are still queued are dropped.
 
-The outgoing queue allows 256 messages and 16 MiB per batch of checked sends. Heme counts the encoded bytes of each page, including the escaped token. It combines small batches to fit and reserves one message for any remaining matches. An early flush in the concurrent runner frees the queue for the next page.
+The outgoing queue allows 256 messages and 16 MiB per batch of checked sends. Heme counts the encoded bytes of each page, including the escaped token. It combines small batches to fit and reserves one message for any remaining matches from `client.stream`. An early flush in the concurrent runner frees the queue for the next page.
+
+The automatic batches for symbols, semantic tokens and workspace diagnostics follow the same queue limits. Heme checks the full set of pages first. If even a combined page cannot fit, the answer stays in the ordinary reply.
 
 When there is no room for the first page, the provider can still return a single ordinary answer. After the first page, all remaining matches must also travel in progress messages. If those matches cannot fit, Heme ends the request with `RequestFailed` (`-32803`) so the editor discards the incomplete list. For large searches, call `stream` regularly and keep other messages short.
 

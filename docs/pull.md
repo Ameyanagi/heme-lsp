@@ -115,8 +115,15 @@ for `workspace/diagnostic` when the client sends a partial result token. The
 default is zero. Heme batches workspace entries in provider order, echoes the
 original string or integer token on each `$/progress` notification, and sends
 an empty non-null `{"items":[]}` report as the final response. Repeated
-workspace URIs are accepted only in a stream, with the last entry taking
-precedence.
+workspace URIs are accepted when streaming is enabled and a token is
+available. The [last report for each URI](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/#workspace_diagnostic)
+takes precedence.
+
+Heme checks the available message slots and the byte cost of each page,
+including its escaped token, before sending any of them. If separate pages
+would exceed the byte budget, Heme tries a single page. If there is no room
+for progress, the ordinary reply contains the last report for each URI in
+the order of those final occurrences.
 
 Heme does not automatically stream `textDocument/diagnostic` via `$/progress`,
 even when `partial_batch_size` is positive and the client supplies a

@@ -73,7 +73,7 @@ Set `document_symbol_batch_size` or `project.workspace_symbol_batch_size` to spl
 - A batch counts top-level trees, flat entries or workspace symbols. A tree is never split.
 - Heme checks and adapts the whole answer first. An invalid symbol or a failed range produces only an error.
 - The reply after the batches is an empty array. A null or empty answer produces no batches.
-- Batches grow if small ones would exceed the message limit.
+- Batches grow to fit the remaining message slots. Heme counts the bytes of each page, including its escaped progress token. If only a single page fits, Heme joins the pages. If that page is also too large for the outgoing queue, the entire list stays in the ordinary reply.
 
 The provider still returns the whole answer, so batching does not make the first symbols appear earlier. `client.send_partial_result` sends its value unchanged. If you use it for symbols, you must match the editor's shape, kinds and tags yourself. `client.stream` sends [references and other flat lists](partial-results.md) during a search. It does not take symbols.
 

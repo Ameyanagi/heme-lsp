@@ -1,0 +1,72 @@
+namespace heme
+
+// Write a borrowed page without cloning its entries into a temporary vector.
+priv fn put_rows<T: std.Json>(items: [T], mut dst: [u8], mut at: u64) {
+    std.json.put(mut dst, mut at, "[")
+    for i in 0..items.len() {
+        if i != 0 { std.json.put(mut dst, mut at, ",") }
+        std.Json.to_json(items[i], mut dst, mut at)
+    }
+    std.json.put(mut dst, mut at, "]")
+}
+
+// The first page needs no allocation for the plan. Record the remaining
+// lengths so the second pass writes each page directly into its final frame.
+priv struct ArrayBatches {
+    limit: u64
+    first: u64
+    rest: Vec<u64> = []
+}
+
+// The writer may wrap its array in an object, as workspace diagnostics do.
+// Measure the joined value only when the individual pages would not fit.
+// No progress is queued until the entire batch has been admitted.
+priv fn array_batches(length: u64, limit: u64, frame: u64, room: u64,
+    put: |u64, u64, mut [u8], mut u64|) -> Option<ArrayBatches> from {} {
+    if frame >= room { return .None }
+    let pages = 1 + (length - 1) / limit
+    let plan = ArrayBatches { limit, first: 0, rest: Vec.with_capacity<u64>(pages - 1) }
+    let used = 0u64
+    let scratch = [0u8; 1]
+    for i in 0..pages {
+        let start = i * limit
+        let end = start + std.num.min(limit, length - start)
+        let size = 0u64
+        put(start, end, mut scratch, mut size)
+        if size + frame > room { return .None }
+        used += size + frame
+        if used > room {
+            let whole = 0u64
+            put(0, length, mut scratch, mut whole)
+            if whole + frame > room { return .None }
+            return .Some(ArrayBatches { limit: length, first: whole })
+        }
+        if i == 0 { plan.first = size } else { plan.rest.push(size) }
+    }
+    .Some(move plan)
+}
+
+// The caller obtains its page limit from partial_limit and validates all rows.
+// Return false before changing the queue if a single joined page cannot fit.
+priv fn queue_array_pages(mut client: Client, length: u64, limit: u64,
+    put: |u64, u64, mut [u8], mut u64|) -> bool {
+    if length == 0 || limit == 0 { return false }
+    let .Some(offered) = client.partial_token else { return false }
+    let frame = partial_frame_size(offered)
+    let room = MAX_MESSAGE_BYTES.saturating_sub(client.queued_bytes)
+    let .Some(plan) = array_batches(length, limit, frame, room, put) else { return false }
+    let token = offered.clone()
+    for i in 0..(1 + plan.rest.len()) {
+        let start = i * plan.limit
+        let end = start + std.num.min(plan.limit, length - start)
+        let size = if i == 0 { plan.first } else { plan.rest[i - 1] }
+        emit_partial_with(mut client, token, size + frame) { mut dst =>
+            let base = dst.len()
+            dst.resize(base + size, 0u8)
+            let body = dst.slice_mut(base, base + size)
+            let at = 0u64
+            put(start, end, mut body, mut at)
+        }
+    }
+    true
+}

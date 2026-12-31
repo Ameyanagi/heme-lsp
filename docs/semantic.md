@@ -215,7 +215,9 @@ test "an inserted line changes the first relative token integer" {
   when the request supplies `partialResultToken`. Heme validates the entire
   result before queuing `$/progress` batches of whole tokens or delta edits
   and a final `null` response. Empty arrays and answers carrying `resultId`
-  stay in one response. The partial shapes have no result ID field.
+  stay in one response. The partial shapes have no result ID field. Heme
+  counts each repeated token and wrapper against the queue budget. It can
+  combine the pages or return the complete answer before sending any page.
 
 ## Send language-specific names
 
