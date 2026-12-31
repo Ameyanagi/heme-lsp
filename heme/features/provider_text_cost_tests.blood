@@ -1,0 +1,149 @@
+namespace heme
+
+test "provider labels and commands reject blank Unicode text without stripping identifiers" {
+    let range = Range { start: pos(0, 0), end: pos(0, 1) }
+    for blank in ["\u{a0}", "　", " \t\u{85}　", "\u{2005}\u{2029}"] {
+        let command = Command { title: "Test", command: blank.clone() }
+        assert !runnable(.Some(command.clone()))
+        assert !valid_lens(CodeLens { range, command: .Some(move command) }, false)
+        assert !valid_lens(CodeLens.label(range, blank.clone()), false)
+        let help = SignatureHelp { signatures: [SignatureInformation { label: blank.clone() }] }
+        assert !prepare_signatures(mut help)
+        assert !semantic_names(["abc", blank.clone()])
+    }
+    assert runnable(.Some(Command { title: "", command: "　run　" }))
+    assert valid_lens(CodeLens.label(range, "　まとめ　"), false)
+    assert filter_problem(NotebookDocumentFilter { notebook_type: .Some("web app") }).is_none()
+    assert filter_problem(NotebookDocumentFilter { notebook_type: .Some("web app　") }).is_some()
+    assert (try validate_action_command(Command { title: "Go", command: "　run" })).is_err()
+}
+
+test "label trimming removes Unicode White_Space only at scalar boundaries" {
+    let spaces = [
+        "\t", "\n", "\u{b}", "\u{c}", "\r", " ", "\u{85}", "\u{a0}", "\u{1680}",
+        "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}",
+        "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}",
+        "\u{205f}", "\u{3000}"
+    ]
+    for padding in spaces {
+        let sides = "$padding $padding"
+        assert blank_text(sides) && trimmed_label(sides).is_empty()
+        for content in ["a", "ß", "水", "🔬", "\u{200b}", "\u{feff}", "a　b", "e\u{301}"] {
+            let padded = "$sides$content$sides"
+            assert trimmed_label(padded) == content && !blank_text(padded)
+        }
+    }
+}
+
+priv fn named_lenses(count: u64) -> Vec<CodeLens> {
+    let lenses = Vec.with_capacity<CodeLens>(count)
+    for i in 0..count {
+        let command = Command { title: "  Show all references in module $i  ", command: "editor.showReferencesInModule" }
+        lenses.push(CodeLens { range: Range { start: pos(i, 0), end: pos(i, 1) }, command: .Some(move command) })
+    }
+    lenses
+}
+
+priv fn named_signatures(count: u64) -> SignatureHelp {
+    let rows = Vec.with_capacity<SignatureInformation>(count)
+    for i in 0..count {
+        rows.push(SignatureInformation {
+            label: "  display(value: Item$i, width: u64) -> str  "
+            documentation: .Some(.Markdown("Render the given **value** in the requested width."))
+        })
+    }
+    SignatureHelp { signatures: move rows }
+}
+
+priv fn check_provider_labels(lenses: Vec<CodeLens>, mut help: SignatureHelp) -> bool {
+    for lens in lenses {
+        if !valid_lens(lens, false) || !runnable(lens.command) { return false }
+    }
+    prepare_signatures(mut help)
+}
+
+@tag("native")
+test "validating provider text and downgrading signature documentation never copies strings" {
+    let lenses = named_lenses(64)
+    let help = named_signatures(64)
+    let before = std.perf.heap_allocs()
+    let valid = check_provider_labels(lenses, mut help)
+    adapt_signatures(mut help, SignatureSupport {})
+    let allocated = std.perf.heap_allocs() - before
+    assert valid && allocated == 0
+    for sig in help.signatures {
+        assert sig.documentation is .Some(.Text(text)) && text == "Render the given **value** in the requested width."
+    }
+}
+
+priv fn label_item(move detail: Option<str>, move description: Option<str>) -> CompletionItem {
+    CompletionItem { label: "display", label_details: .Some(CompletionLabelDetails { detail, description }) }
+}
+
+@tag("native")
+test "completion fallback moves untrimmed single labels and allocates once when combining them" {
+    let detail = "(value: Container, prefix: str)"
+    let description = "workspace.components.rendering"
+    for first in [true, false] {
+        let item = if first { label_item(.Some(detail.clone()), .None) }
+            else { label_item(.None, .Some(description.clone())) }
+        let before = std.perf.heap_allocs()
+        adapt_item(mut item, CompletionSupport {})
+        let allocated = std.perf.heap_allocs() - before
+        assert allocated == 0 && item.label_details.is_none()
+        assert item.detail.get()? == (if first { detail } else { description })
+    }
+    let both = label_item(.Some("　$detail  "), .Some(" \t$description\u{a0}"))
+    let start = std.perf.heap_allocs()
+    adapt_item(mut both, CompletionSupport {})
+    let combined = std.perf.heap_allocs() - start
+    assert combined <= 1 && both.detail.get()? == "$detail $description"
+}
+
+test "completion label adaptation trims Unicode whitespace only in the plain fallback" {
+    for (left, right, expected) in [
+        ("  ", "　\t", ""), ("\t(a) ", "  ", "(a)"), ("　", "　pkg\t", "pkg"),
+        (" (水) ", "\npkg　", "(水) pkg"), (" 関 数 ", " 🔬 ", "関 数 🔬")
+    ] {
+        let item = label_item(.Some(left.clone()), .Some(right.clone()))
+        let details = item.label_details.clone()
+        adapt_item(mut item, CompletionSupport { label_details: true })
+        assert item.label_details == details && item.detail.is_none()
+        let explicit = item.clone()
+        explicit.detail = .Some("already set")
+        adapt_item(mut explicit, CompletionSupport {})
+        assert explicit.detail.get()? == "already set" && explicit.label_details.is_none()
+        adapt_item(mut item, CompletionSupport {})
+        assert item.label_details.is_none()
+        if expected.is_empty() { assert item.detail.is_none() }
+        else { assert item.detail.get()? == expected }
+    }
+}
+
+pub fn bench_provider_text_checks(mut b: std.perf.Bencher) -> u64 {
+    let lenses = named_lenses(512)
+    let help = named_signatures(512)
+    let total = 0u64
+    while b.step() {
+        if check_provider_labels(lenses, mut help) { total += lenses.len() + help.signatures.len() }
+    }
+    total
+}
+
+pub fn bench_provider_text_labels(mut b: std.perf.Bencher) -> u64 {
+    let items: Vec<CompletionItem> = []
+    for i in 0..512u64 {
+        let detail: Option<str> = .Some("(value: Container$i, prefix: str)")
+        let desc: Option<str> = if i % 2 == 0 { .Some("workspace.components.rendering") } else { .None }
+        items.push(label_item(move detail, move desc))
+    }
+    let total = 0u64
+    while b.step() {
+        let rows = items.clone()
+        for item in mut rows {
+            adapt_item(mut item, CompletionSupport {})
+            if item.detail is .Some(value) { total += value.len() }
+        }
+    }
+    total
+}

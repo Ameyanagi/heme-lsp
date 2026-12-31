@@ -38,6 +38,8 @@ All four constructors default to an empty `Handlers<S>`. If the server only serv
 
 ## Rules checked
 
+Heme treats Unicode whitespace, including nonbreaking and full-width spaces, as blank text. For identifiers that forbid padding, both startup checks and dynamic registration reject leading or trailing whitespace. Spaces inside an identifier keep their original spelling.
+
 Preflight validation reuses Heme's existing capability rules (`valid_action_kind`, `action_label`, `SemanticTokensLegend.valid`, `project_valid_filters`, `project_scheme`, `hierarchy_calls_enabled`, `hierarchy_types_enabled`) so static checks match runtime advertisement.
 
 | Group | Static mistakes rejected |

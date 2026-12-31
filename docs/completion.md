@@ -30,7 +30,7 @@ An editor with snippet support inserts `print(value)` and selects `value`. Any o
 | `snippet` | `snippetSupport` | The plain text in `text_edit`, `insert_text` or `label` |
 | `markdown` | `documentationFormat` lists `markdown` before `plaintext` | `documentation`, or the Markdown source if that is empty |
 | `replace_range` | `insertReplaceSupport` | `text_edit` alone |
-| `label_details` | `labelDetailsSupport` | Moved to `detail` if that is empty |
+| `label_details` | `labelDetailsSupport` | Combines the detail and description when `detail` is absent |
 | `deprecated`, or the tag `.Deprecated` | `tagSupport` with tag 1, or `deprecatedSupport` | Omitted |
 | `preselect` | `preselectSupport` | Omitted |
 | `commit_characters` | `commitCharactersSupport` | Omitted |
@@ -38,6 +38,8 @@ An editor with snippet support inserts `print(value)` and selects `value`. Any o
 | `command` | None | |
 
 A malformed capability turns off only the property it describes. Entries in `commit_characters` that are not exactly one character are dropped.
+
+For example, `detail: .Some(" (value) ")` and `description: .Some("pkg")` in `label_details` become `"(value) pkg"` on an older editor. The fallback trims Unicode whitespace from each part and skips blank parts. Editors with label support receive both strings exactly as supplied.
 
 ## Snippets
 
