@@ -1,0 +1,107 @@
+namespace heme
+
+priv fn subscription_client() -> Client {
+    let client = Client { phase: .Ready }
+    let _ = client.dynamic.insert(CONFIGURATION_METHOD.clone())
+    let _ = client.dynamic.insert(WATCHED_FILES_METHOD.clone())
+    client
+}
+
+priv fn subscription_sections(count: u64) -> Vec<str> {
+    let sections = Vec.with_capacity<str>(count)
+    for i in 0..count { sections.push("heme.編集.$i") }
+    move sections
+}
+
+priv fn subscription_watchers(count: u64) -> Vec<FileSystemWatcher> {
+    let watchers = Vec.with_capacity<FileSystemWatcher>(count)
+    for i in 0..count {
+        watchers.push(FileSystemWatcher.glob("src/$i/**/*.blood").with_kind(WatchKind.all()))
+    }
+    move watchers
+}
+
+priv fn measure_subscription(mut b: std.perf.Bencher, count: u64, watch: bool) -> u64 {
+    let client = subscription_client()
+    let watchers = subscription_watchers(count)
+    let sections = subscription_sections(count)
+    let total = 0u64
+    while b.step() {
+        let .Ok(id) = try {
+            if watch { client.register_watched_files("watch", move watchers.clone())? }
+            else { client.register_configuration("config", sections)? }
+        } else { return 0 }
+        total += client.queued_bytes
+        forget_call(mut client, id)
+        client.next_id = 1
+        client.messages.clear()
+        client.queued_bytes = 0
+    }
+    total
+}
+
+pub fn bench_subscription_one_key(mut b: std.perf.Bencher) -> u64 { measure_subscription(mut b, 1, false) }
+pub fn bench_subscription_sections(mut b: std.perf.Bencher) -> u64 { measure_subscription(mut b, 256, false) }
+pub fn bench_subscription_one_watch(mut b: std.perf.Bencher) -> u64 { measure_subscription(mut b, 1, true) }
+pub fn bench_subscription_watchers(mut b: std.perf.Bencher) -> u64 { measure_subscription(mut b, 256, true) }
+
+test "workspace subscriptions match single-item batches even when options outgrow scratch space" {
+    let direct = subscription_client()
+    let batch = subscription_client()
+    let id = "設定\"\\"
+    for count in [0u64, 1, 2, 32] {
+        let sections = subscription_sections(count)
+        if count > 0 { sections[count - 1] = "水.\\\"quoted\"" }
+        let config = Registration.configuration(id, sections)
+        assert direct.register_configuration(id, sections)? == batch.register_capability(move [move config])?
+        if count == 0 { continue }
+        let watchers = subscription_watchers(count)
+        let watch = Registration.watched_files(id, move watchers.clone())
+        assert direct.register_watched_files(id, move watchers)? == batch.register_capability(move [move watch])?
+    }
+    assert direct.pending_count() == 7 && direct.queued_bytes == batch.queued_bytes
+    for i in 0..7 { assert direct.messages[i].to_str()? == batch.messages[i].to_str()? }
+}
+
+test "workspace subscriptions reject duplicate borrowed keys and reserved registration IDs before queueing" {
+    let client = subscription_client()
+    client.registrations.insert("active", ProviderBinding { provider: .Hover })
+    assert (try client.register_configuration("active")) is .Err(.InvalidParams)
+    assert (try client.register_watched_files("active", subscription_watchers(1))) is .Err(.InvalidParams)
+    let keys = subscription_sections(64)
+    keys.push(keys[0].clone())
+    assert (try client.register_configuration("cfg", keys)) is .Err(.InvalidParams)
+    assert (try client.register_configuration("cfg", [" "])) is .Err(.InvalidParams)
+    assert client.pending_count() == 0 && client.messages.is_empty()
+    assert client.register_configuration("cfg", keys[..64])? == 1
+}
+
+@tag("native")
+test "workspace subscriptions reserve space for the escaped envelope before copying any section or watcher" {
+    let sections = ["設定.${"\\\"".repeat(2048)}", "heme", "format"]
+    let watchers = subscription_watchers(128)
+    for watch in [false, true] {
+        let client = subscription_client()
+        let id = if watch { client.register_watched_files("files", watchers.clone())? }
+            else { client.register_configuration("cfg", sections)? }
+        let size = client.queued_bytes
+        assert size > 4096 && id == 1
+        forget_call(mut client, id)
+        client.messages.clear()
+        client.queued_bytes = MAX_MESSAGE_BYTES - size + 1
+        let retry = watchers.clone()
+        let before = std.perf.heap_bytes()
+        let refused = try {
+            if watch { client.register_watched_files("files", move retry)? }
+            else { client.register_configuration("cfg", sections)? }
+        }
+        let used = std.perf.heap_bytes() - before
+        assert refused is .Err(.QueueFull) && used < 2048
+        assert client.next_id == 2 && client.pending_count() == 0 && client.messages.is_empty()
+        assert client.queued_bytes == MAX_MESSAGE_BYTES - size + 1
+        client.queued_bytes -= 1
+        let next = if watch { client.register_watched_files("files", watchers.clone())? }
+            else { client.register_configuration("cfg", sections)? }
+        assert next == 2 && client.queued_bytes == MAX_MESSAGE_BYTES && client.messages.len() == 1
+    }
+}

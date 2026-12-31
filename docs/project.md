@@ -134,6 +134,11 @@ The registration ID `"format"` names the subscription. The returned integer iden
 
 **To refresh on any change**, omit the sections argument. Some editors, including the [VS Code language client](https://github.com/microsoft/vscode-languageserver-node/blob/main/client/src/common/configuration.ts), can then send `settings: null`. Null clears the tracked value. Use `did_change_configuration` to request fresh values with `client.configuration_section` and make an initial request in `initialized`. The [client example](client.md#load-a-setting) shows how to keep the latest reply.
 
+For a single subscription, `client.register_configuration(id, sections)`
+borrows the names only for the call. You can reuse that list immediately.
+If the queue is full, the call fails with `.QueueFull` and leaves the next
+request ID available for a retry.
+
 To combine requests, pass `Registration.configuration(id, sections)` and other registrations to `client.register_capability`. Keep `reg.unregistration()` or construct `Unregistration.configuration(id)` to remove it later. The typed options are `DidChangeConfigurationRegistrationOptions`.
 
 See the [downstream example](../tests/consumer/client_tests.blood) for the request and the following changes. Use [watched files](watched-files.md) to subscribe to file events separately.
