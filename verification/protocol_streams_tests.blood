@@ -1,0 +1,145 @@
+namespace conformance
+
+// Keep the original order. A list of payloads alone cannot establish
+// which token, request ID or terminal result the editor actually received.
+@derive(std.Json, Eq)
+priv struct ProtocolStream {
+    request: std.json.Value
+    messages: Vec<std.json.Value> = []
+}
+
+priv fn observe_stream<S: std.Storable>(mut server: heme.Server<S>, request: str)
+    -> ProtocolStream from {} fails { heme.ProtocolError, std.json.Bad } {
+    let row = ProtocolStream { request: std.json.Value.parse(request)? }
+    for body in server.handle(request)? { row.messages.push(std.json.Value.parse_bytes(body)?) }
+    row
+}
+
+priv fn list_streams(mut rows: Vec<ProtocolStream>) fails { heme.CustomRouteError, heme.ProtocolError, std.json.Bad } {
+    // Collapse repeated preferences, keeping both Location and LocationLink.
+    let seen = Set.new<str>()
+    for route in 0..SHELF_ROUTE_COUNT {
+        let (method, kind) = shelf_route(route)
+        if !seen.insert("$method/$kind") { continue }
+        let caps = if kind is .Links { shelf_link_caps(method, r#"{"linkSupport":true}"#) } else { "" }
+        let server = shelf_server(method, kind, caps, false, 2)?
+        let request = shelf_request(mut server, method, ShelfScript { sizes: [2], rest: 1 }, true)?
+        rows.push(observe_stream(mut server, request)?)
+    }
+}
+
+priv fn menu_streams(mut rows: Vec<ProtocolStream>) needs { std.test.Asserts }
+    fails { heme.RegistrationError, heme.ProtocolError, std.json.Bad } {
+    let completions = choice_server(MenuCase { count: 3 }, move heme.Handlers<MenuCase> {
+        completion: .Some(menu_words), partial_batch_size: 2
+    }, r#"{"textDocument":{"completion":{"completionItem":{"snippetSupport":true}}}}"#)?
+    let query = r#"{"textDocument":{"uri":"file:///p.txt"},"position":{"line":0,"character":0},"partialResultToken":-7}"#
+    rows.push(observe_stream(mut completions, symbol_call("textDocument/completion", query))?)
+    for literals in [false, true] {
+        let caps = if literals {
+            r#"{"textDocument":{"codeAction":{"codeActionLiteralSupport":{"codeActionKind":{"valueSet":["quickfix","source"]}}}}}"#
+        } else { "{}" }
+        let actions = choice_server(MenuCase {}, move heme.Handlers<MenuCase> {
+            code_actions: .Some(menu_fixes), partial_batch_size: 1
+            code_action_kinds: ["quickfix", "source"], legacy_code_actions: true
+        }, caps)?
+        let selection = r#"{"textDocument":{"uri":"file:///p.txt"},"range":SPAN,"context":{"diagnostics":[]},"partialResultToken":"-7"}"#
+        rows.push(observe_stream(mut actions, symbol_call("textDocument/codeAction", selection.replace("SPAN", shelf_span_json(0))))?)
+    }
+}
+
+priv fn symbol_streams(mut rows: Vec<ProtocolStream>) fails { heme.ProtocolError, std.json.Bad } {
+    for rich in [false, true] {
+        let outline = heme.Handlers<SymbolLog> { document_symbols: .Some(symbol_outline), document_symbol_batch_size: 2 }
+        let doc = symbol_session(move outline, "textDocument", if rich { symbol_trees_offers()[0] } else { "" })?
+        let params = r#"{"textDocument":{"uri":"file:///s.txt"},"partialResultToken":"outline"}"#
+        rows.push(observe_stream(mut doc.server, symbol_call("textDocument/documentSymbol", params))?)
+        let index = symbol_session(symbol_index(rich, 2), "workspace", if rich { symbol_resolve_offers()[0] } else { "" })?
+        let query = if rich { "lazy" } else { "known" }
+        rows.push(observe_stream(mut index.server,
+            symbol_call("workspace/symbol", "{\"query\":\"$query\",\"partialResultToken\":0}"))?)
+    }
+}
+
+// Use two non-overlapping tokens in "water". For a known result ID,
+// update one integer in each token, with both edits relative to the base.
+priv fn progress_tokens() -> heme.SemanticTokens {
+    heme.SemanticTokens { data: [0, 0, 1, 0, 0, 0, 2, 2, 1, 0] }
+}
+
+priv fn token_streams(mut rows: Vec<ProtocolStream>) needs { std.test.Asserts }
+    fails { heme.RegistrationError, heme.ProtocolError, std.json.Bad } {
+    let semantic = heme.SemanticHandlers<MenuCase> {
+        legend: .{ token_types: ["variable", "keyword"] }
+        partial_batch_size: 1
+        semantic_tokens_full: .Some({ mut _s, _ctx, mut _c => .Value(progress_tokens()) })
+        semantic_tokens_range: .Some({ mut _s, _ctx, _range, mut _c => .Value(progress_tokens()) })
+        semantic_tokens_full_delta: .Some({ mut _s, _ctx, previous, mut _c =>
+            if previous != "base" { return .Value(.Full(progress_tokens())) }
+            let base = heme.SemanticTokens { result_id: .Some("base"), data: [0, 0, 1, 1, 0, 0, 2, 2, 0, 0] }
+            let changes = heme.SemanticTokensDelta { edits: [
+                heme.SemanticTokensEdit { start: 3, delete_count: 1, data: [0] }
+                heme.SemanticTokensEdit { start: 8, delete_count: 1, data: [1] }
+            ] }
+            .Value(.Delta { previous: move base, delta: move changes })
+        })
+    }
+    let caps = r#"{"textDocument":{"semanticTokens":{"formats":["relative"],"tokenTypes":["variable","keyword"],
+        "tokenModifiers":[],"requests":{"full":{"delta":true},"range":true}}}}"#
+    let server = choice_server(MenuCase {}, move heme.Handlers<MenuCase> { semantic }, caps)?
+    for (suffix, extra) in [
+        ("full", ""),
+        ("range", r#","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":5}}"#),
+        ("full/delta", r#","previousResultId":"base""#), ("full/delta", r#","previousResultId":"unknown""#)
+    ] {
+        let params = r#"{"textDocument":{"uri":"file:///p.txt"},"partialResultToken":"007"EXTRA}"#.replace("EXTRA", extra)
+        rows.push(observe_stream(mut server, symbol_call("textDocument/semanticTokens/$suffix", params))?)
+    }
+}
+
+priv fn protocol_streams() -> Vec<ProtocolStream> from {} needs { std.test.Asserts }
+    fails { heme.RegistrationError, heme.CustomRouteError, heme.ProtocolError, std.json.Bad } {
+    let rows: Vec<ProtocolStream> = []
+    list_streams(mut rows)?
+    menu_streams(mut rows)?
+    symbol_streams(mut rows)?
+    token_streams(mut rows)?
+    let reports = pull_model_start(false)?
+    rows.push(observe_stream(mut reports, pull_ws_req(.None, .Some("proof"), .Some("-12")))?)
+    // A document report has no empty terminal result. Record the unsplit
+    // reply with an offered token instead of fabricating a progress event.
+    rows.push(observe_stream(mut reports, pull_doc_req(PULL_MAIN, .None, .Some("proof"), true))?)
+    rows
+}
+
+@tag("native")
+test "the partial result census binds real pages to the request token and the final reply to its ID" {
+    let rows = protocol_streams()?
+    assert rows.len() == 37
+    let methods = Set.new<str>()
+    let paged = Set.new<str>()
+    for row in rows {
+        let method = row.request.get_view("method").get()?.as_str().get()?
+        assert row.request.get_view("id").is_some()
+        let token = tower_at(row.request, "params.partialResultToken").get()?
+        let _ = methods.insert(method.clone())
+        if method == "textDocument/diagnostic" { assert row.messages.len() == 1 }
+        else {
+            if row.messages.len() < 3 { std.test.fail_msg("Expected at least two pages and a reply from $method") }
+            let _ = paged.insert(method.clone())
+        }
+        for i in 0..row.messages.len() {
+            let message = row.messages[i]
+            assert message.get_view("jsonrpc") == .Some(.Str("2.0"))
+            if i + 1 == row.messages.len() {
+                assert message.get_view("id") == row.request.get_view("id")
+                assert message.get_view("result").is_some() && message.len() == 3
+            } else {
+                assert message.get_view("method") == .Some(.Str("$$/progress")) && message.len() == 3
+                assert tower_at(message, "params.token") == .Some(token.clone())
+                assert tower_at(message, "params.value").get()?.len() > 0
+            }
+        }
+    }
+    assert methods.len() == 29 && paged.len() == 28
+}
