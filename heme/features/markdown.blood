@@ -1,0 +1,176 @@
+namespace heme
+
+/// A MarkupContent value that an editor should display as plain text.
+pub fn Markup.plain(move text: str) -> Markup { Markup { kind: "plaintext", value: move text } }
+
+/// Already formatted Markdown. Escape any interpolated document text first.
+pub fn Markup.markdown(move source: str) -> Markup { Markup { kind: "markdown", value: move source } }
+
+// Some GFM renderers recognize mail addresses after decoding backslash
+// escapes and entities. Isolate just the @ in a code span in that case.
+// The lookahead stops at another @, so a long sequence still costs one scan.
+priv fn possible_address(bytes: [u8], at: u64) -> bool {
+    if at == 0 { return false }
+    let prev = bytes[at - 1]
+    if !std.text.is_ascii_alnum(prev) && prev != '.' && prev != '-' && prev != '_' && prev != '+' { return false }
+    for i in at + 1..bytes.len() {
+        let c = bytes[i]
+        if c == '.' { return true }
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    false
+}
+
+priv fn markdown_prose(text: view str, inline: bool) -> str from {} {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let start = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        let newline = c == '\r' || c == '\n'
+        let leading = (c == ' ' || c == '\t' || (inline && newline)) &&
+            (i == 0 || (!inline && (raw[i - 1] == '\n' || raw[i - 1] == '\r')))
+        // CommonMark permits a backslash before any ASCII punctuation.
+        let punctuation = c >= '!' && c <= '~' && !std.text.is_ascii_alnum(c)
+        if !punctuation && !leading && !(inline && newline) { i += 1; continue }
+        if start == 0 { out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 4 + 16) }
+        out.push_bytes(raw[start..i])
+        if leading {
+            // A literal leading tab or four spaces could start a code block.
+            out.push_str(if c == '\t' { "&#9;" } else { "&#32;" })
+        } else if newline {
+            out.push_byte(' ')
+        } else if c == '@' && possible_address(raw, i) {
+            out.push_str("`@`")
+        } else {
+            out.push_byte('\\')
+            out.push_byte(c)
+        }
+        i += 1
+        if c == '\r' && i < raw.len() && raw[i] == '\n' { i += 1 }
+        start = i
+    }
+    if start == 0 { return text.to_owned() }
+    out.push_bytes(raw[start..])
+    out.into_str_lossy()
+}
+
+/// Insert arbitrary text as Markdown prose. Keep its line endings, escape
+/// punctuation and protect leading indentation. Use markdown_fence for code.
+pub fn escape_markdown(text: view str) -> str from {} { markdown_prose(text, false) }
+
+/// Escape text inside a heading, list item or paragraph, folding each CR,
+/// LF or CRLF into a single space. URLs and HTML attributes have their own syntax.
+pub fn escape_markdown_inline(text: view str) -> str from {} { markdown_prose(text, true) }
+
+priv fn longest_run(bytes: [u8], marker: u8) -> u64 {
+    let longest = 0u64
+    let current = 0u64
+    for c in bytes {
+        if c == marker {
+            current += 1
+            longest = std.num.max(longest, current)
+        } else { current = 0 }
+    }
+    longest
+}
+
+priv fn code_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' }
+
+priv fn all_spaces(bytes: [u8]) -> bool {
+    for c in bytes { if !code_space(c) { return false } }
+    true
+}
+
+// Some Markdown readers stop recognizing long delimiters. A code span
+// closes only on an exact match, so a shorter unused length works too.
+priv fn span_delimiter(bytes: [u8]) -> u64 {
+    let n = longest_run(bytes, '`')
+    if n < 64 { return n + 1 }
+    let used = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        if bytes[i] != '`' { i += 1; continue }
+        let start = i
+        while i < bytes.len() && bytes[i] == '`' { i += 1 }
+        let count = i - start
+        if count <= 64 { used |= 1u64 << (count - 1) }
+    }
+    for bit in 0..64u64 {
+        if (used & (1u64 << bit)) == 0 { return bit + 1 }
+    }
+    0
+}
+
+/// A literal inline code span. Fold line endings into spaces before wrapping,
+/// so even blank lines cannot interrupt the span. Empty text stays empty.
+/// If every short delimiter occurs in the text, return escaped prose.
+pub fn markdown_code(text: view str) -> str from {} {
+    if text.is_empty() { return "" }
+    let raw: [u8] = text
+    let width = span_delimiter(raw)
+    if width == 0 { return escape_markdown_inline(text) }
+    let delimiter = "`".repeat(width)
+    let first = raw[0]
+    let last = raw[raw.len() - 1]
+    // CommonMark strips exactly one surrounding space if both are present,
+    // except when the entire contents consist of spaces.
+    let pad = first == '`' || last == '`' || (code_space(first) && code_space(last) && !all_spaces(raw))
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2 * delimiter.len() + 2)
+    out.push_str(delimiter)
+    if pad { out.push_byte(' ') }
+    let start = 0u64
+    for i in 0..raw.len() {
+        if raw[i] != '\n' && raw[i] != '\r' { continue }
+        out.push_bytes(raw[start..i])
+        if raw[i] != '\n' || i == 0 || raw[i - 1] != '\r' { out.push_byte(' ') }
+        start = i + 1
+    }
+    out.push_bytes(raw[start..])
+    if pad { out.push_byte(' ') }
+    out.push_str(delimiter)
+    out.into_str_lossy()
+}
+
+priv fn language_label(language: str) -> bool {
+    let raw: [u8] = language
+    for c in raw {
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '.' && c != '+' && c != '#' { return false }
+    }
+    true
+}
+
+// Indented code must begin outside a paragraph and every nonblank line
+// must have at least four leading spaces. Keep CRLF together.
+priv fn indented_code(raw: [u8]) -> str from {} {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 32)
+    out.push_str("\n\n")
+    let start = 0u64
+    for i in 0..raw.len() {
+        if i == 0 || raw[i - 1] == '\n' || (raw[i - 1] == '\r' && raw[i] != '\n') {
+            out.push_bytes(raw[start..i])
+            out.push_str("    ")
+            start = i
+        }
+    }
+    out.push_bytes(raw[start..])
+    out.into_str_lossy()
+}
+
+/// A standalone code block. Only simple language labels such as blood, c++
+/// and c# are emitted. Use indentation when both fences would be very long.
+pub fn markdown_fence(text: view str, language: view str = "") -> str from {} {
+    let ticks = std.num.max(3u64, longest_run(text, '`') + 1)
+    let tildes = if ticks > 3 { std.num.max(3u64, longest_run(text, '~') + 1) } else { 3u64 }
+    if ticks > 64 && tildes > 64 { return indented_code(text) }
+    let fence = if ticks <= tildes { "`".repeat(ticks) } else { "~".repeat(tildes) }
+    let label: view str = if language_label(language) { language } else { "" }
+    let end = if text.is_empty() || text.ends_with("\n") || text.ends_with("\r") { "" } else { "\n" }
+    "$fence$label\n$text$end$fence"
+}
+
+/// A code example with an unmodified fallback for plain-text editors.
+pub fn Hover.code(text: view str, language: view str = "", range: Option<Range> = .None) -> Hover from {} {
+    Hover { text: text.to_owned(), markdown: .Some(markdown_fence(text, language)), range }
+}

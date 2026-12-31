@@ -21,6 +21,7 @@ export const groups = [
     "editor-timeouts": "Reply timeouts",
   }],
   ["Language features", {
+    "markdown": "Markdown and code examples",
     "completion": "Completion",
     "inline-and-ranges": "Inline completion and ranges",
     "resolution": "Resolving items",
