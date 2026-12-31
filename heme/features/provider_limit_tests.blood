@@ -1,0 +1,206 @@
+namespace heme
+
+priv fn limited_id() -> jsonrpc.Id { .Str("q\"水\n") }
+
+priv fn check_limited_result(wire: std.bytes.Bytes, bytes: u64)
+    needs { std.r#test.Asserts } fails { std.json.Bad } {
+    assert wire.len() < 512 && wire.cap() < 4096 && bytes < 4096
+    let root = std.json.Cursor.new(wire)
+    assert root.field("id")?.as_str()? == "q\"水\n"
+    assert root.field("error")?.field("code")?.as_i64()? == -32603
+    assert root.get_field("result")?.is_none()
+}
+
+@tag("native")
+test "borrowed hover text counts escapes before growing a result buffer" {
+    let text = "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6)
+    let wire = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    hover_value(limited_id(), "markdown", text, .None, mut wire)
+    check_limited_result(wire, std.perf.heap_bytes() - before)?
+}
+
+@tag("native")
+test "full semantic replies bound the escaped result ID before writing" {
+    let value = SemanticTokens { result_id: .Some("\u{0}".repeat(MAX_MESSAGE_BYTES / 6)), data: [0, 0, 1, 1, 0] }
+    let wire = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    semantic_encode_tokens_reply(limited_id(), value, mut wire)
+    check_limited_result(wire, std.perf.heap_bytes() - before)?
+}
+
+@tag("native")
+test "delta semantic replies bound the escaped result ID before writing" {
+    let change = SemanticTokensEdit { start: 0, delete_count: 5 }
+    let value = SemanticTokensDelta { result_id: .Some("\u{0}".repeat(MAX_MESSAGE_BYTES / 6)), edits: [change] }
+    let wire = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    semantic_encode_delta_reply(limited_id(), value, mut wire)
+    check_limited_result(wire, std.perf.heap_bytes() - before)?
+}
+
+@tag("native")
+test "resolved item envelopes count the original ID before allocating the merged result" {
+    let value = "\"${".".repeat(MAX_MESSAGE_BYTES - 4)}\""
+    let wire = std.bytes.Bytes.new()
+    let before = std.perf.heap_bytes()
+    encode_resolved(limited_id(), value, mut wire)
+    check_limited_result(wire, std.perf.heap_bytes() - before)?
+}
+
+@tag("native")
+test "provider errors count escaped messages and raw data together before copying them" {
+    for extra in [false, true] {
+        let value = if extra { "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6 - 64) }
+            else { "\u{1f}".repeat(MAX_MESSAGE_BYTES / 6 + 1) }
+        let data: Option<JsonValue> = if extra { .Some(JsonValue.new("d".repeat(512))) } else { .None }
+        let wire = std.bytes.Bytes.new()
+        let before = std.perf.heap_bytes()
+        reject_answer(limited_id(), REQUEST_FAILED, value, data, mut wire)
+        check_limited_result(wire, std.perf.heap_bytes() - before)?
+    }
+}
+
+@tag("native")
+test "resolved assistant items bound new link tooltips and lens titles" {
+    let start = Position { line: 0, character: 0 }
+    let range = Range { start, end: Position { line: 0, character: 1 } }
+    for link in [true, false] {
+        // This remains valid tooltip text. JSON doubles every backslash.
+        let value = "\\".repeat(MAX_MESSAGE_BYTES / 2)
+        let wire = std.bytes.Bytes.new()
+        let before = std.perf.heap_bytes()
+        if link {
+            let item = DocumentLink { range }
+            let reply = DocumentLinkResolution { tooltip: .Some(move value) }
+            resolve_link(limited_id(), move item, .Value(move reply), true, mut wire)
+        } else {
+            let item = CodeLens { range }
+            let reply = Command { title: move value, command: "index.show" }
+            resolve_lens(limited_id(), move item, .Value(move reply), mut wire)
+        }
+        check_limited_result(wire, std.perf.heap_bytes() - before)?
+        let error = std.json.Cursor.new(wire).field("error")?
+        assert error.field("message")?.as_str()? == "Result exceeds maximum message size"
+    }
+}
+
+test "ordinary borrowed provider errors preserve the library wire format and reusable buffers" {
+    let ids: Vec<jsonrpc.Id> = [.Null, .Int(-2147483648), limited_id()]
+    let data: Vec<Option<JsonValue>> = [
+        .None, .Some(JsonValue.null()), .Some(JsonValue.new<Vec<str>>(["a\"", "水", "\n🔬"])),
+        .Some(JsonValue.new(Position { line: 8, character: 1 }))
+    ]
+    let actual = std.bytes.Bytes.with_capacity(4096)
+    let expected = std.bytes.Bytes.new()
+    for id in ids {
+        for code in [-2147483648i32, 0, 2147483647] {
+            for item in data {
+                let message = "temporary \"failure\"\n\\\u{0}水"
+                let raw: Option<str> = if item is .Some(value) { .Some(value.raw.clone()) } else { .None }
+                reject_answer(id, code, message, item, mut actual)
+                jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message, data: move raw }, mut expected)
+                assert actual.view_of() == expected.view_of()
+            }
+        }
+    }
+}
+
+@tag("native")
+test "an error echoes the longest possible ID and never emits an oversized fallback" {
+    let sample = std.bytes.Bytes.new()
+    let code = jsonrpc.ERR_INTERNAL_ERROR
+    jsonrpc.encode_error_into(.Str(""), jsonrpc.RpcError { code, message: "" }, mut sample)
+    let last = MAX_MESSAGE_BYTES - sample.len()
+    for extra in 0..2 {
+        let id = jsonrpc.Id.Str("x".repeat(last + extra))
+        let out = std.bytes.Bytes.new()
+        reject(id, code, "Cannot provide a result", mut out)
+        assert out.len() <= MAX_MESSAGE_BYTES
+        let reply = std.json.Cursor.new(out)
+        assert reply.field("error")?.field("code")?.as_i64()? == -32603
+        if extra == 0 {
+            assert out.len() == MAX_MESSAGE_BYTES
+            assert reply.field("id")?.as_str()?.len() == last
+            assert reply.field("error")?.field("message")?.as_str()? == ""
+        } else {
+            assert out.len() < 256
+            reply.field("id")?.as_null()?
+        }
+    }
+}
+
+@tag("native")
+test "borrowed hover counts range punctuation when only the final escaped byte would overflow" {
+    let id = limited_id()
+    let p = Position { line: 3, character: 9 }
+    let range = Range { start: p, end: p }
+    let value = HoverResult { contents: Markup.plain(""), range: .Some(range) }
+    let sample = std.bytes.Bytes.new()
+    jsonrpc.encode_result_into(id, value, mut sample)
+    let size = MAX_MESSAGE_BYTES - sample.len()
+    for extra in 0..2 {
+        let text = "${"x".repeat(size - 2 + extra)}\n"
+        let out = std.bytes.Bytes.new()
+        let before = std.perf.heap_bytes()
+        hover_value(id, "plaintext", text, .Some(range), mut out)
+        let used = std.perf.heap_bytes() - before
+        if extra == 0 {
+            assert out.len() == MAX_MESSAGE_BYTES
+            let root = std.json.Cursor.new(out)
+            assert root.field("id")?.as_str()? == "q\"水\n"
+            let result = root.field("result")?
+            assert result.field("range")?.decode<Range>()? == range
+            assert result.field("contents")?.field("value")?.as_str()? == text
+        } else { check_limited_result(out, used)? }
+    }
+}
+
+@tag("native")
+test "a preallocated resolution buffer writes merged members without a temporary copy" {
+    let raw = r#"{"label":"x","detail":"long","editor":{"extra":true}}"#.replace("long", "水".repeat(4096))
+    let reference = std.bytes.Bytes.new()
+    let id = limited_id()
+    jsonrpc.encode_result_raw_into(id, raw, mut reference)?
+    let out = std.bytes.Bytes.with_capacity(reference.len())
+    let before = std.perf.heap_bytes()
+    encode_resolved(id, raw, mut out)
+    let allocated = std.perf.heap_bytes() - before
+    assert out.view_of() == reference.view_of() && allocated == 0
+}
+
+@tag("native")
+test "semantic array writers agree with typed lengths at the exact limit for tokens and mixed delta edits" {
+    let id = limited_id()
+    let tokens = SemanticTokens { result_id: .Some(""), data: [0, 11, 16, 0, 2147483647] }
+    let delta = SemanticTokensDelta { result_id: .Some(""), edits: [
+        SemanticTokensEdit { start: 0, delete_count: 5 },
+        SemanticTokensEdit { start: 15, delete_count: 10, data: tokens.data.clone() }
+    ] }
+    for full in [true, false] {
+        let base = std.bytes.Bytes.new()
+        if full { jsonrpc.encode_result_into(id, tokens, mut base) }
+        else { jsonrpc.encode_result_into(id, delta, mut base) }
+        for extra in 0..2 {
+            let count = MAX_MESSAGE_BYTES - base.len() + extra
+            let text = "${"\t".repeat(count / 2)}${"x".repeat(count % 2)}"
+            let out = std.bytes.Bytes.new()
+            let before = std.perf.heap_bytes()
+            if full {
+                tokens.result_id = .Some(move text)
+                semantic_encode_tokens_reply(id, tokens, mut out)
+            } else {
+                delta.result_id = .Some(move text)
+                semantic_encode_delta_reply(id, delta, mut out)
+            }
+            if extra == 0 {
+                assert out.len() == MAX_MESSAGE_BYTES
+                let root = std.json.Cursor.new(out)
+                assert root.field("id")?.as_str()? == "q\"水\n"
+                let result = root.field("result")?
+                if full { assert result.field("data")?.index(4)?.as_u64()? == 2147483647 }
+                else { assert result.field("edits")?.index(1)?.field("deleteCount")?.as_u64()? == 10 }
+            } else { check_limited_result(out, std.perf.heap_bytes() - before)? }
+        }
+    }
+}

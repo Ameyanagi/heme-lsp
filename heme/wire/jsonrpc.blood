@@ -20,7 +20,7 @@ priv fn valid_id(id: jsonrpc.Id) -> bool {
 }
 
 priv fn reject(id: jsonrpc.Id, code: i32, message: str, mut out: std.bytes.Bytes) {
-    jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
+    borrowed_error(id, code, message, "", mut out)
 }
 
 priv const RESULT_PREFIX: str = "{\"jsonrpc\":\"2.0\",\"result\":"
@@ -39,12 +39,51 @@ priv fn needs_frame_count(id: jsonrpc.Id, text: u64, raw: u64 = 0) -> bool {
     6 * (text + id_bytes) + raw + 128 > MAX_MESSAGE_BYTES
 }
 
+priv fn error_fits(id: jsonrpc.Id, code: i32, message: str, raw: u64) -> bool {
+    if message.len() > MAX_MESSAGE_BYTES || raw > MAX_MESSAGE_BYTES { return false }
+    if !needs_frame_count(id, message.len(), raw) { return true }
+    let size = r#"{"code":,"message":}"#.len() + json_size(code) + json_size(message)
+    if raw != 0 { size += r#","data":"#.len() + raw }
+    size + reply_frame_size(id, ERROR_PREFIX) <= MAX_MESSAGE_BYTES
+}
+
+// A request ID can fill nearly the entire incoming frame. Keep it even
+// if only an empty error message fits. Never recursively reject a reply.
+priv fn oversized_error(id: jsonrpc.Id, message: str, mut out: std.bytes.Bytes) {
+    let code = jsonrpc.ERR_INTERNAL_ERROR
+    if error_fits(id, code, message, 0) {
+        jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: message.clone() }, mut out)
+    } else if error_fits(id, code, "", 0) {
+        jsonrpc.encode_error_into(id, jsonrpc.RpcError { code, message: "" }, mut out)
+    } else {
+        jsonrpc.encode_error_into(.Null, jsonrpc.RpcError { code, message: "Request ID is too large" }, mut out)
+    }
+}
+
+// The provider owns these strings until dispatch returns. A non-empty
+// data field has already passed check_error_data.
+priv fn borrowed_error(id: jsonrpc.Id, code: i32, message: str, raw: str, mut out: std.bytes.Bytes) {
+    if !error_fits(id, code, message, raw.len()) {
+        oversized_error(id, "Error exceeds maximum message size", mut out)
+        return
+    }
+    out.push_str(ERROR_PREFIX)
+    out.push_str("{\"code\":")
+    out.push_i64(code.to_i64())
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    if !raw.is_empty() {
+        out.push_str(",\"data\":")
+        out.push_str(raw)
+    }
+    out.push_byte('}')
+    result_end(id, mut out)
+}
+
 priv fn bounded_error(id: jsonrpc.Id, error: jsonrpc.RpcError, overflow: str, mut out: std.bytes.Bytes) {
     let raw = if error.data is .Some(value) { value.len() } else { 0u64 }
-    let n = error.message.len()
-    if n > MAX_MESSAGE_BYTES || raw > MAX_MESSAGE_BYTES ||
-        (needs_frame_count(id, n, raw) && json_size(error) + reply_frame_size(id, ERROR_PREFIX) > MAX_MESSAGE_BYTES) {
-        reject(id, jsonrpc.ERR_INTERNAL_ERROR, overflow, mut out)
+    if !error_fits(id, error.code, error.message, raw) {
+        oversized_error(id, overflow, mut out)
         return
     }
     jsonrpc.encode_error_into(id, error, mut out)
@@ -53,6 +92,22 @@ priv fn bounded_error(id: jsonrpc.Id, error: jsonrpc.RpcError, overflow: str, mu
 // Only count the escaped ID if it could push the result over the limit.
 priv fn result_fits(id: jsonrpc.Id, bytes: u64) -> bool {
     !needs_frame_count(id, 0, bytes) || bytes + reply_frame_size(id, RESULT_PREFIX) <= MAX_MESSAGE_BYTES
+}
+
+// Custom handlers and resolvers already have a JSON value. Its bytes must
+// survive unchanged, including editor fields the server does not recognize.
+priv fn raw_result(id: jsonrpc.Id, json: str, invalid: str, mut out: std.bytes.Bytes) {
+    let size = json.len() + reply_frame_size(id, RESULT_PREFIX)
+    if size > MAX_MESSAGE_BYTES {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
+        return
+    }
+    let start = out.len()
+    out.reserve(size)
+    if (try jsonrpc.encode_result_raw_into(id, json, mut out)).is_err() {
+        out.truncate(start)
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, invalid, mut out)
+    }
 }
 
 priv fn result_start(estimate: u64, mut out: std.bytes.Bytes) {
@@ -88,16 +143,15 @@ priv fn put_result(room: u64, mut out: std.bytes.Bytes, put: |mut [u8], mut u64|
 
 // Very small or uncertain estimates use the stack. The same writer counts
 // any excess bytes, so a bad estimate never triggers an oversized retry.
-priv fn sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, put: |mut [u8], mut u64|) {
+// On overflow, leave the caller's original prefix intact for an error.
+priv fn try_sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, put: |mut [u8], mut u64|) -> bool {
     let room = estimate
     if room < 128 || room > MAX_SAMPLED_BYTES {
         let scratch = [0u8; 512]
         room = 0
         put(mut scratch, mut room)
-        if !result_fits(id, room) {
-            reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
-            return
-        }
+        if !result_fits(id, room) { return false }
+        // The initial 64-byte buffer fits a 30-byte result with a one-digit ID.
         if room <= 30 { out.push_str(RESULT_PREFIX) } else { result_start(room, mut out) }
         if room <= scratch.len() {
             out.push_bytes(scratch[..room])
@@ -110,8 +164,7 @@ priv fn sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, pu
         let needed = put_result(room, mut out, put)
         if !result_fits(id, needed) {
             out.truncate(base)
-            reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
-            return
+            return false
         }
         if needed > room {
             out.reserve(needed + 32)
@@ -119,11 +172,18 @@ priv fn sized_output(id: jsonrpc.Id, estimate: u64, mut out: std.bytes.Bytes, pu
         }
     }
     result_end(id, mut out)
+    true
+}
+
+priv fn try_sized_result<T: std.Json>(id: jsonrpc.Id, value: T, estimate: u64, mut out: std.bytes.Bytes) -> bool {
+    try_sized_output(id, estimate, mut out) { mut dst, mut at =>
+        std.Json.to_json(value, mut dst, mut at)
+    }
 }
 
 priv fn sized_result<T: std.Json>(id: jsonrpc.Id, value: T, estimate: u64, mut out: std.bytes.Bytes) {
-    sized_output(id, estimate, mut out) { mut dst, mut at =>
-        std.Json.to_json(value, mut dst, mut at)
+    if !try_sized_result(id, value, estimate, mut out) {
+        reject(id, jsonrpc.ERR_INTERNAL_ERROR, "Result exceeds maximum message size", mut out)
     }
 }
 
