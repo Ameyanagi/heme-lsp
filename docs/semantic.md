@@ -83,15 +83,18 @@ index serving debugger values, range tokens and hints together.
 
 ## Highlight a word
 
-This example highlights the first `TODO` on each line. The service retains
-one previous array per open document. Every full computation gets an ID
-unique to this connection, including when the editor reopens a URI at a
-previously used version.
+This service highlights the same word using the scanner's byte offsets.
+It resolves the keyword once when building the server. The token builder
+writes the relative data array directly, so the scanner can discard each
+match as it goes. The service retains one previous array per open document.
+Each full computation gets a fresh ID, even when the editor reopens a URI
+at a previously used version.
 
 ```blood
-namespace highlights
+namespace downstream
 
 priv struct State {
+    keyword: heme.SemanticTokenKind
     serial: u64 = 0
     previous: Map<str, heme.SemanticTokens> = Map.new<str, heme.SemanticTokens>()
 }
@@ -101,14 +104,13 @@ priv fn legend() -> heme.SemanticTokensLegend {
 }
 
 priv fn collect(mut state: State, doc: heme.Document) -> Option<heme.SemanticTokens> from {} {
-    let tokens: Vec<heme.SemanticToken> = []
+    let tokens = doc.semantic_token_builder()
     for line in 0..doc.line_count() {
         let text = doc.line(line)?
         let .Ok(start) = try text.find("TODO") else { continue }
-        let range = doc.line_range(line, start, start + 4)?
-        tokens.push(heme.SemanticToken { range, token_type: 0 })
+        tokens.push_line(line, start, start + 4, state.keyword)?
     }
-    let result = doc.semantic_tokens(tokens)?
+    let result = tokens.finish()
     state.serial += 1
     let serial = state.serial
     result.result_id = .Some("$serial")
@@ -133,16 +135,18 @@ priv fn removed(mut state: State, _ws: heme.Workspace, uri: str, _reason: heme.R
     let _ = state.previous.remove(uri)
 }
 
-priv fn server() -> heme.Server<State> {
+priv fn server() -> Option<heme.Server<State>> {
+    let vocabulary = legend()
+    let keyword = vocabulary.kind("keyword")?
     let handlers = heme.Handlers<State> {
         removed: .Some(removed)
         semantic: heme.SemanticHandlers {
-            legend: legend()
+            legend: move vocabulary
             semantic_tokens_full: .Some(full)
             semantic_tokens_full_delta: .Some(delta)
         }
     }
-    heme.Server.new(move State {}, move handlers)
+    .Some(heme.Server.new(move State { keyword }, move handlers))
 }
 ```
 
@@ -154,11 +158,11 @@ replaces the standard test editor's capability set. Each request has a
 `TestClient` method with the same name as the callback.
 
 ```blood
-namespace highlights
+namespace downstream
 
 test "an inserted line changes the first relative token integer" {
     let options = heme.TestOptions.semantic(.Utf16, legend())
-    let client = heme.TestClient.with_options(move server(), move options)?
+    let client = heme.TestClient.with_options(move server().get()?, move options)?
     let uri = "untitled:example"
     client.open(uri, "notes", "🔬 TODO")?
     let first = client.semantic_tokens_full(uri)?.get()?
@@ -170,6 +174,26 @@ test "an inserted line changes the first relative token integer" {
     client.shutdown()?
 }
 ```
+
+### Choose the input coordinates
+
+If your parser returns byte offsets into `doc.text()`, call
+`tokens.push_bytes(start, end, kind)?`. For offsets into `doc.line(line)`,
+use `push_line` as above. Both accept end-exclusive spans and can be mixed
+in source order. A span that splits a Unicode scalar or a CRLF, is empty
+or starts before the preceding token returns `.None` without advancing the
+builder. Line-relative spans exclude the line terminator.
+
+When you already know the approximate token count, pass it to
+`doc.semantic_token_builder(count)` to reserve space. The hint never limits
+the result. `finish()` gives you an owned `SemanticTokens`, ready for full,
+range or delta responses. An empty builder clears highlighting.
+
+If you already have editor ranges, the worker example shows how to use
+`doc.semantic_tokens(tokens)`. To avoid repeating a lookup for each range,
+resolve `legend.kind("variable", ["readonly"])?` once, then call
+`kind.at(range)` for each occurrence. Keep the kind with the legend that
+defined it. Unknown names return `.None`.
 
 ## Token rules
 

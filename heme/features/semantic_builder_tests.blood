@@ -1,0 +1,111 @@
+namespace heme
+
+// A scanner reports the first identifier and the first non-ASCII symbol
+// in each pair. Include the cost of preparing the answer from byte offsets.
+priv fn bench_scanned_tokens(mut b: std.perf.Bencher, lines: u64, pairs: u64, local: bool) -> u64 {
+    let row = "alpha 🔬 ".repeat(pairs)
+    let step = row.len() + 2
+    let doc = fixture("$row\r\n".repeat(lines), .Utf16)
+    let total = 0u64
+    let count = lines * pairs * 2
+    let variable = SemanticTokenKind { token_type: 8, modifiers: 4 }
+    let keyword = SemanticTokenKind { token_type: 15 }
+    while b.step() {
+        let tokens = doc.semantic_token_builder(count)
+        for line in 0..lines {
+            for pair in 0..pairs {
+                let offset = pair * 11
+                if local {
+                    if tokens.push_line(line, offset, offset + 5, variable).is_none() ||
+                        tokens.push_line(line, offset + 6, offset + 10, keyword).is_none() { return 0 }
+                } else {
+                    let byte = line * step + offset
+                    if tokens.push_bytes(byte, byte + 5, variable).is_none() ||
+                        tokens.push_bytes(byte + 6, byte + 10, keyword).is_none() { return 0 }
+                }
+            }
+        }
+        let encoded = tokens.finish()
+        total += encoded.data.len() + encoded.data[count * 5 - 3] + encoded.data[4]
+    }
+    total
+}
+
+pub fn bench_semantic_scan_short(mut b: std.perf.Bencher) -> u64 { bench_scanned_tokens(mut b, 1, 8, false) }
+pub fn bench_semantic_scan_bytes(mut b: std.perf.Bencher) -> u64 { bench_scanned_tokens(mut b, 512, 8, false) }
+pub fn bench_semantic_scan_line(mut b: std.perf.Bencher) -> u64 { bench_scanned_tokens(mut b, 512, 8, true) }
+pub fn bench_semantic_scan_long(mut b: std.perf.Bencher) -> u64 { bench_scanned_tokens(mut b, 1, 4096, false) }
+
+test "semantic scanner reuses named kinds across overlapping byte spans and mixed line endings" {
+    let legend = SemanticTokensLegend {
+        token_types: ["custom", "variable"]
+        token_modifiers: ["readonly", "static", "declaration"]
+    }
+    let variable = legend.kind("variable", ["declaration", "readonly", "declaration"]).get()?
+    let other = legend.kind("custom").get()?
+    assert variable.token_type == 1 && variable.modifiers == 5
+    assert other.token_type == 0 && other.modifiers == 0
+    assert legend.kind("Variable").is_none() && legend.kind("custom", ["missing"]).is_none()
+    for encoding in [Encoding.Utf8, Encoding.Utf16, Encoding.Utf32] {
+        let doc = fixture("a🔬b\r\n水x\rz\n", encoding)
+        let scanned = doc.semantic_token_builder(1)
+        let _ = scanned.push_bytes(1, 11, variable).get()?
+        let _ = scanned.push_line(0, 1, 5, other).get()?
+        let _ = scanned.push_bytes(5, 6, variable).get()?
+        let _ = scanned.push_line(1, 0, 3, variable).get()?
+        let _ = scanned.push_bytes(11, 15, other).get()?
+        let result = scanned.finish()
+        let (lens, emoji, water) = match encoding {
+            .Utf8 => (10u64, 4u64, 3u64),
+            .Utf16 => (6u64, 2u64, 1u64),
+            .Utf32 => (5u64, 1u64, 1u64),
+        }
+        let expected: Vec<u64> = [
+            0, 1, lens, 1, 5,   0, 0, emoji, 0, 0,   0, emoji, 1, 1, 5,
+            1, 0, water, 1, 5,  0, water, 4, 0, 0
+        ]
+        assert result.result_id.is_none() && result.data == expected
+        let ranges = doc.semantic_tokens([
+            variable.at(doc.range(1, 11).get()?), other.at(doc.range(1, 5).get()?),
+            variable.at(doc.range(5, 6).get()?), variable.at(doc.range(8, 11).get()?),
+            other.at(doc.range(11, 15).get()?)
+        ]).get()?
+        assert result.data == ranges.data
+    }
+}
+
+test "semantic scanner rejects split boundaries and invalid kinds without changing the next delta" {
+    let limit = SemanticTokenKind { token_type: 65535, modifiers: 2147483647 }
+    let doc = fixture("a🔬b\r\n水x\rz\n", .Utf16)
+    assert doc.semantic_token_builder(std.u64.MAX).finish().data.is_empty()
+    let tokens = doc.semantic_token_builder()
+    let _ = tokens.push_bytes(1, 5, limit).get()?
+    for (start, end) in [(0u64, 1u64), (6, 6), (8, 5), (2, 5), (5, 9), (5, 7), (7, 11), (8, 16), (11, std.u64.MAX)] {
+        assert tokens.push_bytes(start, end, limit).is_none()
+    }
+    for (line, start, end) in [(0u64, 0u64, 1u64), (1, 1, 3), (1, 0, 2), (0, 5, 7), (1, 0, 0), (4, 0, 1)] {
+        assert tokens.push_line(line, start, end, limit).is_none()
+    }
+    assert tokens.push_bytes(8, 11, SemanticTokenKind { token_type: 65536 }).is_none()
+    assert tokens.push_line(1, 0, 3, SemanticTokenKind { token_type: 0, modifiers: 2147483648 }).is_none()
+    let _ = tokens.push_line(0, 5, 6, limit).get()?
+    let _ = tokens.push_bytes(6, 8, limit).get()?
+    let expected: Vec<u64> = [0, 1, 2, 65535, 2147483647, 0, 2, 1, 65535, 2147483647, 0, 1, 2, 65535, 2147483647]
+    assert tokens.finish().data == expected
+}
+
+@tag("native")
+test "semantic scanner with a count hint allocates only the encoded token array" {
+    let count = 2048u64
+    let doc = fixture("🔬 ".repeat(count), .Utf16)
+    let kind = SemanticTokenKind { token_type: 0 }
+    let before = std.perf.heap_allocs()
+    let tokens = doc.semantic_token_builder(count)
+    for i in 0..count {
+        let _ = tokens.push_bytes(i * 5, i * 5 + 4, kind).get()?
+    }
+    let encoded = tokens.finish()
+    let allocations = std.perf.heap_allocs() - before
+    assert encoded.data.len() == count * 5 && encoded.data[5 * count - 4] == 3
+    assert allocations == 1
+}

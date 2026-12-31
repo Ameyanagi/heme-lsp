@@ -46,6 +46,9 @@ git -C "$repo" add heme heme_verify runner workspace.blood
 git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit --quiet -m "Packaged Heme"
 revision=$(git -C "$repo" rev-parse HEAD)
 cp tests/consumer/*.blood "$work/app/"
+semantic="$(dirname "$readme")/docs/semantic.md"
+extract_example "$semantic" 2 "$work/app/token_service.blood"
+extract_example "$semantic" 3 "$work/app/token_service_tests.blood"
 cp tests/sockets/*.blood "$work/sockets/"
 enter_consumer app
 cat >package.blood <<BLOOD
