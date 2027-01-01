@@ -77,10 +77,7 @@ Open `JP-Law/lantern.jplaw` and `JP-Law/chart.jplaw`. On line 9 of the chart dra
 
 This optional integration build runs on Linux x64 with Blood 0.0.30, Clang 16 or later, Git, Bash, Node.js 24 with npm, zip, unzip and the usual GNU utilities. A local VS Code executable and display or Xvfb are required for the smoke test. The core library has no editor or Node.js dependency.
 
-The test client uses the workspace compiler. The six archived server revisions each select Blood 0.0.26, which can be installed alongside it without changing the default.
-
 ```sh
-blood toolchain install 0.0.26
 scripts/package-demo.sh
 scripts/test-demo.sh
 ```

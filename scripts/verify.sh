@@ -35,6 +35,7 @@ verify_release() {
 }
 
 verify_vm_tests() {
+    blood load --frozen .
     blood test --frozen --engine vm --skip-tag native --slowest 10 "${test_files[@]}"
 }
 
