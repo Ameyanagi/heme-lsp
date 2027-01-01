@@ -60,14 +60,22 @@ async function open(file, mode) {
   return doc
 }
 
+function definitionTarget(location) {
+  return {
+    uri: location.uri ?? location.targetUri,
+    range: location.range ?? location.targetSelectionRange ?? location.targetRange
+  }
+}
+
 async function jump(doc, needle, target, selection) {
   const found = await eventually(needle, async () => {
     const locations = await run('Definition', doc.uri, text(doc, needle))
     if (locations?.length) return locations
   })
   assert.equal(found.length, 1, needle)
-  assert.equal(found[0].uri.toString(), target.uri.toString(), needle)
-  assert.equal(target.getText(found[0].range), selection)
+  const hit = definitionTarget(found[0])
+  assert.equal(hit.uri.toString(), target.uri.toString(), needle)
+  assert.equal(target.getText(hit.range), selection)
 }
 
 async function marker(doc) {
@@ -113,9 +121,10 @@ async function repair(doc, other) {
   assert.deepEqual(await fixes(), [])
   const [definition, ...extra] = await run('Definition', doc.uri, start)
   assert.equal(extra.length, 0)
-  assert.equal(definition.uri.toString(), doc.uri.toString())
-  assert.equal(definition.range.start.line, 7)
-  assert.equal(doc.getText(definition.range), digits[1])
+  const hit = definitionTarget(definition)
+  assert.equal(hit.uri.toString(), doc.uri.toString())
+  assert.equal(hit.range.start.line, 7)
+  assert.equal(doc.getText(hit.range), digits[1])
   const refs = await run('Reference', doc.uri, start)
   assert.ok(refs.every(loc => loc.uri.toString() === doc.uri.toString()))
   assert.deepEqual(refs.map(loc => loc.range.start.line).sort((a, b) => a - b), jp ? [7, 15, 18] : [7, 13, 16])

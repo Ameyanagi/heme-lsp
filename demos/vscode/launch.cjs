@@ -51,7 +51,8 @@ exports.run = async function () {
     }
     await eventually('definition in ' + destination, async () => {
       const locations = await vscode.commands.executeCommand('vscode.executeDefinitionProvider', doc.uri, start) ?? []
-      return locations.length === 1 && locations[0].uri.fsPath === path.join(root, destination)
+      const uri = locations[0]?.uri ?? locations[0]?.targetUri
+      return locations.length === 1 && uri?.fsPath === path.join(root, destination)
     })
   } else {
     const warning = await eventually('missing claim warning', () => vscode.languages.getDiagnostics(doc.uri)[0])
