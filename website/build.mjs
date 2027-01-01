@@ -5,6 +5,7 @@ import { article, home, missing, overview } from "./layout.mjs"
 import { guides } from "./markdown.mjs"
 import { pages } from "./navigation.mjs"
 import { origin, root, url } from "./site.mjs"
+import { films, walkthroughVideo } from "./walkthrough.mjs"
 
 process.chdir(root)
 const output = join(root, "dist/site")
@@ -22,11 +23,14 @@ for (const file of readdirSync("docs").filter(name => name.endsWith(".md"))) {
 
 const docs = guides(pages)
 const walkthrough = docs.find(p => p.slug === "vscode")
+const videos = await Promise.all(films.map(film => walkthroughVideo(film, output)))
 rmSync(output, { recursive: true, force: true })
 emit("index.html", home(walkthrough))
 emit("404.html", missing())
 emit("cell.svg", cell())
-for (const file of ["mark.svg", "style.css", "client.js", "search.js"]) {
+for (const [i, film] of films.entries()) emit(film.file, videos[i])
+for (const file of ["mark.svg", "style.css", "client.js", "search.js",
+  "walkthrough.webp", "walkthrough-portrait.webp", "walkthrough.en.vtt"]) {
   copyFileSync("website/" + file, join(output, file))
 }
 for (const family of ["geist", "geist-mono"]) {

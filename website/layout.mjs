@@ -64,7 +64,7 @@ export function layout(page, content, kind) {
   ${canonical}
   <meta property="og:title" content="${title}">
   <meta property="og:description" content="${description}">
-  <meta property="og:image" content="${origin}${base}screenshots/hover.png">
+  <meta property="og:image" content="${origin}${base}${kind === "home" ? "walkthrough.webp" : "screenshots/hover.png"}">
   <link rel="icon" href="${base}mark.svg">
   <link rel="preload" href="${base}geist.woff2" as="font" type="font/woff2" crossorigin>
   <script>
@@ -120,8 +120,30 @@ export function home(walkthrough) {
         <div class="actions"><a class="primary" href="${url("getting-started")}">Get started ${icon("next")}</a>
           <a class="secondary" href="${url("reference")}">Provider reference</a></div>
       </div>
-      <div class="model"><img src="${base}cell.svg" alt="" width="510" height="350"></div>
+      <a class="model" id="watch" href="${base}walkthrough.mp4" aria-haspopup="dialog" aria-controls="film">
+        <img src="${base}cell.svg" alt="" width="510" height="350">
+        <span class="play"><svg width="27" height="27" viewBox="0 0 24 24" aria-hidden="true">
+          <path fill="currentColor" d="M6 4.9c0-1.35 1.46-2.18 2.62-1.5l12 7.1a1.74 1.74 0 0 1 0 3l-12 7.1C7.46 21.28 6 20.45 6 19.1Z"/>
+        </svg></span>
+        <span class="watch-label">Watch Heme in action <span>3:00</span></span>
+      </a>
     </section>
+    <dialog id="film" aria-labelledby="film-title">
+      <div class="dialog-bar">
+        <strong id="film-title">Heme in three minutes</strong>
+        <button data-close aria-label="Close video">${icon("close")}</button>
+      </div>
+      <video controls playsinline preload="none" aria-labelledby="film-title"
+        src="${base}walkthrough.mp4" data-portrait="${base}walkthrough-portrait.mp4">
+        <track kind="captions" label="English" srclang="en" src="${base}walkthrough.en.vtt" default>
+      </video>
+      <div class="chapters" role="group" aria-label="Video chapters">
+        <button data-time="0"><span>0:00</span>Hover</button>
+        <button data-time="52.5"><span>0:52</span>Six servers</button>
+        <button data-time="124.5"><span>2:04</span>Benchmarks</button>
+        <a href="${base}walkthrough.mp4" download="heme-lsp.mp4">Download MP4</a>
+      </div>
+    </dialog>
     <section class="tour" aria-labelledby="tour-heading">
       <div class="tour-text">
         <div class="eyebrow">Editor walkthrough</div>

@@ -10,6 +10,14 @@ The first-server tutorial and the provider reference come from the [project READ
 
 For the editor screenshots, use a clean VS Code profile and the samples in the guides. The Notes screenshots follow `example/sample.notes` before and after **Mark task as done**. For the other six, use the extensions pinned in [servers.lock](../demos/vscode/servers.lock). Store PNGs in `docs/screenshots/` and describe the visible result in the Markdown alt text. The home page also uses the four Notes screenshots in walkthrough order.
 
+## Three-minute walkthrough
+
+The [homepage player](https://ameyanagi.github.io/heme-lsp/#watch) uses the widescreen video from the project README and a portrait cut for phones. Both have the same narration, English captions and chapter timing.
+
+The first build downloads about 74 MB from GitHub. [The video loader](walkthrough.mjs) verifies each MP4 against its SHA-256 digest and reuses matching files in `dist/site/` on subsequent builds. For an offline rebuild, keep `walkthrough.mp4` and `walkthrough-portrait.mp4` there. Pages serves the verified copies, so visitors never need access to the editing project.
+
+When changing the edit, update the attachment URLs and digests in `walkthrough.mjs`, the standalone widescreen URL in the project README, both WebP posters and `walkthrough.en.vtt`. Check the chapter times in `layout.mjs` against both cuts.
+
 ## Build and check
 
 Use Node.js 24 or newer and npm. The browser tests use an installed Google Chrome. Run the commands from the repository root.

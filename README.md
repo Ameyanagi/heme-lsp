@@ -6,6 +6,10 @@
 
 Build and test a language server in Blood. Write a typed handler and let Heme manage editor messages, Unicode positions, incremental edits and connection state.
 
+https://github.com/user-attachments/assets/d4d3d17e-2153-404c-81a9-867ae37876f7
+
+[Watch with English captions (3:00)](https://ameyanagi.github.io/heme-lsp/#watch) · Six VS Code demos and hover benchmarks with Tower, `vscode-languageserver` and pygls.
+
 - **[Write your first handler](#build-your-first-server)** and run it over standard I/O.
 - **[Test it without launching an editor](docs/test-client.md)**. Put a caret in `水🔬|unit`, apply an edit and check the next hover with `TestClient`.
 - **[Verify an editing workflow](docs/verify-provider.md)**. Describe how the document can change and let Blood check every reachable transition in your model.

@@ -1,4 +1,5 @@
 import { chromium } from "playwright-core"
+import { readFile } from "node:fs/promises"
 import { join, normalize } from "node:path"
 import { base, origin, root } from "../site.mjs"
 
@@ -21,6 +22,17 @@ export async function openPage(browser, options = {}) {
     const path = normalize(decodeURIComponent(new URL(address).pathname.slice(base.length)))
     if (path.startsWith("..") || path.startsWith("/")) return route.abort()
     const file = join(root, "dist/site", path)
+    // Chrome seeks with byte ranges. A whole-file 200 response resets playback to zero.
+    const range = route.request().headers().range?.match(/^bytes=(\d+)-(\d*)$/)
+    if (path.endsWith(".mp4") && range) {
+      const bytes = await readFile(file)
+      const start = Number(range[1])
+      const end = range[2] ? Math.min(Number(range[2]), bytes.length - 1) : bytes.length - 1
+      return route.fulfill({
+        status: 206, contentType: "video/mp4", body: bytes.subarray(start, end + 1),
+        headers: { "Accept-Ranges": "bytes", "Content-Range": `bytes ${start}-${end}/${bytes.length}` },
+      })
+    }
     await route.fulfill({ path: address.split(/[?#]/)[0].endsWith("/") ? join(file, "index.html") : file })
   })
   return { page, errors }

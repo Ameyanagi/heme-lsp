@@ -5,6 +5,7 @@ import { parse } from "parse5"
 import { pages } from "../navigation.mjs"
 import { search } from "../search.js"
 import { base, origin, read, root, url } from "../site.mjs"
+import { films } from "../walkthrough.mjs"
 
 function* elements(node) {
   if (node.tagName) yield { name: node.tagName, ...Object.fromEntries(node.attrs.map(a => [a.name, a.value])) }
@@ -51,7 +52,7 @@ test("links, navigation, search results and assets resolve under the project pat
   }
   for (const [path, { all, ids }] of targets) {
     for (const element of all) {
-      for (const attr of ["href", "src"]) if (attr in element) check(path, element[attr])
+      for (const attr of ["href", "src", "data-portrait"]) if (attr in element) check(path, element[attr])
       for (const attr of ["aria-controls", "aria-labelledby"]) {
         if (attr in element) assert.ok(ids.has(element[attr]), `Missing ${element[attr]} in ${path}`)
       }
@@ -64,6 +65,21 @@ test("links, navigation, search results and assets resolve under the project pat
     assert.ok(addresses.has(url(p.slug)), p.slug)
     assert.ok(read("dist/site/sitemap.xml").includes(`<loc>${origin}${url(p.slug)}</loc>`))
   }
+})
+
+test("the README and homepage both lead to the captioned walkthrough", () => {
+  const intro = read("README.md").split("## Build your first server")[0]
+  assert.ok(intro.includes(`\n\n${films[0].attachment}\n\n`))
+  assert.ok(intro.includes(origin + base + "#watch"))
+  const { all } = targets.get(base)
+  const video = all.find(e => e.name === "video")
+  assert.equal(video.preload, "none")
+  assert.equal(all.find(e => e.id === "watch").href, video.src)
+  assert.equal(video.src, base + films[0].file)
+  assert.equal(video["data-portrait"], base + films[1].file)
+  const captions = all.find(e => e.name === "track" && e.kind === "captions")
+  assert.equal(captions.srclang, "en")
+  assert.match(read("dist/site/" + captions.src.slice(base.length)), /^WEBVTT\n/)
 })
 
 test("VS Code images are original PNGs with accurate dimensions and useful alt text", () => {

@@ -105,6 +105,46 @@ for (const button of all(".steps button")) {
   })
 }
 
+const watch = $("#watch")
+if (watch) {
+  const film = $("#film")
+  const video = film.querySelector("video")
+  // Choose once so rotating the phone never resets a playing video.
+  if (matchMedia("(orientation: portrait) and (max-width: 740px)").matches) {
+    film.classList.add("portrait")
+    video.src = video.dataset.portrait
+    watch.href = video.src
+    film.querySelector("[download]").href = video.src
+  }
+  function openFilm() {
+    if (!video.poster) video.poster = video.src.replace(/\.mp4$/, ".webp")
+    film.showModal()
+  }
+  // If playback is blocked, leave the native controls ready for the user.
+  const play = () => video.play().catch(() => video.focus())
+  watch.addEventListener("click", event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+    event.preventDefault()
+    openFilm()
+    play()
+  })
+  for (const chapter of film.querySelectorAll("[data-time]")) {
+    chapter.addEventListener("click", () => {
+      video.currentTime = Number(chapter.dataset.time)
+      play()
+    })
+  }
+  film.addEventListener("close", () => {
+    video.pause()
+    if (location.hash === "#watch") history.replaceState(null, "", location.pathname + location.search)
+  })
+  function openFromReadme() {
+    if (location.hash === "#watch" && !film.open) openFilm()
+  }
+  window.addEventListener("hashchange", openFromReadme)
+  openFromReadme()
+}
+
 const dialog = $("#search")
 const input = dialog.querySelector("input")
 const matches = $("#matches")
