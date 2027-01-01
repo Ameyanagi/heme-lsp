@@ -120,8 +120,10 @@ if (watch) {
     if (!video.poster) video.poster = video.src.replace(/\.mp4$/, ".webp")
     film.showModal()
   }
-  // If playback is blocked, leave the native controls ready for the user.
-  const play = () => video.play().catch(() => video.focus())
+  // Closing during loading also rejects play(). Keep focus on the opener then.
+  const play = () => video.play().catch(error => {
+    if (film.open && error.name === "NotAllowedError") video.focus()
+  })
   watch.addEventListener("click", event => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
     event.preventDefault()

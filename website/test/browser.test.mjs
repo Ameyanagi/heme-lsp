@@ -53,6 +53,20 @@ test("the home video waits for a click, plays with captions and stops when close
   assert.ok(await watch.evaluate(a => a === document.activeElement))
 })
 
+test("closing the video before playback starts keeps focus on the watch link", async t => {
+  const page = await fixture(t)
+  await page.goto(site)
+  const watch = page.locator("#watch")
+  await watch.focus()
+  await watch.evaluate(link => {
+    // Close synchronously so playback is still pending, even with cached media.
+    link.click()
+    document.querySelector("#film").close()
+  })
+  await page.waitForFunction(() => document.querySelector("#film video").paused)
+  assert.ok(await watch.evaluate(link => link === document.activeElement))
+})
+
 test("the README link opens the mobile video without autoplay", async t => {
   const page = await fixture(t, { viewport: { width: 375, height: 760 }, isMobile: true, hasTouch: true })
   const requests = videoRequests(page)
