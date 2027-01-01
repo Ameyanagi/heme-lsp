@@ -159,10 +159,10 @@ blood build --release --frozen typos.main -o typos-lsp
 # The socket transports are a third dependency. Build the entry point from the
 # guide and connect to it like an editor, over sockets and over pipes.
 enter_consumer sockets
-echo 'Package { name: "sockets", entry: "sockets.main" }' >package.blood
+echo 'Package { name: "sockets", entry: "sockets.main", ffi: Ffi {} }' >package.blood
 blood pkg add "file://$repo" --name heme --branch main --path heme --caps Stdio
 blood pkg add "file://$repo" --name heme_concurrent --branch main --path runner --caps Stdio,Scheduler,Tty
-blood pkg add "file://$repo" --name heme_concurrent.net --branch main --path runner/net --caps Stdio,Scheduler,Tty,Net
+blood pkg add "file://$repo" --name heme_concurrent.net --branch main --path runner/net --caps Stdio,Scheduler,Tty,Net --allow-ffi
 extract_example "$transport" 2 "$work/entry"
 { echo 'namespace sockets'; cat "$work/entry"; } >main.blood
 blood check --frozen

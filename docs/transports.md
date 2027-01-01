@@ -84,7 +84,7 @@ The optional `heme_concurrent.net` package serves TCP and Unix-domain connection
 
 ```sh
 blood pkg add https://github.com/Ameyanagi/heme-lsp.git \
-  --name heme_concurrent.net --branch main --path runner/net --caps Stdio,Scheduler,Tty,Net
+  --name heme_concurrent.net --branch main --path runner/net --caps Stdio,Scheduler,Tty,Net --allow-ffi
 ```
 
 | Provide | To serve |
@@ -92,7 +92,7 @@ blood pkg add https://github.com/Ameyanagi/heme-lsp.git \
 | `heme_concurrent.net.Socket(stream)` | One connected TCP or Unix-domain stream socket |
 | `heme_concurrent.net.Stdio` | Standard I/O, with faster large replies if the editor connected it through sockets |
 
-Both work with every `serve_transport` function above. VS Code's language client can listen on a socket path or a local port and pass it to the server as `--pipe=PATH` or `--socket=PORT`. This entry point connects to either and otherwise serves standard I/O. A package that lists its own `caps` needs `.Net` there, and `.Env` to read the arguments.
+Both work with every `serve_transport` function above. VS Code's language client can listen on a socket path or a local port and pass it to the server as `--pipe=PATH` or `--socket=PORT`. This entry point connects to either and otherwise serves standard I/O. A package that lists its own `caps` needs `.Net` there, and `.Env` to read the arguments. Using `heme_concurrent.net.Stdio` also needs `ffi: Ffi {}` in `package.blood` and `std.os.Libc` in `provide`, because inspecting standard output for an inherited socket wraps descriptor 1 with `std.os.from_raw`.
 
 For a local VS Code extension, try `TransportKind.pipe` first. In one Linux test with the VS Code JSON-RPC client, a request over TCP loopback took about 41 ms when the client sent the frame header and body separately. The Unix socket path avoided that delay. Check your client and platform before choosing a transport.
 
@@ -112,7 +112,7 @@ priv fn dial(args: Vec<str>) -> Option<std.os.Fd> from {}
 }
 
 priv fn serve<S: std.Storable>(mut server: heme.Server<S>, args: Vec<str>) -> u8
-    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Unix, std.sys.Stdio, std.sys.Poll, std.os.Libc, std.tasks.Tasks }
     fails { std.sys.IoError, heme.FrameError, heme.ProtocolError } {
     let .Some(stream) = dial(args)? else {
         return provide { heme_concurrent.net.Stdio } { heme_concurrent.serve_transport(mut server, .{})? }
@@ -123,7 +123,7 @@ priv fn serve<S: std.Storable>(mut server: heme.Server<S>, args: Vec<str>) -> u8
 
 pub fn main() -> u8 {
     let .Ok(server) = try greeting_server() else { return 2 }
-    provide { std.sys.Host, std.tasks.PoolTasks } { serve(mut server, std.os.args()) ?? 1u8 }
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { serve(mut server, std.os.args()) ?? 1u8 }
 }
 ```
 

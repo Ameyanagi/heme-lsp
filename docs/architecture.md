@@ -105,7 +105,7 @@ A [code action](actions.md) can contain the edit or [resolve it later](resolutio
 - [Tower LSP Server](https://docs.rs/tower-lsp-server/0.23.0/tower_lsp_server/) separates the application, client and transport. Keep the small first-server experience. Blood can express this separation with a service value and typed methods.
 - [async-lsp](https://docs.rs/async-lsp/latest/async_lsp/) and [rust-analyzer](https://github.com/rust-lang/rust-analyzer/blob/master/docs/book/src/contributing/architecture.md) illustrate how to keep changes ordered and let readers analyze stable revisions.
 - The [Node LSP implementation](https://github.com/microsoft/vscode-languageserver-node) and [pygls](https://pygls.readthedocs.io/) are useful references for position handling and registration-driven capabilities.
-- Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/jsonrpc) and [verify](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/verify) packages supply a codec and a separate way to explore finite models. Only the codec belongs to the runtime dependency graph.
+- Blood's [jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/jsonrpc) and [verify](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/verify) packages supply a codec and a separate way to explore finite models. Only the codec belongs to the runtime dependency graph.
 
 ## Choose how to run a provider
 

@@ -1,6 +1,6 @@
 # Demo stdio checks
 
-This standalone Blood 0.0.28 package uses only the standard library. Run it
+This standalone Blood 0.0.30 package uses only the standard library. Run it
 from this directory with absolute paths to the extracted executables and
 the demo examples. The peer reads the samples and sends their contents over
 stdio. All simulated edits stay in memory.

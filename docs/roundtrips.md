@@ -95,7 +95,7 @@ test "a preview answer must refer to the original document" {
 
 Each wait must name a pending editor call issued by the **current** callback. A continuation can wait on another call. Heme delivers the response once to that continuation. Other editor calls still use `Handlers.response`. Look at `reply.error` before decoding the result. A timeout sets `reply.timed_out()`. A malformed or oversized answer with an identifiable ID also ends the wait with an error.
 
-On Blood 0.0.28, a continuation can pass its own name to `wait_with` for a retry. Bound the number of attempts so a slow editor cannot keep a request pending forever. The [configuration example](../heme/features/roundtrip_tests.blood) clears `retry_once` before it passes `rt_reformat_config` to the next wait.
+On Blood 0.0.30, a continuation can pass its own name to `wait_with` for a retry. Bound the number of attempts so a slow editor cannot keep a request pending forever. The [configuration example](../heme/features/roundtrip_tests.blood) clears `retry_once` before it passes `rt_reformat_config` to the next wait.
 
 All waits on a connection share a 16 MiB allowance for the encoded state and inbound string IDs. The 64-call limit includes ordinary and awaited editor requests. Keep large values in your own bounded service state. When Heme refuses an oversized wait it returns `REQUEST_FAILED`, withdraws the unsent call or requests cancellation of one already sent. An editor acknowledgement of a sent call can still settle a registration.
 

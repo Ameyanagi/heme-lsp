@@ -161,7 +161,7 @@ exercise a stale hover and incorrect expected text.
 
 For larger state spaces or custom transition rules, run
 `blood pkg add verify --test` to use
-the [Blood model API](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/verify/README.md)
+the [Blood model API](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/verify/README.md)
 directly. Use [`heme_verify.replay_graph`](../heme_verify/replay.blood)
 to require an exhausted graph, a successful implementation replay, and a
 witness for every named goal. The

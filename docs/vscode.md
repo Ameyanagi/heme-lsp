@@ -6,7 +6,7 @@ Already running the example? [Jump to the first screenshot](#1-find-the-warning)
 
 ## Launch the example
 
-Install [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28), Git, Clang 16 or newer, Node.js with npm, and VS Code. The commands below use a Bash shell with `code` on the path.
+Install [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Git, Clang 16 or newer, Node.js with npm, and VS Code. The commands below use a Bash shell with `code` on the path.
 
 ```sh
 git clone https://github.com/Ameyanagi/heme-lsp.git
