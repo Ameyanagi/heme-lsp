@@ -52,7 +52,9 @@ test("links, navigation, search results and assets resolve under the project pat
   }
   for (const [path, { all, ids }] of targets) {
     for (const element of all) {
-      for (const attr of ["href", "src", "data-portrait"]) if (attr in element) check(path, element[attr])
+      for (const attr of ["href", "src", "poster", "data-portrait", "data-portrait-poster"]) {
+        if (attr in element) check(path, element[attr])
+      }
       for (const attr of ["aria-controls", "aria-labelledby"]) {
         if (attr in element) assert.ok(ids.has(element[attr]), `Missing ${element[attr]} in ${path}`)
       }
@@ -74,7 +76,10 @@ test("the README and homepage both lead to the captioned walkthrough", () => {
   const { all } = targets.get(base)
   const video = all.find(e => e.name === "video")
   assert.equal(video.preload, "none")
-  assert.equal(all.find(e => e.id === "watch").href, video.src)
+  assert.ok("controls" in video && "playsinline" in video && !("autoplay" in video))
+  assert.equal(all.find(e => "download" in e).href, video.src)
+  assert.equal(video.poster, base + "walkthrough.webp")
+  assert.equal(video["data-portrait-poster"], base + "walkthrough-portrait.webp")
   assert.equal(video.src, base + films[0].file)
   assert.equal(video["data-portrait"], base + films[1].file)
   const captions = all.find(e => e.name === "track" && e.kind === "captions")

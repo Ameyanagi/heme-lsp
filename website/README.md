@@ -12,7 +12,7 @@ For the editor screenshots, use a clean VS Code profile and the samples in the g
 
 ## Three-minute walkthrough
 
-The [homepage player](https://ameyanagi.github.io/heme-lsp/#watch) uses the widescreen video from the project README and a portrait cut for phones. Both have the same narration, English captions and chapter timing.
+The [homepage player](https://ameyanagi.github.io/heme-lsp/#watch) sits beside the introduction. The README link scrolls to the paused player. Playback starts only when a visitor presses play or selects a chapter. The widescreen video from the README and the portrait cut for phones share narration, English captions and chapter timing.
 
 The first build downloads about 74 MB from GitHub. [The video loader](walkthrough.mjs) verifies each MP4 against its SHA-256 digest and reuses matching files in `dist/site/` on subsequent builds. For an offline rebuild, keep `walkthrough.mp4` and `walkthrough-portrait.mp4` there. Pages serves the verified copies, so visitors never need access to the editing project.
 
